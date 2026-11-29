@@ -2678,7 +2678,7 @@ async function benchLoadModels(force) {
       confEl.dataset.init = '1';
     }
     const models = (d.models || []).filter(m => m && m.ready && !m.cloud
-      && m.engine !== 'dual' && ['openvino', 'faster-whisper', 'whisperx', 'crispasr', 'qwen'].includes(m.engine));
+      && m.engine !== 'dual' && ['openvino', 'faster-whisper', 'whisperx', 'whisper-npu', 'crispasr', 'qwen'].includes(m.engine));
     benchModelsLoaded = true;
     if (!models.length) {
       box.innerHTML = '<div class="bench-empty">没有已安装完成的本地模型。先在「语音识别」里下载模型和运行时。</div>';
@@ -3004,6 +3004,7 @@ let asrParamCloseTimer = 0;
 let asrParamCloseHandler = null;
 const ASR_PARAM_ENGINE_LABEL = {
   'whisperx': 'WhisperX · CUDA',
+  'whisper-npu': 'Whisper · Intel NPU',
   'faster-whisper': 'Faster-Whisper-XXL',
   'whisper.cpp': 'whisper.cpp',
   'crispasr': 'CrispASR',
@@ -3478,6 +3479,7 @@ const ENTRY_CHIP = {
   'whisper.cpp': { label: 'Whisper', cls: 'blue' },
   'faster-whisper': { label: 'Whisper', cls: 'blue' },
   'whisperx': { label: 'WhisperX', cls: 'blue' },
+  'whisper-npu': { label: 'Whisper · NPU', cls: 'blue' },
   'qwen': { label: 'Qwen3', cls: 'violet' },
   'vibevoice': { label: 'VibeVoice', cls: 'violet' },
   'nemo': { label: 'NeMo', cls: 'violet' },
@@ -3679,7 +3681,7 @@ function modelRowHtml(m, d, dlOf) {
     if (!pyBlocked && !vibeBlocked) btn += `<button type="button" class="btn btn-mini sm-dl" data-id="${esc(m.id)}">下载</button>`;
   } else if (m.ready || m.filesOk) btn = `<button type="button" class="btn btn-mini sm-del" data-id="${esc(m.id)}" title="删除模型文件（释放磁盘）">删除</button>`;
   else if (!pyBlocked && !vibeBlocked) btn = `<button type="button" class="btn btn-mini sm-dl" data-id="${esc(m.id)}">下载</button>`;
-  if ((studioUI || ['vibevoice', 'faster-whisper', 'whisperx'].includes(m.engine)) && m.needRuntime && !dlThis && !vibeBlocked) {
+  if ((studioUI || ['vibevoice', 'faster-whisper', 'whisperx', 'whisper-npu'].includes(m.engine)) && m.needRuntime && !dlThis && !vibeBlocked) {
     // 已经装了一部分（例如 torch/transformers 在、bitsandbytes 缺）时叫「修复运行时」，
     // 点进去仍然是同一个安装接口：已满足的包 pip 会跳过，只补缺的。
     const partialVibe = m.engine === 'vibevoice' && d.vibevoice
@@ -3695,6 +3697,7 @@ function modelRowHtml(m, d, dlOf) {
   let rtText = '';
   if (m.needRuntime && !dlThis) {
     if (m.engine === 'whisperx') rtText = '需要 WhisperX 独立 CUDA 运行时（首次安装约数 GB，包含 PyTorch 与 VAD）';
+    if (m.engine === 'whisper-npu') rtText = '需要 OpenVINO GenAI 独立运行时与 Intel AI Boost 驱动';
     else if (m.engine === 'vibevoice') rtText = '独立 CUDA 4bit 运行时 · 通过“安装运行时”获取 · 不支持 CPU/NPU';
     else if (m.engine === 'qwen') rtText = '需要 Qwen3 CUDA 运行时（Transformers 5.20 + Accelerate，复用 CUDA Python 环境）';
     else if (m.engine && m.engine.indexOf('crispasr') === 0) rtText = `需要 CrispASR 运行时（约 ${m.runtimeSizeMB || 34}MB，含 Vulkan；无 N 卡时使用）`;
@@ -3756,7 +3759,7 @@ function extraModelRowHtml(m, d, dlOf) {
  *  按 engine 分而不是按名字猜 —— 名字里带什么字都会变，engine 是服务端给的稳定字段。 */
 const MODEL_FAMILY = (m) => {
   if (m.cloud || m.engine === 'bcut' || m.engine === 'capcut') return '云端识别';
-  if (['whisper.cpp', 'faster-whisper', 'whisperx', 'crispasr-whisper'].includes(m.engine)) return 'Whisper 系列';
+  if (['whisper.cpp', 'faster-whisper', 'whisperx', 'whisper-npu', 'crispasr-whisper'].includes(m.engine)) return 'Whisper 系列';
   if (m.engine === 'qwen' || m.engine === 'crispasr-qwen') return 'Qwen 系列';
   if (m.engine === 'vibevoice') return 'VibeVoice 系列';
   if (m.engine === 'nemo') return 'NeMo 多说话人';

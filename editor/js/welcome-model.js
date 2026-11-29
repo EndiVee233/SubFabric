@@ -25,6 +25,7 @@ export function backendOf(model) {
   if (!model || model.cloud) return 'cloud';
   switch (model.engine) {
     case 'openvino': return 'npu';
+    case 'whisper-npu': return 'npu';
     case 'dual': return 'dual';
     case 'whisper.cpp':
     case 'crispasr':

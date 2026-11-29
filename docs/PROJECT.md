@@ -140,7 +140,7 @@
 | `editor/*.js`（顶层） | 后端 CJS 辅助模块：`cast.js`、`llm-text.js`、`reseg.js`、`k-line.js`、`fonts.js`、`secret-store.js`、`asr-chunks.js`、`audio-slice.js`、`bcut-asr.js`、`capcut-asr.js`、`faster-whisper.js`（Whisper large-v2 参数/JSON 适配）、`glossary-repair.js`（术语表拼写修复，所有 ASR 共用）、`hardsub.js`（视频导出，见 §11）、`ffmpeg-tool.js`（ffmpeg 定位与自动下载）、
 `asr-params.js`（Faster-Whisper / CrispASR 的参数 schema；Parakeet CUDA / whisper.cpp / VibeVoice 的旧 schema 保留但模型已停用），以及 fork 并入的 `align.js`、`asr-service.js`、`ass-group.js`、`danmaku.js`、`hotwords.js`、`mt-local.js`、`project-pack.js`、`realign-batch.js`（全片重校对的批量分段）、`reflect.js`、`region.js`、`region-merge.js`、`repair-words.js`、`srt-ass.js`（SRT→逐词 ASS 的纯逻辑）、`speech-gap.js` |
 | `editor/scripts/` | `fetch-vendor.js`（拉 libass）、`7z.exe`（7-Zip standalone，解 Faster-Whisper-XXL 的 .7z 运行时）与 `7z-README.txt`；`sea-launcher.cjs`、`tray.ps1`、图标生成脚本保留为旧 SEA/托盘链路，不进入 Electron payload |
-| `asr/` | Python 侧能力：`asr.py`、`asr_dual.py`、`asr_npu.py`、`asr_perf.py`、`vibevoice.py`、`diarize.py`、`qwen_asr.py`、`qwen_align.py`、`whisperx_asr.py`（WhisperX 转写/逐词对齐及运行时探针）、`multitalker.py`、`mt_nllb.py`、`confidence.py`、`common.py`（分句/能量计算及 worker 父进程看护共用）；`asr/faster-whisper-xxl/`、`asr/runtime-whisperx/` 为按需安装的运行时（不入库），`asr/settings.json` 为含密文本机设置（不入库） |
+| `asr/` | Python 侧能力：`asr.py`、`asr_dual.py`、`asr_npu.py`、`asr_perf.py`、`vibevoice.py`、`diarize.py`、`qwen_asr.py`、`qwen_align.py`、`whisperx_asr.py`（WhisperX 转写/逐词对齐及运行时探针）、`whisper_npu.py`（OpenVINO Whisper NPU 转写与运行时探针）、`multitalker.py`、`mt_nllb.py`、`confidence.py`、`common.py`（分句/能量计算及 worker 父进程看护共用）；`asr/faster-whisper-xxl/`、`asr/runtime-whisperx/`、`asr/runtime-whisper-npu/` 为按需安装的运行时（不入库），`asr/settings.json` 为含密文本机设置（不入库） |
 | `asr/fetch/` | bilibili / YouTube 下载内核（见 §9） |
 | `tests/` | Node/Python 测试与统一入口 `tests/run-all.mjs`；`tests/jsmod/` 是前端自动同步镜像（入库）；`electron-desktop-test.mjs` 检查 payload、旧版数据/路径/浏览器偏好迁移、路径与窗口安全边界，`electron-backend-smoke.mjs` 检查随包 Node、接口、重启保留数据与断线退出 |
 | `tools/` | 探针与验收脚本：`build-install.mjs`（旧链路事务构建入口）、`generate-studio.mjs`、`studio-install.mjs`、`repair15-regression.mjs`；Electron 安装构建改走 `desktop/` |
@@ -153,6 +153,22 @@
 | `eslint.config.js` | ESLint 9 flat config，仅开发/CI 期使用，不是运行时依赖 |
 
 ## 3. 后端与数据流
+
+- **Whisper large-v2 · Intel NPU（2026-11-29，已完成且已验证）**：模型 ID `whisper-large-v2-npu`，独立引擎
+  `whisper-npu`。复用现有模型下载与短片／长稿派发，固定官方 INT8 IR 仓库版本及大文件尺寸。
+  `asr/whisper_npu.py` 将原声 16 kHz PCM 交给 OpenVINO GenAI 2026.4.1 的 `WhisperPipeline`，
+  显式指定 `NPU`。在 NPU 3720 上使用 NPUW 重复块分区并将子图限制在 NPU。Core Ultra 7 155H
+  配合 Intel AI Boost 驱动 32.0.100.5600，默认整图和独立编译器均在首次执行时返回
+  `ZE_RESULT_ERROR_INVALID_NATIVE_BINARY`，关闭 Level Zero 内存分配仍复现。分区后 30 秒与
+  65 秒真实片段分别转写成功，推理 11.33 秒与 26.32 秒，首次编译 106.66 秒，缓存加载 6.57 秒。
+  批次输出使用模型实际返回的句级时间，不合成逐词时间或置信度。后对齐仍走独立对齐器。
+  独立运行时 `asr/runtime-whisper-npu/`，模型编译缓存置于其 `cache/compiled`；桌面仅打包 worker，
+  运行时与权重在设置中下载。普通 Whisper CUDA、WhisperX 与 Parakeet 参数保持各自独立。
+  设备和导出依据 [OpenVINO GenAI 在 NPU 上的推理](https://docs.openvino.ai/2026/openvino-workflow-generative/inference-with-genai/inference-with-genai-on-npu.html)
+  与 [OpenVINO 官方 large-v2 INT8 权重](https://huggingface.co/OpenVINO/whisper-large-v2-int8-ov)。
+  本次完成 5 组定向 JS 回归；隔离安装版先因测试用 LLM 地址不可达而停在语义分句，改用本地模拟接口后
+  真实 NPU 转写并生成 SRT。局部更新 beta 1.5.15.2 后，安装版的模型状态为可用，安装目录 worker
+  再次在 NPU 转写 30 秒片段并返回 8 段。未运行全量回归、整片转写或 WER 评估。
 
 - **本机协作**：主机通过 `POST /api/collab/open` 以现有字幕哈希打开一个回环房间。有未完成的旧保存或
   后台任务时拒绝开房。通过检查后读取原稿件。房间期间，旧写入接口和项目包导出被拦截，字幕提交核对磁盘原文后原子替换。
@@ -773,6 +789,10 @@
   选区重识别使用同一规则，让字幕渲染器在这些空格处断行。网址、域名和带点的英文缩写保留原文。
 
 ## 4. 前端与主题
+
+- **Whisper large-v2（Intel NPU · OpenVINO INT8）**位于「设置 → 语音识别 → Whisper 系列」。
+  Intel NPU 可用、权重与独立运行时就绪后可在「创建初稿」选择。参数支持识别语言，原生输出句级字幕，
+  需要逐词字幕时使用现有独立对齐选项。
 
 - **联机编辑接线**：字幕列表提交、整句拖动和手动逐词拖动调用 karaoke.js / srt.js 的共享文档编辑函数。渲染、日志、自动保存与跨句重叠处理仍由 main.js 编排。
   稿件工具栏的「本机协作」先确认当前编辑并等自动保存完成，再提供主机及成员链接。两个窗口在独立校对页

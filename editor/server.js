@@ -838,6 +838,28 @@ const ASR_MODELS = [
     runtimeSizeMB: 1450,
   },
   {
+    id: 'whisper-large-v2-npu',
+    name: 'Whisper large-v2（Intel NPU · OpenVINO INT8）',
+    engine: 'whisper-npu',
+    repo: 'OpenVINO/whisper-large-v2-int8-ov',
+    revision: '64d610787b33f4cfdb7503642b009903c0a920f8',
+    files: ['config.json', 'generation_config.json', 'preprocessor_config.json',
+      'openvino_encoder_model.xml', 'openvino_encoder_model.bin', 'openvino_decoder_model.xml',
+      'openvino_decoder_model.bin', 'openvino_tokenizer.xml', 'openvino_tokenizer.bin',
+      'openvino_detokenizer.xml', 'openvino_detokenizer.bin'],
+    fileSizes: { 'openvino_encoder_model.bin': 645148272, 'openvino_decoder_model.bin': 910371507,
+      'openvino_tokenizer.bin': 1898933, 'openvino_detokenizer.bin': 736181 },
+    sizeMB: 1567,
+    desc: '官方 OpenVINO INT8 权重，使用 Intel AI Boost NPU 转写并输出句级时间戳。',
+    dirName: 'whisper-large-v2-npu',
+    draftAllowed: true,
+    nativeWordLevel: false,
+    needRuntime: true,
+    runtimeKey: 'runtime:whisper-npu',
+    runtimeName: 'Whisper NPU OpenVINO GenAI',
+    runtimeSizeMB: 300,
+  },
+  {
     id: 'whisperx-large-v2',
     name: 'WhisperX large-v2（多语·逐词对齐·CUDA）',
     engine: 'whisperx',
@@ -1377,6 +1399,72 @@ function startWhisperxRuntimeInstall() {
   })();
 }
 
+const WHISPER_NPU_RUNTIME = { key: 'runtime:whisper-npu', version: '2026.4.1',
+  dir: path.join(ASR_DIR, 'runtime-whisper-npu'), sizeMB: 300 };
+const whisperNpuPython = () => process.env.SUBFABRIC_WHISPER_NPU_PYTHON || path.join(WHISPER_NPU_RUNTIME.dir, 'python.exe');
+function whisperNpuRuntimeOk() {
+  try {
+    const mark = JSON.parse(fs.readFileSync(path.join(WHISPER_NPU_RUNTIME.dir, 'ready.json'), 'utf8'));
+    return mark.version === WHISPER_NPU_RUNTIME.version && mark.device === 'NPU'
+      && mark.python === whisperNpuPython() && mark.pythonMtime === fs.statSync(whisperNpuPython()).mtimeMs;
+  } catch { return false; }
+}
+
+function startWhisperNpuRuntimeInstall() {
+  const { key, dir, version } = WHISPER_NPU_RUNTIME;
+  if (dlState(key).running) return;
+  const prog = (pct, msg, error = null) => dlState(key, { running: !error && pct < 100, kind: key, pct, msg, error });
+  prog(1, '准备 Whisper NPU 独立运行时…');
+  (async () => {
+    const py = whisperNpuPython();
+    const cache = path.join(dir, 'cache');
+    const temp = path.join(cache, 'tmp');
+    const env = { TEMP: temp, TMP: temp, PIP_CACHE_DIR: path.join(cache, 'pip') };
+    const capture = (args, timeout) => runCapture(py, args, timeout, undefined, env);
+    try {
+      fs.mkdirSync(temp, { recursive: true });
+      const ready = path.join(dir, 'ready.json');
+      fs.rmSync(ready, { force: true });
+      if (process.env.SUBFABRIC_WHISPER_NPU_PYTHON) {
+        if (!fs.existsSync(py)) throw new Error('指定的 Whisper NPU Python 不存在');
+      } else {
+        if (process.platform !== 'win32') throw new Error('请通过 SUBFABRIC_WHISPER_NPU_PYTHON 指定独立 Python 环境');
+        if (!fs.existsSync(py)) {
+          const zip = path.join(dir, 'python-embed.zip');
+          await downloadAny(EMBEDDED_PY.zipUrls, zip, () => {});
+          const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+          await runCapture(tar, ['-xf', zip, '-C', dir], 300000, undefined, env);
+          fs.unlinkSync(zip);
+        }
+        const pth = fs.readdirSync(dir).find(name => /^python\d+\._pth$/i.test(name));
+        if (!pth) throw new Error('Whisper NPU 独立 Python 缺少 _pth 配置');
+        fs.writeFileSync(path.join(dir, pth), 'python312.zip\n.\nLib/site-packages\nimport site\n');
+        try { await capture(['-m', 'pip', '--version'], 30000); }
+        catch {
+          const getPip = path.join(dir, 'get-pip.py');
+          await downloadAny([EMBEDDED_PY.getPipUrl], getPip, () => {});
+          await capture([getPip, '--isolated', '--no-warn-script-location', '--cache-dir', env.PIP_CACHE_DIR,
+            '-i', EMBEDDED_PY.pipIndex], 300000);
+          fs.unlinkSync(getPip);
+        }
+        prog(30, '安装 OpenVINO GenAI 与 NPU 运行时…');
+        await pipInstallRetry(py, ['-m', 'pip', '--isolated', '--cache-dir', env.PIP_CACHE_DIR, 'install',
+          'openvino-genai==' + version, '--no-warn-script-location', '-i', EMBEDDED_PY.pipIndex], 900000, undefined, 3, env);
+      }
+      const probe = await capture([path.join(ASR_DIR, 'whisper_npu.py'), '--probe'], 30000);
+      const info = JSON.parse(probe.stdout.trim().split(/\r?\n/).at(-1));
+      if (info.device !== 'NPU' || !String(info.genai).startsWith(version + '.')) throw new Error('Whisper NPU 运行时版本或设备验证失败');
+      const mark = { version, device: info.device, python: py, pythonMtime: fs.statSync(py).mtimeMs };
+      fs.writeFileSync(ready + '.tmp', JSON.stringify(mark));
+      fs.renameSync(ready + '.tmp', ready);
+      prog(100, 'Whisper NPU 运行时就绪');
+    } catch (err) {
+      const msg = String(err.message || err).slice(0, 400);
+      prog(0, 'Whisper NPU 运行时安装失败：' + msg, msg);
+    }
+  })();
+}
+
 /* Qwen3 复用 runtime-vibevoice 的 CUDA PyTorch，但要求 Transformers 5.20+。
  * 装好后写一个标记文件；不再让每个状态轮询都 import torch。 */
 const QWEN_RUNTIME_MARK = path.join(ASR_DIR, '.qwen-runtime-ok.json');
@@ -1482,6 +1570,9 @@ function asrGpuGateError(model) {
   // 所以这里不能套用下面"必须是 CUDA 版 sherpa-onnx"的那条判断, 否则没有 N 卡的机器
   // 会在创建初稿前就被挡下来。
   if (model && model.engine === 'openvino') return null;
+  if (model?.engine === 'whisper-npu') {
+    return whisperNpuRuntimeOk() ? null : 'Whisper NPU 运行时未就绪，请在 Whisper 系列安装 OpenVINO GenAI 运行时';
+  }
   if (model?.engine === 'whisperx') {
     if (!whisperxRuntimeOk()) return 'WhisperX 独立运行时未就绪，请到「设置 → 语音识别 → Whisper 系列」安装运行时';
     // The worker validates CUDA again; a cold nvidia-smi cache must not reject an installed runtime.
@@ -2747,7 +2838,7 @@ function asrBackends() {
 /** 模型属于哪个后端；云端独立，永远可用。 */
 function modelBackendOf(m) {
   if (!m || m.cloud) return 'cloud';
-  if (m.engine === 'openvino') return 'npu';
+  if (m.engine === 'openvino' || m.engine === 'whisper-npu') return 'npu';
   if (m.engine === 'dual') return 'dual';
   if (m.engine === 'whisper.cpp' || isCrispEngine(m.engine)) return 'vulkan';
   return 'cuda';                       // sherpa / faster-whisper / nemo / vibevoice
@@ -2825,6 +2916,13 @@ const asrEngineArgs = (model) => {
     };
   }
   const mp = modelParamsFor(model);
+  if (eng === 'whisper-npu') {
+    return {
+      script: path.join(ASR_DIR, 'whisper_npu.py'), provider: 'npu', python: whisperNpuPython(),
+      noThreads: true, noTta: true, extra: ['--language', mp.language,
+        '--cache-dir', path.join(WHISPER_NPU_RUNTIME.dir, 'cache', 'compiled')],
+    };
+  }
   if (eng === 'whisperx') {
     return {
       script: path.join(ASR_DIR, 'whisperx_asr.py'), provider: 'cuda', python: whisperxPython(),
@@ -3223,6 +3321,7 @@ function modelReady(modelId) {
   if (m.engine === 'faster-whisper' && !fasterWhisperRuntimeOk()) return false;
   if (m.engine === 'qwen' && !qwenRuntimeOk()) return false;
   if (m.engine === 'whisperx' && !whisperxRuntimeOk()) return false;
+  if (m.engine === 'whisper-npu' && !whisperNpuRuntimeOk()) return false;
   if (m.engine === 'aligner') {
     if (m.runtimeKey === 'runtime:qwen' && !qwenRuntimeOk()) return false;
     if (m.runtimeKey === 'runtime:crispasr' && !crispasrRuntimeOk()) return false;
@@ -4567,7 +4666,7 @@ async function prepareWhisperxMdxAudio(wav, whisperModelDir, onProgress, registe
 /* ── 全模型速度测试 ───────────────────────────────────────────────
  * 用同一段音频把用户勾选的已安装模型各跑一次，倍率 = 音频秒数 / 墙钟秒数。
  * 串行执行避免多模型同时抢 GPU；结果包含模型加载时间，反映真实“点下去等多久”。 */
-const BENCH_ENGINES = new Set(['openvino', 'faster-whisper', 'whisperx', 'crispasr', 'crispasr-whisper', 'crispasr-qwen', 'qwen']);
+const BENCH_ENGINES = new Set(['openvino', 'faster-whisper', 'whisperx', 'whisper-npu', 'crispasr', 'crispasr-whisper', 'crispasr-qwen', 'qwen']);
 
 function benchSupported(model) {
   return !!model && !model.cloud && !isRetiredEngine(model.engine)
@@ -9915,7 +10014,9 @@ function startPrepare(id, videoPath, mode) {
 
     // ── sherpa-onnx / Qwen3 引擎: 通用 Python worker ──
     // 预检通过才 spawn: 给远程用户可操作的修复指引, 而不是一句「异常退出(9009)」
-    const precheck = model.engine === 'qwen' || model.engine === 'whisperx'
+    const precheck = model.engine === 'whisper-npu'
+      ? Promise.resolve({ ok: true, msg: 'OpenVINO GenAI · Intel NPU' })
+      : model.engine === 'qwen' || model.engine === 'whisperx'
       ? Promise.resolve({ ok: true, msg: model.name + ' CUDA 运行时（已通过设置页标记校验）' })
       : probePython(model.engine);
     precheck.then(pre => {
@@ -9931,7 +10032,7 @@ function startPrepare(id, videoPath, mode) {
         return finishDraft(id, new Error('语音识别需要 Python 环境。到「设置 → 识别模型 → Python 环境」点「安装」（详见日志：' + pre.msg + '）'));
       }
       pushDraftLog(id, `[${ts()}] Python: ${pyExe}${pre.msg ? '（' + pre.msg + '）' : ''}`);
-      pushDraftLog(id, `[${ts()}] [提示] ${model.name} · GPU·CUDA（已通过 GPU 校验）`);
+      pushDraftLog(id, `[${ts()}] [提示] ${model.name} · ${model.engine === 'whisper-npu' ? 'Intel NPU' : 'GPU·CUDA（已通过 GPU 校验）'}`);
 
       if (chunkPlan) {
         // 本地 sherpa: 逐片切片 → 逐片跑 asr.py → 合并。片间不等候（本地没有限流问题）。
@@ -10653,7 +10754,9 @@ function handleAsrRoutes(req, res, u) {
         ? ((pyProbeCache && pyProbeCache.openvino) || { ok: false, msg: 'OpenVINO 预检中…' }) : null;
       // 引擎级运行时: whisper.cpp→'runtime'、crispasr→'runtime:crispasr'（key 也是前端的下载/轮询键）。
       // 注意两个键的差异是刻意的: 'runtime' 是 whisper 的老键, 动它会打断前端既有轮询逻辑。
-      const rt = m.engine === 'whisper.cpp'
+      const rt = m.engine === 'whisper-npu'
+        ? { key: WHISPER_NPU_RUNTIME.key, name: 'Whisper NPU OpenVINO GenAI', sizeMB: WHISPER_NPU_RUNTIME.sizeMB, ok: whisperNpuRuntimeOk() }
+        : m.engine === 'whisper.cpp'
         ? { key: 'runtime', name: 'whisper.cpp', sizeMB: WHISPER_RUNTIME.sizeMB, ok: whisperRuntimeOk() }
         : (isCrispEngine(m.engine)
           ? { key: 'runtime:crispasr', name: 'CrispASR', sizeMB: CRISPASR_RUNTIME.sizeMB, ok: crispasrRuntimeOk() }
@@ -10772,6 +10875,10 @@ function handleAsrRoutes(req, res, u) {
       // 结果同时扁平暴露，新旧前端都能正确显示。
       pythonProbeFlat: (() => {
         const sel = modelById(selectedModelId()) || resolveAsrModel();
+        if (sel?.engine === 'whisper-npu') {
+          const ok = whisperNpuRuntimeOk();
+          return { ok, msg: ok ? 'OpenVINO GenAI · Intel NPU' : 'Whisper NPU 运行时未安装', engine: 'whisper-npu', at: Date.now() };
+        }
         if (sel && sel.engine === 'qwen') {
           const ok = qwenRuntimeOk();
           return { ok, msg: ok ? 'Qwen3 CUDA 运行时（Transformers 5.20）' : 'Qwen3 CUDA 运行时未安装', engine: 'qwen', at: Date.now() };
@@ -11031,6 +11138,14 @@ function handleAsrRoutes(req, res, u) {
         if (dlState('runtime:crispasr').running) return sendJson(res, 200, { started: true, kind: 'runtime:crispasr', already: true });
         startCrispasrRuntimeDownload();
         return sendJson(res, 200, { started: true, kind: 'runtime:crispasr' });
+      }
+      if (kind === WHISPER_NPU_RUNTIME.key) {
+        if (whisperNpuRuntimeOk()) return sendJson(res, 200, { started: false, ready: true });
+        if (dlState(kind).running) return sendJson(res, 200, { started: true, kind, already: true });
+        const hw = await probeHardware().catch(() => null);
+        if (!hw?.npu?.available) return sendJson(res, 400, { error: '未检测到 Intel NPU，请检查 Intel AI Boost 驱动' });
+        startWhisperNpuRuntimeInstall();
+        return sendJson(res, 202, { started: true, kind });
       }
       if (kind === 'runtime:whisperx') {
         if (whisperxRuntimeOk()) return sendJson(res, 200, { started: false, ready: true });
@@ -11735,6 +11850,7 @@ function createStorageSession() {
   const protectedRuntimes = new Set(['ytdlp']);   // 链接下载依赖它，删了会让"从链接新建"失败
   if (runtimeForEngine) protectedRuntimes.add(runtimeForEngine);
   if ([settings.selectedModel, settings.rerecogModel].some(id => modelById(id)?.engine === 'whisperx')) protectedRuntimes.add('runtime-whisperx');
+  if ([settings.selectedModel, settings.rerecogModel].some(id => modelById(id)?.engine === 'whisper-npu')) protectedRuntimes.add('runtime-whisper-npu');
   const asrBusy = draftJobs.size > 0 || pendingAsr.size > 0;
   return new StorageService({
     root: ROOT,

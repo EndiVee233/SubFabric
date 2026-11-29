@@ -21,6 +21,7 @@ const tracked = execFileSync('git', ['-C', root, 'ls-files', '-z', 'editor', 'as
 const paths = tracked.filter(p => !p.startsWith('editor/scripts/') || p === 'editor/scripts/7z.exe' || p === 'editor/scripts/7z-README.txt');
 // This workspace preserves its pre-existing index; explicitly include the new worker until Git tracks it.
 if (!paths.includes('asr/whisperx_asr.py')) paths.push('asr/whisperx_asr.py');
+if (!paths.includes('asr/whisper_npu.py')) paths.push('asr/whisper_npu.py');
 for (const file of ['editor/js/style-preset.js', 'editor/js/log-import.js', 'editor/js/workload.js', 'editor/js/workload-panel.js']) {
   if (!paths.includes(file)) paths.push(file);
 }

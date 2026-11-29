@@ -51,6 +51,7 @@ asr/models/
 asr/runtime-python/
 asr/runtime-vibevoice/
 asr/runtime-whisperx/
+asr/runtime-whisper-npu/
 asr/settings.json
 asr/whisper.cpp/
 asr/crispasr/
