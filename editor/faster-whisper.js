@@ -32,6 +32,50 @@ function mdxArgs(helpText) {
     : ['--ff_mdx_kim2'];
 }
 
+// XXL may report a failed separator and then continue processing the original audio.
+// Remember that failure even if later transcription logs displace the traceback.
+function monitorMdx() {
+  let tail = '';
+  let error = null;
+  let dumped = false;
+  return {
+    add(chunk) {
+      tail = (tail + String(chunk)).slice(-6000);
+      dumped ||= /Filtered audio is dumped to/i.test(tail);
+      const match = /mdx_infer\.py[\s\S]{0,2400}?(onnxruntime[.\w]*Exception[^\r\n]*|(?:RuntimeError|MemoryError):[^\r\n]*)/i.exec(tail);
+      if (match && !error) error = Object.assign(new Error('MDX 人声分离失败：' + match[1].trim().slice(0, 250)), { code: 'MDX_RUNTIME' });
+    },
+    get error() { return error; },
+    get dumped() { return dumped; },
+  };
+}
+
+async function retryMdx(help, run, opts = {}) {
+  const { signal, onLog, mdxState, cancelled } = opts;
+  const attempts = [[]];
+  if (opts.vocalExtract !== false) {
+    if (/--mdx_chunk\b/.test(help)) attempts.push(['--mdx_chunk', '5']);
+    const device = /--voc_device\b/.test(help) ? '--voc_device' : /--mdx_device\b/.test(help) ? '--mdx_device' : '';
+    if (device) attempts.push([device, 'cpu']);
+  }
+  for (let i = Math.min(mdxState?.attempt || 0, attempts.length - 1); i < attempts.length; i++) {
+    signal?.throwIfAborted();
+    if (cancelled?.()) throw new Error('任务已取消');
+    try {
+      const result = await run(attempts[i]);
+      if (mdxState) mdxState.attempt = i;
+      return result;
+    }
+    catch (error) {
+      signal?.throwIfAborted();
+      const next = attempts[i + 1];
+      if (error.code !== 'MDX_RUNTIME' || !next || cancelled?.()) throw error;
+      const action = next[1] === 'cpu' ? '用 CPU 重试人声分离，识别仍走 CUDA' : '用 5 秒分块重试人声分离';
+      onLog?.('[MDX] ' + error.message + '。' + action);
+    }
+  }
+}
+
 /** 拼 XXL 的命令行（不含可执行文件本身）。 */
 function buildArgs(opts) {
   const o = Object.assign({}, DEFAULTS, opts || {});
@@ -186,4 +230,4 @@ function progressSink(onProgress) {
   };
 }
 
-module.exports = { DEFAULTS, mdxArgs, buildArgs, parseProgress, toSegments, progressSink, joinWords };
+module.exports = { DEFAULTS, mdxArgs, monitorMdx, retryMdx, buildArgs, parseProgress, toSegments, progressSink, joinWords };

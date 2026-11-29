@@ -137,7 +137,7 @@
 | `editor/js/effect-schemes.js`、`editor/js/subtitle-scheme-preview.js`、`editor/js/postprocess.js` | 桌面字幕方案管理与选择、示例视频的 libass 预览、稿件快照归一化与 ASS 后处理 |
 | `editor/collab-session.js` | 联机编辑会话核心，维护条目映射、版本、租约与回执。持久化由主机项目服务提供。 |
 | `editor/collab-loopback.js`、`editor/collab.html` | 独立回环房间的 HTTP/SSE、邀请鉴权与校对页。 |
-| `editor/*.js`（顶层） | 后端 CJS 辅助模块：`cast.js`、`llm-text.js`、`reseg.js`、`k-line.js`、`fonts.js`、`secret-store.js`、`asr-chunks.js`、`audio-slice.js`、`bcut-asr.js`、`capcut-asr.js`、`faster-whisper.js`（Whisper large-v2 参数/JSON 适配）、`glossary-repair.js`（术语表拼写修复，所有 ASR 共用）、`hardsub.js`（视频导出，见 §11）、`ffmpeg-tool.js`（ffmpeg 定位与自动下载）、
+| `editor/*.js`（顶层） | 后端 CJS 辅助模块：`cast.js`、`llm-text.js`、`reseg.js`、`k-line.js`、`fonts.js`、`secret-store.js`、`asr-chunks.js`、`audio-slice.js`、`bcut-asr.js`、`capcut-asr.js`、`faster-whisper.js`（Whisper large-v2 参数/JSON 适配与 MDX 重试）、`glossary-repair.js`（术语表拼写修复，所有 ASR 共用）、`hardsub.js`（视频导出，见 §11）、`ffmpeg-tool.js`（ffmpeg 定位与自动下载）、
 `asr-params.js`（Faster-Whisper / CrispASR 的参数 schema；Parakeet CUDA / whisper.cpp / VibeVoice 的旧 schema 保留但模型已停用），以及 fork 并入的 `align.js`、`asr-service.js`、`ass-group.js`、`danmaku.js`、`hotwords.js`、`mt-local.js`、`project-pack.js`、`realign-batch.js`（全片重校对的批量分段）、`reflect.js`、`region.js`、`region-merge.js`、`repair-words.js`、`srt-ass.js`（SRT→逐词 ASS 的纯逻辑）、`speech-gap.js` |
 | `editor/scripts/` | `fetch-vendor.js`（拉 libass）、`7z.exe`（7-Zip standalone，解 Faster-Whisper-XXL 的 .7z 运行时）与 `7z-README.txt`；`sea-launcher.cjs`、`tray.ps1`、图标生成脚本保留为旧 SEA/托盘链路，不进入 Electron payload |
 | `asr/` | Python 侧能力：`asr.py`、`asr_dual.py`、`asr_npu.py`、`asr_perf.py`、`vibevoice.py`、`diarize.py`、`qwen_asr.py`、`qwen_align.py`、`whisperx_asr.py`（WhisperX 转写/逐词对齐及运行时探针）、`whisper_npu.py`（OpenVINO Whisper NPU 转写与运行时探针）、`multitalker.py`、`mt_nllb.py`、`confidence.py`、`common.py`（分句/能量计算及 worker 父进程看护共用）；`asr/faster-whisper-xxl/`、`asr/runtime-whisperx/`、`asr/runtime-whisper-npu/` 为按需安装的运行时（不入库），`asr/settings.json` 为含密文本机设置（不入库） |
@@ -153,6 +153,17 @@
 | `eslint.config.js` | ESLint 9 flat config，仅开发/CI 期使用，不是运行时依赖 |
 
 ## 3. 后端与数据流
+
+- **Whisper large-v2 CUDA / WhisperX 识别失败（2026-11-29，已完成且已验证：定向范围）**：安装版长视频在 MDX Kim2 的
+  `mdx_infer.py → ONNX Runtime.run` 首块退出，历史 WhisperX 预处理复现同一异常。原生日志未
+  给出明确 OOM，归因到 MDX 的 CUDA 执行阶段。XXL 还可能在分离失败后继续转写原声。
+  两条链路识别这一故障后依次使用 5 秒 MDX 分块、CPU MDX 重试，语音解码仍使用 CUDA。
+  同一初稿后续分片复用已成功的级别。取消会终止子进程并阻止重试，分离失败保留诊断。
+  WhisperX 等待 XXL 宣布落盘或正常退出，校验最终 WAV 的 RIFF 长度，回收 XXL 后再启动 Python。
+  故障注入复测使用真实失败素材的 45 秒片段，两种引擎均通过 CPU 分离后继续 CUDA 转写，
+  分别输出 8 段与 7 段（WhisperX 有 89 个对齐词）。隔离安装版再跑同素材，WhisperX 的
+  CUDA MDX 自然触发同一异常，5 秒分块恢复，两引擎均生成 SRT。隔离夹具补齐英语断句资源
+  与模拟翻译回包后通过，七组主线快照定向回归通过。未重跑整片四小时素材。
 
 - **Whisper large-v2 · Intel NPU（2026-11-29，已完成且已验证）**：模型 ID `whisper-large-v2-npu`，独立引擎
   `whisper-npu`。复用现有模型下载与短片／长稿派发，固定官方 INT8 IR 仓库版本及大文件尺寸。
@@ -789,6 +800,8 @@
   选区重识别使用同一规则，让字幕渲染器在这些空格处断行。网址、域名和带点的英文缩写保留原文。
 
 ## 4. 前端与主题
+
+- **Whisper CUDA 人声预处理恢复**：Whisper large-v2 和 WhisperX 开启 MDX 时，初稿日志显示分块或 CPU 分离重试。
 
 - **Whisper large-v2（Intel NPU · OpenVINO INT8）**位于「设置 → 语音识别 → Whisper 系列」。
   Intel NPU 可用、权重与独立运行时就绪后可在「创建初稿」选择。参数支持识别语言，原生输出句级字幕，

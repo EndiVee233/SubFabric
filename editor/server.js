@@ -4487,180 +4487,193 @@ async function runFasterWhisper(wav, modelDir, onProgress, opts) {
   if (!modelDir) throw new Error('缺少 Whisper large-v2 模型目录');
   const o = opts || {};
   const help = await fasterWhisperHelp();
+  o.signal?.throwIfAborted();
   let parent = path.dirname(modelDir);
   let linkRoot = '';
-  if (path.basename(modelDir).toLowerCase() !== 'faster-whisper-large-v2') {
-    // 自定义目录名：建 junction 让 XXL 仍能按 <model_dir>/faster-whisper-large-v2 找到权重
-    linkRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-fw-model-'));
-    fs.symlinkSync(modelDir, path.join(linkRoot, 'faster-whisper-large-v2'), 'junction');
-    parent = linkRoot;
-  }
-  /* 输出目录必须跟着**输入音频**所在的目录走（通常是 projects/<id>/）。
-   * 实测：XXL 的 PyInstaller 子进程在 %TEMP% 与 asr/logs 下写 audio.json 会报
-   * PermissionError，而写项目目录（同一用户/完整性级别创建）正常。服务端进程可能
-   * 运行在受限完整性级别，%TEMP%/asr/logs 的 ACL 不允许它落盘。o.outRoot 由调用方
-   * 显式给（重识别时输入在 %TEMP%，但输出仍应回项目目录）。 */
   const outRoot = o.outRoot || path.dirname(wav);
   fs.mkdirSync(outRoot, { recursive: true });
-  const outDir = fs.mkdtempSync(path.join(outRoot, '.fw-out-'));
-  const base = path.basename(wav, path.extname(wav));
-  const outPath = path.join(outDir, base + '.json');
-  /* 不给 initial_prompt：实测把专名表当 prompt 会让 large-v2 从 1740 词掉到 1528 词、
-   * WER 17.34%（复读/提前收尾）。专名交给识别后的术语表拼写修复（glossary-repair.js）。 */
-  const prompt = (o.prompt != null) ? String(o.prompt) : '';
-  const args = fasterWhisper.buildArgs({
-    audio: wav, modelDir: parent, outputDir: outDir, helpText: help,
-    language: o.language || 'en',
-    prompt, vocalExtract: o.vocalExtract !== false,
-    vad: o.vad === true, vadThreshold: o.vadThreshold || 0.05,
-    vadMethod: o.vadMethod || 'pyannote_v3', wordTimestamps: o.wordTimestamps !== false,
-  });
-  const exe = fasterWhisperCli();
-  return new Promise((resolve, reject) => {
-    const p = spawn(exe, args, { windowsHide: true, cwd: FASTER_WHISPER_RUNTIME.dir });
-    if (o.register) { try { o.register(p); } catch {} }
-    const started = Date.now();
-    let tail = '';
-    let killedByTimeout = false;
-    const timer = setTimeout(() => {
-      killedByTimeout = true;
-      try { p.kill(); } catch {}
-    }, 120 * 60 * 1000);
-    const sink = (d) => {
-      const s = String(d);
-      tail = (tail + s).slice(-8000);
-      for (const line of s.split(/[\r\n]+/)) {
-        const pct = fasterWhisper.parseProgress(line);
-        if (pct != null && onProgress) onProgress(pct);
+  try {
+    if (path.basename(modelDir).toLowerCase() !== 'faster-whisper-large-v2') {
+      linkRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-fw-model-'));
+      fs.symlinkSync(modelDir, path.join(linkRoot, 'faster-whisper-large-v2'), 'junction');
+      parent = linkRoot;
+    }
+    return await fasterWhisper.retryMdx(help, async mdxOptions => {
+      const outDir = fs.mkdtempSync(path.join(outRoot, '.fw-out-'));
+      const outPath = path.join(outDir, path.basename(wav, path.extname(wav)) + '.json');
+      const args = fasterWhisper.buildArgs({
+        audio: wav, modelDir: parent, outputDir: outDir, helpText: help,
+        language: o.language || 'en', prompt: o.prompt, vocalExtract: o.vocalExtract !== false,
+        vad: o.vad === true, vadThreshold: o.vadThreshold || 0.05,
+        vadMethod: o.vadMethod || 'pyannote_v3', wordTimestamps: o.wordTimestamps !== false,
+      }).concat(mdxOptions);
+      try {
+        return await new Promise((resolve, reject) => {
+          const p = spawn(fasterWhisperCli(), args, { windowsHide: true, cwd: FASTER_WHISPER_RUNTIME.dir });
+          o.register?.(p);
+          const mdx = fasterWhisper.monitorMdx();
+          let tail = '';
+          let timedOut = false;
+          const started = Date.now();
+          let stopping = false;
+          const abort = () => { if (!stopping) { stopping = true; killProc(p); } };
+          const timer = setTimeout(() => { timedOut = true; abort(); }, 120 * 60 * 1000);
+          const beat = setInterval(() => onProgress?.(-1, Math.round((Date.now() - started) / 1000)), 20000);
+          const sink = d => {
+            const text = String(d);
+            tail = (tail + text).slice(-8000);
+            if (o.vocalExtract !== false) mdx.add(text);
+            if (mdx.error) return abort();
+            for (const line of text.split(/[\r\n]+/)) {
+              const pct = fasterWhisper.parseProgress(line);
+              if (pct != null) onProgress?.(pct);
+            }
+          };
+          const stopWatching = () => {
+            clearTimeout(timer);
+            clearInterval(beat);
+            o.signal?.removeEventListener('abort', abort);
+          };
+          p.stdout.on('data', sink);
+          p.stderr.on('data', sink);
+          p.once('error', error => {
+            stopWatching();
+            reject(new Error('无法启动 faster-whisper-xxl: ' + error.message));
+          });
+          p.once('close', code => {
+            stopWatching();
+            if (o.signal?.aborted) return reject(o.signal.reason);
+            if (timedOut) return reject(new Error('Faster-Whisper 识别超时（2 小时）'));
+            if (mdx.error) return reject(mdx.error);
+            let raw = null;
+            try { raw = fs.readFileSync(outPath, 'utf8'); } catch {}
+            if (code !== 0 || !raw) {
+              const lines = tail.split(/[\r\n]+/).map(x => x.trim()).filter(x => x && !/^\d+%/.test(x));
+              const diagnostic = lines.findLast(x => /out of memory|CUDA_ERROR|CUBLAS_STATUS|CUDNN_STATUS/i.test(x));
+              const detail = diagnostic || lines.slice(-6).join(' | ');
+              return reject(new Error('Faster-Whisper 识别失败（退出码 ' + code + '）'
+                + (detail ? '：' + detail.slice(-350) : '')));
+            }
+            if (process.env.SUBFABRIC_FW_KEEP_RAW === '1') {
+              try { fs.copyFileSync(outPath, path.join(outRoot, 'fw-raw.json')); } catch {}
+            }
+            try {
+              const parsed = fasterWhisper.toSegments(raw);
+              if (!parsed.segments.length) return reject(new Error('未识别到语音内容（Faster-Whisper 输出为空）'));
+              resolve(parsed);
+            } catch (error) { reject(new Error('Faster-Whisper 输出解析失败：' + error.message)); }
+          });
+          o.signal?.addEventListener('abort', abort, { once: true });
+          if (o.signal?.aborted) abort();
+        });
+      } finally {
+        try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
       }
-    };
-    p.stdout.on('data', sink);
-    p.stderr.on('data', sink);
-    const beat = setInterval(() => {
-      if (onProgress) onProgress(-1, Math.round((Date.now() - started) / 1000));
-    }, 20000);
-    const cleanup = () => {
-      clearTimeout(timer); clearInterval(beat);
-      try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
-      if (linkRoot) { try { fs.rmSync(linkRoot, { recursive: true, force: true }); } catch {} }
-    };
-    p.on('error', e => { cleanup(); reject(new Error('无法启动 faster-whisper-xxl: ' + e.message)); });
-    p.on('close', (code) => {
-      // 先读结果再 cleanup：cleanup 会删掉整个 outDir（第一版顺序写反了，
-      // 每次都是「退出码 0 但结果读不出来」）。
-      let raw = null;
-      try { raw = fs.readFileSync(outPath, 'utf8'); } catch {}
-      if (process.env.SUBFABRIC_FW_KEEP_RAW === '1' && raw) {
-        try { fs.copyFileSync(outPath, path.join(outRoot, 'fw-raw.json')); } catch {}
-      }
-      cleanup();
-      if (killedByTimeout) return reject(new Error('Faster-Whisper 识别超时（2 小时）'));
-      if (code !== 0 || !raw) {
-        const lines = tail.split(/[\r\n]+/).map(x => x.trim()).filter(Boolean);
-        const meaningful = lines.filter(x => !/^\s*\d+%/.test(x)).slice(-6).join(' | ');
-        return reject(new Error('Faster-Whisper 识别失败（退出码 ' + code + '）'
-          + (meaningful ? '：' + meaningful.slice(-300) : '')));
-      }
-      let parsed;
-      try { parsed = fasterWhisper.toSegments(raw); }
-      catch (e) { return reject(new Error('Faster-Whisper 输出解析失败：' + ((e && e.message) || e))); }
-      if (!parsed.segments.length) return reject(new Error('未识别到语音内容（Faster-Whisper 输出为空）'));
-      resolve(parsed);
-    });
-  });
+    }, o);
+  } finally {
+    if (linkRoot) { try { fs.rmSync(linkRoot, { recursive: true, force: true }); } catch {} }
+  }
 }
 
-/* WhisperX 与 Faster-Whisper-XXL 必须吃同一份人声输入。
- * XXL 的 MDX 实现只提供在 exe 内部；用 --ff_dump 让它把 16kHz 预处理音频落到隔离临时目录，
- * 发现 dump 文件后立即停止 XXL 的后续 ASR，只把这份音频交给 WhisperX。输入用硬链接复用，
- * 不复制用户的大 WAV；如果系统不允许硬链接才退回复制。 */
-async function prepareWhisperxMdxAudio(wav, whisperModelDir, onProgress, register) {
+/* Only the final dump is accepted. XXL also writes a 44.1 kHz intermediate WAV,
+ * which may still be incomplete when it first appears. */
+function completedWhisperMdxDump(input) {
+  for (const file of [input + '_dump.wav', input.replace(/\.wav$/i, '_dump.wav')]) {
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      const header = Buffer.alloc(12);
+      if (fs.readSync(fd, header, 0, header.length, 0) !== header.length) continue;
+      const bytes = header.readUInt32LE(4) + 8;
+      if (header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WAVE'
+          && bytes > 44 && bytes === fs.fstatSync(fd).size) return file;
+    } catch {} finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  return '';
+}
+
+async function prepareWhisperxMdxAudio(wav, whisperModelDir, onProgress, opts = {}) {
   if (!fasterWhisperRuntimeOk()) throw new Error('WhisperX 需要已安装 Faster-Whisper-XXL 运行时来做人声分离');
   if (!whisperModelDir) throw new Error('缺少 WhisperX 模型目录');
-  const root = fs.mkdtempSync(path.join(path.dirname(wav), '.whisperx-mdx-'));
-  const input = path.join(root, 'input.wav');
-  let linkRoot = '';
-  let child = null;
-  let timer = null;
-  let poll = null;
-  let settled = false;
-  try { fs.linkSync(wav, input); } catch { fs.copyFileSync(wav, input); }
-
-  // 优先复用已下载的 Faster-Whisper 模型；只有 WhisperX 目录时建临时 junction，避免复制 3GB 权重。
-  const fwModel = modelDirFor('faster-whisper-large-v2');
-  const fwReady = dirHasModelFile(fwModel, modelById('faster-whisper-large-v2'));
-  const sourceModel = fwReady ? fwModel : whisperModelDir;
-  let modelParent = path.dirname(sourceModel);
-  if (path.basename(sourceModel).toLowerCase() !== 'faster-whisper-large-v2') {
-    linkRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'whisperx-mdx-model-'));
-    fs.symlinkSync(sourceModel, path.join(linkRoot, 'faster-whisper-large-v2'), 'junction');
-    modelParent = linkRoot;
-  }
+  const { signal, register } = opts;
   const help = await fasterWhisperHelp();
-  const mdx = fasterWhisper.mdxArgs(help);
-  const args = [input, '--model', 'large-v2', '--model_dir', modelParent,
-    '--output_dir', root, '--output_format', 'json', '--language', 'en',
-    '--word_timestamps', 'False', '--vad_filter', 'False', '--beep_off',
-    '--ff_dump', ...mdx];
-  const findDump = () => {
-    let files = [];
-    try { files = fs.readdirSync(root).filter(name => /\.wav$/i.test(name) && name !== 'input.wav'); } catch {}
-    const candidates = files.map(name => {
-      const file = path.join(root, name);
-      try { return { file, name: name.toLowerCase(), size: fs.statSync(file).size }; } catch { return null; }
-    }).filter(x => x && x.size > 44);
-    if (!candidates.length) return '';
-    candidates.sort((a, b) => ((/mdx|vocal|dump/.test(b.name) ? 2 : 0) - (/mdx|vocal|dump/.test(a.name) ? 2 : 0)) || b.size - a.size);
-    return candidates[0].file;
-  };
-  const cleanup = () => {
-    if (timer) clearTimeout(timer);
-    if (poll) clearInterval(poll);
-    try { if (child && child.exitCode == null) child.kill(); } catch {}
-    try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
-    if (linkRoot) { try { fs.rmSync(linkRoot, { recursive: true, force: true }); } catch {} }
-  };
-  return await new Promise((resolve, reject) => {
-    const fail = error => { if (settled) return; settled = true; cleanup(); reject(error); };
-    const found = file => {
-      if (settled || !file) return;
-      settled = true;
-      if (poll) clearInterval(poll);
-      try { if (child && child.exitCode == null) child.kill(); } catch {}
-      // r245.4 的 MDX stem 可能保留 44.1kHz；WhisperX worker 合约是 16kHz WAV。
-      // 统一重采样，避免不同 XXL 构建的 dump 命名/采样率差异泄漏到 worker。
-      const normalized = path.join(root, 'mdx-16k.wav');
-      const convert = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', '-i', file,
-        '-ac', '1', '-ar', '16000', normalized], { windowsHide: true });
-      let errorText = '';
-      convert.stderr.on('data', d => { errorText = (errorText + String(d)).slice(-400); });
-      convert.on('error', e => { cleanup(); reject(new Error('MDX 人声文件重采样失败：' + e.message)); });
-      convert.on('close', code => {
-        if (code !== 0) { cleanup(); return reject(new Error('MDX 人声文件重采样失败（退出码 ' + code + '）' + (errorText ? '：' + errorText : ''))); }
-        // The caller owns root/linkRoot through this cleanup closure until Python exits.
-        resolve({ audio: normalized, cleanup });
-      });
-    };
-    child = spawn(fasterWhisperCli(), args, { windowsHide: true, cwd: FASTER_WHISPER_RUNTIME.dir });
-    if (register) { try { register(child); } catch {} }
-    let last = -1;
-    const sink = chunk => {
-      const text = String(chunk);
-      for (const line of text.split(/[\r\n]+/)) {
-        const pct = fasterWhisper.parseProgress(line);
-        if (pct != null && pct !== last) { last = pct; if (onProgress) onProgress(pct); }
+  signal?.throwIfAborted();
+  // Reuse the local model for the helper's transient XXL invocation, without copying weights.
+  const fwModel = modelDirFor('faster-whisper-large-v2');
+  const sourceModel = dirHasModelFile(fwModel, modelById('faster-whisper-large-v2')) ? fwModel : whisperModelDir;
+  let parent = path.dirname(sourceModel);
+  let linkRoot = '';
+  try {
+    if (path.basename(sourceModel).toLowerCase() !== 'faster-whisper-large-v2') {
+      linkRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'whisperx-mdx-model-'));
+      fs.symlinkSync(sourceModel, path.join(linkRoot, 'faster-whisper-large-v2'), 'junction');
+      parent = linkRoot;
+    }
+    return await fasterWhisper.retryMdx(help, async mdxOptions => {
+      const root = fs.mkdtempSync(path.join(path.dirname(wav), '.whisperx-mdx-'));
+      const cleanup = () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} };
+      const input = path.join(root, 'input.wav');
+      try {
+        try { fs.linkSync(wav, input); } catch { fs.copyFileSync(wav, input); }
+        const args = fasterWhisper.buildArgs({ audio: input, modelDir: parent, outputDir: root, helpText: help,
+          wordTimestamps: false }).concat('--ff_dump', mdxOptions);
+        const audio = await new Promise((resolve, reject) => {
+          const child = spawn(fasterWhisperCli(), args, { windowsHide: true, cwd: FASTER_WHISPER_RUNTIME.dir });
+          register?.(child);
+          const mdx = fasterWhisper.monitorMdx();
+          let file = '';
+          let terminated = false;
+          let timedOut = false;
+          const stop = () => { if (!terminated) { terminated = true; killProc(child); } };
+          const timer = setTimeout(() => { timedOut = true; stop(); }, 120 * 60 * 1000);
+          const poll = setInterval(() => {
+            if (mdx.error) return stop();
+            if (terminated || !mdx.dumped) return;
+            file = completedWhisperMdxDump(input);
+            if (file) stop();
+          }, 250);
+          const sink = chunk => {
+            const text = String(chunk);
+            mdx.add(text);
+            if (terminated) return;
+            for (const line of text.split(/[\r\n]+/)) {
+              const pct = fasterWhisper.parseProgress(line);
+              if (pct != null) onProgress?.(pct);
+            }
+          };
+          const stopWatching = () => {
+            clearTimeout(timer);
+            clearInterval(poll);
+            signal?.removeEventListener('abort', stop);
+          };
+          child.stdout.on('data', sink);
+          child.stderr.on('data', sink);
+          child.once('error', error => {
+            stopWatching();
+            reject(new Error('无法启动 MDX 人声分离: ' + error.message));
+          });
+          child.once('close', code => {
+            stopWatching();
+            if (signal?.aborted) return reject(signal.reason);
+            if (timedOut) return reject(new Error('MDX 人声分离超时（2 小时）'));
+            if (mdx.error) return reject(mdx.error);
+            const dump = file || (code === 0 && completedWhisperMdxDump(input));
+            if (dump) return resolve(dump);
+            reject(new Error('MDX 人声分离失败（退出码 ' + code + '）'));
+          });
+          signal?.addEventListener('abort', stop, { once: true });
+          if (signal?.aborted) stop();
+        });
+        // The final XXL dump is the 16 kHz input used for its own ASR.
+        return { audio, cleanup };
+      } catch (error) {
+        cleanup();
+        throw error;
       }
-    };
-    child.stdout.on('data', sink); child.stderr.on('data', sink);
-    child.on('error', e => fail(new Error('无法启动 MDX 人声分离: ' + e.message)));
-    child.on('close', code => {
-      const file = findDump();
-      if (file) return found(file);
-      fail(new Error('MDX 人声分离失败（退出码 ' + code + '）'));
-    });
-    poll = setInterval(() => found(findDump()), 250);
-    timer = setTimeout(() => fail(new Error('MDX 人声分离超时（2 小时）')), 2 * 60 * 60 * 1000);
-  });
+    }, opts);
+  } finally {
+    if (linkRoot) { try { fs.rmSync(linkRoot, { recursive: true, force: true }); } catch {} }
+  }
 }
 
 /* ── 全模型速度测试 ───────────────────────────────────────────────
@@ -4878,6 +4891,7 @@ async function benchRunModel(model, wav, tempDir, seconds, cond) {
 
 async function runLocalClip(model, wav, tempDir, seconds, cond, register, signal) {
   let child;
+  let timedOut = false;
   const stop = () => killProc(child);
   const onSpawn = p => {
     child = p;
@@ -4903,7 +4917,7 @@ async function runLocalClip(model, wav, tempDir, seconds, cond, register, signal
     task = runFasterWhisper(wav, mdir, () => {},
       Object.assign({}, mp, {
         wordTimestamps: word && mp.wordTimestamps !== false,
-        outRoot: tempDir, register: onSpawn,
+        outRoot: tempDir, register: onSpawn, signal, cancelled: () => timedOut,
       }));
   } else if (isCrispEngine(model.engine)) {
     const bin = path.join(mdir, model.crispModelFile || model.files[0]);
@@ -4924,6 +4938,7 @@ async function runLocalClip(model, wav, tempDir, seconds, cond, register, signal
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
+      timedOut = true;
       stop();
       reject(new Error('模型测试超时（' + Math.round(timeoutMs / 1000) + 's）'));
     }, timeoutMs + 2000);
@@ -6092,8 +6107,12 @@ function startPrepare(id, videoPath, mode) {
     if (a) { try { a.abort(); } catch {} draftAborts.delete(id); }
     const p = draftProcs.get(id);
     if (p) {
-      try { if (p.pid) process.kill(-p.pid); } catch {}
-      try { p.kill('SIGKILL'); } catch {}
+      if (process.platform === 'win32') {
+        if (p.exitCode == null && p.signalCode == null) killProc(p);
+      } else {
+        try { if (p.pid) process.kill(-p.pid); } catch {}
+        try { p.kill('SIGKILL'); } catch {}
+      }
       draftProcs.delete(id);
     }
   }
@@ -9612,6 +9631,14 @@ function startPrepare(id, videoPath, mode) {
     try { fs.unlinkSync(outJson); } catch {}
     // 换任务/重试时, 精确清掉本项目遗留的识别进程(实测重复启动会双跑抢资源)
     killDraftProc(id);
+    const whisperControl = ['faster-whisper', 'whisperx'].includes(model.engine) ? new AbortController() : null;
+    if (whisperControl) draftAborts.set(id, whisperControl);
+    const whisperOptions = {
+      signal: whisperControl?.signal,
+      register: p => draftProcs.set(id, p),
+      onLog: message => pushDraftLog(id, message),
+      mdxState: {},
+    };
     setDraft(id, { status: 'running', stage: STAGE.asr, progress: 30, message: '启动识别引擎…' });
     // 长音频 → 先规划分片（静音优先）。短视频不走这里：不做静音检测、不切片，行为与以前完全一致。
     const durSec = Number(meta0.duration) || Number(meta0.prepare && meta0.prepare.duration) || 0;
@@ -9620,6 +9647,7 @@ function startPrepare(id, videoPath, mode) {
       setDraft(id, { stage: STAGE.asr, progress: 30, message: '分析静音，准备分片 …' });
       pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [分片] 音频较长（' + Math.round(durSec / 60) + ' 分钟），先找静音切点 …');
       chunkSilences = await detectSilences(wav, durSec);
+      if (whisperOptions.signal?.aborted) return;
       checkAsrOwner(id);
       const plan1 = asrChunks.planAudioChunks({ duration: durSec, silences: chunkSilences });
       chunkPlan = plan1.length > 1 ? plan1 : null;
@@ -9767,8 +9795,9 @@ function startPrepare(id, videoPath, mode) {
               progress: 30 + Math.round(((c.index + p / 100) / chunkPlan.length) * 45),
               message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：Whisper large-v2·CUDA·人声分离 … ' + p + '% ' + t,
             });
-          }, Object.assign({}, mp, { register: p => draftProcs.set(id, p), outRoot: projDir(id) })),
+          }, { ...mp, ...whisperOptions, outRoot: projDir(id) }),
         }).then((r) => {
+          if (whisperOptions.signal.aborted) return;
           try {
             fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
             fs.renameSync(outJson + '.tmp', outJson);
@@ -9776,20 +9805,21 @@ function startPrepare(id, videoPath, mode) {
           pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] 识别完成 ' + r.segments.length
             + ' 行（' + chunkPlan.length + ' 片合并）');
           finishAsr();
-        }).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
+        }).catch((e) => { if (!whisperOptions.signal.aborted) finishDraft(id, e); });
         return;
       }
       runFasterWhisper(wav, mdir, (pct, secs) => {
         const { p, t } = fwMsg(pct, secs);
         setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(p * 0.45), message: `识别中（Whisper large-v2·CUDA·人声分离）… ${p}% ${t}` });
-      }, Object.assign({}, mp, { register: p => draftProcs.set(id, p), outRoot: projDir(id) })).then(r => {
+      }, { ...mp, ...whisperOptions, outRoot: projDir(id) }).then(r => {
+        if (whisperOptions.signal.aborted) return;
         try {
           fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
           fs.renameSync(outJson + '.tmp', outJson);
         } catch (e) { return finishDraft(id, e); }
         pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 识别完成 ${r.segments.length} 行`);
         finishAsr();
-      }).catch(e => { draftJobs.delete(id); finishDraft(id, e); });
+      }).catch(e => { if (!whisperOptions.signal.aborted) finishDraft(id, e); });
       return;
     }
 
@@ -10020,6 +10050,7 @@ function startPrepare(id, videoPath, mode) {
       ? Promise.resolve({ ok: true, msg: model.name + ' CUDA 运行时（已通过设置页标记校验）' })
       : probePython(model.engine);
     precheck.then(pre => {
+      if (whisperOptions.signal?.aborted) return;
       checkAsrOwner(id);
       const ts = () => new Date().toLocaleTimeString();
       const pyExe = asrEngineArgs(model).python || ASR_PY;
@@ -10043,14 +10074,16 @@ function startPrepare(id, videoPath, mode) {
           let prepared = null;
           let pr = null;
           const launch = async () => {
+            whisperOptions.signal?.throwIfAborted();
             if (model.engine === 'whisperx' && mp.vocalExtract !== false) {
               pushDraftLog(id, `[${ts()}] [MDX] 第 ${c.index + 1}/${chunkPlan.length} 片先做人声分离…`);
               prepared = await prepareWhisperxMdxAudio(slice, mdir, pct => {
                 setDraft(id, { stage: STAGE.asr,
                   progress: 30 + Math.round(((c.index + Math.min(100, Number(pct) || 0) / 100) / chunkPlan.length) * 45),
                   message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：MDX 人声分离…', });
-              }, p => draftProcs.set(id, p));
+              }, whisperOptions);
             }
+            whisperOptions.signal?.throwIfAborted();
             checkAsrOwner(id);
             const asrArgs = [ea.script,
                              ...asrArgsFor(ea, mdir, prepared ? prepared.audio : slice, outP, confMode)];
@@ -10108,12 +10141,13 @@ function startPrepare(id, videoPath, mode) {
           silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
           runOne: runOneSlice,
         }).then((r) => {
+          if (whisperOptions.signal?.aborted) return;
           try {
             fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
             fs.renameSync(outJson + '.tmp', outJson);
           } catch (e) { return finishDraft(id, e); }
           finishAsr();
-        }).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
+        }).catch((e) => { if (!whisperOptions.signal?.aborted) finishDraft(id, e); });
         return;
       }
       let lastErr = '', buf = '';
@@ -10121,12 +10155,14 @@ function startPrepare(id, videoPath, mode) {
       let prepared = null;
       let proc = null;
       const launch = async () => {
+        whisperOptions.signal?.throwIfAborted();
         if (model.engine === 'whisperx' && mp.vocalExtract !== false) {
           pushDraftLog(id, `[${ts()}] [MDX] 先做人声分离，再启动 WhisperX…`);
           prepared = await prepareWhisperxMdxAudio(wav, mdir, pct => {
             setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round((Number(pct) || 0) * 0.2), message: 'MDX 人声分离…' });
-          }, p => draftProcs.set(id, p));
+          }, whisperOptions);
         }
+        whisperOptions.signal?.throwIfAborted();
         checkAsrOwner(id);
         const asrArgs = [ea.script,
                          ...asrArgsFor(ea, mdir, prepared ? prepared.audio : wav, outJson, confMode)];
@@ -10164,12 +10200,14 @@ function startPrepare(id, videoPath, mode) {
         proc.on('error', e => { spawnError = e; });
         proc.on('close', (code) => {
           if (prepared) prepared.cleanup();
+          if (whisperOptions.signal?.aborted) return;
           if (spawnError) return finishDraft(id, new Error('无法启动识别进程（Python: ' + pyExe + '）: ' + spawnError.message));
           if (code !== 0) { draftJobs.delete(id); return finishDraft(id, new Error(lastErr || ('识别进程异常退出（' + asrExitHint(code) + '）'))); }
           finishAsr();
         });
       }).catch(e => {
         if (prepared) prepared.cleanup();
+        if (whisperOptions.signal?.aborted) return;
         draftJobs.delete(id);
         finishDraft(id, e);
       });
