@@ -321,6 +321,30 @@ function groupResegWords(words, opts) {
   return out;
 }
 
+/** Reserve the entire last sentence before display wrapping or merging tiny fragments. */
+function reserveLastSentence(words, onCarry) {
+  let start = words.length - 1;
+  while (start > 0) {
+    const prev = words[start - 1];
+    if (SENT_END_RE.test(prev.word) || words[start].start - prev.end > 0.8) break;
+    start--;
+  }
+  onCarry(words.length ? groupsToSegments([words.splice(start)]) : []);
+}
+
+/** Very short inputs bypass the LLM. Their original cue boundaries remain available. */
+function shortInput(segments, onCarry) {
+  if (!onCarry) return segments;
+  let start = Math.max(0, segments.length - 1);
+  while (start > 0) {
+    const prev = segments[start - 1];
+    if (SENT_END_RE.test(String(prev.text || '').trim()) || segments[start].start - prev.end > 0.8) break;
+    start--;
+  }
+  onCarry(segments.slice(start));
+  return segments.slice(0, start);
+}
+
 /** 把过长的组折成多段：30 词 / 10 秒以内为一段；折点优先取段内最后一个逗号 */
 function softFold(group) {
   const g = group || [];
@@ -475,6 +499,7 @@ async function askBatch(chat, words, lo, hi, onProgress, label, extreme) {
           console.error('[reseg] ' + lastErr);
         } else return { pairs };
       } catch (e) {
+        if (e?.name === 'AbortError') throw e;
         lastErr = String((e && e.message) || e);
         const kind = e && e.kind;
         if (kind === 'truncated') { lastErr = '输出被截断'; return null; }     // 交给调用方拆批
@@ -553,8 +578,11 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
   const repairedSegs = repairFusedEnglishNumbers(segs);
   const o = opts || {};
   const words = flattenWords(repairedSegs, o.extreme);
-  if (words.length < 8) return o.extreme && words.length
-    ? groupsToSegments(groupResegWords(applyPunct(words, [], true), o)) : repairedSegs;
+  if (words.length < 8) {
+    if (o.onCarry) return shortInput(repairedSegs, o.onCarry);
+    return o.extreme && words.length
+      ? groupsToSegments(groupResegWords(applyPunct(words, [], true), o)) : repairedSegs;
+  }
   const onLog = o.onLog || (() => {});
   const stats = o.stats || {};
   stats.skipped = stats.skipped || [];
@@ -576,6 +604,7 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
 
   const allPairs = [];
   for (let b = 0; b < batches.length; b++) {
+    o.signal?.throwIfAborted();
     const [lo, hi] = batches[b];
     const label = `${b + 1}/${batches.length}`;
     let pairs = null;
@@ -593,6 +622,7 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
           if (r.partial) stats.partial = (stats.partial || 0) + 1;
         }
       } catch (e) {
+        o.signal?.throwIfAborted();
         stats.skipped.push({ label, err: String((e && e.message) || e) });
         onLog(`批次 ${label} 没做出标点（${String((e && e.message) || e).slice(0, 80)}），这些词按停顿兜底`);
         pairs = null;
@@ -617,6 +647,7 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
     throw new LlmError(`语义分句失败（${batches.length} 批全部没做出标点）：${stats.skipped[0].err}`, 'format');
   }
   applyPunct(words, allPairs, o.extreme);
+  if (o.onCarry) reserveLastSentence(words, o.onCarry);
   const groups = groupResegWords(words, o);
   return groupsToSegments(o.extreme ? groups : mergeTinyFrags(groups));
 }

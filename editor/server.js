@@ -737,6 +737,7 @@ const draftProcs = new Map();    // 项目 id → 正在跑的识别子进程(Ch
 /* 批量创建初稿：一个作业串行处理多个已有视频/无字幕项目，避免同时开多个 ASR 抢显卡。 */
 const batchDraftJobs = new Map();
 let batchDraftSeq = 0;
+const draftChunkPosts = new Map();
 const draftAborts = new Map();   // 项目 id → AbortController(云端识别没有子进程, 靠它取消)
 const pendingAsr = new Map();    // prepare 成功后待跑识别的项目 id -> { wordLevel }
 const draftAsrSlots = new Map(); // 初稿项目 id -> 释放识别名额
@@ -2186,10 +2187,11 @@ async function llmChat(cfg, messages, opts) {
       headers,
       redirect: anthropic ? 'error' : 'follow', // fetch 不会跨域自动移除 x-api-key
       body: JSON.stringify(reqBody),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: o.signal ? AbortSignal.any([o.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
     });
     text = await resp.text();
   } catch (e) {
+    o.signal?.throwIfAborted();
     const timeout = e && (e.name === 'TimeoutError' || e.name === 'AbortError');
     const msg = timeout ? `请求超时（${Math.round(timeoutMs / 1000)}s）` : ('网络错误：' + ((e && e.message) || e));
     console.error(`[llm] ${msg}  model=${cfg.model}`);
@@ -6103,6 +6105,8 @@ function startPrepare(id, videoPath, mode) {
    *  用途: 删除项目 / 重新开始初稿时, 防止旧进程变孤儿继续烧 CPU 半小时。
    *  云端识别没有子进程, 它是靠 AbortSignal 收手的 —— 这里一并 abort。 */
   function killDraftProc(id) {
+    draftChunkPosts.get(id)?.controller.abort();
+    draftChunkPosts.delete(id);
     const a = draftAborts.get(id);
     if (a) { try { a.abort(); } catch {} draftAborts.delete(id); }
     const p = draftProcs.get(id);
@@ -7985,13 +7989,23 @@ function startPrepare(id, videoPath, mode) {
     try {
       segs = readSegments(id);
       /* 0.15s 末词尾巴：只给初稿识别加（Whisper v2 词尾偏早）。 */
-      info = writeSubtitle(id, wordLevel, segs, null, { tail: 0.15 });
+      const lines = segs.map(s => s.zh || '');
+      info = writeSubtitle(id, wordLevel, segs, lines, { tail: 0.15 });
     } catch (e) { return finishDraft(id, e); }
 
     const metaQ = readMeta(id);
     if (metaQ?.draft?.translateQueued) {
       metaQ.draft.translateQueued = false;
       writeMeta(metaQ);
+    }
+    if (segs.every(s => String(s.zh || '').trim())) {
+      try {
+        const source = subtitleSource(id);
+        if (source.segs.length === segs.length) saveTranslations(id, translateCfg().model, segs.map(s => s.zh), source.sourceKey);
+      } catch (error) { return finishDraft(id, error); }
+      return finishDraft(id, null, { translated: true, needTranslate: false, pendingTranslate: 0,
+        lines: segs.length, words: info.totalWords,
+        message: `初稿已生成：${segs.length} 行（含中文译文）` });
     }
     if (!llmReady(translateCfg())) {
       return finishDraft(id, null, { status: 'paused', stage: STAGE.translate, progress: 86,
@@ -8158,7 +8172,7 @@ function startPrepare(id, videoPath, mode) {
     const r = await llmChat(cfg, [
       { role: 'system', content: sys },
       { role: 'user', content: llmText.buildTranslateUserMessage(texts, o.refs, texts.length > 1) },
-    ], { maxTokens: o.maxTokens, debugFile: o.debugFile, kind: 'translate' });
+    ], { maxTokens: o.maxTokens, debugFile: o.debugFile, kind: 'translate', signal: o.signal });
     const arr = parseTranslationReply(r.content, texts);
     if (!arr) {
       const head = String(r.content).slice(0, 300);
@@ -8175,13 +8189,17 @@ function startPrepare(id, videoPath, mode) {
    *  · `empty`（模型只吐思考过程）：换严格提示词再试一次，仍为空就带着明确原因失败
    *  成功返回与 texts 等长的译文数组；最终失败抛错（调用方决定怎么兜底）。 */
   async function translateLines(cfg, texts, depth = 0, debugFile = null, refs = null, context = null) {
+    const signal = context?.signal;
+    signal?.throwIfAborted();
     if (context) refs = llmText.translationRefs(context.items, context.idxs[0], cfg.contextRows, context.lines);
     const maxTokens = Math.min(8192, Math.max(1024, texts.length * 220 + 512));
     let lastErr = null;
     for (const strict of [false, true]) {
       for (let attempt = 0; attempt < 2; attempt++) {
-        try { return await translateOnce(cfg, texts, strict, { maxTokens, debugFile, refs }); }
+        signal?.throwIfAborted();
+        try { return await translateOnce(cfg, texts, strict, { maxTokens, debugFile, refs, signal }); }
         catch (e) {
+          signal?.throwIfAborted();
           lastErr = e;
           const kind = e && e.kind;
           if (kind === 'truncated') break;                       // 截断: 不原地重试
@@ -8198,7 +8216,7 @@ function startPrepare(id, videoPath, mode) {
     // 单行仍然被截断 → 把 max_tokens 放大一倍再试（不能再拆了）
     if (texts.length === 1 && lastErr && lastErr.kind === 'truncated' && depth < 6) {
       try {
-        return await translateOnce(cfg, texts, 'strict', { maxTokens: Math.min(16384, maxTokens * 2), debugFile, refs });
+        return await translateOnce(cfg, texts, 'strict', { maxTokens: Math.min(16384, maxTokens * 2), debugFile, refs, signal });
       } catch (e) { lastErr = e; }
     }
     if (texts.length > 1 && depth < 5) {
@@ -8220,8 +8238,8 @@ function startPrepare(id, videoPath, mode) {
     throw new Error(String((lastErr && lastErr.message) || lastErr || '翻译失败'));
   }
 
-  async function translateBatch(cfg, segs, idxs, depth, debugFile, refs, lines = null) {
-    const context = lines && { items: segs, idxs, lines };
+  async function translateBatch(cfg, segs, idxs, depth, debugFile, refs, lines = null, signal) {
+    const context = lines && { items: segs, idxs, lines, signal };
     try { return { texts: await translateLines(cfg, idxs.map(i => segs[i].text), depth, debugFile, refs, context) }; }
     catch (e) { return { texts: null, err: String((e && e.message) || e) }; }
   }
@@ -8926,8 +8944,52 @@ function startPrepare(id, videoPath, mode) {
     return finishTranslate(id, segs, lines, source);
   }
 
-  /** 语义分句(初稿, 所有引擎共用): 读 asr.json → LLM 补标点 → 按逗号/句号切句 → 写回。
-   *  成功后 meta.draft.resegDone = true（重试/跳过逻辑靠它判断这一步还欠不欠着）。 */
+  /** 在识别后续分片时顺序处理已完成分片，识别结果仍由 ASR 主链负责写盘。 */
+  function startChunkPost(id, draft, cfg, confMode) {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const terms = asrTerms().terms;
+    const splitOnComma = resegSplitOnComma();
+    const debugFile = path.join(projDir(id), 'llm-debug.jsonl');
+    const phase = { reseg: '语义分句', translate: '翻译', done: '翻译批次结束' };
+    const log = message => pushDraftLog(id, message);
+    const queue = asrChunks.createDraftChunkPipeline({
+      signal,
+      onPhase(index, step) {
+        log(`[分片并行] 第 ${index + 1} 片 · ${phase[step]}`);
+      },
+      async reseg(input, _index, keepTail) {
+        if (terms.length) glossaryRepair.repairSegments(input, terms);
+        if (confMode === 'off') stripConfidence(input);
+        let carry = [];
+        const onCarry = keepTail ? tail => { carry = tail; } : undefined;
+        const segments = await resegMod.resegWithLLM(
+          (messages, options) => llmChat(cfg, messages, { ...options, debugFile, signal }).then(r => r.content),
+          input, null, { extreme: draft.extremeReseg === true, splitOnComma, signal, onLog: log, onCarry });
+        if (confMode !== 'off') carryConfidence(input, segments.concat(carry));
+        return { segments, carry };
+      },
+      async translate(prefix, rows) {
+        if (!cfg.autoTranslate && !readMeta(id)?.draft?.translateQueued) return;
+        const all = prefix.concat(rows);
+        const lines = all.map(s => s.zh || '');
+        const first = prefix.length;
+        const batchSize = transBatchSize(cfg);
+        for (let start = 0; start < rows.length; start += batchSize) {
+          signal.throwIfAborted();
+          const idxs = rows.slice(start, start + batchSize).map((_, i) => first + start + i);
+          const result = await translateBatch(cfg, all, idxs, 0, debugFile, null, lines, signal);
+          if (result.texts) idxs.forEach((idx, i) => { lines[idx] = all[idx].zh = result.texts[i]; });
+          else log('[分片并行] 翻译批次失败：' + result.err);
+        }
+      },
+    });
+    const job = { ...queue, controller };
+    draftChunkPosts.set(id, job);
+    return job;
+  }
+
+  /** 初稿语义分句：读入识别结果，补标点和切句，写回并标记 resegDone。 */
   async function runDraftReseg(id) {
     const cfg = translateCfg();
     // 进度条与服务端流水线的顺序一致(识别 → 语义分句 → 说话人分离 → 翻译), 而且不许倒退:
@@ -9139,6 +9201,7 @@ function startPrepare(id, videoPath, mode) {
     return asrChunks.runChunks({
       chunks: o.plan, signal: o.ctl.signal, log: cloudLog,
       waitBetweenMs: () => asrChunks.randomWaitMs(),          // 云端: 片间 10~15 秒随机
+      onPart: draftChunkPosts.get(id)?.enqueue,
       onProgress: (done, total) => setDraft(id, {
         stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45), message: '第 ' + done + '/' + total + ' 片识别中 …',
       }),
@@ -9177,6 +9240,7 @@ function startPrepare(id, videoPath, mode) {
       + '）；本地识别片间不等候');
     return asrChunks.runChunks({
       chunks: o.plan, log: lg, waitBetweenMs: null,            // 本地: 片间不等候
+      onPart: draftChunkPosts.get(id)?.enqueue,
       onProgress: (done, total) => setDraft(id, {
         stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45), message: '第 ' + done + '/' + total + ' 片识别中 …',
       }),
@@ -9660,6 +9724,12 @@ function startPrepare(id, videoPath, mode) {
       pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [提示] VibeVoice 保留整段音频上下文，不使用通用分片');
       chunkPlan = null;
     }
+    // Engines with a separate whole-file aligner need its word times before semantic work.
+    const needsWholeAlignment = align && !['qwen', 'whisperx'].includes(model.engine);
+    const canStream = chunkPlan && !needsWholeAlignment && (!mp.language || ['en', 'auto'].includes(mp.language));
+    const streamCfg = canStream ? translateCfg() : null;
+    const chunkPost = streamCfg?.provider !== 'nllb-local' && llmReady(streamCfg)
+      ? startChunkPost(id, meta0.draft || {}, streamCfg, confMode) : null;
     pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 开始语音识别（模型：${model.name}，逐词：${wordLevel ? '开' : '关'}）`);
     if (model.engine === 'whisper.cpp') {
       // GPU 校验已在上面的 asrGpuGateError 通过: 走到这里必然有 Vulkan 运行库
@@ -9684,6 +9754,26 @@ function startPrepare(id, videoPath, mode) {
     // 三步都与识别引擎无关: 分离跑在音频上, 任何引擎都能配;
     // 语义分句**所有引擎都做**, 没配 LLM 就直接失败停在这里, 不会跳过它往下走。
     const finishAsr = async () => {
+      if (chunkPost) {
+        if (deletedProjects.has(id) || shuttingDown) return;
+        releaseDraftAsrSlot(id);
+        const signal = chunkPost.controller.signal;
+        setDraft(id, { stage: STAGE.reseg, progress: 76, message: '等待分片分句和翻译…' });
+        try {
+          const segments = await chunkPost.finish();
+          signal.throwIfAborted();
+          if (!segments.length) throw new Error('识别结果为空');
+          fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments }));
+          fs.renameSync(outJson + '.tmp', outJson);
+          setDraft(id, { resegDone: true });
+          draftChunkPosts.delete(id);
+          return continueDraftAfterAsr(id, wordLevel);
+        } catch (error) {
+          if (!signal.aborted) return finishDraft(id, error);
+          return;
+        }
+      }
+
       if (deletedProjects.has(id) || shuttingDown) return finishDraft(id, new Error('语音识别任务已取消'));
       if (meta0.draft && meta0.draft.align && !['qwen', 'whisperx'].includes(model.engine)) {
         try { await alignDraftAsrJson(id, !!model.requiresAlignment); }
@@ -14172,6 +14262,7 @@ let shuttingDown = false;
 function shutdown(reason) {
   if (shuttingDown) return;
   shuttingDown = true;
+  for (const job of draftChunkPosts.values()) job.controller.abort();
   collabRoom?.listener?.close();
   cancelAsrWaiters();
   console.log('[shutdown] 完全退出：' + (reason || '未注明来源'));

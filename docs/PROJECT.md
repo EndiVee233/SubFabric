@@ -137,7 +137,7 @@
 | `editor/js/effect-schemes.js`、`editor/js/subtitle-scheme-preview.js`、`editor/js/postprocess.js` | 桌面字幕方案管理与选择、示例视频的 libass 预览、稿件快照归一化与 ASS 后处理 |
 | `editor/collab-session.js` | 联机编辑会话核心，维护条目映射、版本、租约与回执。持久化由主机项目服务提供。 |
 | `editor/collab-loopback.js`、`editor/collab.html` | 独立回环房间的 HTTP/SSE、邀请鉴权、成员区域申请和校对页。 |
-| `editor/*.js`（顶层） | 后端 CJS 辅助模块：`cast.js`、`llm-text.js`、`reseg.js`、`k-line.js`、`fonts.js`、`secret-store.js`、`asr-chunks.js`、`audio-slice.js`、`bcut-asr.js`、`capcut-asr.js`、`faster-whisper.js`（Whisper large-v2 参数/JSON 适配与 MDX 重试）、`glossary-repair.js`（术语表拼写修复，所有 ASR 共用）、`hardsub.js`（视频导出，见 §11）、`ffmpeg-tool.js`（ffmpeg 定位与自动下载）、
+| `editor/*.js`（顶层） | 后端 CJS 辅助模块：`cast.js`、`llm-text.js`、`reseg.js`、`k-line.js`、`fonts.js`、`secret-store.js`、`asr-chunks.js`（长音频分片、跨片去重和初稿语义队列）、`audio-slice.js`、`bcut-asr.js`、`capcut-asr.js`、`faster-whisper.js`（Whisper large-v2 参数/JSON 适配与 MDX 重试）、`glossary-repair.js`（术语表拼写修复，所有 ASR 共用）、`hardsub.js`（视频导出，见 §11）、`ffmpeg-tool.js`（ffmpeg 定位与自动下载）、
 `asr-params.js`（Faster-Whisper / CrispASR 的参数 schema；Parakeet CUDA / whisper.cpp / VibeVoice 的旧 schema 保留但模型已停用），以及 fork 并入的 `align.js`、`asr-service.js`、`ass-group.js`、`danmaku.js`、`hotwords.js`、`mt-local.js`、`project-pack.js`、`realign-batch.js`（全片重校对的批量分段）、`reflect.js`、`region.js`、`region-merge.js`、`repair-words.js`、`srt-ass.js`（SRT→逐词 ASS 的纯逻辑）、`speech-gap.js` |
 | `editor/scripts/` | `fetch-vendor.js`（拉 libass）、`7z.exe`（7-Zip standalone，解 Faster-Whisper-XXL 的 .7z 运行时）与 `7z-README.txt`；`sea-launcher.cjs`、`tray.ps1`、图标生成脚本保留为旧 SEA/托盘链路，不进入 Electron payload |
 | `asr/` | Python 侧能力：`asr.py`、`asr_dual.py`、`asr_npu.py`、`asr_perf.py`、`vibevoice.py`、`diarize.py`、`qwen_asr.py`、`qwen_align.py`、`whisperx_asr.py`（WhisperX 转写/逐词对齐及运行时探针）、`whisper_npu.py`（OpenVINO Whisper NPU 转写与运行时探针）、`multitalker.py`、`mt_nllb.py`、`confidence.py`、`common.py`（分句/能量计算及 worker 父进程看护共用）；`asr/faster-whisper-xxl/`、`asr/runtime-whisperx/`、`asr/runtime-whisper-npu/` 为按需安装的运行时（不入库），`asr/settings.json` 为含密文本机设置（不入库） |
@@ -610,6 +610,15 @@
   Whisper large-v2 的 WER 从 8.70% 升到 11.02%）→ ASR（Faster-Whisper-XXL / Parakeet NPU /
   Parakeet Vulkan / Qwen3-ASR + 对齐 / WhisperX large-v2 + wav2vec2 对齐 / 必剪 / 剪映；CUDA Parakeet、Whisper large-v3-turbo、
   Multitalker、双引擎、VibeVoice 已于 2026-10-21 停用）→ **术语表拼写修复**（`glossary-repair.js`，所有引擎共用）→
+- **长初稿片间并行**：走大分片路径、英语或自动语言、有可用云端 LLM、无需整片外置对齐时，
+  ASR 完成每片即把绝对时间轴上的英文结果交给每个初稿各自的 FIFO 队列。识别按片继续，队列
+  每次仅处理一片，使用现有静音优先切批向 LLM 请求标点。非末片在字幕软折前保留整句尾句，
+  带入下一有词分片重分句。其余内容立即分批译成中文，继续使用前文和已有译文作为上下文。
+  最后一片收尾后一次性写入分句结果及已有译文，按原流程接说话人处理和字幕生成，未译行走已有补译流程。
+  取消同时终止队列请求。分句失败保留原始识别结果，重试可从原始识别继续。单片、明确选择其他语言、
+  需要整片外置对齐的初稿沿用原流程。真机样本为 57 分钟原声、Whisper large-v2 CUDA 和 DeepSeek，
+  并行调度原型墙钟 632.2 秒，同次任务各阶段串行回放 876.8 秒，耗时低 27.9%。长尾句实现另用
+  真实跨片边界和自动化回归验证，耗时数据不包含说话人分离与字幕写入。
   语义分句 `reseg`（所有引擎必经）→ 可选 `diarize` → 写字幕（逐词 ASS 或 SRT）→ LLM `translate`。
 - **OpenAI 云端语音识别**由 `editor/server.js` 内的 `transcribeOpenAiAudio` 对接 `gpt-transcribe`。
   初稿与选区重识别均由 asr-chunks.js 规划约 60 秒一块，优先选择允许区间内接近目标的静音中点。
@@ -801,6 +810,9 @@
   选区重识别使用同一规则，让字幕渲染器在这些空格处断行。网址、域名和带点的英文缩写保留原文。
 
 ## 4. 前端与主题
+
+- **长初稿流水线日志**：大分片并行时继续显示识别进度，任务日志记录各片分句和翻译；
+  ASR 全部结束后，仍有云端工作时显示「等待分片分句和翻译…」，再继续说话人处理和字幕生成。
 
 - **Whisper CUDA 人声预处理恢复**：Whisper large-v2 和 WhisperX 开启 MDX 时，初稿日志显示分块或 CPU 分离重试。
 

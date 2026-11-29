@@ -171,6 +171,7 @@ const fmtT = (t) => {
  * @param {Array} o.chunks                 planAudioChunks 的结果
  * @param {function} o.runOne              async (chunk, i, n) → { segments, engine? }；切片的生成与识别都在里面
  * @param {function|null} o.waitBetweenMs  返回片间等待毫秒；null/0 表示不等候（本地识别）
+ * @param {function} [o.onPart]            (part, index, total) after one complete ASR chunk
  * @param {function} [o.onProgress]        (done, total, chunk) → 进度
  * @param {function} [o.log]               文本日志
  * @param {AbortSignal} [o.signal]
@@ -191,6 +192,7 @@ async function runChunks(o) {
     const r = (await runOne(c, i, chunks.length)) || {};
     const segs = Array.isArray(r.segments) ? r.segments : [];
     parts.push({ offset: c.start, segments: segs });
+    o.onPart?.(parts.at(-1), i, chunks.length);
     perChunk.push({ index: i, start: c.start, end: c.end, seconds: +(c.end - c.start).toFixed(3), segments: segs.length, engine: r.engine || '' });
     log(`第 ${i + 1}/${chunks.length} 片识别完成：${segs.length} 句`);
     onProgress(i + 1, chunks.length, c);
@@ -205,8 +207,51 @@ async function runChunks(o) {
   return { parts, perChunk };
 }
 
+/** The producer keeps decoding while one consumer drains semantic work in audio order. */
+function createDraftChunkPipeline({ reseg, translate, signal, onPhase }) {
+  let tail = Promise.resolve();
+  let failure;
+  let carry = [];
+  let previous = null;
+  let closed = false;
+  const segments = [];
+
+  function enqueue(part, index, total) {
+    if (closed) throw new Error('Draft chunk queue is closed');
+    tail = tail.then(async () => {
+      if (failure || signal?.aborted) return;
+      const raw = mergeChunkSegments([...(previous ? [{ segments: [previous] }] : []), part]);
+      const fresh = raw.slice(previous ? 1 : 0);
+      if (raw.length) previous = raw.at(-1);
+      if (!fresh.length && index + 1 < total) return;
+      const input = carry.concat(fresh);
+      if (!input.length) return;
+      onPhase?.(index, 'reseg');
+      const { segments: grouped, carry: nextCarry } = await reseg(input, index, index + 1 < total);
+      signal?.throwIfAborted();
+      carry = nextCarry;
+      if (grouped.length) {
+        onPhase?.(index, 'translate');
+        await translate(segments, grouped, index);
+        signal?.throwIfAborted();
+        segments.push(...grouped);
+      }
+      onPhase?.(index, 'done');
+    }).catch(error => { failure = error; });
+  }
+
+  async function finish() {
+    closed = true;
+    await tail;
+    signal?.throwIfAborted();
+    if (failure) throw failure;
+    return segments;
+  }
+  return { enqueue, finish };
+}
+
 module.exports = {
   CHUNK_SEC, MIN_TAIL_SEC, SILENCE_SEARCH_SEC, CLOUD_WAIT_MIN_MS, CLOUD_WAIT_MAX_MS,
   OPENAI_CHUNK_SEC, OPENAI_MIN_CHUNK_SEC, OPENAI_MAX_CHUNK_SEC,
-  parseSilences, planAudioChunks, planOpenAiChunks, mergeChunkSegments, randomWaitMs, runChunks, fmtT,
+  parseSilences, planAudioChunks, planOpenAiChunks, mergeChunkSegments, randomWaitMs, runChunks, fmtT, createDraftChunkPipeline,
 };
