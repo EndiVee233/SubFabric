@@ -160,9 +160,9 @@ function createCollabSession({ format, text, persist, now = Date.now }) {
     if (lease && lease.token === token && lease.memberId === memberId) leases.delete(entryId);
   }
 
-  function releaseMember(memberId) {
+  function releaseMember(memberId, entryIds) {
     for (const [entryId, lease] of leases) {
-      if (lease.memberId === memberId) leases.delete(entryId);
+      if (lease.memberId === memberId && (!entryIds || entryIds.has(entryId))) leases.delete(entryId);
     }
   }
 
@@ -171,7 +171,7 @@ function createCollabSession({ format, text, persist, now = Date.now }) {
     return record ? structuredClone(record.result) : null;
   }
 
-  function submit(memberId, command) {
+  function submit(memberId, command, authorize = () => true) {
     if (command?.sessionId !== sessionId || typeof command.requestId !== 'string' || !/^[\w-]{1,80}$/.test(command.requestId)) {
       return { ok: false, reason: 'invalid_request' };
     }
@@ -192,6 +192,8 @@ function createCollabSession({ format, text, persist, now = Date.now }) {
     const row = document.rows[index];
     const entry = entries[index];
     if (entry.version !== command.version) return { ok: false, reason: 'conflict', current: describeRow(format, row, entry) };
+    const beforeEdit = { start: row.start, end: row.end };
+    if (!authorize(beforeEdit, beforeEdit)) return { ok: false, reason: 'readonly' };
     if (!applyEdit(format, document, row, command)) return { ok: false, reason: 'invalid_edit' };
 
     const ordered = document.rows.map((source, i) => ({ source, entry: entries[i] }));
@@ -223,6 +225,7 @@ function createCollabSession({ format, text, persist, now = Date.now }) {
       ok: true, revision: nextRevision, requestId: command.requestId,
       entry: describeRow(format, reparsed.rows[mapped.indexOf(entry)], updated)
     };
+    if (!authorize(beforeEdit, result.entry)) return { ok: false, reason: 'outside_claim' };
     if (unchanged) result.unchanged = true;
     const size = Buffer.byteLength(key) + Buffer.byteLength(args) + Buffer.byteLength(JSON.stringify(result));
     if (receiptBytes + size > MAX_RECEIPT_BYTES) return { ok: false, reason: 'session_limit' };

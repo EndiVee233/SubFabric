@@ -11,11 +11,20 @@ const reasons = {
   save_failed: '主机无法写入，或原稿已在房间外发生变化。',
   full: '房间已满。',
   unauthorized: '邀请无效或房间已结束。',
-  ended: '房间已结束。'
+  ended: '房间已结束。',
+  readonly: '您处于只读模式',
+  outside_claim: '修改后的时间超出获批区域，或跨入了其他区域。',
+  invalid_claim: '请填写有效的起止时间。',
+  empty_claim: '该区域没有字幕。',
+  claim_overlap: '扩展后的区域已被认领，请选择其他范围。',
+  claim_duplicate: '该区域已经有一笔待审批的申请。',
+  claim_limit: '房间申请记录已满，请先清理已处理的申请。',
+  claim_missing: '该申请已撤回或关闭。',
+  claim_changed: '字幕边界已更新，请核对新范围后再批准。'
 };
 let token = '', snapshot, rowId = '', baseRow, lease = null, draft = null, pending = null;
 let connected = false, ended = false, busy = false, composing = false;
-let storageAvailable = true;
+let storageAvailable = true, claimBusy = false;
 
 function stored(key) {
   try { return sessionStorage.getItem(key); }
@@ -29,6 +38,9 @@ function cache(key, value) {
 }
 const currentRow = () => snapshot?.entries.find(row => row.id === rowId);
 const hasDraft = () => !!(draft || pending);
+const isMine = claim => claim.memberId === snapshot.participant;
+const canEdit = row => !!(row && snapshot && (snapshot.owner || snapshot.claims.some(claim =>
+  isMine(claim) && claim.status === 'approved' && claim.range.start <= row.start && row.end <= claim.range.end)));
 const note = text => { $('message').textContent = text; };
 const textOf = row => row.text ?? [row.zh, row.en].filter(value => value != null).join('\n');
 
@@ -55,14 +67,18 @@ function updateButtons() {
   const row = currentRow();
   const conflict = draft && row && row.version !== baseRow.version;
   const blocked = !connected || ended || busy || !row;
-  $('fields').disabled = blocked || !!pending;
+  const allowed = canEdit(row);
+  $('fields').disabled = blocked || !allowed || !!pending;
+  $('entry-readonly').hidden = !row || allowed;
   $('mode').disabled = hasDraft();
   $('side').disabled = hasDraft();
   $('word').disabled = hasDraft();
   $('edge').disabled = hasDraft();
-  $('save').disabled = blocked || !hasDraft() || (!!conflict && !pending);
+  $('save').disabled = blocked || !hasDraft() || (!pending && (!allowed || !!conflict));
   $('discard').disabled = busy || !hasDraft();
   $('exit').disabled = !connected || ended || busy;
+  $('claim-submit').disabled = !connected || ended || claimBusy;
+  for (const button of $('claim-list').querySelectorAll('button')) button.disabled = !connected || ended || claimBusy;
   $('comparison').hidden = !conflict;
   if (conflict) $('comparison').textContent = '编辑前\n' + textOf(baseRow) + '\n\n当前稿件\n' +
     textOf(row) + '\n' + row.start + '–' + row.end + ' 秒';
@@ -78,6 +94,7 @@ function listRows() {
     const button = document.createElement('button');
     button.type = 'button';
     button.dataset.id = row.id;
+    button.dataset.readonly = String(!canEdit(row));
     if (row.id === rowId) button.setAttribute('aria-current', 'true');
     const time = document.createElement('small');
     time.textContent = row.start.toFixed(2) + ' – ' + row.end.toFixed(2) + ' 秒';
@@ -89,6 +106,158 @@ function listRows() {
   }
   $('cues').replaceChildren(fragment);
 }
+
+function formatTime(seconds) {
+  const total = Math.round(seconds * 1000);
+  const min = Math.floor(total / 60000);
+  const sec = String(Math.floor(total / 1000) % 60).padStart(2, '0');
+  const fraction = String(total % 1000).padStart(3, '0').replace(/0+$/, '');
+  return min + ':' + sec + (fraction ? '.' + fraction : '');
+}
+
+function parseClaimTime(input) {
+  const value = input.trim().toLowerCase();
+  const bare = /^(\d+(?:\.\d{1,3})?)\s*(min|s)?$/.exec(value);
+  if (bare) return Number(bare[1]) * (bare[2] === 'min' ? 60 : 1);
+  const parts = value.split(':');
+  if (parts.length < 2 || parts.length > 3 ||
+      !parts.slice(0, -1).every(part => /^\d+$/.test(part)) ||
+      !/^\d{1,2}(?:\.\d{1,3})?$/.test(parts.at(-1)) || Number(parts.at(-1)) >= 60 ||
+      (parts.length === 3 && Number(parts[1]) >= 60)) return NaN;
+  return parts.reduce((seconds, part) => seconds * 60 + Number(part), 0);
+}
+
+const rangeText = range => formatTime(range.start) + ' – ' + formatTime(range.end);
+const memberName = claim => isMine(claim) ? '我' : '成员 ' + claim.memberId.slice(6);
+
+function renderTimeline(approved) {
+  const lastCueEnd = snapshot.entries.reduce((end, row) => Math.max(end, row.end), 1);
+  const duration = approved.reduce((end, claim) => Math.max(end, claim.range.end), lastCueEnd);
+  const timeline = document.createDocumentFragment();
+  const put = (type, start, end) => {
+    const bar = document.createElement('span');
+    bar.className = type;
+    bar.style.left = (start / duration * 100) + '%';
+    bar.style.width = ((end - start) / duration * 100) + '%';
+    timeline.append(bar);
+    return bar;
+  };
+
+  // Merge bars into at most 1200 time bins for very long documents.
+  const bins = new Uint8Array(1200);
+  for (const row of snapshot.entries) {
+    bins.fill(1, Math.floor(row.start * bins.length / duration), Math.ceil(row.end * bins.length / duration));
+  }
+  for (let i = 0; i < bins.length;) {
+    if (!bins[i]) { i++; continue; }
+    const first = i++;
+    while (bins[i]) i++;
+    put('range-cue', first * duration / bins.length, i * duration / bins.length).setAttribute('aria-hidden', 'true');
+  }
+
+  const zone = (start, end, claim) => {
+    if (start >= end) return;
+    const readOnly = !snapshot.owner && !(claim && isMine(claim));
+    if (!readOnly && !claim) return;
+    const bar = put('range-zone ' + (readOnly ? 'range-mask' : 'range-owned'), start, end);
+    const text = readOnly ? '您处于只读模式' : memberName(claim);
+    bar.title = rangeText({ start, end }) + ' · ' + (readOnly && claim ? memberName(claim) + ' · ' : '') + text;
+    bar.setAttribute('aria-label', bar.title);
+    bar.setAttribute('role', 'img');
+    const label = document.createElement('span');
+    label.textContent = text;
+    bar.append(label);
+  };
+  let next = 0;
+  for (const claim of approved) {
+    zone(next, claim.range.start, null);
+    zone(claim.range.start, claim.range.end, claim);
+    next = claim.range.end;
+  }
+  zone(next, duration, null);
+  $('range-timeline').replaceChildren(timeline);
+  const ruler = Array.from({ length: 5 }, (_, i) => {
+    const mark = document.createElement('span');
+    mark.textContent = formatTime(duration * (i / 4));
+    return mark;
+  });
+  $('time-ruler').replaceChildren(...ruler);
+}
+
+function renderClaims() {
+  const approved = snapshot.claims.filter(claim => claim.status === 'approved')
+    .sort((a, b) => a.range.start - b.range.start);
+  $('range-section').hidden = false;
+  $('claim-form').hidden = snapshot.owner;
+  $('range-summary').textContent = snapshot.owner ? '审核成员申请。批准范围会扩到完整字幕。' :
+    approved.some(isMine) ? '仅可修改已获批的区域。' : '您处于只读模式。请申请认领区域，等待管理员批准。';
+  renderTimeline(approved);
+  const box = document.createDocumentFragment();
+  for (const claim of snapshot.claims) {
+    const li = document.createElement('li');
+    li.className = 'claim-row';
+    const label = document.createElement('span');
+    const status = { approved: '已认领', pending: '待审批', rejected: '已拒绝' }[claim.status];
+    const changed = claim.range && (claim.range.start !== claim.requested.start || claim.range.end !== claim.requested.end);
+    label.textContent = memberName(claim) + ' · ' + status + ' · ' + rangeText(claim.requested)
+      + (changed ? ' → ' + rangeText(claim.range) : '');
+    li.append(label);
+    const action = (name, caption) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.action = name;
+      button.dataset.claimId = claim.id;
+      button.textContent = caption;
+      li.append(button);
+    };
+    if (snapshot.owner && claim.status === 'pending') {
+      action('approve', '批准');
+      action('reject', '拒绝');
+    } else if (snapshot.owner || isMine(claim)) {
+      if (claim.status === 'approved') action('release', snapshot.owner ? '收回认领' : '释放区域');
+      else action('release', claim.status === 'pending' ? '撤回申请' : '清除记录');
+    }
+    box.append(li);
+  }
+  $('claim-list').replaceChildren(box);
+}
+
+async function changeClaim(data) {
+  if (claimBusy || !connected || ended) return;
+  claimBusy = true;
+  const message = $('claim-message');
+  message.hidden = true;
+  render();
+  try {
+    await api('claims', data);
+    await refresh();
+  } catch (err) {
+    if (err.reason === 'claim_changed') await refresh().catch(() => {});
+    message.hidden = false;
+    message.textContent = err.message;
+  } finally {
+    claimBusy = false;
+    render();
+  }
+}
+
+$('claim-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const start = parseClaimTime($('claim-start').value), end = parseClaimTime($('claim-end').value);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+    $('claim-message').hidden = false;
+    $('claim-message').textContent = reasons.invalid_claim;
+    return;
+  }
+  void changeClaim({ action: 'request', start, end });
+});
+$('claim-list').addEventListener('click', event => {
+  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+  const { action, claimId } = button.dataset;
+  const range = action === 'approve' ? snapshot.claims.find(claim => claim.id === claimId)?.range : undefined;
+  void changeClaim({ action, claimId, range });
+});
 
 function renderFields(op = $('mode').value) {
   const row = currentRow();
@@ -132,11 +301,13 @@ function render() {
 
 async function refresh() {
   const next = await (await api('snapshot')).json();
-  if (snapshot && (next.sessionId !== snapshot.sessionId || next.revision < snapshot.revision)) return;
-  const changed = !snapshot || next.revision !== snapshot.revision;
+  if (snapshot && (next.sessionId !== snapshot.sessionId || next.revision < snapshot.revision || next.accessVersion < snapshot.accessVersion)) return;
+  const changed = !snapshot || next.revision !== snapshot.revision || next.accessVersion !== snapshot.accessVersion;
   snapshot = next;
   if (!changed) return;
   listRows();
+  renderClaims();
+  if (lease && !canEdit(snapshot.entries.find(row => row.id === lease.entryId))) lease = null;
   if (!hasDraft()) {
     baseRow = currentRow();
     renderFields();
@@ -165,7 +336,7 @@ async function connect() {
             const event = JSON.parse(buffered.slice(6, end));
             buffered = buffered.slice(end + 2);
             if (event.closed) { ended = true; break; }
-            if (!snapshot || !connected || event.revision > snapshot.revision) await refresh();
+            if (!snapshot || !connected || event.revision > snapshot.revision || event.accessVersion > snapshot.accessVersion) await refresh();
             connected = true;
             render();
           }
@@ -183,7 +354,7 @@ async function connect() {
 }
 
 function capture() {
-  if (busy || pending || !baseRow) return;
+  if (busy || pending || !baseRow || !canEdit(currentRow())) return;
   const op = $('mode').value;
   if (op === 'text') {
     draft = { op, text: $('body').value };
@@ -221,7 +392,7 @@ $('cues').addEventListener('click', async event => {
     baseRow = currentRow();
     renderFields('text');
     listRows();
-    await getLease();
+    if (canEdit(baseRow)) await getLease();
     note('');
   } catch (err) { note(err.message); }
   finally { busy = false; render(); }
@@ -233,7 +404,7 @@ $('body').addEventListener('compositionend', () => { composing = false; capture(
 
 editor.addEventListener('submit', async event => {
   event.preventDefault();
-  if (!connected || busy || composing || !draft || (!pending && currentRow()?.version !== baseRow.version)) return;
+  if (!connected || busy || composing || !draft || (!pending && (!canEdit(currentRow()) || currentRow()?.version !== baseRow.version))) return;
   busy = true;
   render();
   try {

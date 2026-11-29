@@ -1,4 +1,7 @@
 :root {
+  --room-mask: rgba(0, 0, 0, .69);
+  --room-mask-divider: rgba(199, 218, 243, .25);
+  --room-owned: rgba(117, 181, 255, .25);
   --room-text: #e9edf4;
   --room-background: #15181c;
   --room-brand: #a8caf7;
@@ -41,3 +44,20 @@ textarea { resize: vertical; }
 .actions { margin: 4px 0 12px; }
 #comparison { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; border: 1px solid var(--room-control-border); }
 @media (max-width: 710px) { body { padding: 14px; } main { grid-template-columns: 1fr; } ol { max-height: 32vh; } }
+
+.allocation { margin-bottom: 16px; }
+#time-ruler { display: flex; justify-content: space-between; gap: 8px; font-size: .8rem; font-variant-numeric: tabular-nums; }
+#range-timeline { position: relative; isolation: isolate; min-height: 44px; overflow: hidden; margin: 5px 0 10px; background: var(--room-control); }
+.range-cue, .range-zone { position: absolute; }
+.range-cue { top: 12px; height: 20px; min-width: 1px; background: var(--room-accent); }
+.range-zone { inset-block: 0; z-index: 1; display: grid; place-items: center; overflow: hidden; white-space: nowrap; border-inline-start: 1px solid var(--room-mask-divider); }
+.range-mask { background: var(--room-mask); backdrop-filter: blur(3px); }
+.range-mask span { padding-inline: 4px; font-size: .8rem; }
+.range-owned { background: var(--room-owned); pointer-events: none; }
+.claim-form, .claim-row { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.claim-form label { max-width: 150px; margin: 0; }
+#claim-list { list-style: none; margin: 10px 0 0; padding: 0; }
+.claim-row { align-items: center; padding-block: 4px; }
+.claim-row span { flex: 1 1 280px; }
+#claim-message { margin-top: 10px; }
+#cues button[data-readonly="true"] { color: var(--room-subtle); }

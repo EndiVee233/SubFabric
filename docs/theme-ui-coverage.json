@@ -12,7 +12,7 @@
     },
     {
       "file": "editor/css/collab.css",
-      "sha256": "fd098f4d7f8ba840c7c99d5b0629b5d73d16f5e233df4aa3be8af78b5bee1e76",
+      "sha256": "6f9252ef3f0b91a8e452fea0c2d3fc75fbfc94670aeefbd41390bbd737fb7962",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -530,40 +530,76 @@
     },
     {
       "file": "editor/js/collab-room.js",
-      "sha256": "6c761b881eab07968607fb0b039268f06aca484559b41efc479e5f6725667c42",
+      "sha256": "6e0a32a6fc55c3b5b5cac38f2fd40fd40caaeee24a0ead3d7e78e47b74652f5d",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
         {
-          "line": 77,
+          "line": 93,
           "method": "createElement"
         },
         {
-          "line": 78,
+          "line": 94,
           "method": "createElement"
         },
         {
-          "line": 82,
+          "line": 99,
           "method": "createElement"
         },
         {
-          "line": 84,
+          "line": 101,
           "method": "createElement"
         },
         {
-          "line": 90,
+          "line": 107,
           "method": "replaceChildren"
         },
         {
-          "line": 113,
-          "method": "replaceChildren"
-        },
-        {
-          "line": 114,
+          "line": 138,
           "method": "createElement"
         },
         {
-          "line": 289,
+          "line": 167,
+          "method": "createElement"
+        },
+        {
+          "line": 178,
+          "method": "replaceChildren"
+        },
+        {
+          "line": 180,
+          "method": "createElement"
+        },
+        {
+          "line": 184,
+          "method": "replaceChildren"
+        },
+        {
+          "line": 197,
+          "method": "createElement"
+        },
+        {
+          "line": 199,
+          "method": "createElement"
+        },
+        {
+          "line": 206,
+          "method": "createElement"
+        },
+        {
+          "line": 222,
+          "method": "replaceChildren"
+        },
+        {
+          "line": 282,
+          "method": "replaceChildren"
+        },
+        {
+          "line": 283,
+          "method": "createElement"
+        },
+        {
+          "line": 460,
           "method": "createElement"
         }
       ],
@@ -2213,7 +2249,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "f967ef3e3adcd4a502d94fcb9c6dd33dafef2f73424743b63ba2ec88bcda23bc",
+      "sha256": "a0b6f780d3e4ffce12d79f9e9c84cd29d4fa94e005e085f924b2eb8cf86c0b08",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -3356,7 +3392,10 @@
       "--room-brand",
       "--room-control",
       "--room-control-border",
+      "--room-mask",
+      "--room-mask-divider",
       "--room-muted",
+      "--room-owned",
       "--room-panel",
       "--room-selected",
       "--room-subtle",
@@ -3559,7 +3598,10 @@
       "--room-brand",
       "--room-control",
       "--room-control-border",
+      "--room-mask",
+      "--room-mask-divider",
       "--room-muted",
+      "--room-owned",
       "--room-panel",
       "--room-selected",
       "--room-subtle",

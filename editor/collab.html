@@ -12,6 +12,19 @@
     <div><strong>SubFabric</strong><h1>本机协作</h1><p id="connection" role="status">正在连接房间…</p></div>
     <button type="button" id="exit" hidden>结束协作</button>
   </header>
+  <section class="allocation" id="range-section" aria-labelledby="range-heading" hidden>
+    <h2 id="range-heading">时间轴与区域认领</h2>
+    <div id="time-ruler" aria-hidden="true"></div>
+    <div id="range-timeline" aria-label="协作时间轴" role="group"></div>
+    <p id="range-summary" role="status"></p>
+    <form id="claim-form" class="claim-form" hidden>
+      <label>申请起点<input id="claim-start" value="0:00" placeholder="例如 0:00" required></label>
+      <label>申请终点<input id="claim-end" placeholder="例如 10:00" required></label>
+      <button class="primary" id="claim-submit">申请认领</button>
+    </form>
+    <p id="claim-message" role="status" hidden></p>
+    <ul id="claim-list"></ul>
+  </section>
   <main>
     <section class="cue-list" aria-labelledby="list-heading">
       <h2 id="list-heading">字幕</h2>
@@ -20,6 +33,7 @@
     </section>
     <section aria-labelledby="edit-heading">
       <h2 id="edit-heading">条目编辑</h2>
+      <p id="entry-readonly" role="status" hidden>您处于只读模式</p>
       <p id="selection">选择一条字幕开始编辑。</p>
       <form id="editor" hidden>
         <fieldset id="fields">
