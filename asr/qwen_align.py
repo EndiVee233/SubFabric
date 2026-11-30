@@ -12,11 +12,13 @@ The caller supplies a manifest:
 Output:
   {"items": [{"id": 0, "words": [{"word": "...", "start": 12.4, "end": 12.8}]}]}
 
-The audio is loaded once and the aligner is loaded once, so a full-project
-realign does not pay the model-load cost for every subtitle block.
+The audio is read a block at a time and the aligner is loaded once per job.
 """
 import argparse
 import json
+import os
+import shutil
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -37,6 +39,80 @@ def progress(pct, msg):
     except Exception:
         pass
 
+
+def _shard_checkpoint(source, output, target_bytes=128 * 1024**2):
+    """Copy a safetensors checkpoint without mapping or reading the entire file."""
+    with source.open("rb") as weights:
+        header_size = int.from_bytes(weights.read(8), "little")
+        if not 0 < header_size <= 100_000_000:
+            raise ValueError("Invalid safetensors header size")
+        header = json.loads(weights.read(header_size))
+        metadata = header.pop("__metadata__", {"format": "pt"})
+        data_start = weights.tell()
+        data_size = os.fstat(weights.fileno()).st_size - data_start
+        ordered = sorted(header.items(), key=lambda entry: entry[1]["data_offsets"])
+        groups, group, offset = [], [], 0
+        for name, tensor in ordered:
+            begin, end = tensor["data_offsets"]
+            if begin != offset or end < begin or end > data_size:
+                raise ValueError("Invalid safetensors tensor offsets")
+            if group and end - group[0][1]["data_offsets"][0] > target_bytes:
+                groups.append(group)
+                group = []
+            group.append((name, tensor))
+            offset = end
+        if offset != data_size or not group:
+            raise ValueError("Incomplete safetensors data")
+        groups.append(group)
+
+        mapping = {}
+        for idx, group in enumerate(groups, 1):
+            filename = f"model-{idx:05d}-of-{len(groups):05d}.safetensors"
+            base = group[0][1]["data_offsets"][0]
+            shard_header = {"__metadata__": metadata}
+            for name, tensor in group:
+                begin, end = tensor["data_offsets"]
+                shard_header[name] = {**tensor, "data_offsets": [begin - base, end - base]}
+                mapping[name] = filename
+            header_bytes = json.dumps(shard_header, separators=(",", ":")).encode("utf-8")
+            header_bytes += b" " * (-len(header_bytes) % 8)
+            remaining = group[-1][1]["data_offsets"][1] - base
+            weights.seek(data_start + base)
+            with (output / filename).open("wb") as shard:
+                shard.write(len(header_bytes).to_bytes(8, "little"))
+                shard.write(header_bytes)
+                while remaining:
+                    block = weights.read(min(4 * 1024**2, remaining))
+                    if not block:
+                        raise ValueError("Truncated safetensors data")
+                    shard.write(block)
+                    remaining -= len(block)
+
+    (output / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": data_size}, "weight_map": mapping}),
+        encoding="utf-8",
+    )
+
+
+def load_aligner(model_class, model_dir, dtype, report, scratch=None):
+    """Use standard small checkpoint shards to avoid the Windows whole-file mapping."""
+    options = {"dtype": dtype, "device_map": "cuda", "local_files_only": True}
+    model_dir = Path(model_dir)
+    checkpoint = model_dir / "model.safetensors"
+    try:
+        if os.name != "nt" or not checkpoint.is_file():
+            return model_class.from_pretrained(model_dir, **options)
+        report(2, "Windows 低内存模式：分片读取对齐模型权重…")
+        with tempfile.TemporaryDirectory(prefix="qwen-align-weights-", dir=scratch) as tmp:
+            staging = Path(tmp)
+            shutil.copyfile(model_dir / "config.json", staging / "config.json")
+            _shard_checkpoint(checkpoint, staging)
+            return model_class.from_pretrained(staging, **options)
+    except OSError as exc:
+        if (getattr(exc, "winerror", None) == 1455
+                or "os error 1455" in str(exc).lower() or "winerror 1455" in str(exc).lower()):
+            raise SystemExit("Windows 提交内存不足（1455）。已使用分片加载模式。请释放内存或增大系统页面文件后重试。") from None
+        raise
 
 def main():
     ap = argparse.ArgumentParser()
@@ -66,16 +142,9 @@ def main():
     audio_path = manifest["audio"]
     language = manifest.get("language") or "English"
     items = manifest.get("items") or []
-    progress(1, "读取音频…")
-    data, sr = sf.read(audio_path, dtype="float32", always_2d=False)
-    if data.ndim > 1:
-        data = data.mean(axis=1)
-
     t0 = time.time()
     processor = AutoProcessor.from_pretrained(args.model, local_files_only=True)
-    model = AutoModelForTokenClassification.from_pretrained(
-        args.model, dtype=torch.bfloat16, device_map="cuda", local_files_only=True,
-    )
+    model = load_aligner(AutoModelForTokenClassification, args.model, torch.bfloat16, progress, Path(args.manifest).parent)
     model.eval()
     load_sec = round(time.time() - t0, 3)
     print(f"loaded in {load_sec}s", file=sys.stderr, flush=True)
@@ -83,45 +152,51 @@ def main():
 
     out = {"loadSec": load_sec, "items": []}
     total = max(1, len(items))
-    for idx, item in enumerate(items):
-        ident = item.get("id")
-        try:
-            start = max(0.0, float(item.get("start") or 0.0))
-            end = min(len(data) / max(1, sr), float(item.get("end") or 0.0))
-            if not (end > start):
-                raise ValueError("invalid audio range")
-            text = str(item.get("text") or "").strip()
-            if not text:
-                raise ValueError("empty transcript")
-            a = int(round(start * sr))
-            b = int(round(end * sr))
-            chunk = np.ascontiguousarray(data[a:b])
-            if chunk.size < int(sr * 0.05):
-                raise ValueError("audio slice too short")
-            inputs, word_lists = processor.prepare_forced_aligner_inputs(
-                audio=chunk, transcript=text, language=language,
-            )
-            inputs = inputs.to("cuda", torch.bfloat16)
-            with torch.inference_mode():
-                logits = model(**inputs).logits
-            stamps = processor.decode_forced_alignment(
-                logits=logits, input_ids=inputs["input_ids"], word_lists=word_lists,
-                timestamp_token_id=model.config.timestamp_token_id,
-            )[0]
-            words = []
-            for w in stamps:
-                word = str(w.get("text") or w.get("word") or "").strip()
-                if not word:
-                    continue
-                words.append({
-                    "word": word,
-                    "start": round(start + float(w.get("start_time") or 0.0), 3),
-                    "end": round(start + float(w.get("end_time") or 0.0), 3),
-                })
-            out["items"].append({"id": ident, "words": words})
-        except Exception as exc:  # one bad block must not kill the batch
-            out["items"].append({"id": ident, "words": [], "error": str(exc)[:300]})
-        progress(3 + int((idx + 1) / total * 96), f"对齐 {idx + 1}/{len(items)} 段…")
+    with sf.SoundFile(audio_path) as audio:
+        sr = audio.samplerate
+        for idx, item in enumerate(items):
+            ident = item.get("id")
+            try:
+                start = max(0.0, float(item.get("start") or 0.0))
+                end = min(audio.frames / sr, float(item.get("end") or 0.0))
+                if not (end > start):
+                    raise ValueError("invalid audio range")
+                text = str(item.get("text") or "").strip()
+                if not text:
+                    raise ValueError("empty transcript")
+                a = int(round(start * sr))
+                b = int(round(end * sr))
+                audio.seek(a)
+                chunk = audio.read(b - a, dtype="float32", always_2d=False)
+                if chunk.ndim > 1:
+                    chunk = chunk.mean(axis=1)
+                chunk = np.ascontiguousarray(chunk)
+                if chunk.size < int(sr * 0.05):
+                    raise ValueError("audio slice too short")
+                inputs, word_lists = processor.prepare_forced_aligner_inputs(
+                    audio=chunk, transcript=text, language=language,
+                )
+                inputs = inputs.to("cuda", torch.bfloat16)
+                with torch.inference_mode():
+                    logits = model(**inputs).logits
+                stamps = processor.decode_forced_alignment(
+                    logits=logits, input_ids=inputs["input_ids"], word_lists=word_lists,
+                    timestamp_token_id=model.config.timestamp_token_id,
+                )[0]
+                words = []
+                for w in stamps:
+                    word = str(w.get("text") or w.get("word") or "").strip()
+                    if not word:
+                        continue
+                    words.append({
+                        "word": word,
+                        "start": round(start + float(w.get("start_time") or 0.0), 3),
+                        "end": round(start + float(w.get("end_time") or 0.0), 3),
+                    })
+                out["items"].append({"id": ident, "words": words})
+            except Exception as exc:  # one bad block must not kill the batch
+                out["items"].append({"id": ident, "words": [], "error": str(exc)[:300]})
+            progress(3 + int((idx + 1) / total * 96), f"对齐 {idx + 1}/{len(items)} 段…")
 
     Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     progress(100, "对齐完成")

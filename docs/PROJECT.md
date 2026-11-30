@@ -154,6 +154,10 @@
 
 ## 3. 后端与数据流
 
+- **Windows Qwen 对齐提交内存（1455）**：Safetensors 0.8.0 的 `pread` 仍先为读取元数据建立整文件写时复制映射。
+  Windows CUDA 对齐将单文件权重按张量边界流式分为标准临时分片，同一张量保持完整。Transformers 从分片读原始 BF16
+  权重，原模型文件保留。独立对齐器按任务区间读取音频，减少长稿在加载模型时占用的提交内存。
+
 - **Whisper large-v2 CUDA / WhisperX 识别失败（2026-11-29，已完成且已验证：定向范围）**：安装版长视频在 MDX Kim2 的
   `mdx_infer.py → ONNX Runtime.run` 首块退出，历史 WhisperX 预处理复现同一异常。原生日志未
   给出明确 OOM，归因到 MDX 的 CUDA 执行阶段。XXL 还可能在分离失败后继续转写原声。

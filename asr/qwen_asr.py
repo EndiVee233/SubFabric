@@ -101,11 +101,12 @@ def main():
     asr.eval()
     al_proc = al = None
     if args.aligner:
+        from qwen_align import load_aligner
+
         log("加载 Qwen3-ForcedAligner…")
         al_proc = AutoProcessor.from_pretrained(args.aligner, local_files_only=True)
-        al = AutoModelForTokenClassification.from_pretrained(
-            args.aligner, dtype=torch.bfloat16, device_map="cuda", local_files_only=True,
-        )
+        al = load_aligner(AutoModelForTokenClassification, args.aligner, torch.bfloat16,
+                          lambda _pct, message: log(message))
         al.eval()
     log("模型就绪：%.1fs" % (time.time() - t0))
 
