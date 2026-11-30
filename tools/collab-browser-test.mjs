@@ -79,10 +79,21 @@ try {
   await guest.eval('document.querySelector("#mode").value="time";document.querySelector("#mode").dispatchEvent(new Event("change")); document.querySelector("#start").value=6;document.querySelector("#end").value=7;document.querySelector("#end").dispatchEvent(new Event("input",{bubbles:true}));');
   await click(guest, '#save');
   await host.waitFor('document.querySelector(\'#cues button[data-id="2"]\').textContent.includes("6.00 – 7.00")');
+  await guest.waitFor('!document.querySelector("#undo").disabled');
+  await click(guest, '#undo');
+  await host.waitFor('document.querySelector(\'#cues button[data-id="2"]\').textContent.includes("4.00 – 5.00")');
+  assert.match(await host.eval('document.querySelector(\'#cues button[data-id="1"]\').textContent'), /主机已校对/);
+  await guest.waitFor('!document.querySelector("#redo").disabled');
+  await guest.eval('window.dispatchEvent(new KeyboardEvent("keydown",{key:"Z",ctrlKey:true,shiftKey:true,cancelable:true}));');
+  await host.waitFor('document.querySelector(\'#cues button[data-id="2"]\').textContent.includes("6.00 – 7.00")');
+  await guest.waitFor('!document.querySelector("#fields").disabled');
+
   await guest.eval('document.querySelector("#mode").value="text";document.querySelector("#mode").dispatchEvent(new Event("change"));document.querySelector("#body").value="待恢复输入";document.querySelector("#body").dispatchEvent(new Event("input",{bubbles:true}));');
   assert.equal(await guest.eval('JSON.parse(sessionStorage.getItem("sf-room-recovery")).draft.text'), '待恢复输入');
   await click(host, '#claim-list button[data-action="release"]');
   await guest.waitFor('document.querySelector("#fields").disabled && !document.querySelector("#entry-readonly").hidden');
+  assert.equal(await guest.eval('document.querySelector("#undo").disabled && document.querySelector("#history-note").textContent.includes("只读区域")'), true);
+
   assert.equal(await guest.eval('document.querySelector("#body").value'), '待恢复输入');
   await click(host, '#exit');
   await guest.waitFor('document.querySelector("#connection").textContent.includes("房间已结束")');
@@ -116,6 +127,13 @@ try {
     ';document.querySelector("#word-time").dispatchEvent(new Event("input",{bubbles:true}));');
   await click(guest, '#save');
   await host.waitFor('document.querySelector("#connection").textContent.includes("版本 1")');
+  await guest.waitFor('!document.querySelector("#undo").disabled');
+  await click(guest, '#undo');
+  await host.waitFor('document.querySelector("#connection").textContent.includes("版本 2")');
+  await guest.waitFor('!document.querySelector("#redo").disabled');
+  await click(guest, '#redo');
+  await host.waitFor('document.querySelector("#connection").textContent.includes("版本 3")');
+
   await click(guest, '#exit');
   await host.waitFor('!document.querySelector("#exit").disabled');
   await click(host, selector);
@@ -124,7 +142,7 @@ try {
   assert.ok(Math.abs(await host.eval('Number(document.querySelector("#word-time").value)') - revised) <= 0.01);
   await click(host, '#exit');
   assert.notEqual(fs.readFileSync(path.join(studio.root, 'projects', assId, 'subtitle.ass'), 'utf8'), fixtureAss);
-  console.log('Chromium: approval, extension to 10:05, black-glass masking, SRT and ASS editing, revocation, and recovery passed.');
+  console.log('Chromium: approval, extension to 10:05, black-glass masking, SRT and ASS undo/redo, member isolation, revocation, and recovery passed.');
 } catch (error) {
   console.error('Host:', host?.logs.filter(x=>x.includes('exception')).slice(-5));
   console.error('Guest:', guest?.logs.filter(x=>x.includes('exception')).slice(-5));

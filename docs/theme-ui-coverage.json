@@ -530,76 +530,76 @@
     },
     {
       "file": "editor/js/collab-room.js",
-      "sha256": "6e0a32a6fc55c3b5b5cac38f2fd40fd40caaeee24a0ead3d7e78e47b74652f5d",
+      "sha256": "7e23f2b0abea09ec2864d4b4cd1a7bfce1b3888f618a0895040ae550808d8b4b",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
         {
-          "line": 93,
+          "line": 117,
           "method": "createElement"
         },
         {
-          "line": 94,
+          "line": 118,
           "method": "createElement"
         },
         {
-          "line": 99,
+          "line": 123,
           "method": "createElement"
         },
         {
-          "line": 101,
+          "line": 125,
           "method": "createElement"
         },
         {
-          "line": 107,
+          "line": 131,
           "method": "replaceChildren"
         },
         {
-          "line": 138,
+          "line": 162,
           "method": "createElement"
         },
         {
-          "line": 167,
+          "line": 191,
           "method": "createElement"
         },
         {
-          "line": 178,
+          "line": 202,
           "method": "replaceChildren"
         },
         {
-          "line": 180,
+          "line": 204,
           "method": "createElement"
         },
         {
-          "line": 184,
+          "line": 208,
           "method": "replaceChildren"
         },
         {
-          "line": 197,
+          "line": 221,
           "method": "createElement"
         },
         {
-          "line": 199,
+          "line": 223,
           "method": "createElement"
         },
         {
-          "line": 206,
+          "line": 230,
           "method": "createElement"
         },
         {
-          "line": 222,
+          "line": 246,
           "method": "replaceChildren"
         },
         {
-          "line": 282,
+          "line": 306,
           "method": "replaceChildren"
         },
         {
-          "line": 283,
+          "line": 307,
           "method": "createElement"
         },
         {
-          "line": 460,
+          "line": 550,
           "method": "createElement"
         }
       ],
@@ -2249,7 +2249,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "898feb9c7f9f6a35349b455b1dd3d48bae8300279852de94d48b55628343d985",
+      "sha256": "073a21d7dc44b154056cd1cb9fd61201c6f3de54177d282396fb5a8ab81aa45b",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],

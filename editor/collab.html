@@ -33,6 +33,13 @@
     </section>
     <section aria-labelledby="edit-heading">
       <h2 id="edit-heading">条目编辑</h2>
+      <div class="actions" id="history-actions" hidden>
+        <button type="button" id="undo" title="撤销我最近的协作修改（Ctrl+Z）">撤销</button>
+        <button type="button" id="redo" title="重做我最近撤销的协作修改（Ctrl+Shift+Z）">重做</button>
+        <button type="button" id="skip-undo" hidden>跳过失效的撤销记录</button>
+        <button type="button" id="skip-redo" hidden>跳过失效的重做记录</button>
+      </div>
+      <p id="history-note" role="status" hidden></p>
       <p id="entry-readonly" role="status" hidden>您处于只读模式</p>
       <p id="selection">选择一条字幕开始编辑。</p>
       <form id="editor" hidden>

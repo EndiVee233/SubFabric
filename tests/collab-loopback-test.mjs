@@ -125,6 +125,18 @@ try {
   assert.match(Buffer.from((await events.read()).value).toString(), /"revision":1/);
   assert.deepEqual(await (await room('intent', hostToken, aEdit)).json(), saved);
   assert.equal((await (await room('intent', guest, bEdit)).json()).revision, 2);
+  const guestHistory = (await getSnapshot(guest)).history.undo;
+  assert.equal(guestHistory.id, 'guest-time');
+  assert.equal((await getSnapshot(hostToken)).history.undo.id, 'host-text');
+  const undo = intent({ id: b.id, version: guestHistory.version }, bLock, 'guest-undo', {
+    op: 'undo', historyId: guestHistory.id
+  });
+  const undoResult = await (await room('intent', guest, undo)).json();
+  assert.equal(undoResult.entry.start, 4);
+  assert.equal((await getSnapshot(hostToken)).entries.find(row => row.id === a.id).text, '主机提交');
+  assert.deepEqual(await (await room('intent', guest, undo)).json(), undoResult);
+  const redo = intent(undoResult.entry, bLock, 'guest-redo', { op: 'redo', historyId: guestHistory.id });
+  assert.equal((await (await room('intent', guest, redo)).json()).entry.start, 6);
   const current = await (await room('snapshot', guest)).json();
   assert.deepEqual(current.entries.slice(0, 2).map(row => [row.start, row.end, row.text]), [[1, 2, '主机提交'], [6, 7, '第二句']]);
   const disk = fs.readFileSync(path.join(srv.root, 'projects', id, 'subtitle.srt'), 'utf8');
@@ -149,6 +161,9 @@ try {
 
   assert.deepEqual(await (await room('intent', guest, bEdit)).json(), await (await room('receipt', guest, { requestId: bEdit.requestId })).json().then(r => r.result));
   assert.equal((await room('lock', guest, { entryId: b.id, token: bLock.token })).status, 403);
+  const revokedUndo = intent(current.entries[1], bLock, 'revoked-undo', { op: 'undo', historyId: 'guest-time' });
+  assert.equal((await room('intent', guest, revokedUndo)).status, 409);
+
   assert.equal((await room('intent', guest, intent(current.entries[1], bLock, 'revoked', { op: 'text', text: '越权写入' }))).status, 409);
   assert.equal((await getSnapshot(hostToken)).text, disk);
   assert.equal((await room('leave', observer, {})).status, 200);

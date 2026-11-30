@@ -20,11 +20,13 @@ const reasons = {
   claim_duplicate: '该区域已经有一笔待审批的申请。',
   claim_limit: '房间申请记录已满，请先清理已处理的申请。',
   claim_missing: '该申请已撤回或关闭。',
-  claim_changed: '字幕边界已更新，请核对新范围后再批准。'
+  claim_changed: '字幕边界已更新，请核对新范围后再批准。',
+  history_conflict: '这条字幕已被再次修改，无法回退这次操作。',
+  history_changed: '历史记录已更新，请重新核对。'
 };
 let token = '', snapshot, rowId = '', baseRow, lease = null, draft = null, pending = null;
 let connected = false, ended = false, busy = false, composing = false;
-let storageAvailable = true, claimBusy = false;
+let storageAvailable = true, claimBusy = false, historyPending = null;
 
 function stored(key) {
   try { return sessionStorage.getItem(key); }
@@ -68,21 +70,43 @@ function updateButtons() {
   const conflict = draft && row && row.version !== baseRow.version;
   const blocked = !connected || ended || busy || !row;
   const allowed = canEdit(row);
-  $('fields').disabled = blocked || !allowed || !!pending;
+  $('fields').disabled = blocked || !allowed || !!pending || !!historyPending;
   $('entry-readonly').hidden = !row || allowed;
   $('mode').disabled = hasDraft();
   $('side').disabled = hasDraft();
   $('word').disabled = hasDraft();
   $('edge').disabled = hasDraft();
-  $('save').disabled = blocked || !hasDraft() || (!pending && (!allowed || !!conflict));
+  $('save').disabled = blocked || !!historyPending || !hasDraft() || (!pending && (!allowed || !!conflict));
   $('discard').disabled = busy || !hasDraft();
   $('exit').disabled = !connected || ended || busy;
   $('claim-submit').disabled = !connected || ended || claimBusy;
   for (const button of $('claim-list').querySelectorAll('button')) button.disabled = !connected || ended || claimBusy;
+  updateHistoryButtons();
   $('comparison').hidden = !conflict;
   if (conflict) $('comparison').textContent = '编辑前\n' + textOf(baseRow) + '\n\n当前稿件\n' +
     textOf(row) + '\n' + row.start + '–' + row.end + ' 秒';
   for (const button of $('cues').querySelectorAll('button')) button.disabled = !!(busy || (hasDraft() && button.dataset.id !== rowId));
+}
+
+function updateHistoryButtons() {
+  $('history-actions').hidden = !snapshot;
+  const inactive = !connected || ended || busy || hasDraft();
+  let outside = false;
+  for (const direction of ['undo', 'redo']) {
+    const entry = snapshot?.history?.[direction];
+    const allowed = entry && canEdit(snapshot.entries.find(row => row.id === entry.entryId));
+    outside ||= !!entry && !allowed;
+    $(direction).disabled = inactive || (historyPending
+      ? historyPending.command.op !== direction
+      : !entry || entry.conflict || !allowed);
+    const skip = $('skip-' + direction);
+    skip.hidden = !entry?.conflict;
+    skip.disabled = inactive || !!historyPending;
+  }
+  $('history-note').hidden = !(outside || historyPending);
+  if (outside || historyPending) $('history-note').textContent = historyPending
+    ? '尚未收到历史操作的回执，请重试同一个操作。'
+    : '历史记录涉及只读区域，获批后才可操作。';
 }
 
 function listRows() {
@@ -354,7 +378,7 @@ async function connect() {
 }
 
 function capture() {
-  if (busy || pending || !baseRow || !canEdit(currentRow())) return;
+  if (busy || pending || historyPending || !baseRow || !canEdit(currentRow())) return;
   const op = $('mode').value;
   if (op === 'text') {
     draft = { op, text: $('body').value };
@@ -378,6 +402,72 @@ async function release() {
   lease = null;
   await api('release', { entryId, token: lockToken }).catch(() => {});
 }
+
+async function applyHistory(direction) {
+  if ($(direction).disabled) return;
+  busy = true;
+  render();
+  try {
+    if (!historyPending) {
+      const target = snapshot.history[direction];
+      const shared = lease?.entryId === target.entryId;
+      const held = shared ? await getLease() : await (await api('lock', { entryId: target.entryId })).json();
+      const command = {
+        op: direction, historyId: target.id, entryId: target.entryId, version: target.version,
+        sessionId: snapshot.sessionId, requestId: crypto.randomUUID(), token: held.token
+      };
+      historyPending = { command, temporary: !shared };
+    }
+    await api('intent', historyPending.command);
+    await clearHistoryRequest();
+    await refresh();
+    baseRow = currentRow();
+    renderFields();
+    note(direction === 'undo' ? '已撤销并保存。' : '已重做并保存。');
+  } catch (err) {
+    if (err.reason && err.reason !== 'internal') {
+      await clearHistoryRequest();
+      await refresh().catch(() => {});
+    }
+    note(historyPending ? '尚未收到历史操作的回执。' : err.message);
+  } finally { busy = false; render(); }
+}
+
+async function clearHistoryRequest() {
+  const held = historyPending;
+  historyPending = null;
+  if (held?.temporary) {
+    const { entryId, token } = held.command;
+    await api('release', { entryId, token }).catch(() => {});
+  }
+}
+
+for (const direction of ['undo', 'redo']) {
+  $(direction).addEventListener('click', () => { void applyHistory(direction); });
+  $('skip-' + direction).addEventListener('click', async () => {
+    if ($('skip-' + direction).disabled) return;
+    busy = true;
+    render();
+    try {
+      await api('history/skip', { direction, historyId: snapshot.history[direction].id });
+      await refresh();
+      note('已跳过失效记录。');
+    } catch (err) {
+      await refresh().catch(() => {});
+      note(err.message);
+    } finally { busy = false; render(); }
+  });
+}
+
+window.addEventListener('keydown', event => {
+  if ((!event.ctrlKey && !event.metaKey) || event.altKey || event.repeat || event.isComposing ||
+      event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+  const key = event.key.toLowerCase();
+  const direction = key === 'z' && !event.shiftKey ? 'undo' : (key === 'z' || key === 'y' ? 'redo' : '');
+  if (!direction || $(direction).disabled) return;
+  event.preventDefault();
+  void applyHistory(direction);
+});
 
 $('filter').addEventListener('input', () => { if (snapshot) listRows(); render(); });
 $('cues').addEventListener('click', async event => {
@@ -404,7 +494,7 @@ $('body').addEventListener('compositionend', () => { composing = false; capture(
 
 editor.addEventListener('submit', async event => {
   event.preventDefault();
-  if (!connected || busy || composing || !draft || (!pending && (!canEdit(currentRow()) || currentRow()?.version !== baseRow.version))) return;
+  if (!connected || busy || historyPending || composing || !draft || (!pending && (!canEdit(currentRow()) || currentRow()?.version !== baseRow.version))) return;
   busy = true;
   render();
   try {

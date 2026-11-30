@@ -135,7 +135,7 @@
 | `editor/css/`、`editor/js/`、`editor/lang/`、`editor/themes/`、`editor/assets/`、`editor/vendor/` | 样式、前端 ESM 模块（含 `welcome-model.js` 首次启动可见性逻辑、`workload.js` 分段工作量纯计算及 `workload-panel.js` 稿件详情卡片和图表）、`zh-CN.json` 文案、主题包 JSON、Logo、libass 资源（vendor 不入库） |
 | `editor/js/project.js`、`editor/js/studio.js`、`editor/js/storage.js` | 桌面设置的业务表单与热词自动保存、设置分类和路由、存储扫描与清理界面 |
 | `editor/js/effect-schemes.js`、`editor/js/subtitle-scheme-preview.js`、`editor/js/postprocess.js` | 桌面字幕方案管理与选择、示例视频的 libass 预览、稿件快照归一化与 ASS 后处理 |
-| `editor/collab-session.js` | 联机编辑会话核心，维护条目映射、版本、租约与回执。持久化由主机项目服务提供。 |
+| `editor/collab-session.js` | 联机编辑会话核心，维护条目映射、版本、租约、回执和每位成员的撤销历史。持久化由主机项目服务提供。 |
 | `editor/collab-loopback.js`、`editor/collab.html` | 独立回环房间的 HTTP/SSE、邀请鉴权、成员区域申请和校对页。 |
 | `editor/*.js`（顶层） | 后端 CJS 辅助模块：`cast.js`、`llm-text.js`、`reseg.js`、`k-line.js`、`fonts.js`、`secret-store.js`、`asr-chunks.js`（长音频分片、跨片去重和初稿语义队列）、`audio-slice.js`、`bcut-asr.js`、`capcut-asr.js`、`faster-whisper.js`（Whisper large-v2 参数/JSON 适配与 MDX 重试）、`glossary-repair.js`（术语表拼写修复，所有 ASR 共用）、`hardsub.js`（视频导出，见 §11）、`ffmpeg-tool.js`（ffmpeg 定位与自动下载）、
 `asr-params.js`（Faster-Whisper / CrispASR 的参数 schema；Parakeet CUDA / whisper.cpp / VibeVoice 的旧 schema 保留但模型已停用），以及 fork 并入的 `align.js`、`asr-service.js`、`ass-group.js`、`danmaku.js`、`hotwords.js`、`mt-local.js`、`project-pack.js`、`realign-batch.js`（全片重校对的批量分段）、`reflect.js`、`region.js`、`region-merge.js`、`repair-words.js`、`srt-ass.js`（SRT→逐词 ASS 的纯逻辑）、`speech-gap.js` |
@@ -183,8 +183,10 @@
 
 - **本机协作**：主机通过 `POST /api/collab/open` 以现有字幕哈希打开一个回环房间。有未完成的旧保存或
   后台任务时拒绝开房。通过检查后读取原稿件。房间期间，旧写入接口和项目包导出被拦截，字幕提交核对磁盘原文后原子替换。
-  独立监听只提供房间前端和有凭据的会话 API。SSE 分别通知已保存版本和区域权限版本，浏览器按需取快照。
+  独立监听只提供房间前端和有凭据的会话 API。SSE 分别通知已保存版本和房间状态版本，浏览器按需取快照。
   成员须领到管理员批准的区域才可加锁，提交前、序列化回读后均按获批范围校验，不能用改时跨区。
+  撤销和重做按已提交作者及条目版本校验，复用同一持久化路径。ASS 恢复原始事件行及位置，
+  SRT 恢复原始正文与时间。历史只保留在当前房间。
 
 - **关注的主播**：`GET/PUT /api/youtube/channels` 读取或更新本机 `asr/settings.json` 的
   `youtubeChannels`。配置缺失时沿用原四个频道，明确存空数组时保留空名单。允许 YouTube 的 @账号、
@@ -830,7 +832,8 @@
 - **联机编辑接线**：字幕列表提交、整句拖动和手动逐词拖动调用 karaoke.js / srt.js 的共享文档编辑函数。渲染、日志、自动保存与跨句重叠处理仍由 main.js 编排。
   稿件工具栏的「本机协作」先确认当前编辑并等自动保存完成，再提供主机及成员链接。两个窗口在独立校对页
   编辑文字、整句起止与逐词起止。校对页时间轴对成员的不可编辑区段显示黑色玻璃遮罩，
-  待审批和未认领均为只读。关房后重新打开原稿件，同一标签页可恢复暂存输入或下载恢复记录。
+  待审批和未认领均为只读。校对页提供撤销和重做按钮，以及编辑框外的 Ctrl+Z / Ctrl+Shift+Z。
+  关房后重新打开原稿件，同一标签页可恢复暂存输入或下载恢复记录。
 
 - **初稿极端断句**：新建初稿和批量建稿可勾选「极端断句」。批量队列可设置默认值并按稿件覆盖。
 
@@ -2649,7 +2652,7 @@ Electron ASAR 中四个程序模块逐字节等于固定源码，归档仅含它
 **实现状态：进行中。** 阶段 0 的共享编辑及 SEA 加载已完成且已验证。阶段 1 已接通实际回环房间，
 使用独立校对页、邀请链接、本机 HTTP 和 SSE。通过两个独立 Chromium 窗口验证了 SRT
 文字、整句时间和 ASS 词时的提交、同步、抢锁及关房时保留未提交输入。旧 PUT 流、后续整稿保存、
-翻译与删稿入口的隔离回归通过。正式双窗口阶段还需接入按成员撤销重做与完整编辑器体验，LAN、媒体与安装版未验收。
+翻译与删稿入口的隔离回归通过。已接入按成员撤销与重做。完整编辑器、跨设备 LAN、媒体与安装版仍待验收。
 
 **产品目标。** 一位主机打开现有稿件并邀请成员。主机与成员在同一份稿件上校对字幕，
 各自播放、定位和缩放时间轴。主机服务是唯一写入者，所有在线编辑都走同一提交队列。
@@ -2688,8 +2691,18 @@ Electron ASAR 中四个程序模块逐字节等于固定源码，归档仅含它
 - 成员端时间轴上，未获批以及其他成员获批的区间以黑色玻璃显示「您处于只读模式」。收回后立即恢复只读，
   本地未提交的内容仍可下载。主机保留全稿审校权，普通改时不能改变已分配字幕的归属。
 - 区域认领的接口及 Chromium 实测覆盖了默认只读、`0:00–10:05` 跨界扩展、相邻区间、审核与重叠拒绝、
-  越区提交、黑色玻璃及收回后保留输入。当前验证对象是本机独立校对页。完整编辑器、按成员撤销重做、跨设备 LAN
-  与安装版验收仍待完成。
+  越区提交、黑色玻璃及收回后保留输入。当前验证对象是本机独立校对页。完整编辑器、跨设备 LAN 与安装版验收仍待完成。
+
+#### 协作撤销与重做
+
+主机与成员各自保留最近 50 步已保存操作，记录量同时受内存上限约束。校对页可点「撤销」「重做」，
+也可在输入框外按 Ctrl+Z、Ctrl+Shift+Z 或 Ctrl+Y。当前尚有未提交输入时暂不执行房间历史操作。
+撤销和重做仍会申请条目锁、校验领区和核对磁盘版本，回执丢失可安全重试。普通新编辑清除本人的重做分支。
+
+他人改过同一条后，该成员的旧历史会失效。可以跳过失效记录，继续访问更早的自身记录。
+失效的记录不会写回文件。同一成员可连续撤销或重做同一条的多个修改。ASS 以原事件行还原文字、样式、
+词时和交错位置，其他字幕的修改保留。三窗口自动化覆盖 SRT 和 ASS 词时撤销重做、按人隔离与失去区域后的只读，
+会话回归覆盖重复请求、版本冲突、磁盘失败及 ASS 原始事件位置。
 
 #### 现有资产与接线
 

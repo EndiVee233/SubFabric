@@ -73,6 +73,56 @@ try {
   assert.equal(submit('member', 'retry', current, newLock, { ...move, end: 9 }).revision, 3);
   room.release('member', 'nonexistent');
 
+  const historyTest = open('srt', srt);
+  const h = historyTest.room;
+  const rowA = () => h.snapshot().entries.find(row => row.id === a.id);
+  const change = (author, id, editText) => {
+    const lock = h.lock(author, a.id);
+    const saved = historyTest.submit(author, id, rowA(), lock, { op: 'text', text: editText });
+    assert.ok(saved.ok, saved.reason);
+    h.release(author, a.id, lock.token);
+    return saved;
+  };
+  const requestHistory = (author, id, op, options = {}) => {
+    const target = h.history(author)[op];
+    assert.ok(target);
+    const lock = h.lock(author, target.entryId);
+    const cmd = { sessionId: h.sessionId, op, historyId: target.id, entryId: target.entryId,
+      version: target.version, token: lock.token, requestId: id };
+    const saved = h.submit(author, cmd, options.authorize);
+    h.release(author, target.entryId, lock.token);
+    return { saved, cmd };
+  };
+  const neighbor = h.lock('member', b.id);
+  historyTest.submit('member', 'neighbor', b, neighbor, { op: 'text', text: '同时修改另一句' });
+  change('host', 'one', '主机第一笔');
+  change('host', 'two', '主机第二笔');
+  assert.deepEqual(h.history('member').undo, { id: 'neighbor', entryId: b.id, version: 1, conflict: false });
+  historyTest.fail(true);
+  const failed = requestHistory('host', 'cannot-save', 'undo');
+  assert.equal(failed.saved.reason, 'save_failed');
+  assert.equal(h.history('host').undo.id, 'two');
+  historyTest.fail(false);
+  assert.equal(requestHistory('host', 'denied', 'undo', { authorize: () => false }).saved.reason, 'readonly');
+  const undone = requestHistory('host', 'undo-two', 'undo');
+  assert.equal(undone.saved.entry.text, '主机第一笔');
+  assert.deepEqual(h.submit('host', undone.cmd), undone.saved, 'historical retry cannot undo twice');
+  assert.equal(requestHistory('host', 'undo-one', 'undo').saved.entry.text, '<i>甲</i>');
+  assert.equal(requestHistory('host', 'redo-one', 'redo').saved.entry.text, '主机第一笔');
+  assert.equal(requestHistory('host', 'redo-two', 'redo').saved.entry.text, '主机第二笔');
+  assert.equal(h.snapshot().entries.find(row => row.id === b.id).text, '同时修改另一句');
+  requestHistory('host', 'undo-again', 'undo');
+  change('host', 'new-branch', '覆盖前进历史');
+  assert.equal(h.history('host').redo, null);
+  change('member', 'other-author', '成员改了这条');
+  assert.equal(h.history('host').undo.conflict, true);
+  assert.equal(requestHistory('host', 'refuse-to-overwrite', 'undo').saved.reason, 'history_conflict');
+  assert.equal(rowA().text, '成员改了这条');
+  assert.equal(requestHistory('member', 'other-author-undo', 'undo').saved.entry.text, '覆盖前进历史');
+  assert.equal(h.history('host').undo.conflict, true, 'another author never renews this history version');
+  assert.equal(h.skipHistory('host', 'undo', 'new-branch'), true);
+  assert.equal(h.skipHistory('member', 'redo', 'other-author'), false, 'only stale records can be skipped');
+
   const ass = '\uFEFF' + fs.readFileSync(new URL('./fixture.ass', import.meta.url), 'utf8');
   const unsupported = ass.replace('MarginV, Effect, Text', 'MarginV, Custom, Text');
   assert.notEqual(unsupported, ass);
@@ -112,7 +162,36 @@ try {
   assert.equal(nextEntry.version, 0);
   assert.deepEqual([...nextEntry.eventLines.zh, ...nextEntry.eventLines.en].map(i => afterDoc.lines[i]), nextOriginal);
   assert.equal(after.text, fs.readFileSync(file, 'utf8'));
-  console.log('collab-session: two editors, stable SRT/ASS targets, retries, leases and durable save ordering passed');
+  const segmentLines = new AssDoc(start.text).lines;
+  segmentLines.splice(pair.eventLines.en[1], 0, '; retain the intervening event comment');
+  const interleaved = '\uFEFF' + segmentLines.join('\r\n');
+  const rawTest = open('ass', interleaved);
+  const live = rawTest.room;
+  const initialPair = live.snapshot().entries.find(row => row.id === pair.id);
+  const firstLease = live.lock('editor', pair.id);
+  const changed = rawTest.submit('editor', 'longer', initialPair, firstLease, {
+    op: 'text', side: 'en', text: 'row1 alpha beta gamma delta eccentric omega'
+  });
+  assert.ok(changed.ok, changed.reason);
+  const other = live.snapshot().entries.find(row => row.id === next.id);
+  const unrelated = rawTest.submit('member', 'other-row', other, live.lock('member', other.id), {
+    op: 'text', side: 'en', text: 'zeta beta'
+  });
+  assert.ok(unrelated.ok, unrelated.reason);
+  const rawAfterBoth = live.snapshot().text;
+  const result = rawTest.submit('editor', 'undo-longer', changed.entry, firstLease, { op: 'undo', historyId: 'longer' });
+  assert.ok(result.ok, result.reason);
+  const restored = live.snapshot(), restoredDoc = new AssDoc(restored.text);
+  const restoredPair = restored.entries.find(row => row.id === pair.id);
+  const selectRaw = (doc, row) => [...row.eventLines.zh, ...row.eventLines.en].map(index => doc.lines[index]);
+  assert.deepEqual(selectRaw(restoredDoc, restoredPair), selectRaw(new AssDoc(interleaved), initialPair));
+  const commentAt = restoredDoc.lines.indexOf('; retain the intervening event comment');
+  assert.ok(restoredPair.eventLines.en[0] < commentAt && commentAt < restoredPair.eventLines.en[1]);
+  assert.equal(restored.entries.find(row => row.id === next.id).en, 'zeta beta');
+  const redo = rawTest.submit('editor', 'redo-longer', result.entry, firstLease, { op: 'redo', historyId: 'longer' });
+  assert.ok(redo.ok, redo.reason);
+  assert.equal(live.snapshot().text, rawAfterBoth, 'ASS redo retains exact event order and bytes after an unrelated structural slice change');
+  console.log('collab-session: two editors, SRT/ASS history, exact restoration, isolation, retries, and durable save ordering passed');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

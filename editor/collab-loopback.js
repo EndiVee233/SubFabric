@@ -89,7 +89,7 @@ function startCollabLoopback({ session, readAsset, onClose }) {
   function dropActor(token, actor) {
     actors.delete(token);
     actor.stream?.end();
-    session.releaseMember(actor.id);
+    session.forgetMember(actor.id);
     let changed = false;
     for (const claim of claims.values()) {
       if (claim.memberId !== actor.id) continue;
@@ -210,7 +210,8 @@ function startCollabLoopback({ session, readAsset, onClose }) {
         .filter(claim => actor.owner || claim.status === 'approved' || claim.memberId === actor.id)
         .map(claim => claim.status === 'pending'
           ? { ...claim, range: expandClaim(claim.requested, snapshot.entries) } : claim);
-      return reply(res, 200, { ...snapshot, accessVersion, claims: visibleClaims, owner: actor.owner, participant: actor.id });
+      return reply(res, 200, { ...snapshot, accessVersion, claims: visibleClaims,
+        history: session.history(actor.id), owner: actor.owner, participant: actor.id });
     }
     if (path === '/api/events' && req.method === 'GET') {
       actor.stream?.end();
@@ -220,7 +221,7 @@ function startCollabLoopback({ session, readAsset, onClose }) {
       res.on('close', () => { if (actor.stream === res) { actor.stream = null; actor.lastSeen = Date.now(); } });
       return;
     }
-    if (!['/api/lock', '/api/release', '/api/intent', '/api/receipt', '/api/claims', '/api/end', '/api/leave'].includes(path) || req.method !== 'POST') {
+    if (!['/api/lock', '/api/release', '/api/intent', '/api/receipt', '/api/history/skip', '/api/claims', '/api/end', '/api/leave'].includes(path) || req.method !== 'POST') {
       return reply(res, 404, { reason: 'unknown_route' });
     }
     const data = await readJson(req);
@@ -229,6 +230,14 @@ function startCollabLoopback({ session, readAsset, onClose }) {
     if (path === '/api/claims') {
       const reason = changeClaim(actor, data);
       return reason ? reply(res, reason === 'forbidden' ? 403 : 409, { reason }) : reply(res, 200, { ok: true });
+    }
+    if (path === '/api/history/skip') {
+      if (!session.skipHistory(actor.id, data.direction, data.historyId)) {
+        return reply(res, 409, { reason: 'history_changed' });
+      }
+      accessVersion++;
+      broadcast();
+      return reply(res, 200, { ok: true });
     }
     if (path === '/api/receipt') {
       if (typeof data.requestId !== 'string' || !/^[\w-]{1,80}$/.test(data.requestId)) {
