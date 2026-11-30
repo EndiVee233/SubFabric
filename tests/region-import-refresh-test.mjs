@@ -7,6 +7,7 @@ import * as K from '../editor/js/karaoke.js';
 import { escapeAssUser } from '../editor/js/segment.js';
 import { makeSyntheticAss } from './ass-fixture.mjs';
 import { planRegionMerge, resolveFillOnly, resolveReplace, eventsForReplacement } from '../editor/region-merge.js';
+import { stageAssLogMerge } from '../editor/js/log-import.js';
 import { Timeline } from '../editor/js/timeline.js';
 
 const src = fs.readFileSync(new URL('../editor/js/main.js', import.meta.url), 'utf8');
@@ -70,6 +71,85 @@ await run(false);
 await run(true, '#00ff00');
 await run(false, '#00ff00');
 await run(true, '#00ff00', [{ name: 'NEW', color: '#123abc' }]);
+
+async function runSelection(format, { raw = false, invalid = false, stale = false, empty = false } = {}) {
+  const original = new AssDoc(makeSyntheticAss());
+  original.deleteEvents(original.events.slice());
+  const rows = [
+    [0, 1, 'left edge'],
+    [1, 2, 'old overlap'],
+    [5, 6, 'old in a gap'],
+    [7, 9, 'crosses right edge'],
+    [8, 10, 'right edge'],
+  ];
+  if (format === 'ass') for (const [start, end, text] of rows) original.appendEvent({ start, end, style: 'Default', text });
+  const srtCues = rows.map(([start, end, text], i) => ({ id: i + 1, start, end, lines: [text] }));
+  const state = { format, assDoc: original, kar: { wordStyle: 'Default', sentences: [] }, srtCues, newRows: new Set() };
+  const updateItems = () => {
+    if (format === 'srt') {
+      state.items = state.srtCues.map(ref => ({ ...ref, ref }));
+    } else {
+      const kar = K.analyzeKaraoke(state.assDoc);
+      kar.rows = K.pairRows(kar.sentences, kar.wordStyle);
+      state.items = kar.rows.map(ref => ({ ...ref, ref }));
+    }
+  };
+  updateItems();
+  const incoming = { start: 1.25, end: 2.25, lines: [invalid ? '无法匹配样式的中文' : 'new English line'] };
+  if (raw) incoming.importEvents = [{ start: 1.25, end: 2.25, style: 'Default', lineIdx: 10, text: 'new English line' }];
+  const snapshot = () => format === 'ass' ? state.assDoc.serialize() : JSON.stringify(state.srtCues);
+  const before = snapshot();
+  let committed = 0;
+  const ctx = {
+    state, rimBusy: false, rimName: 'fixture', rimPlan: planRegionMerge([incoming], state.items, empty ? 20 : 1, empty ? 21 : 8),
+    resolveReplace, resolveFillOnly, eventsForReplacement, stageAssLogMerge,
+    rimLogSnapshotNow: snapshot,
+    rimReadRange: () => ({ ok: true, start: empty ? 20 : 1, end: empty ? 21 : 8 }), fmtTime: String,
+    itemsInRange: (a,b) => state.items.filter(x => x.end > a + 1e-3 && x.start < b - 1e-3),
+    ROLE_PALETTE: K.ROLE_PALETTE, HIGHLIGHT_COLORS: K.HIGHLIGHT_COLORS,
+    ...Object.fromEntries(['sentenceFromEvent', 'speakerColorOf', 'speakerTagOf', 'buildWordSpecs', 'recalcWords', 'normalizeZhPunctuation'].map(k => [k,K[k]])),
+    escAss: escapeAssUser, computeRoles: () => [], healWordRows: () => 0, reconcileKaraoke() {},
+    setAss(text) { committed++; state.assDoc = new AssDoc(text); updateItems(); },
+    assPlayer: { updateNow() {} }, overlay: { setCues() { committed++; } },
+    timeline: { touch() {} }, panel: { stashInlineEdit() {}, resumeInlineEdit() {} },
+    clearEditPreview() {}, clearWordPreview() {}, pendingPlaybackRows: new Set(),
+    jobCardShow() {}, jobCardHide() {}, toast() {}, logOp() {}, rimEls: { overlay: { hidden: false } },
+    rebuildItemsAndLanes: updateItems, console,
+    setTimeout(fn) {
+      if (stale) {
+        state.srtCues.push({ id: 99, start: 12, end: 13, lines: ['edited while staging'] });
+      }
+      fn();
+    },
+  };
+  vm.createContext(ctx); vm.runInContext(functions + '\nthis.apply = rimApply;', ctx);
+  const action = ctx.apply('selection');
+  if (invalid || stale) {
+    await assert.rejects(action, invalid ? /缺少对应语言样式/ : /稿件或导入范围已变化/);
+    assert.equal(committed, 0, 'a failed or stale import must not commit');
+    if (invalid) assert.equal(snapshot(), before, 'invalid translation must not delete original ASS events');
+    if (stale) assert.ok(snapshot().includes('old in a gap') && snapshot().includes('edited while staging'));
+    return;
+  }
+  await action;
+  if (empty) {
+    assert.equal(committed, 0, 'a range without incoming lines must not delete old subtitles');
+    assert.equal(snapshot(), before);
+    return;
+  }
+  assert.equal(committed, 1);
+  const content = snapshot();
+  assert.ok(content.includes('left edge') && content.includes('right edge'), 'outside captions and edge touches survive');
+  assert.ok(format === 'ass' ? K.analyzeKaraoke(state.assDoc).sentences.some(s => s.text === 'new English line') : content.includes('new English line'));
+  assert.ok(!content.includes('old overlap') && !content.includes('old in a gap') && !content.includes('crosses right edge'));
+}
+
+await runSelection('srt');
+await runSelection('ass', { raw: true });
+await runSelection('ass');
+await runSelection('ass', { invalid: true });
+await runSelection('srt', { stale: true });
+await runSelection('srt', { empty: true });
 {
   // Empty Events followed by another section: append inside Events and keep style offsets valid.
   const doc = new AssDoc('[Script Info]\nScriptType: v4.00+\n[Events]\n'

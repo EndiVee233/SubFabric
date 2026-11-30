@@ -2450,6 +2450,8 @@ input[type=number]:focus, textarea:focus, select:focus { box-shadow: 0 0 0 3px v
 }
 #rim-overlay.rim-log-mode .rn-box { width: min(1100px, 95vw); max-width: 95vw; max-height: 90vh; }
 #rim-overlay:not(.rim-log-mode) #rim-log-apply { display: none; }
+#rim-overlay .rn-actions { flex-wrap: wrap; }
+body:has(#rim-overlay:not([hidden])) #confirm-overlay { z-index: 89; }
 .rim-log-toggle, .rim-log-date { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 .rim-log-date input { color: var(--text); background: var(--surface-2); border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
 #rim-log-status { white-space: pre-wrap; color: var(--muted); font-size: 12px; }

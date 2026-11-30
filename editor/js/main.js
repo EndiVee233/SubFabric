@@ -2117,6 +2117,7 @@ function setSrt(text, name) {
   realignFailureKeys.clear();
   timeline.resetView();          // 新文件 → 时间轴回到"默认 30s 跨度"
   rebuildItemsAndLanes(true);
+  if (btnRegionImport) btnRegionImport.disabled = false;
   btnExport.disabled = false;
   if (btnExportPack) btnExportPack.disabled = false;
   if (btnExportVideo) btnExportVideo.disabled = false;
@@ -2953,6 +2954,7 @@ const rimEls = {
   recheck: document.getElementById('rim-recheck'),
   apply: document.getElementById('rim-apply'),
   applyForce: document.getElementById('rim-apply-force'),
+  applySelection: document.getElementById('rim-apply-selection'),
 };
 /** 当前待导入的内容（解析一次、多次重算计划，避免每次改区间都重读文件） */
 let rimCues = null;      // [{start, end, lines}]（**完整时间轴**，不做平移）
@@ -3167,6 +3169,8 @@ function rimReadRange() {
 
 /** 用当前区间重算计划并刷新预览 */
 function rimRecheck() {
+  rimPlan = null;
+  rimEls.applySelection.hidden = true;
   if (rimLog.enabled?.checked) {
     rimLogInvalidate();
     rimEls.apply.hidden = true; rimEls.applyForce.hidden = true; rimEls.recheck.hidden = true;
@@ -3174,7 +3178,13 @@ function rimRecheck() {
     return;
   }
   rimEls.apply.hidden = false;
-  if (!rimCues) { rimEls.apply.disabled = true; rimEls.applyForce.hidden = true; return; }
+  if (!rimCues) {
+    rimEls.apply.disabled = true; rimEls.applyForce.hidden = true;
+    rimEls.recheck.hidden = true;
+    rimEls.list.hidden = true;
+    rimShowSummary('', false);
+    return;
+  }
   const rg = rimReadRange();
   if (!rg.ok) {
     if (rimEls.rangeNote) { rimEls.rangeNote.textContent = rg.empty ? '' : rg.error; rimEls.rangeNote.className = 'np-region-note' + (rg.empty ? '' : ' bad'); }
@@ -3201,6 +3211,7 @@ function rimRecheck() {
   const hasClash = rimPlan.conflicts.length > 0;
   rimEls.applyForce.hidden = !hasClash;
   rimEls.applyForce.textContent = hasClash ? `重叠处也覆盖（${rimPlan.conflicts.length} 行）` : '';
+  rimEls.applySelection.hidden = !canFill && !hasClash;
   rimEls.recheck.hidden = false;
 }
 
@@ -3325,13 +3336,21 @@ function rimFillFromSel(force) {
  *  长段落（几百上千行）会持续几秒：用右下角进度卡显示进度，并定期让出一帧，避免界面像卡死。 */
 async function rimApply(force) {
   if (!rimPlan || !rimPlan.ok || rimBusy) return;
-  const res = force ? resolveReplace(rimPlan) : resolveFillOnly(rimPlan);
+  const clearSelection = force === 'selection';
+  const range = rimReadRange();
+  if (clearSelection && !range.ok) return;
+  const res = clearSelection
+    ? { add: rimPlan.items.concat(rimPlan.conflicts), replace: [range] }
+    : force ? resolveReplace(rimPlan) : resolveFillOnly(rimPlan);
   const add = res.add || [];
   if (!add.length) { toast('没有可导入的行', 3600); return; }
   rimBusy = true;
   const replaceSteps = (force && res.replace && res.replace.length) ? res.replace.length : 0;
   const total = replaceSteps + add.length;
   let step = 0;
+  const project = state.project;
+  const fileName = state.fileName;
+  let inlineEdit;
   const note = () => {
     const rg = rimReadRange();
     return `区间 ${rg.ok ? fmtTime(rg.start) + '~' + fmtTime(rg.end) : '?'}，来源 ${rimName}`;
@@ -3339,10 +3358,16 @@ async function rimApply(force) {
   jobCardShow('分段导入', '正在合并字幕…', 0, note());
   try {
     // 先提交编辑，再撤掉临时预览，防止旧草稿在异步导入结束后覆盖新轨。
-    const inlineEdit = panel.stashInlineEdit();
+    inlineEdit = panel.stashInlineEdit();
     clearEditPreview(false);
     clearWordPreview(false);
     pendingPlaybackRows.clear();
+    const snapshot = clearSelection ? rimLogSnapshotNow() : null;
+    const assertCurrent = () => {
+      if (clearSelection && (state.project !== project || state.fileName !== fileName || snapshot !== rimLogSnapshotNow())) {
+        throw Error('稿件或导入范围已变化，请重新确认');
+      }
+    };
     // 覆盖可能删掉一种样式的最后一句，目标样式必须在删除前记住。
     const targetStyles = state.format === 'ass' && state.kar ? {
       zh: (state.kar.sentences.find(x => x.style !== state.kar.wordStyle) || {}).style || '',
@@ -3396,11 +3421,18 @@ async function rimApply(force) {
     let added = 0;
     const rawAss = state.format === 'ass' && add.every(row => row.importEvents?.length
       && row.importEvents.every(ev => state.assDoc.styleNames.some(style => style.toLowerCase() === ev.style.toLowerCase())));
+    const removing = new Set();
+    for (const rg of res.replace || []) for (const item of itemsInRange(rg.start, rg.end)) removing.add(item);
+    const edited = inlineEdit && state.items.find(item => item.ref === inlineEdit.ref);
+    const events = (rawAss || (clearSelection && state.format === 'ass'))
+      ? eventsForReplacement(state.assDoc.events, res.replace || []) : [];
+    if (clearSelection && state.format === 'ass') {
+      for (const item of removing) {
+        for (const sentence of [item.ref.zh, item.ref.en]) if (sentence) events.push(...sentence.events);
+      }
+    }
+    let replacedAss = false;
     if (rawAss) {
-      const removing = new Set();
-      for (const rg of res.replace || []) for (const item of itemsInRange(rg.start, rg.end)) removing.add(item);
-      const events = eventsForReplacement(state.assDoc.events, res.replace || []);
-      const edited = inlineEdit && state.items.find(item => item.ref === inlineEdit.ref);
       const incoming = add.map(row => {
         const color = colorForRow(row);
         if (color) coloredRoles.add((roleNameOf(row.zh) || roleNameOf(row.en)).toLowerCase());
@@ -3417,52 +3449,80 @@ async function rimApply(force) {
       await new Promise(resolve => setTimeout(resolve, 0));
       // Construct and validate once before committing. This preserves the source's
       // real word timings/empty gaps and avoids thousands of whole-document sorts.
+      assertCurrent();
       const next = stageAssLogMerge(state.assDoc, events, incoming, targetStyles);
       setAss(next.serialize(), state.fileName, { preserveView: true });
+      replacedAss = true;
       added = incoming.length;
-      if (inlineEdit) {
-        const match = edited && !removing.has(edited) ? state.items.filter(item =>
-          item.start === edited.start && item.end === edited.end && item.l1 === edited.l1 && item.l2 === edited.l2) : [];
-        inlineEdit.ref = match.length === 1 ? match[0].ref : null;
-      }
     } else {
-    if (replaceSteps) {
-      const removing = new Set();
-      for (const rg of res.replace) for (const item of itemsInRange(rg.start, rg.end)) removing.add(item);
-      // A malformed import can contain tens of thousands of slices. Remove its events
-      // once instead of repeatedly sorting the entire ASS document for every tiny row.
-      if (state.format === 'ass') removeAssItemsData([...removing], res.replace);
-      else for (const item of removing) removeItemData(item, false);
-      step = replaceSteps;
-      jobCardShow('分段导入', `正在清理冲突行 ${step}/${replaceSteps}…`, (step / total) * 100, note());
-      await new Promise(r => setTimeout(r, 0));
-    }
-    for (let i = 0; i < add.length; i++) {
-      const r = add[i];
-      try {
-        /* ★ 传**原文件的真实词级时间**（ass-group 从逐词行里提取的：那一行的起止就是那个词的时间）。
-         * 不传的话 addRecognizedRow 会调 recalcWords 按字母数铺开 ——
-         * 词序看着对，但节奏是假的（用户实测："逐词不准确，这不是原字幕里的逐词顺序吧"）。 */
-        const color = colorForRow(r);
-        if (color) coloredRoles.add((roleNameOf(r.zh) || roleNameOf(r.en)).toLowerCase());
-        const row = addRecognizedRow({
-          start: r.start, end: r.end, zh: r.zh, text: r.en, color,
-          words: (r.words || []).map(w => ({ word: w.word, start: w.start, end: w.end })),
-        }, targetStyles);
-        if (row) added++;
-      } catch (e) {
-        console.warn('[rim] 插入一行失败', e);
+      let draft = state;
+      if (clearSelection) {
+        if (state.format === 'ass') {
+          const assDoc = stageAssLogMerge(state.assDoc, events, [], targetStyles);
+          draft = { format: 'ass', assDoc, kar: { rows: [], sentences: [] } };
+        } else {
+          const oldCues = new Set([...removing].map(item => item.ref));
+          draft = { format: 'srt', srtCues: state.srtCues.filter(cue => !oldCues.has(cue)) };
+        }
+        step = replaceSteps;
+      } else if (replaceSteps) {
+        // A malformed import can contain tens of thousands of slices. Remove its events
+        // once instead of repeatedly sorting the entire ASS document for every tiny row.
+        if (state.format === 'ass') removeAssItemsData([...removing], res.replace);
+        else for (const item of removing) removeItemData(item, false);
+        step = replaceSteps;
+        jobCardShow('分段导入', `正在清理冲突行 ${step}/${replaceSteps}…`, (step / total) * 100, note());
+        await new Promise(r => setTimeout(r, 0));
       }
-      if (i % 20 === 0 || i === add.length - 1) {
-        jobCardShow('分段导入', `正在写入 ${i + 1}/${add.length} 行…`, ((step + i + 1) / total) * 100, note());
-        await new Promise(r => setTimeout(r, 0));   // 让出一帧，进度条能刷新
+      for (let i = 0; i < add.length; i++) {
+        const r = add[i];
+        try {
+          /* ★ 传**原文件的真实词级时间**（ass-group 从逐词行里提取的：那一行的起止就是那个词的时间）。
+           * 不传的话 addRecognizedRow 会调 recalcWords 按字母数铺开 ——
+           * 词序看着对，但节奏是假的（用户实测："逐词不准确，这不是原字幕里的逐词顺序吧"）。 */
+          const color = colorForRow(r);
+          if (color) coloredRoles.add((roleNameOf(r.zh) || roleNameOf(r.en)).toLowerCase());
+          const row = addRecognizedRow({
+            start: r.start, end: r.end, zh: r.zh, text: r.en, color,
+            words: (r.words || []).map(w => ({ word: w.word, start: w.start, end: w.end })),
+          }, targetStyles, draft);
+          if (clearSelection && (!row || (draft.format === 'ass'
+              && ((r.zh && !row.zh) || (r.en && !row.en))))) {
+            throw Error('本稿缺少对应语言样式，请先配置字幕样式');
+          }
+          if (row) added++;
+        } catch (e) {
+          if (clearSelection) throw e;
+          console.warn('[rim] 插入一行失败', e);
+        }
+        if (i % 20 === 0 || i === add.length - 1) {
+          jobCardShow('分段导入', `正在写入 ${i + 1}/${add.length} 行…`, ((step + i + 1) / total) * 100, note());
+          await new Promise(r => setTimeout(r, 0));   // 让出一帧，进度条能刷新
+        }
+      }
+      if (clearSelection) {
+        assertCurrent();
+        if (draft.format === 'ass') {
+          setAss(draft.assDoc.serialize(), state.fileName, { preserveView: true });
+          replacedAss = true;
+        } else {
+          draft.srtCues.sort((a, b) => a.start - b.start || a.end - b.end);
+          draft.srtCues.forEach((cue, idx) => { cue.id = idx + 1; });
+          for (const item of removing) state.newRows.delete(item.ref);
+          state.srtCues = draft.srtCues;
+          overlay.setCues(state.srtCues);
+        }
       }
     }
+    if (replacedAss && inlineEdit) {
+      const match = edited && !removing.has(edited) ? state.items.filter(item =>
+        item.start === edited.start && item.end === edited.end && item.l1 === edited.l1 && item.l2 === edited.l2) : [];
+      inlineEdit.ref = match.length === 1 ? match[0].ref : null;
     }
     // ★ 导入后自动自愈：把"被清空/错位"的逐词文本搬回来。
     //   放在这个位置的原因：损坏一旦写进文件就会永久留下（列表里看不出、画面只是
     //   "整句一直亮着"），所以每次导入都顺手体检一遍，而不是等用户发现再处理。
-    const healed = rawAss ? 0 : healWordRows('分段导入后');
+    const healed = replacedAss ? 0 : healWordRows('分段导入后');
     reconcileKaraoke();
     /* ★ 视频区（libass 渲染层）拿的是**序列化后的整份 ASS**，不重喂就一直是导入前的那份：
      * 列表和时间轴有新行、画面上却什么都没有，非得刷新一次才出现（用户报的
@@ -3471,15 +3531,19 @@ async function rimApply(force) {
     rebuildItemsAndLanes(true);
     timeline.touch();
     panel.resumeInlineEdit(inlineEdit);
-    const rg = rimReadRange();
+    const rg = clearSelection ? range : rimReadRange();
     const sum = `分段导入：进来 ${added} 行（原 ${before} 行 → 现 ${state.items.length} 行）`
-      + (force && res.replace ? `，覆盖 ${res.replace.length} 处` : '')
+      + (clearSelection ? `，清空选区时删除 ${removing.size} 条`
+        : force && res.replace ? `，覆盖 ${res.replace.length} 处` : '')
       + (coloredRoles.size ? `，按角色配色 ${coloredRoles.size} 个` : '')
       + (healed ? `；顺带修好 ${healed} 行错位的逐词文本` : '')
       + `；区间 ${rg.ok ? fmtTime(rg.start) + '~' + fmtTime(rg.end) : '?'}，来源 ${rimName}`;
     toast(sum, 8000);
     if (typeof logOp === 'function') logOp('导入', '分段字幕', sum);
     rimEls.overlay.hidden = true;
+  } catch (error) {
+    if (clearSelection && state.project === project && state.fileName === fileName) panel.resumeInlineEdit(inlineEdit);
+    throw error;
   } finally {
     jobCardHide();
     rimBusy = false;
@@ -3496,6 +3560,7 @@ if (rimEls.file) rimEls.file.addEventListener('change', async (e) => {
   rimLogInvalidate();
   const generation = rimLogGeneration;
   rimCues = null; rimName = '';
+  rimRecheck();
   rimEls.fileName.textContent = '正在读取字幕文件…';
   let text;
   try { text = await f.text(); }
@@ -3532,6 +3597,30 @@ if (rimEls.recheck) rimEls.recheck.addEventListener('click', rimRecheck);
 if (rimEls.apply) rimEls.apply.addEventListener('click', () => rimApply(false));
 if (rimEls.applyForce) rimEls.applyForce.addEventListener('click', () => {
   rimApply(true);
+});
+rimEls.applySelection.addEventListener('click', () => {
+  if (rimBusy || rimLog.enabled.checked) return;
+  rimRecheck();
+  const count = (rimPlan?.items.length || 0) + (rimPlan?.conflicts.length || 0);
+  if (!count) return;
+  const { start, end } = rimReadRange();
+  const source = rimCues;
+  const project = state.project;
+  const fileName = state.fileName;
+  const snapshot = rimLogSnapshotNow();
+  const removing = itemsInRange(start, end).length;
+  panel.showConfirm('清空选区后导入',
+    `将删除 ${fmtTime(start)} ~ ${fmtTime(end)} 选区内的 ${removing} 条字幕，然后导入 ${count} 条。与选区部分重叠的字幕也会整条移除。`,
+    '清空并导入', '取消', () => {
+      const range = rimReadRange();
+      if (rimEls.overlay.hidden || rimLog.enabled.checked || rimCues !== source || state.project !== project
+          || state.fileName !== fileName || snapshot !== rimLogSnapshotNow() || range.start !== start || range.end !== end) {
+        toast('稿件或导入范围已变化，请重新确认', 5000);
+        return;
+      }
+      rimRecheck();
+      rimApply('selection').catch(error => toast('清空选区后导入失败：' + error.message, 6000));
+    });
 });
 
 /* ═══════════ 角色(说话人) ═══════════ */
@@ -5304,22 +5393,24 @@ const rbReRecog = document.getElementById('rb-rerecog');
 let reRecogBusy = false;
 
 /** 按一条识别结果建字幕块: 中文整句 + 英文逐词句（用 ASR 给的真实词级时间） */
-function addRecognizedRow(seg, targetStyles = null) {
+function addRecognizedRow(seg, targetStyles = null, draft = state) {
   const s = seg.start, e = seg.end;
   const zhText = normalizeZhPunctuation(seg.zh);
   const enText = String(seg.text || '').trim();
   if (!zhText && !enText) return null;
-  if (state.format === 'srt') {
+  if (draft.format === 'srt') {
     const cue = { id: 0, start: s, end: e, lines: zhText ? [zhText, enText] : [enText] };
-    state.srtCues.push(cue);
-    state.srtCues.sort((x, y) => x.start - y.start || x.end - y.end);
-    state.srtCues.forEach((c, i) => c.id = i + 1);
-    overlay.setCues(state.srtCues);
+    draft.srtCues.push(cue);
+    if (draft === state) {
+      draft.srtCues.sort((x, y) => x.start - y.start || x.end - y.end);
+      draft.srtCues.forEach((c, i) => c.id = i + 1);
+      overlay.setCues(draft.srtCues);
+    }
     return cue;
   }
-  if (state.format !== 'ass' || !state.kar) return null;
-  const zhStyle = targetStyles ? targetStyles.zh : (state.kar.sentences.find(x => x.style !== state.kar.wordStyle) || {}).style || '';
-  const enStyle = targetStyles ? targetStyles.en : state.kar.wordStyle || '';
+  if (draft.format !== 'ass' || !draft.kar) return null;
+  const zhStyle = targetStyles ? targetStyles.zh : (draft.kar.sentences.find(x => x.style !== draft.kar.wordStyle) || {}).style || '';
+  const enStyle = targetStyles ? targetStyles.en : draft.kar.wordStyle || '';
   /* 角色色（可选）：中文行行首的 `{\c&H......&}` 是这个项目里**角色色唯一的载体**
    * （时间轴块底色、视频区文字色、角色页色块都从它读）。分段导入的源文件里这份色标
    * 会被 plain() 洗掉，调用方解析出颜色后经 seg.color 传进来，这里补回行首。
@@ -5327,8 +5418,8 @@ function addRecognizedRow(seg, targetStyles = null) {
   const assHex = seg.color ? hexToAss(seg.color) : null;
   const zhLead = assHex ? `{\\c&H${assHex}&}` : '';
   // ASS 里花括号是覆盖标签, 用户文本(译文/ASR)必须转义 —— 与服务端写初稿同一约定
-  const zh = zhStyle && zhText ? appendSentence(zhStyle, s, e, zhLead + escAss(zhText)) : null;
-  const en = enStyle && enText ? appendSentence(enStyle, s, e, (zhText ? '' : zhLead) + escAss(enText)) : null;
+  const zh = zhStyle && zhText ? appendSentence(zhStyle, s, e, zhLead + escAss(zhText), draft) : null;
+  const en = enStyle && enText ? appendSentence(enStyle, s, e, (zhText ? '' : zhLead) + escAss(enText), draft) : null;
   if (!zh && !en) return null;
   // 英文: 有 ASR 的**真实词级时间**就按它铺（逐词高亮跟着真实发音走）
   if (en) {
@@ -5337,7 +5428,7 @@ function addRecognizedRow(seg, targetStyles = null) {
       .filter(w => w.e > w.s && w.s >= s - 0.05 && w.e <= e + 0.05);
     if (words.length) {
       en.words = words;
-      en.events = state.assDoc.replaceEvents(en.events, buildWordSpecs(en));
+      en.events = draft.assDoc.replaceEvents(en.events, buildWordSpecs(en));
     } else if (enText) {
       /* ★ 没有 ASR 词级时间时**也要铺逐词**。
        * 这里以前直接跳过 —— 于是"分段导入"进来的英文行成了**纯整句**，
@@ -5345,18 +5436,18 @@ function addRecognizedRow(seg, targetStyles = null) {
        * karaoke.js 的 recalcWords 对"原本不是逐词句（如刚插入的新行）"的处理
        * 正是**按字母数铺满**（见那里的注释），直接调它，不另写一套分摊逻辑。 */
       en.words = recalcWords(en, en.text, s, e);
-      en.events = state.assDoc.replaceEvents(en.events, buildWordSpecs(en));
+      en.events = draft.assDoc.replaceEvents(en.events, buildWordSpecs(en));
     }
   }
   return registerRecognizedRow({ zh, en, start: s, end: e, no: 0,
-    color: zh?.color || en?.color || null, speaker: zh?.speaker || en?.speaker || '' });
+    color: zh?.color || en?.color || null, speaker: zh?.speaker || en?.speaker || '' }, draft);
 }
 
-/** 把建好的行挂进 karaoke 数据（rebuildItemsAndLanes 从 state.kar.rows 重建列表, 漏了就不显示） */
-function registerRecognizedRow(row) {
-  state.kar.rows.push(row);
-  state.kar.rows.sort((a, b) => a.start - b.start || a.end - b.end);
-  state.kar.sentences.sort((a, b) => a.start - b.start || a.end - b.end);
+/** 把建好的行挂进 karaoke 数据（rebuildItemsAndLanes 从 draft.kar.rows 重建列表, 漏了就不显示） */
+function registerRecognizedRow(row, draft = state) {
+  draft.kar.rows.push(row);
+  draft.kar.rows.sort((a, b) => a.start - b.start || a.end - b.end);
+  draft.kar.sentences.sort((a, b) => a.start - b.start || a.end - b.end);
   return row;
 }
 
@@ -6376,15 +6467,15 @@ function refreshDynamicSubtitles() {
 
 if (btnRefresh) btnRefresh.addEventListener('click', () => refreshDynamicSubtitles());
 /** 为某样式在文档末尾追加一条新事件, 返回与 analyzeKaraoke 同构的句子对象 */
-function appendSentence(style, start, end, text) {
-  const evs = state.assDoc.sorted.filter(e => e.style === style);
+function appendSentence(style, start, end, text, draft = state) {
+  const evs = draft.assDoc.sorted.filter(e => e.style === style);
   const anchor = evs.length ? evs[evs.length - 1] : null;
-  const ev = anchor ? state.assDoc.insertAfterEvent(anchor)
-    : state.assDoc.appendEvent({ style, start, end, text });
+  const ev = anchor ? draft.assDoc.insertAfterEvent(anchor)
+    : draft.assDoc.appendEvent({ style, start, end, text });
   if (!ev) return null;
-  state.assDoc.setEventTime(ev, start, end);
-  state.assDoc.setEventText(ev, text);
-  const sent = sentenceFromEvent(style, ev, state.assDoc.format, start, end, text);
+  draft.assDoc.setEventTime(ev, start, end);
+  draft.assDoc.setEventText(ev, text);
+  const sent = sentenceFromEvent(style, ev, draft.assDoc.format, start, end, text);
   /* ★ 补齐与 analyzeKaraoke 同构的显示元数据。
    * finalizeSentences() 只在**载入**路径跑（karaoke.js），这里新建的句子若不补，
    * speaker 恒为空、color 恒为 null —— 于是刚导入的行立刻被判成「未标注角色」画红框，
@@ -6392,7 +6483,7 @@ function appendSentence(style, start, end, text) {
    * 但颜色始终缺失）。用户报的「导入后整排红框 / 刷新后红框没了但块还是灰的」就是这两半。 */
   sent.color = speakerColorOf(sent);
   sent.speaker = speakerTagOf(sent);
-  state.kar.sentences.push(sent);
+  draft.kar.sentences.push(sent);
   return sent;
 }
 
