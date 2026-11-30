@@ -9,6 +9,8 @@
 'use strict';
 
 const http = require('http');
+const https = require('https');
+const tls = require('tls');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -5343,9 +5345,10 @@ const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
   /** 对外视图: 元数据 + 派生状态(视频是否还在/资产是否就绪/中断修正) */
   function metaView(meta) {
     const v = Object.assign({}, meta);
+    v.playbackSource = onlinePlaybackSource(meta.playbackSource);
     v.videoExists = !!(meta.video && meta.video.path && fs.existsSync(meta.video.path));
   // 正在下载的项目: 视频文件还不存在, 但卡片不该显示"找不到视频"
-  v.fetching = !!(meta.draft && meta.draft.status === 'running' && meta.draft.fetch && !v.videoExists);
+  v.fetching = !!(meta.draft && meta.draft.status === 'running' && meta.draft.fetch && !meta.draft.sourceFetched && !v.videoExists);
     // hasPeaks 必须**校验格式版本**: PEAK_VER 升级后老项目的 peaks.bin 是旧格式
     // (单通道 abs 峰值 + 固定增益削顶), 直接拿来画还是一坨实心带。
     // 判为 false → 走 prepare 兜底补跑重算(见 POST /api/projects/:id/prepare)。
@@ -5456,6 +5459,7 @@ function patchFetchSettings(patch) {
   const s = readAsrSettings();
   s.fetch = Object.assign({}, s.fetch || {}, patch || {});
   writeAsrSettings(s);
+  onlinePlaybackCache.clear();
   return s.fetch;
 }
 /** 对外视图: 只给"有没有 cookie"和键名, 值一律不回传 */
@@ -5727,7 +5731,7 @@ function fetchReady() {
 }
 
 /** 跑一次 fetch_cli：逐行读 JSON。返回 {error, done} */
-function runFetchCli(id, args, onEvent) {
+function runFetchCli(id, args, onEvent, { playback = false, proxy = '' } = {}) {
   // 注: 下面这个 async IIFE 不能写成 `new Promise(async (resolve) => ...)`。
   // async executor 里抛出的异常不会被Promise 捕获 —— 会既不 reject 也不 resolve,
   // 调用方(await 此Promise)就永久挂起, 表现为"点下载后一直转圈没反应"。
@@ -5741,7 +5745,8 @@ function runFetchCli(id, args, onEvent) {
       return new Promise((resolve) => {
         let proc;
         try {
-          proc = spawn(py.exe, py.pre.concat([FETCH_SCRIPT], args), Object.assign({ windowsHide: true }, pySpawnEnv()));
+          const env = { ...pySpawnEnv(), SUBFABRIC_FETCH_PROXY: String(proxy || '') };
+          proc = spawn(py.exe, py.pre.concat([FETCH_SCRIPT], args), { windowsHide: true, env });
         } catch (e) {
           return resolve({ error: '启动下载进程失败: ' + e.message, done: null });
         }
@@ -5753,8 +5758,19 @@ function runFetchCli(id, args, onEvent) {
         /* 看门狗: 下载内核卡死时既不报错也不退出 —— 没有它 Promise 永不 settle,
          * 调用方的 await 永久挂起, 项目永远停在「下载中」(还占着 draftJobs 防重入位)。
          * 10 分钟没有任何输出(进度行 / stderr 都算)才判卡死, 正常下载会不断重置计时。 */
-        let wd = null, settled = false;
-        const settle = (v) => { if (settled) return; settled = true; if (wd) clearTimeout(wd); resolve(v); };
+        let wd = null, deadline = null, settled = false;
+        const settle = (v) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(wd);
+          clearTimeout(deadline);
+          resolve(v);
+        };
+        if (playback) deadline = setTimeout(() => {
+          killProc(proc);
+          settle({ error: '在线播放源解析超时', done: null });
+        }, 45000);
+        const log = (s) => { if (!playback) pushDraftLog(id, '[下载] ' + s); };
         const armWd = () => {
           if (settled) return;
           if (wd) clearTimeout(wd);
@@ -5773,10 +5789,10 @@ function runFetchCli(id, args, onEvent) {
             buf = buf.slice(i + 1);
             if (!line) continue;
             let o = null;
-            try { o = JSON.parse(line); } catch { pushDraftLog(id, '[下载] ' + line.slice(0, 200)); continue; }
+            try { o = JSON.parse(line); } catch { log(line.slice(0, 200)); continue; }
             if (o.type === 'progress') onEvent({ progress: Number(o.pct) || 0, msg: String(o.msg || '') });
-            else if (o.type === 'log') pushDraftLog(id, '[下载] ' + String(o.msg || ''));
-            else if (o.type === 'error') { result.error = String(o.msg || '下载失败'); pushDraftLog(id, '[下载] ✗ ' + result.error); }
+            else if (o.type === 'log') log(String(o.msg || ''));
+            else if (o.type === 'error') { result.error = String(o.msg || '下载失败'); log('✗ ' + result.error); }
             else if (o.type === 'done') result.done = o;
           }
         };
@@ -5784,7 +5800,7 @@ function runFetchCli(id, args, onEvent) {
         proc.stderr.on('data', (c) => {
           armWd();
           const s = c.toString('utf8').trim();
-          if (s) pushDraftLog(id, '[下载] ' + s.slice(0, 200));
+          if (s) log(s.slice(0, 200));
         });
         proc.on('error', (e) => settle({ error: '下载进程出错: ' + e.message, done: null }));
         proc.on('close', () => settle(result));
@@ -5793,21 +5809,189 @@ function runFetchCli(id, args, onEvent) {
     .catch((e) => ({ error: '下载进程启动失败: ' + ((e && e.message) || e), done: null }));
 }
 
+const onlinePlaybackCache = new Map();
+
+function onlinePlaybackSource(raw) {
+  const url = normalizeFetchUrl(raw?.url || '');
+  const site = fetchSiteOf(url);
+  if (!site || url.length > 2048) return null;
+  const u = new URL(url);
+  if (u.port || u.username || u.password) return null;
+  const short = /^(?:b23\.tv|youtu\.be)$/i.test(u.hostname);
+  const validPath = short ? /^\/[A-Za-z0-9_-]+\/?$/.test(u.pathname)
+    : site === 'bilibili' ? /^\/(?:video\/(?:BV[0-9A-Za-z]+|av\d+)|bangumi\/play\/(?:ep|ss)\d+)\/?$/i.test(u.pathname)
+    : (u.pathname === '/watch' && /^[A-Za-z0-9_-]+$/.test(u.searchParams.get('v') || ''))
+      || /^\/(?:shorts|embed|live)\/[A-Za-z0-9_-]+\/?$/.test(u.pathname);
+  if (!validPath) return null;
+  u.protocol = 'https:';
+  u.hash = '';
+  const part = site === 'bilibili' ? normalizePart(u.searchParams.get('p') || raw.part) : 1;
+  const videoId = site === 'youtube' && u.pathname === '/watch' ? u.searchParams.get('v') : '';
+  u.search = '';
+  if (videoId) u.searchParams.set('v', videoId);
+  if (part > 1) u.searchParams.set('p', String(part));
+  return { url: u.href, site, part, title: String(raw.title || '').slice(0, 300) };
+}
+
+function playbackCdnUrl(raw, site) {
+  try {
+    const url = new URL(raw);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    const suffix = site === 'youtube' ? /(?:^|\.)googlevideo\.com$/
+      : /(?:^|\.)(?:bilivideo\.(?:com|cn|net)|edge\.mountaintoys\.cn)$/;
+    if (!suffix.test(url.hostname)) return null;
+    if (url.port && !(site === 'bilibili' && ['4483', '8082'].includes(url.port)
+      && /\.(?:mcdn\.bilivideo\.cn|edge\.mountaintoys\.cn)$/.test(url.hostname))) return null;
+    return url;
+  } catch { return null; }
+}
+
+function resolveOnlinePlayback(id, source) {
+  const cached = onlinePlaybackCache.get(id);
+  if (cached?.url === source.url && cached.expires > Date.now()) return cached.result;
+  const entry = { url: source.url, expires: Date.now() + 4 * 60000 };
+  entry.result = (async () => {
+    const f = fetchSettings();
+    const auth = prepareFetchCookies(source.url, f, os.tmpdir());
+    let r;
+    try {
+      const args = ['--url', source.url, '--out', os.tmpdir(), '--playback', '--timeout', '12', ...auth.args];
+      r = await runFetchCli(id, args, () => {}, { playback: true, proxy: f.proxy });
+    } finally {
+      if (auth.dir) fs.rmSync(auth.dir, { recursive: true, force: true });
+    }
+    const tracks = {};
+    for (const track of r.done?.tracks || []) {
+      const url = playbackCdnUrl(track.url, source.site);
+      const [kind, ext] = [track.kind, track.ext];
+      if (!url || !((kind === 'video' && ['mp4', 'webm'].includes(ext))
+        || (kind === 'audio' && ['m4a', 'webm'].includes(ext)))) continue;
+      const headers = {};
+      for (const [key, val] of Object.entries(track.headers || {})) {
+        if (['user-agent', 'referer', 'origin'].includes(key.toLowerCase())
+          && typeof val === 'string' && !/[^\x20-\x7e]/.test(val) && val.length < 1024) headers[key] = val;
+      }
+      if (source.site === 'bilibili' && !Object.keys(headers).some(key => key.toLowerCase() === 'referer')) {
+        headers.Referer = 'https://www.bilibili.com/';
+      }
+      tracks[kind] = { url, headers, type: ext === 'm4a' ? 'audio/mp4' : kind + '/' + ext };
+    }
+    if (!tracks.video) throw new Error(r.error === '在线播放源解析超时' ? r.error : '无法解析在线播放源，请检查链接、登录态和下载代理');
+    return { tracks, title: String(r.done.meta?.title || '').slice(0, 300), proxy: f.proxy };
+  })();
+  onlinePlaybackCache.delete(id);
+  onlinePlaybackCache.set(id, entry);
+  if (onlinePlaybackCache.size > 32) onlinePlaybackCache.delete(onlinePlaybackCache.keys().next().value);
+  entry.result.catch(() => {
+    if (onlinePlaybackCache.get(id) === entry) onlinePlaybackCache.delete(id);
+  });
+  return entry.result;
+}
+
+/** 只读取已验证 CDN 的字节范围。代理只接受全局下载设置里的 HTTP(S) CONNECT。 */
+function requestPlaybackTrack(url, options, proxy, onResponse) {
+  const transport = url.protocol === 'https:' ? https : http;
+  if (!proxy) return transport.request(url, options, onResponse).end();
+  const p = new URL(String(proxy).includes('://') ? proxy : 'http://' + proxy);
+  if (!['http:', 'https:'].includes(p.protocol)) throw new Error('在线播放需要 HTTP(S) 下载代理');
+  const headers = { Host: url.hostname + ':' + (url.port || (transport === https ? '443' : '80')) };
+  if (p.username || p.password) {
+    headers['Proxy-Authorization'] = 'Basic ' + Buffer.from(decodeURIComponent(p.username) + ':' + decodeURIComponent(p.password)).toString('base64');
+  }
+  return new Promise((resolve, reject) => {
+    const connect = (p.protocol === 'https:' ? https : http).request(p, {
+      method: 'CONNECT', path: headers.Host, headers, signal: options.signal,
+    });
+    connect.once('error', reject);
+    connect.setTimeout(15000, () => connect.destroy(new Error('下载代理连接超时')));
+    connect.once('connect', (response, socket, head) => {
+      if (response.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error('下载代理拒绝连接'));
+        return;
+      }
+      if (head.length) socket.unshift(head);
+      const agent = new transport.Agent({ keepAlive: false });
+      agent.createConnection = () => transport === https ? tls.connect({ socket, servername: url.hostname }) : socket;
+      resolve(transport.request(url, { ...options, agent }, onResponse).end());
+    });
+    connect.end();
+  });
+}
+
+async function relayOnlinePlayback(req, res, id, source, kind, signal) {
+  const range = req.headers.range;
+  if (range && !/^bytes=(?:\d{1,16}-\d{0,16}|-\d{1,16})$/.test(range)) {
+    return sendJson(res, 416, { error: '无效的播放范围' });
+  }
+  let attempt = 0;
+  while (!signal.aborted) {
+    const playback = await resolveOnlinePlayback(id, source);
+    const entry = onlinePlaybackCache.get(id);
+    const track = playback.tracks[kind];
+    if (!track) return sendJson(res, 404, { error: '播放轨不存在' });
+    let url = track.url;
+    const headers = { ...track.headers, 'Accept-Encoding': 'identity', ...(range ? { Range: range } : {}) };
+    for (let redirects = 0; redirects <= 3; redirects++) {
+      const upstream = await new Promise((resolve, reject) => {
+        Promise.resolve(requestPlaybackTrack(url, { method: req.method, headers, signal }, playback.proxy, resolve))
+          .then(request => {
+            request.once('error', reject);
+            request.setTimeout(20000, () => request.destroy(new Error('在线媒体响应超时')));
+          }, reject);
+      });
+      const status = upstream.statusCode;
+      if ([401, 403, 410].includes(status) && attempt++ === 0) {
+        upstream.destroy();
+        if (onlinePlaybackCache.get(id) === entry) onlinePlaybackCache.delete(id);
+        break;
+      }
+      if (status >= 300 && status < 400 && upstream.headers.location) {
+        const next = playbackCdnUrl(new URL(upstream.headers.location, url).href, source.site);
+        upstream.destroy();
+        if (!next || redirects === 3) throw new Error('在线媒体返回无效的跳转');
+        url = next;
+        continue;
+      }
+      if (![200, 206, 416].includes(status)) {
+        upstream.destroy();
+        throw new Error('在线媒体响应失败');
+      }
+      const out = { 'Content-Type': track.type, 'Cache-Control': 'no-store' };
+      for (const key of ['content-length', 'content-range', 'accept-ranges']) {
+        if (upstream.headers[key]) out[key] = upstream.headers[key];
+      }
+      res.writeHead(status, out);
+      if (req.method === 'HEAD') { upstream.resume(); return res.end(); }
+      return pipeline(upstream, res);
+    }
+  }
+}
+
+function projectAudioInput(meta) {
+  const file = meta?.sourceAudio?.file;
+  if (typeof file !== 'string' || !/^online-audio\/[^/\\]+\.(?:m4a|mp4|webm|opus|aac|ogg|mp3|wav|flac)$/i.test(file)) return null;
+  const input = safeProjectFile(meta.id, file);
+  try { return input && fs.lstatSync(path.dirname(input)).isDirectory() && fs.lstatSync(input).isFile() ? input : null; }
+  catch { return null; }
+}
+
 /** 下载 → 落 meta.video / meta.source → 交棒给 prepare（现有流水线） */
 async function startFetchJob(id, opts) {
   const meta0 = readMeta(id);
   if (!meta0) return;
   // 必须登记进 draftJobs: metaView 把"running 但没登记"的初稿当成服务重启后的残留
   draftJobs.add(id);
-  const dir = path.join(projDir(id), 'video');
+  const audioOnly = opts.audioOnly === true;
+  const dir = path.join(projDir(id), audioOnly ? 'online-audio' : 'video');
   fs.mkdirSync(dir, { recursive: true });
   const f = fetchSettings();
-  const quality = String(opts.quality || f.quality || 'best');
+  const quality = audioOnly ? 'audio' : String(opts.quality || f.quality || 'best');
   const part = normalizePart(opts.part);
   const srcPath = path.join(projDir(id), 'source.json');
   const args = ['--url', opts.url, '--out', dir, '--quality', quality, '--meta-out', srcPath];
+  if (audioOnly) args.push('--audio-only');
   if (part > 1) args.push('--part', String(part));           // 分P: 链接里自带 ?p=N 时由内核以链接为准
-  if (f.proxy) args.push('--proxy', String(f.proxy));
   // Cookie: 明文**不放命令行**（进程列表里谁都能看到），落成项目目录里的 Netscape 文件传过去。
   // 这份文件提前写成、传给下载内核；下载结束即删（见本函数下面的 unlink），明文不长期留盘。
   const auth = prepareFetchCookies(opts.url, f, projDir(id));
@@ -5821,7 +6005,7 @@ async function startFetchJob(id, opts) {
     r = await runFetchCli(id, args, (ev) => {
       const p = Math.max(0, Math.min(100, ev.progress));
       setDraft(id, { stage: FETCH_STAGE, progress: 2 + Math.round(p * 0.24), message: ev.msg || '下载中 …' });
-    });
+    }, { proxy: f.proxy });
   } finally {
     if (auth.dir) { try { fs.rmSync(auth.dir, { recursive: true, force: true }); } catch {} }
   }
@@ -5829,13 +6013,22 @@ async function startFetchJob(id, opts) {
   if (r.error || !r.done || !r.done.file) {
     return finishDraft(id, new Error(r.error || '下载没有产出文件（检查链接、登录态或画质档位）'), { failedStage: FETCH_STAGE });
   }
-  const file = String(r.done.file);
-  if (!fs.existsSync(file)) return finishDraft(id, new Error('下载完成但文件不见了: ' + file), { failedStage: FETCH_STAGE });
+  const file = path.resolve(String(r.done.file));
+  if (path.dirname(file) !== dir || !fs.existsSync(file)) {
+    return finishDraft(id, new Error('下载完成但文件不见了'), { failedStage: FETCH_STAGE });
+  }
 
   const meta = readMeta(id);
   if (!meta) return;
   const sm = r.done.meta || {};
-  meta.video = { path: file, name: path.basename(file) };
+  if (audioOnly) {
+    meta.sourceAudio = { file: 'online-audio/' + path.basename(file) };
+    if (meta.playbackSource?.url === opts.url) {
+      meta.playbackSource = onlinePlaybackSource({ ...meta.playbackSource, title: sm.title });
+    }
+  } else {
+    meta.video = { path: file, name: path.basename(file) };
+  }
   meta.source = {
     url: sm.url || opts.url, site: sm.source || fetchSiteOf(opts.url), id: sm.id || '',
     title: sm.title || '', description: sm.description || '', uploader: sm.uploader || '',
@@ -5853,7 +6046,7 @@ async function startFetchJob(id, opts) {
     + '（' + (Number(sm.fileSize || 0) / 1048576).toFixed(1) + ' MB）');
   setDraft(id, { stage: STAGE.extract, progress: 26, message: '下载完成，开始提取音频与波形…' });
   pendingAsr.set(id, { wordLevel: !!opts.wordLevel, align: !!opts.align });
-  startPrepare(id, file);
+  startPrepare(id, file, audioOnly ? 'raw' : undefined);
   draftJobs.delete(id);        // 交棒完成: 之后由 pendingAsr(→识别) / draftJobs(识别中) 接手
 }
 
@@ -8350,9 +8543,17 @@ function startPrepare(id, videoPath, mode) {
       safeDraftStep(id, () => startDraftAsr(id, wordLevel, !!(meta.draft && meta.draft.align)));
       return { ok: true, from: 'asr' };
     }
+    const input = projectAudioInput(meta) || (meta.video?.path && fs.existsSync(meta.video.path) ? meta.video.path : '');
+    if (!input && meta.draft.fetch?.audioOnly) {
+      draftJobs.add(id);
+      setDraft(id, { status: 'running', stage: FETCH_STAGE, progress: 1, message: '准备重新下载音频…', error: null, failedStage: '' });
+      safeDraftStep(id, () => startFetchJob(id, { ...meta.draft.fetch, wordLevel, align: meta.draft.align }));
+      return { ok: true, from: 'fetch' };
+    }
+    if (!input) return { error: '找不到用于识别的本地音频或视频' };
     pendingAsr.set(id, { wordLevel, align: !!(meta.draft && meta.draft.align) });
     setDraft(id, { status: 'running', stage: STAGE.extract, progress: 3, message: '重新提取音频与波形…', error: null, failedStage: '' });
-    startPrepare(id, meta.video && meta.video.path, (meta.audio && meta.audio.mode) || 'raw');
+    startPrepare(id, input, (meta.audio && meta.audio.mode) || 'raw');
     return { ok: true, from: 'extract' };
   }
 
@@ -10684,13 +10885,12 @@ function handleFetchRoutes(req, res, u) {
         const part = normalizePart(d.part);
         const args = ['--url', url, '--out', os.tmpdir(), '--simulate'];
         if (part > 1) args.push('--part', String(part));
-        if (f.proxy) args.push('--proxy', String(f.proxy));
         const auth = prepareFetchCookies(url, f, os.tmpdir());
         args.push(...auth.args);
         let r;
         try {
           // id 用 '__probe__'(不存在的项目): pushDraftLog 写不进去会被静默吞掉, 不会污染真项目
-          r = await runFetchCli('__probe__', args, () => {});
+          r = await runFetchCli('__probe__', args, () => {}, { proxy: f.proxy });
         } finally {
           if (auth.dir) { try { fs.rmSync(auth.dir, { recursive: true, force: true }); } catch {} }
         }
@@ -12219,7 +12419,8 @@ function handleProjectsRoutes(req, res, u) {
       if (!meta) continue;
       const v = metaView(meta);
       items.push({ id, name: meta.name, modifiedAt: meta.modifiedAt, createdAt: meta.createdAt,
-        video: meta.video, videoExists: v.videoExists, source: meta.source || null, cover: v.cover,
+        video: meta.video, videoExists: v.videoExists, playbackSource: v.playbackSource, hasAudio: v.hasAudio,
+        source: meta.source || null, cover: v.cover,
         fetching: !!v.fetching, format: meta.subtitle && meta.subtitle.format,
         subName: meta.subtitle && meta.subtitle.name, prepare: meta.prepare, draft: v.draft });
     }
@@ -12243,10 +12444,13 @@ function handleProjectsRoutes(req, res, u) {
       // 再规整一次: 客户端送来的路径若带杂物, 这里同样能从"存在的最长前缀"里救回来
 /* 创建接口里的"链接模式"分支: data.fetch.url 非空时不要求本地视频文件,
  * 先建项目(卡片立刻出现, 阶段=下载中)再后台下载, 下完接现有 prepare/ASR 流水线。 */
-      const fetchUrl = normalizeFetchUrl((data.fetch && data.fetch.url) || '');
+      const audioOnly = !!data.draft;
+      const onlineSource = audioOnly && onlinePlaybackSource(data.fetch);
+      const fetchUrl = onlineSource?.url || normalizeFetchUrl(data.fetch?.url || '');
       if (fetchUrl) {
         const site = fetchSiteOf(fetchUrl);
         if (!site) return sendJson(res, 400, { error: '只支持 bilibili 与 YouTube 链接（其他站点暂不支持）' });
+        if (audioOnly && !onlineSource) return sendJson(res, 400, { error: '请输入有效的 Bilibili 或 YouTube 视频链接' });
         if (!fetchReady()) return sendJson(res, 400, { error: '下载内核不可用：需要一个 Python 3.8 或更高版本。到设置里安装内置 Python' });
         const mF = (String(data.modelId || '').trim() && modelById(String(data.modelId).trim())) || resolveAsrModel();
         if (!mF) return sendJson(res, 400, { error: '还没有语音识别模型，先到设置里下载（Parakeet 或 Whisper large-v3-turbo 都行）' });
@@ -12265,6 +12469,7 @@ function handleProjectsRoutes(req, res, u) {
         const metaF = {
           id: idF, name: nameF, nameCustomized: !!String(data.name || '').trim(), createdAt: nowF, modifiedAt: nowF,
           video: { path: '', name: '' },
+          ...(onlineSource ? { playbackSource: onlineSource } : {}),
           prepare: { status: 'none' },
           draft: {
             status: 'running', stage: FETCH_STAGE, progress: 1, message: '准备下载…', error: null,
@@ -12273,8 +12478,8 @@ function handleProjectsRoutes(req, res, u) {
             ...draftKaraokeOptions(data, wordLevelF),
             modelId: mF.id, engine: mF.engine || '',
             speakers: wantSpkF, speakerCount: wantSpkF ? spkCountF : 0,
-            fetch: { url: fetchUrl, site: site, quality: String((data.fetch && data.fetch.quality) || ''),
-                     part: normalizePart(data.fetch && data.fetch.part) },
+            fetch: { url: fetchUrl, site, audioOnly, quality: String(data.fetch?.quality || ''),
+                     part: onlineSource?.part || normalizePart(data.fetch?.part) },
             startedAt: nowF,
           },
         };
@@ -12283,9 +12488,7 @@ function handleProjectsRoutes(req, res, u) {
         pushDraftLog(idF, '[' + new Date().toLocaleTimeString() + '] 新建项目（下载初稿）: ' + fetchUrl);
         Promise.resolve()
           .then(() => startFetchJob(idF, {
-            url: fetchUrl,
-            quality: String((data.fetch && data.fetch.quality) || ''),
-            part: normalizePart(data.fetch && data.fetch.part),
+            ...metaF.draft.fetch,
             wordLevel: wordLevelF, align: planF.align,
           }))
           .catch((e) => finishDraft(idF, e, { failedStage: FETCH_STAGE }));
@@ -13706,6 +13909,61 @@ function handleProjectsRoutes(req, res, u) {
         return send(res, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': bytes.length, 'Cache-Control': 'no-store' }, bytes);
       } catch (e) { return sendJson(res, e.code === 'ENOENT' ? 404 : 500, { error: '字幕读取失败' }); }
     }
+    if (action === 'playback-source' && req.method === 'POST') {
+      return readBody(req, res, 8 * 1024, async (err, body) => {
+        let data;
+        try { data = JSON.parse(body.toString('utf8')); } catch {}
+        if (typeof data?.url !== 'string') return sendJson(res, 400, { error: '请输入有效的 Bilibili 或 YouTube 视频链接' });
+        const url = data.url.trim();
+        const source = onlinePlaybackSource({ url });
+        if (url && !source) return sendJson(res, 400, { error: '请输入有效的 Bilibili 或 YouTube 视频链接' });
+        const expected = onlinePlaybackSource(readMeta(id)?.playbackSource)?.url || '';
+        if (source) {
+          try {
+            const playback = await resolveOnlinePlayback(id, source);
+            source.title = playback.title;
+          } catch (e) {
+            return sendJson(res, 422, { error: e.message });
+          }
+        }
+        const latest = readMeta(id);
+        if (req.aborted || res.destroyed) return;
+        if (!latest) return sendJson(res, 404, { error: '项目不存在' });
+        if ((onlinePlaybackSource(latest.playbackSource)?.url || '') !== expected) {
+          return sendJson(res, 409, { error: '播放源已更新，请重新打开稿件后再试' });
+        }
+        if (source) latest.playbackSource = source;
+        else {
+          delete latest.playbackSource;
+          onlinePlaybackCache.delete(id);
+        }
+        touchMeta(latest);
+        return sendJson(res, 200, metaView(latest));
+      });
+    }
+    if (['playback', 'playback-video', 'playback-audio'].includes(action)
+      && (req.method === 'GET' || req.method === 'HEAD')) {
+      const source = onlinePlaybackSource(meta.playbackSource);
+      if (!source) return sendJson(res, 404, { error: '稿件还没有绑定在线播放源' });
+      const base = '/api/projects/' + encodeURIComponent(id) + '/playback';
+      const sourceKey = crypto.createHash('sha256').update(source.url).digest('hex').slice(0, 20);
+      if (action === 'playback') {
+        res.setHeader('Cache-Control', 'no-store');
+        return resolveOnlinePlayback(id, source).then(({ tracks, title }) => sendJson(res, 200, {
+          title: title || source.title,
+          video: base + '-video?v=' + sourceKey,
+          audio: tracks.audio ? base + '-audio?v=' + sourceKey : '',
+        }), e => sendJson(res, 502, { error: e.message }));
+      }
+      if (u.searchParams.get('v') !== sourceKey) return sendJson(res, 404, { error: '播放源已更新，请重新打开稿件后再试' });
+      const controller = new AbortController();
+      res.once('close', () => controller.abort());
+      return relayOnlinePlayback(req, res, id, source, action.slice('playback-'.length), controller.signal).catch(() => {
+        if (res.destroyed) return;
+        if (res.headersSent) res.destroy();
+        else sendJson(res, 502, { error: '在线媒体读取失败，请检查网络和下载代理' });
+      });
+    }
     if (action === 'relink' && req.method === 'POST') {
       return readBody(req, res, 64 * 1024, (err2, body) => {
         if (err2) return sendJson(res, 400, { error: String(err2.message) });
@@ -13721,10 +13979,10 @@ function handleProjectsRoutes(req, res, u) {
       });
     }
     if (action === 'prepare' && req.method === 'POST') {
-      if (!(meta.video && meta.video.path)) return sendJson(res, 400, { error: '项目还没有视频' });
       const v = metaView(meta);
-      if (!v.videoExists && v.fetching) return sendJson(res, 400, { error: '视频还在下载，等下载完成再看' });
-    if (!v.videoExists) return sendJson(res, 400, { error: '视频文件找不到了，重新选一个' });
+      const input = v.videoExists ? meta.video.path : projectAudioInput(meta);
+      if (!input && v.fetching) return sendJson(res, 400, { error: '媒体还在下载，请稍后再试' });
+      if (!input) return sendJson(res, 400, { error: '没有可提取的本地音频或视频' });
       if (prepareJobs.has(id)) return sendJson(res, 409, { error: '音频正在提取中，请等它完成' });
       // body 可选: {mode:'raw'|'denoise', force:true}
       //   force=true → 编辑器「重新生成音频」: 按指定模式重抽 audio.wav 与波形(字幕不动)
@@ -13735,7 +13993,7 @@ function handleProjectsRoutes(req, res, u) {
         const curMode = (meta.audio && meta.audio.mode) || 'raw';
         const mode = opts.mode === 'raw' || opts.mode === 'denoise' ? opts.mode : curMode;
         if (!opts.force && v.hasPeaks) return sendJson(res, 200, metaView(readMeta(id)));
-        startPrepare(id, meta.video.path, mode);
+        startPrepare(id, input, mode);
         return sendJson(res, 200, metaView(readMeta(id)));
       });
     }

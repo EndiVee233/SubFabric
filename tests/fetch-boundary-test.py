@@ -2,6 +2,7 @@
 import builtins
 from contextlib import redirect_stdout
 import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -37,6 +38,35 @@ class FetchBoundaryTest(unittest.TestCase):
             self.assertIn('"type": "error"', output.getvalue())
             ensure.assert_not_called()
             self.assertFalse(destination.exists())
+
+    def test_draft_audio_has_no_video_fallback(self):
+        for url in ('https://youtu.be/fixture', 'https://www.bilibili.com/video/BVfixture'):
+            with self.subTest(url=url), tempfile.TemporaryDirectory() as root, \
+                    patch.object(ytdlp, 'ensure', return_value=(True, '')), \
+                    patch.object(ytdlp, 'require'), patch.object(fetch_cli, 'find_js_runtimes', return_value=[]), \
+                    patch.object(fetch_cli, 'extract_with_cookie_retry', return_value=({}, '')) as extract, \
+                    redirect_stdout(io.StringIO()):
+                fetch_cli.main(['--url', url, '--out', root, '--audio-only', '--custom-format', 'best'])
+                _, opts, _, download = extract.call_args.args
+                self.assertTrue(download)
+                self.assertEqual(opts['format'], 'bestaudio')
+
+    def test_playback_probe_only_emits_selected_tracks_and_media_headers(self):
+        info = {'title': 'fixture', 'requested_formats': [
+            {'url': 'https://media.googlevideo.com/video', 'ext': 'mp4', 'vcodec': 'avc1',
+             'http_headers': {'User-Agent': 'fixture', 'Cookie': 'private', 'Authorization': 'private'}},
+            {'url': 'https://media.googlevideo.com/audio', 'ext': 'm4a', 'vcodec': 'none'},
+        ]}
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()) as out, \
+                patch.object(ytdlp, 'ensure', return_value=(True, '')), patch.object(ytdlp, 'require'), \
+                patch.object(fetch_cli, 'find_js_runtimes', return_value=[]), \
+                patch.object(fetch_cli, 'extract_with_cookie_retry', return_value=(info, '')) as extract:
+            self.assertEqual(fetch_cli.main(['--url', 'https://youtu.be/fixture', '--out', root, '--playback']), 0)
+            self.assertFalse(extract.call_args.args[-1])
+            self.assertEqual(list(Path(root).iterdir()), [])
+        done = json.loads(out.getvalue().splitlines()[-1])
+        self.assertEqual([track['kind'] for track in done['tracks']], ['video', 'audio'])
+        self.assertEqual(done['tracks'][0]['headers'], {'User-Agent': 'fixture'})
 
     def test_wheel_paths(self):
         bad = ['/yt_dlp/escape.txt', '\\yt_dlp\\escape.txt', '//yt_dlp/escape.txt',

@@ -8,6 +8,7 @@ const root=fs.mkdtempSync(path.join(os.tmpdir(),'sf-cookie-fixture-'));
 let settings={fetch:{}},requests=[],throwCli=false;
 const youtube='# Netscape HTTP Cookie File\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tFAKE_YOUTUBE_FIXTURE\n.other.invalid\tTRUE\t/\tFALSE\t0\tignored\tFAKE_OTHER_SITE\n';
 const globals={fs,path,os:{tmpdir:()=>root},secretStore,normalizeBiliCookie:s=>s,
+  onlinePlaybackCache:new Map(),
   readAsrSettings:()=>structuredClone(settings),writeAsrSettings:s=>{settings=structuredClone(s);},fetchReady:()=>true,
   fetchSiteOf:url=>new URL(url).hostname.includes('bilibili')?'bilibili':'youtube',normalizeFetchUrl:s=>s,normalizePart:n=>n||1,
   readBody:(req,res,max,fn)=>fn(null,Buffer.from(JSON.stringify(req.data||{}))),

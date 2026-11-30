@@ -141,7 +141,7 @@
 `asr-params.js`（Faster-Whisper / CrispASR 的参数 schema；Parakeet CUDA / whisper.cpp / VibeVoice 的旧 schema 保留但模型已停用），以及 fork 并入的 `align.js`、`asr-service.js`、`ass-group.js`、`danmaku.js`、`hotwords.js`、`mt-local.js`、`project-pack.js`、`realign-batch.js`（全片重校对的批量分段）、`reflect.js`、`region.js`、`region-merge.js`、`repair-words.js`、`srt-ass.js`（SRT→逐词 ASS 的纯逻辑）、`speech-gap.js` |
 | `editor/scripts/` | `fetch-vendor.js`（拉 libass）、`7z.exe`（7-Zip standalone，解 Faster-Whisper-XXL 的 .7z 运行时）与 `7z-README.txt`；`sea-launcher.cjs`、`tray.ps1`、图标生成脚本保留为旧 SEA/托盘链路，不进入 Electron payload |
 | `asr/` | Python 侧能力：`asr.py`、`asr_dual.py`、`asr_npu.py`、`asr_perf.py`、`vibevoice.py`、`diarize.py`、`qwen_asr.py`、`qwen_align.py`、`whisperx_asr.py`（WhisperX 转写/逐词对齐及运行时探针）、`whisper_npu.py`（OpenVINO Whisper NPU 转写与运行时探针）、`multitalker.py`、`mt_nllb.py`、`confidence.py`、`common.py`（分句/能量计算及 worker 父进程看护共用）；`asr/faster-whisper-xxl/`、`asr/runtime-whisperx/`、`asr/runtime-whisper-npu/` 为按需安装的运行时（不入库），`asr/settings.json` 为含密文本机设置（不入库） |
-| `asr/fetch/` | bilibili / YouTube 下载内核（见 §9） |
+| `asr/fetch/` | Bilibili / YouTube 下载内核、独立音轨下载与在线播放轨道解析（见 §8） |
 | `tests/` | Node/Python 测试与统一入口 `tests/run-all.mjs`；`tests/jsmod/` 是前端自动同步镜像（入库）；`electron-desktop-test.mjs` 检查 payload、旧版数据/路径/浏览器偏好迁移、路径与窗口安全边界，`electron-backend-smoke.mjs` 检查随包 Node、接口、重启保留数据与断线退出 |
 | `tools/` | 探针与验收脚本：`build-install.mjs`（旧链路事务构建入口）、`generate-studio.mjs`、`studio-install.mjs`、`repair15-regression.mjs`；Electron 安装构建改走 `desktop/` |
 | `tools/templates/studio.html` | Studio 入口的唯一上游模板，改界面先改模板再生成 |
@@ -612,6 +612,15 @@
   `loadPeaks()` 合并并发请求（video 与 prepare 两条路径同时要 peaks 时只下 1 次）。
   `setAss()` 末尾不再同步 `assPlayer.load(serialize())`，改由 `scheduleAssRender()` 在
   **首帧绘制后**再序列化并初始化 libass（期间换稿由代次作废），编辑器/字幕列表先出现。
+- **在线初稿媒体**：桌面初稿从 Bilibili / YouTube 链接启动时，`fetch_cli.py --audio-only` 只选独立
+  音轨。源音频留在项目的 `online-audio/`，供音频与波形重建，初稿沿用 `audio.wav` / `peaks.bin` 流水线。
+  `project.json` 的 `playbackSource` 只保存原链接、平台、分 P 与标题。`POST /api/projects/:id/playback-source` 写绑定，
+  空链接解除绑定，保留原有项目媒体及字幕。项目播放器经 `/playback` 拿同源轨道地址，由本机服务按 Range
+  转发来自该平台允许的媒体 CDN 的数据。视频直链只驻留在有上限的短期缓存，失效后重新解析。在线播放
+  沿用下载设置的登录态和 HTTP(S) 代理。硬字幕和视频导出仍使用本地视频文件。
+  已完成且已验证在线媒体链路。两站公开样本均只下载独立音轨并生成波形，浏览器验证出画、时间轴跳转、
+  分离音轨同步、换绑和本地音频回退。YouTube 另经 HTTP CONNECT 代理验证 Range 转发。
+  在线初稿接入既有识别流水线，真实识别与 Windows 安装版未重跑。
 - **初稿流水线**：创建 → 下载（`startFetchJob` → `asr/fetch/fetch_cli.py`，10 分钟无输出看门狗）→
   prepare（ffprobe → ffmpeg 抽 `audio.wav` + `peaks.bin`；**ASR 默认用原声 `mode='raw'`**，降噪版实测会让
   Whisper large-v2 的 WER 从 8.70% 升到 11.02%）→ ASR（Faster-Whisper-XXL / Parakeet NPU /
@@ -817,6 +826,10 @@
   选区重识别使用同一规则，让字幕渲染器在这些空格处断行。网址、域名和带点的英文缩写保留原文。
 
 ## 4. 前端与主题
+
+- **在线初稿与播放源**：新建稿件选「创建初稿」，在「在线获取视频源」填 Bilibili / YouTube 链接，可先解析
+  确认标题，之后只下载音频供识别。稿件内「设置 → 导入与音频 → 绑定播放源」可绑定、更换或解除链接，视频
+  使用原编辑器播放器、字幕叠加和时间轴定位。在线轨道读取失败时，有本地视频或项目音频就退回本地媒体。
 
 - **中文行只有人物名称**：ASS 中文行去掉行首人物标签、ASS 覆盖标签与空白后没有正文，或者可见文本只等于
   本行 Name 栏的人物名时，标为异常并归入「缺语言行」。这项判定不依赖角色标注开关。

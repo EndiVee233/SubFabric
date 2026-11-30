@@ -158,6 +158,7 @@ class Element extends Surface {
     if (!event.defaultPrevented && this.tagName === 'A' && this.href?.startsWith('#')) location.hash = this.href;
   }
   pause() { this.paused = true; }
+  load() { this.currentTime = 0; }
   play() { this.paused = false; return Promise.resolve(); }
 }
 function parseHtml(root, source) {

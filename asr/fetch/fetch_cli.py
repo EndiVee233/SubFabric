@@ -223,12 +223,17 @@ def main(argv=None) -> int:
     ap.add_argument("--cookies", default="", help="Cookie 文本（SESSDATA=...; bili_jct=... 或 JSON）")
     ap.add_argument("--cookies-file", default="", help="Netscape cookies.txt 路径")
     ap.add_argument("--cookies-from-browser", default="", help="从浏览器读 cookie: chrome/edge/firefox")
-    ap.add_argument("--proxy", default="", help="代理, 如 http://127.0.0.1:7890")
+    ap.add_argument("--proxy", default=os.environ.get("SUBFABRIC_FETCH_PROXY", ""),
+                    help="代理, 如 http://127.0.0.1:7890")
     ap.add_argument("--ffmpeg", default="", help="ffmpeg 可执行文件或其所在目录")
     ap.add_argument("--meta-out", default="", help="把视频信息写成这个 JSON（给 LLM 分角色用）")
     ap.add_argument("--simulate", action="store_true", help="只解析元数据, 不下载")
+    ap.add_argument("--playback", action="store_true", help="只解析供浏览器播放的直连音视频轨")
+    ap.add_argument("--audio-only", action="store_true", help="严格只下载独立音轨")
     ap.add_argument("--timeout", type=int, default=0, help="单次网络超时(秒), 0=yt-dlp 默认")
     a = ap.parse_args(argv)
+    if a.playback:
+        a.simulate = True
 
     url = a.url.strip()
     site = sel.site_of(url)
@@ -256,9 +261,10 @@ def main(argv=None) -> int:
         cookies = bili.read_netscape(cookies_file)
     created_cookie_file: Optional[Path] = None
     if cookies and site == "bilibili":
-        cookies_file = out_dir / "_bili_cookies.txt"     # 落在项目目录里, 下载收尾随项目一起删
-        bili.write_netscape(cookies, cookies_file)
-        created_cookie_file = cookies_file               # 本函数自己落盘的明文文件, 收尾必删
+        if a.cookies:
+            cookies_file = out_dir / "_bili_cookies.txt"
+            bili.write_netscape(cookies, cookies_file)
+            created_cookie_file = cookies_file
     try:
         log("Cookie: " + (bili.describe_login(cookies) if site == "bilibili"
                          else ("使用导入的 YouTube Cookie 文件" if cookies_file and cookies_file.exists()
@@ -276,6 +282,17 @@ def main(argv=None) -> int:
         js_runtimes = find_js_runtimes()
 
         fmt = sel.build_format_selector(url, a.quality, {}, a.custom_format)
+        if a.audio_only:
+            fmt = "bestaudio"
+        if a.playback:
+            # DASH 同样有可独立 Range 读取的 MP4/WebM 链接。清单与直播流不能直接作为这样的文件播放。
+            direct = "[protocol^=http][protocol!*=dash][protocol!*=m3u8]"
+            avc = direct + "[ext=mp4][vcodec^=avc1]"
+            webm = direct + "[ext=webm]"
+            audio = f"bestaudio{direct}[ext=m4a]/bestaudio{webm}"
+            fmt = f"best{avc}[height<=?1080]/best{webm}[height<=?1080]/" \
+                  f"(bestvideo{avc}[height<=?1080]/bestvideo{webm}[height<=?1080])+({audio})/" \
+                  f"bestvideo{avc}/bestvideo{webm}/best{avc}/best{webm}"
         # 日志里只留开头一段: bilibili 的 best 链会枚举"画质×编码×音质"几千字符, 整条打进日志会把界面刷爆
         log("格式选择: " + (fmt if len(fmt) <= 160 else fmt[:160] + " …(共 %d 字符, 完整表达式见 source.json)" % len(fmt)))
 
@@ -298,7 +315,8 @@ def main(argv=None) -> int:
                                   ("%.1f MB/s" % (sp / 1048576)) if sp else "-",
                                   ("%ds" % eta) if eta else "-")})
                 elif d.get("status") == "finished":
-                    emit({"type": "progress", "pct": 99, "msg": "下载完成, 正在合并音视频 …"})
+                    emit({"type": "progress", "pct": 99, "msg":
+                          "音频下载完成" if a.audio_only else "下载完成, 正在合并音视频 …"})
             except Exception:
                 pass
 
@@ -341,7 +359,6 @@ def main(argv=None) -> int:
                 "个别高清格式可能缺失；安装 Node.js 或 Deno 后自动启用完整解析")
         if a.proxy:
             opts["proxy"] = a.proxy
-            log("代理: " + a.proxy)
         if cookies_file and Path(cookies_file).exists():
             opts["cookiefile"] = str(cookies_file)
         elif a.cookies_from_browser:
@@ -361,6 +378,25 @@ def main(argv=None) -> int:
             return 4
         if info.get("_type") == "playlist" and info.get("entries"):
             info = info["entries"][0]
+        if a.playback and (not info or info.get("is_live")):
+            emit({"type": "error", "msg": "无法读取可跳转的点播视频"})
+            return 4
+        if a.playback:
+            selected = info.get("requested_formats") or [info]
+            tracks = []
+            for stream in selected:
+                if not stream.get("url"):
+                    continue
+                headers = stream.get("http_headers") or info.get("http_headers") or {}
+                tracks.append({
+                    "url": stream["url"],
+                    "ext": stream.get("ext"),
+                    "kind": "audio" if stream.get("vcodec") == "none" else "video",
+                    "headers": {key: value for key, value in headers.items()
+                                if key.lower() in ("user-agent", "referer", "origin")},
+                })
+            emit({"type": "done", "tracks": tracks, "meta": {"title": info.get("title") or ""}})
+            return 0
 
         # 真实落盘文件（合并后的）
         final_path = ""

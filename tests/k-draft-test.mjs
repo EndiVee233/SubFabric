@@ -21,21 +21,25 @@ assert.equal(draftKaraokeOptions({ karaokeStyle: 'invalid', karaokeBase: 'bad' }
 
 // Execute the actual link-create branch: no download or model worker is started.
 {
-  let saved, response;
-  const a = source.indexOf('      const fetchUrl = normalizeFetchUrl('), b = source.indexOf('      const vpRaw =', a);
+  let saved, response, fetchOptions;
+  const a = source.indexOf('      const audioOnly = !!data.draft;'), b = source.indexOf('      const vpRaw =', a);
   assert.ok(a > 0 && b > a);
   const ctx = { data: { draft: true, fetch: { url: 'https://www.youtube.com/watch?v=fixture' }, ...options },
-    normalizeFetchUrl: x => x, fetchSiteOf: () => 'youtube', fetchReady: () => true,
+    normalizeFetchUrl: x => x, onlinePlaybackSource: x => ({ url: x.url, site: 'youtube', part: 1 }),
+    fetchSiteOf: () => 'youtube', fetchReady: () => true,
     modelById: () => ({ id: 'fixture', engine: 'test' }), resolveAsrModel: () => ({ id: 'fixture' }), draftAllowedOf: () => true,
     projDir: id => '/isolated/' + id, fs: { mkdirSync() {} }, draftOutputPlan: async () => ({ wordLevel: true, align: false }),
     draftKaraokeOptions, FETCH_STAGE: 'fetch', writeMeta: m => { saved = m; }, readMeta: () => saved,
-    metaView: x => x, pushDraftLog() {}, normalizePart: () => 1, startFetchJob: async () => {}, finishDraft() {},
+    metaView: x => x, pushDraftLog() {}, normalizePart: () => 1, startFetchJob: async (_id, opts) => { fetchOptions = opts; }, finishDraft() {},
     res: {}, sendJson: (_res, status, data) => { response = { status, data }; } };
   await vm.runInNewContext('(async()=>{' + source.slice(a,b) + '})()', ctx);
   assert.equal(response.status, 200);
   assert.equal(saved.draft.karaokeStyle, 'k', 'link draft keeps the selected karaoke style');
   assert.equal(saved.draft.karaokeSweep, true, 'link draft keeps sweep');
   assert.equal(saved.draft.karaokeBase, '#123ABC', 'link draft keeps unsung color');
+  assert.equal(saved.playbackSource.url, ctx.data.fetch.url);
+  assert.equal(saved.video.path, '');
+  assert.equal(fetchOptions.audioOnly, true, 'link draft sends only audio to the download pipeline');
 }
 // Existing-project batch start uses the same normalization rather than resetting sweep/base.
 {

@@ -18,7 +18,7 @@ const root = path.resolve(import.meta.dirname, '..');
 const src = fs.readFileSync(path.join(root, 'editor/js/project.js'), 'utf8').replace(/\r\n/g, '\n');
 const main = fs.readFileSync(path.join(root, 'editor/js/main.js'), 'utf8').replace(/\r\n/g, '\n');
 const openStart = src.indexOf('async function openProject(');
-const openEnd = src.indexOf('\n  function promptRelink(', openStart);
+const openEnd = src.indexOf('\n  async function loadProjectMedia(', openStart);
 assert.ok(openStart > 0 && openEnd > openStart, 'openProject 存在');
 const open = src.slice(openStart, openEnd);
 
@@ -30,8 +30,10 @@ const projectAt = open.indexOf('state.project = { id: pid, meta: m, loadPeaks }'
 const routeAt = open.indexOf('routeSub(text, name)');
 assert.ok(projectAt > 0 && routeAt > projectAt, '先装项目身份再同步构建一次字幕');
 assert.doesNotMatch(open, /__realignRefresh/, '不再在打开末尾整份重建第二次');
-assert.ok(open.indexOf('loadVideoUrl(') < routeAt, '视频请求在同步解析之前就开始');
-assert.ok(open.indexOf('handlePrepare(m)') < routeAt, '波形请求在同步解析之前就开始');
+const loadAt = open.indexOf('loadProjectMedia(state.project)');
+const prepareAt = open.indexOf('handlePrepare(m)');
+assert.ok(loadAt > projectAt && loadAt < routeAt, '视频请求在同步解析之前就开始');
+assert.ok(prepareAt > projectAt && prepareAt < routeAt, '波形请求在同步解析之前就开始');
 
 assert.match(src, /let peaksInFlight = null, peaksTarget = null;/, 'peaks 并发请求合并');
 assert.match(src, /if \(peaksInFlight && peaksTarget === project\) return peaksInFlight;/, '同一项目复用进行中的 peaks 请求');

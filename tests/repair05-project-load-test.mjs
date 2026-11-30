@@ -34,7 +34,7 @@ globalThis.fetch = async (url, opts = {}) => {
 };
 let peakCalls = 0;
 let projectDuringRoute = null;
-const api = initProjects({ state, video: { pause() {} }, timeline: { setPeaks() { peakCalls++; } }, panel: { showConfirm() {} }, toast() {},
+const api = initProjects({ state, video: { pause() {}, removeAttribute() {}, load() {} }, timeline: { setPeaks() { peakCalls++; } }, panel: { showConfirm() {} }, toast() {},
   routeSub(value) { projectDuringRoute = state.project && state.project.id; text = value; state.srtCues = [{ start: 0, end: 2, lines: [value.split('\n')[2]] }]; },
   loadVideoUrl() {}, setPlaybackAudioMode() {} });
 await api.openProject('A'); assert.equal(state.project.id, 'A');

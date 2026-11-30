@@ -457,7 +457,8 @@ export function initProjects(ctx) {
       workloadSection.hidden = false;
     }
     detailName.value = project.name || '';
-    $('#detail-video').textContent = project.fetching ? '正在下载…' : (project.video && project.video.name || '未关联视频');
+    $('#detail-video').textContent = project.fetching ? '正在下载…'
+      : project.playbackSource?.title || (project.playbackSource && '在线播放') || project.video?.name || '未关联视频';
     $('#detail-subtitle').textContent = (project.subtitle && project.subtitle.name) || '尚无字幕';
     $('#detail-format').textContent = String((project.subtitle && project.subtitle.format) || (project.draft ? '初稿' : '—')).toUpperCase();
     $('#detail-created').textContent = fmtDate(project.createdAt) || '—';
@@ -761,7 +762,7 @@ export function initProjects(ctx) {
       toast('音频/波形提取失败: ' + msg, 4200);
       if (/没有音轨/.test(msg)) return;
     }
-    if (!m.hasPeaks && m.videoExists) retryPrepare();
+    if (!m.hasPeaks && (m.videoExists || m.sourceAudio)) retryPrepare();
   }
   async function retryPrepare() {
     const project = state.project;
@@ -807,7 +808,8 @@ export function initProjects(ctx) {
     const saved = localStorage.getItem('sf-audio-mode');
     const mode = saved || (m.audio && m.audio.mode) || 'raw';
     if (sel) sel.value = mode;
-    setPlaybackAudioMode(mode, !!m.hasAudio, bustCache);
+    const media = state.project?.media;
+    setPlaybackAudioMode(media?.audioOnly ? null : mode, !!m.hasAudio, bustCache, media?.onlineTrack);
   }
   async function regenAudio() {
     if (!state.project) return;
@@ -840,7 +842,8 @@ export function initProjects(ctx) {
     const hasAudio = !!(state.project && state.project.meta && state.project.meta.hasAudio);
     // 播放音轨立刻切: 未提取过的那一侧只能先退回视频原声(无法凭空变出降噪音频)
     const playable = want === 'raw' ? null : (want === cur ? want : null);
-    setPlaybackAudioMode(playable, hasAudio);
+    const media = state.project?.media;
+    setPlaybackAudioMode(media?.audioOnly ? null : playable, hasAudio, false, media?.onlineTrack);
     localStorage.setItem('sf-audio-mode', want);   // 记住用户显式选择(默认未降噪)
     if (want === cur) toast(t(want === 'denoise' ? '已切换为降噪后音频播放' : '已切换为原视频音频播放'), 3200);
     else toast(t('已切换播放音轨；识别与波形仍是「' + (cur === 'raw' ? '原视频' : '降噪后')
@@ -917,18 +920,14 @@ export function initProjects(ctx) {
       pendingText = null;
       // 2) 视频: 按保存的路径经服务端 Range 流式播放; 失效则要求重选
       pendingPlayback = { id: pid, time: startAt ?? readPlayback(pid) };
-      if (m.videoExists && m.video && m.video.path) {
-        loadVideoUrl('/api/media?path=' + encodeURIComponent(m.video.path), m.video.name);
-      } else {
-        promptRelink(m);
-      }
+      syncPlaybackSourceField(m);
+      void loadProjectMedia(state.project);
       // 3) 波形/音频: 就绪直接读, 没就绪轮询
       handlePrepare(m);
       /* 时间轴的逐块浮现要等波形画上去再开始；这里告诉它"这个稿件有没有波形可等"，
        * 无音轨/无视频的项目就不白等 2.5 秒（见 Timeline._armBlockEntrance）。 */
       const noAudio = /没有音轨/.test(String((m.prepare && m.prepare.error) || ''));
       timeline.setBlockEntranceWaveExpected?.(!noAudio && (!!m.hasPeaks || !!m.videoExists));
-      syncAudioModeUI(m);          // 音频源下拉回显 + 播放音轨(降噪后→audio.wav 接管发声)
       // 4) 同步解析 + 首次构建（只此一次）
       routeSub(text, name);
       setSaveState('', '自动保存已开启');
@@ -946,6 +945,102 @@ export function initProjects(ctx) {
     if (typeof window.__notesReload === 'function') window.__notesReload();
     if (resumeRerecog) resumeRerecog(pid);   // 接回后台还在跑的「选区重新识别」任务(刷新后也能看到进度/拿到结果)
   }
+
+  async function loadProjectMedia(project) {
+    const m = project.meta;
+    const media = project.media = { onlineTrack: '', audioOnly: false };
+    const current = () => state.project === project && project.media === media;
+    const base = '/api/projects/' + encodeURIComponent(project.id);
+    video.pause();
+    setPlaybackAudioMode(null, false);
+    const fallback = () => {
+      if (m.videoExists && m.video?.path) {
+        loadVideoUrl('/api/media?path=' + encodeURIComponent(m.video.path), m.video.name);
+      } else if (m.hasAudio) {
+        media.audioOnly = true;
+        loadVideoUrl(base + '/audio', m.name);
+      } else if (!m.playbackSource) {
+        promptRelink(m);
+      }
+      syncAudioModeUI(m);
+    };
+    if (!m.playbackSource) {
+      if (!m.videoExists && !m.hasAudio) { video.removeAttribute('src'); video.load(); }
+      fallback();
+      return;
+    }
+    video.removeAttribute('src');
+    video.load();
+    const playbackFailed = () => {
+      media.onlineTrack = '';
+      toast(m.videoExists || m.hasAudio ? '在线播放不可用，已切换到本地媒体' : '在线播放不可用，请检查网络或重新绑定播放源', 4800);
+      fallback();
+    };
+    try {
+      const r = await fetch(base + '/playback');
+      const result = await r.json();
+      if (!current()) return;
+      if (!r.ok || !result.video) { playbackFailed(); return; }
+      media.onlineTrack = result.audio || '';
+      loadVideoUrl(result.video, result.title || m.name, true);
+      syncAudioModeUI(m);
+      const src = video.src;
+      const abort = new AbortController();
+      video.addEventListener('emptied', () => { if (!current() || video.src !== src) abort.abort(); }, { signal: abort.signal });
+      video.addEventListener('error', () => {
+        abort.abort();
+        if (!current() || video.src !== src) return;
+        if (!pendingPlayback) pendingPlayback = { id: project.id, time: video.currentTime };
+        playbackFailed();
+      }, { once: true, signal: abort.signal });
+    } catch {
+      if (current()) playbackFailed();
+    }
+  }
+
+  const playbackSourceInput = $('#set-playback-source');
+  const bindPlaybackButton = $('#btn-bind-playback');
+  const unbindPlaybackButton = $('#btn-unbind-playback');
+  function syncPlaybackSourceField(m) {
+    if (!playbackSourceInput) return;
+    playbackSourceInput.value = m?.playbackSource?.url || '';
+    unbindPlaybackButton.hidden = !m?.playbackSource;
+  }
+  async function savePlaybackSource(clear = false) {
+    const project = state.project;
+    if (!project || bindPlaybackButton.disabled) return;
+    const url = clear ? '' : normalizeVideoUrl(playbackSourceInput.value);
+    if (!clear && !url) {
+      toast('请输入 Bilibili 或 YouTube 视频链接', 3000);
+      playbackSourceInput.focus();
+      return;
+    }
+    playbackSourceInput.disabled = bindPlaybackButton.disabled = unbindPlaybackButton.disabled = true;
+    bindPlaybackButton.textContent = clear ? '绑定' : '解析中…';
+    try {
+      const response = await fetch('/api/projects/' + encodeURIComponent(project.id) + '/playback-source', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }),
+      });
+      const meta = await response.json();
+      if (state.project !== project) return;
+      if (!response.ok) { toast(meta.error || '保存播放源失败', 4200); return; }
+      pendingPlayback = { id: project.id, time: video.currentTime };
+      project.meta = meta;
+      syncPlaybackSourceField(meta);
+      toast(clear ? '已解除播放源绑定' : '已绑定在线播放源', 3000);
+      void loadProjectMedia(project);
+    } catch {
+      if (state.project === project) toast('保存播放源失败', 4200);
+    } finally {
+      playbackSourceInput.disabled = bindPlaybackButton.disabled = unbindPlaybackButton.disabled = false;
+      bindPlaybackButton.textContent = '绑定';
+    }
+  }
+  bindPlaybackButton?.addEventListener('click', () => savePlaybackSource());
+  unbindPlaybackButton?.addEventListener('click', () => savePlaybackSource(true));
+  playbackSourceInput?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); void savePlaybackSource(); }
+  });
 
   function promptRelink(m) {
     panel.showConfirm('找不到视频文件',
@@ -1002,14 +1097,15 @@ export function initProjects(ctx) {
   /** 结构字段变化才重建卡片；进度、消息与修改时间就地更新，避免每次 touchMeta 重建动画。 */
   function cardSig(p) {
     const dr = p.draft || null;
-    return [p.name, p.format, p.videoExists ? 1 : 0, p.fetching ? 1 : 0,
+    return [p.name, p.format, p.videoExists ? 1 : 0, p.fetching ? 1 : 0, p.playbackSource?.url, p.hasAudio,
       (p.prepare && p.prepare.status) || '', p.video && p.video.name, p.subName || '',
       dr ? [dr.status, dr.stage, dr.pendingTranslate, dr.lines,
         dr.translated ? 1 : 0, dr.skippedTranslate ? 1 : 0].join('|') : '',
     ].join('\u0001');
   }
   function cardMeta(p) {
-    return `${p.fetching ? '正在下载…' : (p.video && p.video.name || '无视频')} · ${p.subName || (p.draft ? '初稿处理中…' : '还没字幕')} · 修改于 ${fmtDate(p.modifiedAt)}`;
+    const media = p.fetching ? '正在下载…' : p.playbackSource ? '在线播放' : p.video?.name || (p.hasAudio ? '本地音频' : '无视频');
+    return `${media} · ${p.subName || (p.draft ? '初稿处理中…' : '还没字幕')} · 修改于 ${fmtDate(p.modifiedAt)}`;
   }
   /** 下载、提取、识别等真实活动置顶；失败/暂停的无字幕稿件不能一直占据活动区。 */
   function isCreating(p) {
@@ -1096,7 +1192,8 @@ export function initProjects(ctx) {
       }
       if (!card) { card = document.createElement('div'); card.dataset.id = p.id; }
       cards.push(card);
-      card.className = 'proj-card' + (p.videoExists || p.fetching ? '' : ' proj-missing');
+      const mediaAvailable = p.videoExists || p.fetching || p.playbackSource || p.hasAudio;
+      card.className = 'proj-card' + (mediaAvailable ? '' : ' proj-missing');
       card.tabIndex = 0; card.setAttribute('role', 'link'); card.setAttribute('aria-label', p.name);
       // 入场错峰: CSS 用 --i 算 animation-delay（上限 12 档, 项目多了也不会等太久）
       card.style.setProperty('--i', String(Math.min(cardIdx++, 12)));
@@ -1147,7 +1244,7 @@ export function initProjects(ctx) {
       const fmt = p.format;
       const badge = fmt === 'srt' ? 'SRT' : (fmt === 'ass' ? 'ASS' : (dr ? '初稿' : 'ASS'));
       const locked = !!dr && !hasSub;           // 还没有字幕文件时进去也没内容可读（失败在识别阶段就是这种）
-      const missingTag = (p.videoExists || p.fetching) ? '' : ` <span class="pc-missing">${ico('alert')}找不到这个视频</span>`;
+      const missingTag = mediaAvailable ? '' : ` <span class="pc-missing">${ico('alert')}找不到这个视频</span>`;
       /* UWP 设计稿的 cover/body/badges/actions：状态与“可编辑”放在独立 badges 行，
          标题只保留项目名，避免徽标挤进标题造成换行。 */
       const badges = `${stChip}${hasSub && !locked ? `<span class="pc-st st-done">${t('可编辑')}</span>` : ''}`;
@@ -5371,6 +5468,7 @@ async function renderAsrModels(providedStatus = null) {
     return '识别模型还没就绪';
   }
   function npDefaultHint() {
+    if (npMode === 'draft' && !npVideo.path && $('#np-url')?.value.trim()) return '只下载音频生成初稿，稿件里可以在线播放视频';
     return npMode === 'draft'
       ? '创建后在左侧「处理进度」里显示下载与识别进度'
       : '音频和波形会自动存进项目，下次打开就不用重新生成；字幕边改边存';
@@ -5921,7 +6019,7 @@ async function renderAsrModels(providedStatus = null) {
         if (!r0.ok) { toast(m0.error || '创建失败', 4200); return; }
         /* 不跳走：留在新建页，把下载/识别/分句/翻译的细进度直接铺在「处理进度」卡里。 */
         if (m0.id) startNpDraftProgress(m0.id);
-        toast('已开始下载并识别，进度就在左侧「处理进度」里', 5600);
+        toast('已开始下载音频，进度在左侧「处理进度」', 5600);
       } catch (e) {
         toast('创建失败: ' + e.message, 3600);
       } finally {
@@ -6061,6 +6159,8 @@ async function renderAsrModels(providedStatus = null) {
     const r2 = $('#set-regen-audio-row');
     if (r1) r1.hidden = !on;
     if (r2) r2.hidden = !on;
+    const playbackSourceRow = $('#set-playback-source-row');
+    if (playbackSourceRow) playbackSourceRow.hidden = !on;
   }
   function applyHash() {
     /* 首次启动 / 手动重开欢迎界面：不让底下的路由跑起来，也不让 App 可交互。

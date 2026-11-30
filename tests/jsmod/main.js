@@ -480,11 +480,12 @@ async function uploadWaveform(file) {
 }
 
 /* ═══════════ 视频加载 ═══════════ */
-function loadVideoUrl(url, name) {
+function loadVideoUrl(url, name, streaming = false) {
   ++waveLoadGen;
   // 换视频源前, 释放上一个已确定不再使用的 blob URL(本地文件用完后防泄漏); 同一 URL 不重复 revoke
   const old = state.videoUrl;
   if (old && old !== url && String(old).startsWith('blob:')) URL.revokeObjectURL(old);
+  video.preload = streaming ? 'metadata' : 'auto';
   video.src = url;
   state.videoUrl = url;
   state.videoName = name || '';
@@ -650,49 +651,54 @@ window.__sfSeek = requestSeek;
  * 方便用户直接试听判断降噪是否过头/不够; 音频源=原视频: 视频正常出声。 */
 const altAudio = new Audio();
 altAudio.preload = 'auto';
-let altMode = null;                    // null=视频原声 | 'denoise'=audio.wav 接管发声
+let altMode = null;                    // null=视频原声 | 'denoise'=audio.wav | 'online'=分离的在线音轨
 let altUrl = '';                       // 当前已加载的音频地址(避免重复 reload)
-function setPlaybackAudioMode(mode, hasAudio, bustCache) {
-  const useAlt = !!(mode === 'denoise' && hasAudio && state.project);
-  altMode = useAlt ? 'denoise' : null;
-  if (useAlt) {
-    const url = `/api/projects/${state.project.id}/audio` + (bustCache ? '?v=' + Date.now() : '');
+let muteVideoForAlt = false;
+function setPlaybackAudioMode(mode, hasAudio, bustCache, onlineTrack) {
+  altMode = !state.project ? null : mode === 'denoise' && hasAudio ? 'denoise' : onlineTrack ? 'online' : null;
+  const wasForced = muteVideoForAlt;
+  muteVideoForAlt = altMode === 'denoise' && !onlineTrack;
+  if (muteVideoForAlt || wasForced) video.muted = muteVideoForAlt;
+  altAudio.volume = video.volume;
+  altAudio.muted = !muteVideoForAlt && video.muted;
+  if (altMode) {
+    const url = altMode === 'online' ? onlineTrack
+      : `/api/projects/${state.project.id}/audio` + (bustCache ? '?v=' + Date.now() : '');
     if (altUrl !== url) {              // 重新生成后带时间戳参数强制换新音频
       altUrl = url;
+      altAudio.preload = altMode === 'online' ? 'metadata' : 'auto';
       altAudio.src = url;
     }
-    video.muted = true;
-    if (!video.paused) { try { altAudio.currentTime = video.currentTime; } catch {} altAudio.play().catch(() => {}); }
+    if (!video.paused && video.readyState >= 3) { altSync(true); altAudio.play().catch(() => {}); }
   } else {
-    altMode = null;
     altAudio.pause();
     if (altUrl) { altUrl = ''; altAudio.removeAttribute('src'); }
-    video.muted = false;
   }
 }
 function altSync(hard) {
-  if (altMode !== 'denoise' || !altAudio.src || altAudio.readyState === 0) return;
+  if (!altMode || !altUrl || altAudio.readyState === 0) return;
   if (hard || Math.abs(altAudio.currentTime - video.currentTime) > 0.18) {
     try { altAudio.currentTime = video.currentTime; } catch {}
   }
 }
 video.addEventListener('play', () => {
-  if (altMode !== 'denoise') return;
+  if (!altMode) return;
   altAudio.playbackRate = video.playbackRate;
-  altSync(true);
-  altAudio.play().catch(() => {});
 });
 video.addEventListener('playing', () => {   // 视频已在播时才挂上 altAudio 的兜底
-  if (altMode === 'denoise' && altAudio.paused) { altSync(true); altAudio.play().catch(() => {}); }
+  if (altMode && altAudio.paused) { altSync(true); altAudio.play().catch(() => {}); }
 });
-video.addEventListener('pause', () => { if (altMode === 'denoise') altAudio.pause(); });
+altAudio.addEventListener('loadedmetadata', () => altSync(true));
+video.addEventListener('pause', () => altAudio.pause());
+video.addEventListener('waiting', () => { if (altMode && !muteVideoForAlt) altAudio.pause(); });
 video.addEventListener('seeking', () => altSync(true));
 video.addEventListener('seeked', () => altSync(true));
-video.addEventListener('ratechange', () => { if (altMode === 'denoise') altAudio.playbackRate = video.playbackRate; });
+video.addEventListener('ratechange', () => { if (altMode) altAudio.playbackRate = video.playbackRate; });
 video.addEventListener('timeupdate', () => altSync(false));   // 软同步: 漂移 >0.18s 才对齐
 video.addEventListener('volumechange', () => {
-  if (altMode === 'denoise' && !video.muted) { video.muted = true; return; }  // 降噪模式: 视频保持静音, 防止用户用原生控件取消静音后双声
-  altAudio.volume = video.volume;   // 只同步音量; muted 由 alt 模式自己管
+  if (muteVideoForAlt && !video.muted) { video.muted = true; return; }
+  altAudio.volume = video.volume;
+  altAudio.muted = !muteVideoForAlt && video.muted;
 });
 
 video.addEventListener('loadedmetadata', () => {
