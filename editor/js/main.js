@@ -2521,7 +2521,7 @@ function badReasonOf(sent) {
 const BAD_CATS = [
   { k: 'time',   t: '时间异常',   hint: '句时长≤0 / 时间解析失败 / 结束早于开始 / 中英时间不一致' },
   { k: 'overlap', t: '字幕重叠',  hint: '与其它字幕时间相交，或英文行内部有重复切片' },
-  { k: 'lang',   t: '缺语言行',   hint: '只有中文没有英文，或只有英文没有中文' },
+  { k: 'lang',   t: '缺语言行',   hint: '其中一种语言缺少正文，包括中文行只有人物名称' },
   { k: 'role',   t: '角色问题',   hint: '英文行首有角色标签，或中文字幕行首没标 [人物]' },
   { k: 'words',  t: '逐词异常',   hint: '逐词数量不足，或逐词高亮不是 0→1→2… 的对角线顺序' },
 ];
@@ -2539,7 +2539,7 @@ function classifyBadReason(reason) {
   if (/英文行重叠/.test(s)) return 'overlap';
   if (/^字幕重叠$/.test(s)) return 'overlap';
   // 缺语言行
-  if (/单中文行|单英文行/.test(s)) return 'lang';
+  if (/单中文行|单英文行|中文行只有人物名称/.test(s)) return 'lang';
   // 角色 / 方括号
   if (/英文行首有角色标签/.test(s)) return 'role';
   if (/未标注角色/.test(s)) return 'role';
@@ -2675,6 +2675,14 @@ function markBadRows(items) {
       // 新建的空行(isNew)在用户输入前不算 —— 否则刚拖出来的块立刻变坏行。
       // 用户在设置里禁用角色标注时(state.roleAnnot === false)整类跳过。
       const hasRoleTag = !!speakerTextTagOf(zhS);
+      // 人物标签不算译文正文，角色标注开关不影响这项缺译文检查。
+      const zhEventText = zhS?.events?.[0]?.text || '';
+      const zhName = String(zhS?.proto?.name || '').trim();
+      const zhBody = hasRoleTag ? stripSpeakerTag(zhEventText) : null;
+      if ((zhBody?.removed && !assPlainText(zhBody.text).trim())
+          || (!hasRoleTag && zhName && assPlainText(zhEventText).trim() === zhName)) {
+        reasons.push('中文行只有人物名称');
+      }
       if (state.roleAnnot !== false && !it.isNew && (!it.speaker || (zhS && !hasRoleTag))) reasons.push('未标注角色');
       // 英文行逐词缺词(切片数 < 单词数) —— 用户报的 bug#3(缺词无警告)。
       // 注: 反向的「逐词多余」(同一词被重复高亮) 在真实文件里很常见(本示例 57 行),

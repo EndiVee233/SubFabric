@@ -962,7 +962,7 @@
     },
     {
       "file": "editor/js/main.js",
-      "sha256": "b8747e8ab856e14cc2e7d95533b43f624eb836302ffc70434d0effd702fa76eb",
+      "sha256": "a0fe2475d6565a60ac5cf9f09364ed8a8c0b58f78a38083ad9bf73f5fa552ce4",
       "ids": [],
       "dynamicIds": [
         "${escapeHtml(n.id)}",
@@ -1013,199 +1013,199 @@
           "method": "createElement"
         },
         {
-          "line": 2994,
+          "line": 3002,
           "method": "replaceChildren"
         },
         {
-          "line": 2994,
+          "line": 3002,
           "method": "replaceChildren"
         },
         {
-          "line": 3005,
+          "line": 3013,
           "method": "innerHTML"
         },
         {
-          "line": 3192,
+          "line": 3200,
           "method": "innerHTML"
         },
         {
-          "line": 3201,
+          "line": 3209,
           "method": "innerHTML"
         },
         {
-          "line": 3252,
+          "line": 3260,
           "method": "innerHTML"
         },
         {
-          "line": 3306,
+          "line": 3314,
           "method": "innerHTML"
         },
         {
-          "line": 4113,
+          "line": 4121,
           "method": "innerHTML"
         },
         {
-          "line": 5830,
+          "line": 5838,
           "method": "innerHTML"
         },
         {
-          "line": 5831,
+          "line": 5839,
           "method": "innerHTML"
         },
         {
-          "line": 6037,
+          "line": 6045,
           "method": "innerHTML"
         },
         {
-          "line": 6055,
+          "line": 6063,
           "method": "innerHTML"
         },
         {
-          "line": 6142,
+          "line": 6150,
           "method": "innerHTML"
         },
         {
-          "line": 6227,
+          "line": 6235,
           "method": "innerHTML"
         },
         {
-          "line": 6253,
+          "line": 6261,
           "method": "innerHTML"
         },
         {
-          "line": 6332,
+          "line": 6340,
           "method": "innerHTML"
         },
         {
-          "line": 6757,
+          "line": 6765,
           "method": "innerHTML"
         },
         {
-          "line": 6761,
+          "line": 6769,
           "method": "createElement"
         },
         {
-          "line": 6763,
+          "line": 6771,
           "method": "innerHTML"
         },
         {
-          "line": 6811,
+          "line": 6819,
           "method": "innerHTML"
         },
         {
-          "line": 6977,
+          "line": 6985,
           "method": "createElement"
         },
         {
-          "line": 6979,
+          "line": 6987,
           "method": "innerHTML"
         },
         {
-          "line": 7520,
+          "line": 7528,
           "method": "innerHTML"
         },
         {
-          "line": 7585,
+          "line": 7593,
           "method": "innerHTML"
         },
         {
-          "line": 7746,
+          "line": 7754,
           "method": "innerHTML"
         },
         {
-          "line": 8076,
+          "line": 8084,
           "method": "createElement"
         },
         {
-          "line": 8124,
+          "line": 8132,
           "method": "createElement"
         },
         {
-          "line": 8146,
+          "line": 8154,
           "method": "innerHTML"
         },
         {
-          "line": 8148,
+          "line": 8156,
           "method": "innerHTML"
         },
         {
-          "line": 8148,
+          "line": 8156,
           "method": "innerHTML"
         },
         {
-          "line": 8311,
+          "line": 8319,
           "method": "createElement"
         },
         {
-          "line": 8339,
+          "line": 8347,
           "method": "createElement"
         },
         {
-          "line": 8350,
+          "line": 8358,
           "method": "innerHTML"
         },
         {
-          "line": 8455,
+          "line": 8463,
           "method": "innerHTML"
         },
         {
-          "line": 8479,
+          "line": 8487,
           "method": "insertAdjacentHTML"
         },
         {
-          "line": 8480,
+          "line": 8488,
           "method": "innerHTML"
         },
         {
-          "line": 8511,
+          "line": 8519,
           "method": "innerHTML"
         },
         {
-          "line": 8774,
+          "line": 8782,
           "method": "innerHTML"
         },
         {
-          "line": 8929,
+          "line": 8937,
           "method": "replaceChildren"
         },
         {
-          "line": 8935,
+          "line": 8943,
           "method": "innerHTML"
         },
         {
-          "line": 8980,
+          "line": 8988,
           "method": "innerHTML"
         },
         {
-          "line": 8981,
+          "line": 8989,
           "method": "innerHTML"
         },
         {
-          "line": 9002,
+          "line": 9010,
           "method": "innerHTML"
         },
         {
-          "line": 9015,
+          "line": 9023,
           "method": "innerHTML"
         },
         {
-          "line": 9344,
+          "line": 9352,
           "method": "createElement"
         },
         {
-          "line": 9349,
+          "line": 9357,
           "method": "innerHTML"
-        },
-        {
-          "line": 9358,
-          "method": "createElement"
-        },
-        {
-          "line": 9364,
-          "method": "createElement"
         },
         {
           "line": 9366,
+          "method": "createElement"
+        },
+        {
+          "line": 9372,
+          "method": "createElement"
+        },
+        {
+          "line": 9374,
           "method": "createElement"
         }
       ],
@@ -2249,7 +2249,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "893e8bac8296d1a2ee99c31acedf65bcdffe4ce51fd6268081a54002bd1af71f",
+      "sha256": "898feb9c7f9f6a35349b455b1dd3d48bae8300279852de94d48b55628343d985",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],

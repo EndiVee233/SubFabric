@@ -4,10 +4,13 @@
  * 为什么值得单测：`classifyBadReason` 靠正则匹配「原因文案」，而文案是在
  * markBadRows() 里手写的字符串。**改了文案却忘了改分类** → 那一类会静默混进
  * 「其它」，筛选看起来"少了行"却不报错。所以这里把 markBadRows 里真实存在的
- * 11 种文案逐条钉死，另外反向验证"不应该误判"的情况。
+ * 各种文案逐条钉死，另外反向验证"不应该误判"的情况。
  */
 
 import fs from 'node:fs';
+import vm from 'node:vm';
+import { assPlainText } from '../editor/js/ass.js';
+import { speakerTextTagOf, stripSpeakerTag } from '../editor/js/karaoke.js';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -49,6 +52,7 @@ const cases = [
   ['英文行重叠(重复字幕)', 'overlap'],
   ['单中文行(缺英文)', 'lang'],
   ['单英文行(缺中文)', 'lang'],
+  ['中文行只有人物名称', 'lang'],
   ['英文行首有角色标签', 'role'],
   ['未标注角色', 'role'],
   ['英文行缺词（逐词 8 个 / 文本 9 词）', 'words'],
@@ -85,6 +89,34 @@ ok(new Set(BAD_CATS.map(c => c.k)).size === BAD_CATS.length, '键不重复');
 // 每个类别的键都必须真的能被识别出来（否则界面上是个永远 0 的死选项）
 const usedKeys = new Set(cases.map(([, k]) => k));
 for (const c of BAD_CATS) ok(usedKeys.has(c.k), `类别 ${c.k}(${c.t}) 至少有一个真实原因指向它`);
+
+const state = { format: 'ass', roleAnnot: false };
+const rolePrefix = SRC.includes('function englishRolePrefix(')
+  ? slice('function englishRolePrefix(', '\n/**') : '';
+const markBadRows = vm.runInNewContext(
+  rolePrefix + slice('const BAD_CATS = [', '/* ═══════════ 视图模型重建') + '\nmarkBadRows',
+  { assPlainText, speakerTextTagOf, stripSpeakerTag, state },
+);
+const variants = [
+  { text: '[角色甲]', expected: true },
+  { text: String.raw`{\c&HFFFFFF&}[Alice / Bob]{\i0}\N\h`, expected: true },
+  { text: '角色甲', name: '角色甲', expected: true },
+  { text: String.raw`{\c&HFFFFFF&}[角色甲]\N现在开门`, expected: false },
+  { text: '[角色甲] [笑]', expected: false },
+  { text: '角色乙', name: '角色甲', expected: false },
+];
+for (const { text, name = '', expected } of variants) {
+  const item = { start: 0, end: 1, l1: assPlainText(text), l2: 'Open the door.',
+    ref: { zh: { start: 0, end: 1, proto: { name }, events: [{ text }] },
+      en: { start: 0, end: 1, text: 'Open the door.', events: [{ start: 0, end: 1 }] } } };
+  markBadRows([item]);
+  ok(item.bad === expected && item.badCats.includes('lang') === expected,
+    `角色标注关闭时，ASS 中文内容 ${text} ${expected ? '归为缺语言行' : '保留为正常'}`);
+}
+state.format = 'srt';
+const srt = { start: 0, end: 1, l1: '[角色甲]', l2: 'Open the door.' };
+markBadRows([srt]);
+ok(!srt.bad, 'SRT 仍沿用现有重叠检测');
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
