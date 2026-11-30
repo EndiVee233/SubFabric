@@ -72,6 +72,9 @@ assert.equal(out.segments[0].words.length, 2);
 assert.equal(out.segments[0].confidence.score, 0.85);
 assert.equal(out.segments[0].confidence.parts.token, 0.85);
 assert.equal(out.segments[1].text, 'Next');
+// 有真词时间就必须保留原值：不能被“按词数均分”覆盖成长度相同的假时间
+assert.deepEqual(out.segments[0].words.map(w => [w.start, w.end]), [[0, 0.5], [0.5, 1.0]]);
+assert.equal(out.segments[1].words[0].start, 2.1);
 
 // 没有词级时间戳时按词数均分（不能整段丢失）
 const noWords = toSegments({ segments: [{ start: 10, end: 12, text: 'one two three four' }] });

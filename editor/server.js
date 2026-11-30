@@ -4563,6 +4563,13 @@ async function runFasterWhisper(wav, modelDir, onProgress, opts) {
               try { fs.copyFileSync(outPath, path.join(outRoot, 'fw-raw.json')); } catch {}
             }
             try {
+              /* 要了词级时间却拿不到词表 = XXL 的 --word_timestamps 没生效；toSegments 会把
+               * 每段按词数均分（等长、首尾相接），逐词高亮和句首都会失真。这里必须明说，
+               * 否则用户只会看到「逐词时间戳不准」，无法判断是引擎参数没传下去。 */
+              if (o.wordTimestamps === true && !/"words"\s*:\s*\[\s*\{/.test(raw)) {
+                o.onLog?.('[警告] 引擎未返回词级时间戳，本次逐词时间按句内均分'
+                  + '（检查模型参数「逐词时间戳」与本次任务的逐词开关）');
+              }
               const parsed = fasterWhisper.toSegments(raw);
               if (!parsed.segments.length) return reject(new Error('未识别到语音内容（Faster-Whisper 输出为空）'));
               resolve(parsed);
@@ -9905,6 +9912,10 @@ function startPrepare(id, videoPath, mode) {
       onLog: message => pushDraftLog(id, message),
       mdxState: {},
     };
+    /* 任务级「逐词」优先：勾了逐词就必须让引擎输出词级时间，不能被模型参数里残留的
+     * wordTimestamps=false 压制。否则 XXL 只给句级时间，toSegments 会按词数把整段均分
+     * （每词等长、首尾相接），逐词高亮和句首都变成假值 —— 2026-11-30 定位。 */
+    const effectiveWordTimestamps = wordLevel || mp.wordTimestamps !== false;
     setDraft(id, { status: 'running', stage: STAGE.asr, progress: 30, message: '启动识别引擎…' });
     // 长音频 → 先规划分片（静音优先）。短视频不走这里：不做静音检测、不切片，行为与以前完全一致。
     const durSec = Number(meta0.duration) || Number(meta0.prepare && meta0.prepare.duration) || 0;
@@ -9948,7 +9959,7 @@ function startPrepare(id, videoPath, mode) {
     if (model.engine === 'faster-whisper') {
       pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [提示] Faster-Whisper-XXL · CUDA · MDX 人声分离 ${mp.vocalExtract ? '开' : '关'}`
         + ` · VAD ${mp.vad ? '开（' + mp.vadMethod + ' / 阈值 ' + mp.vadThreshold + '）' : '关'}`
-        + ` · 逐词时间戳 ${mp.wordTimestamps ? '开' : '关'}`);
+        + ` · 逐词时间戳 ${effectiveWordTimestamps ? '开' : '关'}`);
     }
 
     // 识别完成后的收尾三段式: reseg(语义分句) → diarize(区分说话人) → 生成字幕 ——
@@ -10087,7 +10098,7 @@ function startPrepare(id, videoPath, mode) {
               progress: 30 + Math.round(((c.index + p / 100) / chunkPlan.length) * 45),
               message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：Whisper large-v2·CUDA·人声分离 … ' + p + '% ' + t,
             });
-          }, { ...mp, ...whisperOptions, outRoot: projDir(id) }),
+          }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id) }),
         }).then((r) => {
           if (whisperOptions.signal.aborted) return;
           try {
@@ -10103,7 +10114,7 @@ function startPrepare(id, videoPath, mode) {
       runFasterWhisper(wav, mdir, (pct, secs) => {
         const { p, t } = fwMsg(pct, secs);
         setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(p * 0.45), message: `识别中（Whisper large-v2·CUDA·人声分离）… ${p}% ${t}` });
-      }, { ...mp, ...whisperOptions, outRoot: projDir(id) }).then(r => {
+      }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id) }).then(r => {
         if (whisperOptions.signal.aborted) return;
         try {
           fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
