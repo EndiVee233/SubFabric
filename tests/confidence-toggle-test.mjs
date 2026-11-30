@@ -145,7 +145,9 @@ ok(/if \(confMode === 'off'\)/.test(SRC), 'off 档有专门分支');
 ok(/const n = stripConfidence\(d\.segments\)/.test(SRC), 'off 档调用 stripConfidence');
 // 必须在 finishAsr（= 所有识别路径的汇合点）里，且早于语义分句
 const iFinish = SRC.indexOf('const finishAsr = async () =>');
-const iStrip = SRC.indexOf('if (confMode === \'off\')');
+// 分片流式路径（startChunkPost）也有一处 strip；这里只校验 finishAsr 内的那一处，
+// 必须从 iFinish 之后开始找，否则会命中前一处而误判。
+const iStrip = SRC.indexOf('if (confMode === \'off\')', iFinish);
 const iResegCall = SRC.indexOf('runDraftReseg(id)', iFinish);
 ok(iFinish > 0 && iStrip > iFinish, 'strip 在 finishAsr 内部');
 ok(iStrip < iResegCall, 'strip 早于语义分句（否则 ASS 注释已经写进去了）');
