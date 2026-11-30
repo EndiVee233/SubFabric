@@ -136,7 +136,7 @@
 | `editor/js/project.js`、`editor/js/studio.js`、`editor/js/storage.js` | 桌面设置的业务表单与热词自动保存、设置分类和路由、存储扫描与清理界面 |
 | `editor/js/effect-schemes.js`、`editor/js/subtitle-scheme-preview.js`、`editor/js/postprocess.js` | 桌面字幕方案管理与选择、示例视频的 libass 预览、稿件快照归一化与 ASS 后处理 |
 | `editor/collab-session.js` | 联机编辑会话核心，维护条目映射、版本、租约、回执和每位成员的撤销历史。持久化由主机项目服务提供。 |
-| `editor/collab-loopback.js`、`editor/collab-discovery.js`、`editor/collab.html` | 独立协作 HTTP/SSE、局域网发现、加入审批、成员区段和校对页。 |
+| `editor/collab-loopback.js`、`editor/collab-discovery.js`、`editor/collab.html` | 独立协作 HTTP/SSE、局域网发现、加入审批、成员区段、共享播放与校对页。 |
 | `editor/*.js`（顶层） | 后端 CJS 辅助模块：`cast.js`、`llm-text.js`、`reseg.js`、`k-line.js`、`fonts.js`、`secret-store.js`、`asr-chunks.js`（长音频分片、跨片去重和初稿语义队列）、`audio-slice.js`、`bcut-asr.js`、`capcut-asr.js`、`faster-whisper.js`（Whisper large-v2 参数/JSON 适配与 MDX 重试）、`glossary-repair.js`（术语表拼写修复，所有 ASR 共用）、`hardsub.js`（视频导出，见 §11）、`ffmpeg-tool.js`（ffmpeg 定位与自动下载）、
 `asr-params.js`（Faster-Whisper / CrispASR 的参数 schema；Parakeet CUDA / whisper.cpp / VibeVoice 的旧 schema 保留但模型已停用），以及 fork 并入的 `align.js`、`asr-service.js`、`ass-group.js`、`danmaku.js`、`hotwords.js`、`mt-local.js`、`project-pack.js`、`realign-batch.js`（全片重校对的批量分段）、`reflect.js`、`region.js`、`region-merge.js`、`repair-words.js`、`srt-ass.js`（SRT→逐词 ASS 的纯逻辑）、`speech-gap.js` |
 | `editor/scripts/` | `fetch-vendor.js`（拉 libass）、`7z.exe`（7-Zip standalone，解 Faster-Whisper-XXL 的 .7z 运行时）与 `7z-README.txt`；`sea-launcher.cjs`、`tray.ps1`、图标生成脚本保留为旧 SEA/托盘链路，不进入 Electron payload |
@@ -616,11 +616,15 @@
   音轨。源音频留在项目的 `online-audio/`，供音频与波形重建，初稿沿用 `audio.wav` / `peaks.bin` 流水线。
   `project.json` 的 `playbackSource` 只保存原链接、平台、分 P 与标题。`POST /api/projects/:id/playback-source` 写绑定，
   空链接解除绑定，保留原有项目媒体及字幕。项目播放器经 `/playback` 拿同源轨道地址，由本机服务按 Range
-  转发来自该平台允许的媒体 CDN 的数据。视频直链只驻留在有上限的短期缓存，失效后重新解析。在线播放
+  转发来自该平台允许的媒体 CDN 的数据。画质上限为 1080p60，按分辨率、帧率降级，在同一排序中比较合并流与分轨，
+  能读取 Range 的轨道才用于播放。视频直链只驻留在有上限的短期缓存，失效后重新解析。在线播放
   沿用下载设置的登录态和 HTTP(S) 代理。硬字幕和视频导出仍使用本地视频文件。
   已完成且已验证在线媒体链路。两站公开样本均只下载独立音轨并生成波形，浏览器验证出画、时间轴跳转、
   分离音轨同步、换绑和本地音频回退。YouTube 另经 HTTP CONNECT 代理验证 Range 转发。
   在线初稿接入既有识别流水线，真实识别与 Windows 安装版未重跑。
+- **协作共享播放**：开房时读取稿件绑定的在线源。房间快照公布是否有播放源，获准成员以房间身份读取清单和实际画质，
+  播放器用与房间身份分开的临时凭证向主机请求视频与音频 Range。同房间共用主机的解析缓存及下载设置，
+  成员端接收同源媒体地址，主机在成员离开或房间结束时停止相应的转发。
 - **初稿流水线**：创建 → 下载（`startFetchJob` → `asr/fetch/fetch_cli.py`，10 分钟无输出看门狗）→
   prepare（ffprobe → ffmpeg 抽 `audio.wav` + `peaks.bin`；**ASR 默认用原声 `mode='raw'`**，降噪版实测会让
   Whisper large-v2 的 WER 从 8.70% 升到 11.02%）→ ASR（Faster-Whisper-XXL / Parakeet NPU /
@@ -830,6 +834,8 @@
 - **在线初稿与播放源**：新建稿件选「创建初稿」，在「在线获取视频源」填 Bilibili / YouTube 链接，可先解析
   确认标题，之后只下载音频供识别。稿件内「设置 → 导入与音频 → 绑定播放源」可绑定、更换或解除链接，视频
   使用原编辑器播放器、字幕叠加和时间轴定位。在线轨道读取失败时，有本地视频或项目音频就退回本地媒体。
+- **协作校对页的主机播放源**：获准进房后自动加载，显示解析到的分辨率和帧率；点字幕可把自己的播放位置跳到句首。
+  主机及每位成员独立控制播放、定位和音量。只读成员也可播放，认领审批继续控制写入。
 
 - **中文行只有人物名称**：ASS 中文行去掉行首人物标签、ASS 覆盖标签与空白后没有正文，或者可见文本只等于
   本行 Name 栏的人物名时，标为异常并归入「缺语言行」。这项判定不依赖角色标注开关。
@@ -2668,7 +2674,8 @@ Electron ASAR 中四个程序模块逐字节等于固定源码，归档仅含它
 **实现状态：进行中。** 阶段 0 的共享编辑及 SEA 加载已完成且已验证。阶段 1 已接通实际回环房间，
 使用独立校对页、邀请链接、本机 HTTP 和 SSE。通过两个独立 Chromium 窗口验证了 SRT
 文字、整句时间和 ASS 词时的提交、同步、抢锁及关房时保留未提交输入。旧 PUT 流、后续整稿保存、
-翻译与删稿入口的隔离回归通过。已接入按成员撤销与重做。局域网发现和加入流程已接入。完整编辑器、跨物理设备 LAN、媒体与安装版仍待验收。
+翻译与删稿入口的隔离回归通过。已接入按成员撤销与重做、局域网发现、加入审批及绑定的在线播放源。
+共享在线播放已完成且已验证。完整编辑器、跨物理设备 LAN、本地视频共享与安装版仍待验收。
 
 **产品目标。** 一位主机打开现有稿件并邀请成员。主机与成员在同一份稿件上校对字幕，
 各自播放、定位和缩放时间轴。主机服务是唯一写入者，所有在线编辑都走同一提交队列。
@@ -2680,7 +2687,7 @@ Electron ASAR 中四个程序模块逐字节等于固定源码，归档仅含它
 | 能力 | 首版行为 |
 | --- | --- |
 | 校对 | 主机与已领到区域的成员可修改 SRT 或 ASS 文字、整句起止和逐词 ASS 的词时。成员只可编辑获批区域内的完整字幕。首版列表编辑与画面内编辑复用同一命令。 |
-| 旁观 | 成员加入后默认为只读。区域未获批时可浏览字幕。首版计划另提供共享媒体与预览、整个房间一键只读，以及主机踢出成员或结束房间。 |
+| 旁观 | 成员加入后默认为只读。区域未获批时可浏览字幕和播放主机绑定的在线媒体。首版计划另提供整个房间一键只读，以及主机踢出成员或结束房间。 |
 | 本机工作 | 主机负责保存与导出。导出先等待已提交的修改写盘，再按指定已保存版本生成输入快照；后续编辑继续，产物标明所用版本。完成快照接入前，首个内部测试版要求先结束协作再导出。 |
 | 结构及批量操作 | 插入、删除、拆分、合并、轨道、角色和样式变更在首版校对闭环通过后逐项接入。ASR、翻译、全片校词、重链接和整稿替换在房间活动期间禁止启动。开启房间前检查该稿件的活跃任务及其待写回结果。 |
 
@@ -2700,6 +2707,10 @@ Electron 房间窗口使用独立网络会话，只允许当前房间源，关�
 接口验证侧栏入口、创建、发现、加入审批、认领、编辑及撤销。隔离 Electron 运行还核对了房间独立窗口、独立会话及阻断返回主程序源的网络请求。跨两台物理设备及正式安装包仍待验收。
 专项入口为 `node tests/run-all.mjs collab-loopback-test.mjs collab-session-test.mjs collab-lan-test.mjs`，
 浏览器入口为 `node tools/collab-lan-browser-test.mjs`。
+
+共享播放在同一物理机器的两套 Chromium 独立会话经私网 IPv4 验证。YouTube 公共样本播放 1080p60，
+Bilibili 公共样本播放 1080p25。测试覆盖入房前拒绝访问、批准后只读播放、Range、音画同步、
+各自定位及离开后的媒体访问失效。专项回归覆盖高画质地址拒绝时降级和媒体凭证隔离。
 
 #### 区域认领
 

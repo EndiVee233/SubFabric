@@ -5853,6 +5853,26 @@ function playbackCdnUrl(raw, site) {
   } catch { return null; }
 }
 
+function playbackTracks(candidate, source) {
+  const tracks = {};
+  for (const track of candidate.tracks || []) {
+    const url = playbackCdnUrl(track.url, source.site);
+    const { kind, ext } = track;
+    if (!url || !((kind === 'video' && ['mp4', 'webm'].includes(ext))
+      || (kind === 'audio' && ['m4a', 'webm'].includes(ext)))) continue;
+    const headers = {};
+    for (const [key, val] of Object.entries(track.headers || {})) {
+      if (['user-agent', 'referer', 'origin'].includes(key.toLowerCase())
+        && typeof val === 'string' && !/[^\x20-\x7e]/.test(val) && val.length < 1024) headers[key] = val;
+    }
+    if (source.site === 'bilibili' && !Object.keys(headers).some(key => key.toLowerCase() === 'referer')) {
+      headers.Referer = 'https://www.bilibili.com/';
+    }
+    tracks[kind] = { url, headers, type: ext === 'm4a' ? 'audio/mp4' : kind + '/' + ext };
+  }
+  return tracks;
+}
+
 function resolveOnlinePlayback(id, source) {
   const cached = onlinePlaybackCache.get(id);
   if (cached?.url === source.url && cached.expires > Date.now()) return cached.result;
@@ -5867,24 +5887,31 @@ function resolveOnlinePlayback(id, source) {
     } finally {
       if (auth.dir) fs.rmSync(auth.dir, { recursive: true, force: true });
     }
-    const tracks = {};
-    for (const track of r.done?.tracks || []) {
-      const url = playbackCdnUrl(track.url, source.site);
-      const [kind, ext] = [track.kind, track.ext];
-      if (!url || !((kind === 'video' && ['mp4', 'webm'].includes(ext))
-        || (kind === 'audio' && ['m4a', 'webm'].includes(ext)))) continue;
-      const headers = {};
-      for (const [key, val] of Object.entries(track.headers || {})) {
-        if (['user-agent', 'referer', 'origin'].includes(key.toLowerCase())
-          && typeof val === 'string' && !/[^\x20-\x7e]/.test(val) && val.length < 1024) headers[key] = val;
+    // CDN 有时公布了高画质却拒绝读取。只探测一个 Range，立即关闭响应，失败继续比较候选。
+    const deadline = AbortSignal.timeout(12_000);
+    const rejected = new Set();
+    for (const candidate of r.done?.candidates || []) {
+      if (deadline.aborted) break;
+      const tracks = playbackTracks(candidate, source);
+      const required = Object.values(tracks);
+      if (!tracks.video || required.length !== candidate.tracks.length
+        || required.some(track => rejected.has(track.url.href))) continue;
+      const signal = AbortSignal.any([deadline, AbortSignal.timeout(2600)]);
+      const results = await Promise.all(required.map(async track => {
+        try {
+          const response = await openPlaybackTrack(track, source.site, f.proxy, 'GET', 'bytes=0-0', signal);
+          response.destroy();
+          if (response.statusCode === 206) return true;
+        } catch {}
+        rejected.add(track.url.href);
+        return false;
+      }));
+      if (results.every(Boolean)) {
+        return { tracks, title: String(r.done.meta?.title || '').slice(0, 300),
+          height: candidate.height, fps: candidate.fps, proxy: f.proxy };
       }
-      if (source.site === 'bilibili' && !Object.keys(headers).some(key => key.toLowerCase() === 'referer')) {
-        headers.Referer = 'https://www.bilibili.com/';
-      }
-      tracks[kind] = { url, headers, type: ext === 'm4a' ? 'audio/mp4' : kind + '/' + ext };
     }
-    if (!tracks.video) throw new Error(r.error === '在线播放源解析超时' ? r.error : '无法解析在线播放源，请检查链接、登录态和下载代理');
-    return { tracks, title: String(r.done.meta?.title || '').slice(0, 300), proxy: f.proxy };
+    throw new Error(r.error === '在线播放源解析超时' ? r.error : '无法解析在线播放源，请检查链接、登录态和下载代理');
   })();
   onlinePlaybackCache.delete(id);
   onlinePlaybackCache.set(id, entry);
@@ -5912,6 +5939,11 @@ function requestPlaybackTrack(url, options, proxy, onResponse) {
     connect.once('error', reject);
     connect.setTimeout(15000, () => connect.destroy(new Error('下载代理连接超时')));
     connect.once('connect', (response, socket, head) => {
+      if (options.signal?.aborted) {
+        socket.destroy();
+        reject(options.signal.reason);
+        return;
+      }
       if (response.statusCode !== 200) {
         socket.destroy();
         reject(new Error('下载代理拒绝连接'));
@@ -5926,6 +5958,25 @@ function requestPlaybackTrack(url, options, proxy, onResponse) {
   });
 }
 
+async function openPlaybackTrack(track, site, proxy, method, range, signal) {
+  let url = track.url;
+  const headers = { ...track.headers, 'Accept-Encoding': 'identity', ...(range ? { Range: range } : {}) };
+  for (let redirects = 0; ; redirects++) {
+    signal.throwIfAborted();
+    const upstream = await new Promise((resolve, reject) => {
+      Promise.resolve(requestPlaybackTrack(url, { method, headers, signal }, proxy, resolve)).then(request => {
+        request.once('error', reject);
+        request.setTimeout(20000, () => request.destroy(new Error('在线媒体响应超时')));
+      }, reject);
+    });
+    if (upstream.statusCode < 300 || upstream.statusCode >= 400 || !upstream.headers.location) return upstream;
+    upstream.destroy();
+    const next = playbackCdnUrl(new URL(upstream.headers.location, url).href, site);
+    if (!next || redirects >= 3) throw new Error('在线媒体返回无效的跳转');
+    url = next;
+  }
+}
+
 async function relayOnlinePlayback(req, res, id, source, kind, signal) {
   const range = req.headers.range;
   if (range && !/^bytes=(?:\d{1,16}-\d{0,16}|-\d{1,16})$/.test(range)) {
@@ -5934,44 +5985,28 @@ async function relayOnlinePlayback(req, res, id, source, kind, signal) {
   let attempt = 0;
   while (!signal.aborted) {
     const playback = await resolveOnlinePlayback(id, source);
+    if (signal.aborted) return;
     const entry = onlinePlaybackCache.get(id);
     const track = playback.tracks[kind];
     if (!track) return sendJson(res, 404, { error: '播放轨不存在' });
-    let url = track.url;
-    const headers = { ...track.headers, 'Accept-Encoding': 'identity', ...(range ? { Range: range } : {}) };
-    for (let redirects = 0; redirects <= 3; redirects++) {
-      const upstream = await new Promise((resolve, reject) => {
-        Promise.resolve(requestPlaybackTrack(url, { method: req.method, headers, signal }, playback.proxy, resolve))
-          .then(request => {
-            request.once('error', reject);
-            request.setTimeout(20000, () => request.destroy(new Error('在线媒体响应超时')));
-          }, reject);
-      });
-      const status = upstream.statusCode;
-      if ([401, 403, 410].includes(status) && attempt++ === 0) {
-        upstream.destroy();
-        if (onlinePlaybackCache.get(id) === entry) onlinePlaybackCache.delete(id);
-        break;
-      }
-      if (status >= 300 && status < 400 && upstream.headers.location) {
-        const next = playbackCdnUrl(new URL(upstream.headers.location, url).href, source.site);
-        upstream.destroy();
-        if (!next || redirects === 3) throw new Error('在线媒体返回无效的跳转');
-        url = next;
-        continue;
-      }
-      if (![200, 206, 416].includes(status)) {
-        upstream.destroy();
-        throw new Error('在线媒体响应失败');
-      }
-      const out = { 'Content-Type': track.type, 'Cache-Control': 'no-store' };
-      for (const key of ['content-length', 'content-range', 'accept-ranges']) {
-        if (upstream.headers[key]) out[key] = upstream.headers[key];
-      }
-      res.writeHead(status, out);
-      if (req.method === 'HEAD') { upstream.resume(); return res.end(); }
-      return pipeline(upstream, res);
+    const upstream = await openPlaybackTrack(track, source.site, playback.proxy, req.method, range, signal);
+    const status = upstream.statusCode;
+    if ([401, 403, 410].includes(status) && attempt++ === 0) {
+      upstream.destroy();
+      if (onlinePlaybackCache.get(id) === entry) onlinePlaybackCache.delete(id);
+      continue;
     }
+    if (![200, 206, 416].includes(status)) {
+      upstream.destroy();
+      throw new Error('在线媒体响应失败');
+    }
+    const out = { 'Content-Type': track.type, 'Cache-Control': 'no-store' };
+    for (const key of ['content-length', 'content-range', 'accept-ranges']) {
+      if (upstream.headers[key]) out[key] = upstream.headers[key];
+    }
+    res.writeHead(status, out);
+    if (req.method === 'HEAD') { upstream.resume(); return res.end(); }
+    return pipeline(upstream, res);
   }
 }
 
@@ -13960,8 +13995,9 @@ function handleProjectsRoutes(req, res, u) {
       const sourceKey = crypto.createHash('sha256').update(source.url).digest('hex').slice(0, 20);
       if (action === 'playback') {
         res.setHeader('Cache-Control', 'no-store');
-        return resolveOnlinePlayback(id, source).then(({ tracks, title }) => sendJson(res, 200, {
+        return resolveOnlinePlayback(id, source).then(({ tracks, title, height, fps }) => sendJson(res, 200, {
           title: title || source.title,
+          height, fps,
           video: base + '-video?v=' + sourceKey,
           audio: tracks.audio ? base + '-audio?v=' + sourceKey : '',
         }), e => sendJson(res, 502, { error: e.message }));
@@ -14414,6 +14450,7 @@ function handleCollabRoutes(req, res, u) {
     if (roomName.length > 48 || /[\u0000-\u001f\u007f]/.test(roomName)) {
       return sendJson(res, 400, { error: '房间名称最多 48 字，且不能包含控制字符' });
     }
+    const playbackSource = onlinePlaybackSource(meta.playbackSource);
     const room = { projectId: id, listener: null };
     let session;
     try {
@@ -14439,6 +14476,13 @@ function handleCollabRoutes(req, res, u) {
     try {
       room.listener = await startCollabLoopback({
         session, adapter, roomName: roomName || 'SubFabric',
+        media: playbackSource && {
+          async resolve() {
+            const { tracks, title, height, fps } = await resolveOnlinePlayback(id, playbackSource);
+            return { title: title || playbackSource.title, height, fps, hasAudio: !!tracks.audio };
+          },
+          stream: (request, response, kind, signal) => relayOnlinePlayback(request, response, id, playbackSource, kind, signal)
+        },
         readAsset: name => fs.readFileSync(path.join(__dirname, '..', name)),
         onClose() {
           if (collabRoom === room) collabRoom = null;

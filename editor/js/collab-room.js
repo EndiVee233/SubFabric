@@ -69,6 +69,85 @@ async function api(path, data, auth = token, signal = AbortSignal.timeout(8000))
   return res;
 }
 
+const roomVideo = $('room-video');
+const roomAudio = new Audio();
+roomAudio.preload = 'metadata';
+let mediaRequest = null, mediaStarted = false, mediaSeek = null;
+
+function stopRoomMedia() {
+  mediaRequest?.abort();
+  roomVideo.pause();
+  roomAudio.pause();
+  for (const track of [roomVideo, roomAudio]) {
+    if (track.getAttribute('src')) { track.removeAttribute('src'); track.load(); }
+  }
+  if (ended) $('room-playback').hidden = true;
+}
+
+function roomMediaError() {
+  if (ended || mediaRequest) return;
+  $('room-media-status').textContent = '无法播放，请让主机检查网络或播放源。';
+  $('room-media-retry').hidden = false;
+}
+
+async function loadRoomMedia() {
+  if (!snapshot?.hasPlayback || mediaRequest || ended) return;
+  mediaStarted = true;
+  if (roomVideo.readyState >= 1 && mediaSeek == null) mediaSeek = roomVideo.currentTime;
+  stopRoomMedia();
+  $('room-playback').hidden = false;
+  roomVideo.hidden = true;
+  $('room-media-retry').hidden = true;
+  $('room-media-status').textContent = '正在加载主机的播放源…';
+  const controller = mediaRequest = new AbortController();
+  try {
+    const response = await api('playback', undefined, token,
+      AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]));
+    const result = await response.json();
+    if (ended || controller.signal.aborted) return;
+    const quality = result.height ? result.height + 'p' + (result.fps ? ' · ' + result.fps + ' FPS' : '') : '';
+    $('room-media-status').textContent = [result.title, quality].filter(Boolean).join(' · ');
+    roomVideo.src = result.video;
+    if (result.audio) roomAudio.src = result.audio;
+    roomVideo.hidden = false;
+  } catch {
+    mediaRequest = null;
+    roomMediaError();
+  } finally {
+    mediaRequest = null;
+  }
+}
+
+function syncRoomAudio(force = false) {
+  if (!roomAudio.getAttribute('src')) return;
+  if (roomAudio.readyState >= 1 && (force || Math.abs(roomAudio.currentTime - roomVideo.currentTime) > 0.2)) {
+    roomAudio.currentTime = roomVideo.currentTime;
+  }
+  roomAudio.muted = roomVideo.muted;
+  roomAudio.volume = roomVideo.volume;
+  roomAudio.playbackRate = roomVideo.playbackRate;
+}
+function resumeRoomAudio() {
+  syncRoomAudio(true);
+  if (roomAudio.getAttribute('src') && !roomVideo.paused && roomVideo.readyState >= 3 && !roomVideo.seeking) {
+    roomAudio.play().catch(() => {});
+  }
+}
+function seekRoomMedia(time) {
+  if (!snapshot?.hasPlayback) return;
+  if (roomVideo.readyState < 1) { mediaSeek = time; return; }
+  mediaSeek = null;
+  roomVideo.currentTime = Math.min(time, roomVideo.duration);
+}
+roomVideo.addEventListener('loadedmetadata', () => { if (mediaSeek != null) seekRoomMedia(mediaSeek); });
+for (const event of ['pause', 'waiting', 'seeking', 'ended']) roomVideo.addEventListener(event, () => roomAudio.pause());
+for (const event of ['playing', 'seeked']) roomVideo.addEventListener(event, resumeRoomAudio);
+for (const event of ['volumechange', 'ratechange', 'timeupdate']) roomVideo.addEventListener(event, () => syncRoomAudio());
+roomAudio.addEventListener('loadedmetadata', resumeRoomAudio);
+roomAudio.addEventListener('error', roomMediaError);
+roomVideo.addEventListener('error', () => { roomAudio.pause(); roomMediaError(); });
+$('room-media-retry').addEventListener('click', loadRoomMedia);
+
 function updateButtons() {
   const row = currentRow();
   const conflict = draft && row && row.version !== baseRow.version;
@@ -369,6 +448,7 @@ async function refresh() {
   if (snapshot && (next.sessionId !== snapshot.sessionId || next.revision < snapshot.revision || next.accessVersion < snapshot.accessVersion)) return;
   const changed = !snapshot || next.revision !== snapshot.revision || next.accessVersion !== snapshot.accessVersion;
   snapshot = next;
+  if (!mediaStarted && next.hasPlayback) void loadRoomMedia();
   if (!changed) return;
   listRows();
   renderClaims();
@@ -414,6 +494,7 @@ async function connect() {
     }
     clearTimeout(deadline);
     connected = false;
+    if (ended) stopRoomMedia();
     render();
     if (!ended) await new Promise(resolve => setTimeout(resolve, 1000));
   }
@@ -522,6 +603,7 @@ $('cues').addEventListener('click', async event => {
     if (rowId !== button.dataset.id) await release();
     rowId = button.dataset.id;
     baseRow = currentRow();
+    if (baseRow) seekRoomMedia(baseRow.start);
     renderFields('text');
     listRows();
     if (canEdit(baseRow)) await getLease();
@@ -602,6 +684,7 @@ $('exit').addEventListener('click', async () => {
     await api(snapshot.owner ? 'end' : 'leave', {});
     ended = true;
     connected = false;
+    stopRoomMedia();
     cache(credentialKey, null);
     render();
   } catch (err) { note(err.message); }

@@ -63,7 +63,7 @@ function claimRange(data) {
   return { start, end };
 }
 
-function startCollabLoopback({ session, readAsset, onClose, adapter, roomName = 'SubFabric' }) {
+function startCollabLoopback({ session, readAsset, onClose, adapter, roomName = 'SubFabric', media }) {
   const address = adapter?.address || '127.0.0.1';
   const requests = new Map();
   let stopAdvertising = null, attempts = 0, attemptWindow = 0;
@@ -92,6 +92,7 @@ function startCollabLoopback({ session, readAsset, onClose, adapter, roomName = 
 
   function dropActor(token, actor) {
     actors.delete(token);
+    for (const controller of actor.mediaRequests || []) controller.abort();
     actor.stream?.end();
     session.forgetMember(actor.id);
     let changed = false;
@@ -171,6 +172,7 @@ function startCollabLoopback({ session, readAsset, onClose, adapter, roomName = 
     for (const actor of actors.values()) {
       sendEvent(actor, { closed: true });
       actor.stream?.end();
+      for (const controller of actor.mediaRequests || []) controller.abort();
     }
     actors.clear();
     listener.close();
@@ -201,6 +203,22 @@ function startCollabLoopback({ session, readAsset, onClose, adapter, roomName = 
     }
     if (stopped) return reply(res, 410, { reason: 'ended' });
     const auth = /^Bearer ([A-Za-z0-9_-]{32})$/.exec(req.headers.authorization || '')?.[1];
+    const track = /^\/api\/media\/(video|audio)$/.exec(path)?.[1];
+    if (track && ['GET', 'HEAD'].includes(req.method)) {
+      // HTMLMediaElement 无法添加 Bearer；只给已入房成员签发限用于媒体的凭证。
+      const key = url.searchParams.get('key');
+      const peer = key && [...actors.values()].find(item => item.mediaKey === key);
+      if (!media || !peer) return reply(res, 401, { reason: 'unauthorized' });
+      const active = peer.mediaRequests ||= new Set();
+      if (active.size >= 4) return reply(res, 429, { reason: 'media_busy' });
+      const controller = new AbortController();
+      active.add(controller);
+      controller.signal.addEventListener('abort', () => {
+        if (!res.destroyed && !res.writableEnded) res.destroy();
+      }, { once: true });
+      res.once('close', () => { active.delete(controller); controller.abort(); });
+      return media.stream(req, res, track, controller.signal);
+    }
     if (path === '/api/info' && req.method === 'GET') return reply(res, 200, { name: roomName, lan: !!adapter });
     if (path === '/api/join' && req.method === 'POST') {
       if (!adapter && auth !== invite) return reply(res, 401, { reason: 'unauthorized' });
@@ -235,13 +253,24 @@ function startCollabLoopback({ session, readAsset, onClose, adapter, roomName = 
     const actor = actors.get(auth);
     if (!actor) return reply(res, 401, { reason: 'unauthorized' });
     actor.lastSeen = Date.now();
+    if (path === '/api/playback' && req.method === 'GET') {
+      if (!media) return reply(res, 404, { reason: 'no_playback' });
+      let playback;
+      try { playback = await media.resolve(); }
+      catch { return reply(res, 502, { reason: 'media_unavailable' }); }
+      if (res.destroyed) return;
+      if (stopped || actors.get(auth) !== actor) return reply(res, 410, { reason: 'ended' });
+      const key = actor.mediaKey ||= credential();
+      return reply(res, 200, { title: playback.title, height: playback.height, fps: playback.fps,
+        video: '/api/media/video?key=' + key, audio: playback.hasAudio ? '/api/media/audio?key=' + key : '' });
+    }
     if (path === '/api/snapshot' && req.method === 'GET') {
       const visibleClaims = Array.from(claims.values())
         .filter(claim => actor.owner || claim.status === 'approved' || claim.memberId === actor.id)
         .map(claim => claim.status === 'pending'
           ? { ...claim, range: expandClaim(claim.requested, snapshot.entries) } : claim);
       return reply(res, 200, { ...snapshot, accessVersion, claims: visibleClaims,
-        history: session.history(actor.id), owner: actor.owner, participant: actor.id,
+        history: session.history(actor.id), owner: actor.owner, participant: actor.id, hasPlayback: !!media,
         roomName, lan: !!adapter, names: Object.fromEntries([...actors.values()].filter(peer => peer.nickname).map(peer => [peer.id, peer.nickname])),
         joinRequests: actor.owner ? [...requests.values()].filter(item => item.status === 'pending' && item.expires > Date.now())
           .map(({ id, nickname }) => ({ id, nickname })) : [] });
@@ -332,7 +361,7 @@ function startCollabLoopback({ session, readAsset, onClose, adapter, roomName = 
       else res.destroy();
     });
   });
-  listener.maxConnections = 24;
+  listener.maxConnections = media ? 32 : 24;
   listener.on('connection', socket => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));

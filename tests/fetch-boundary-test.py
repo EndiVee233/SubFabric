@@ -52,10 +52,12 @@ class FetchBoundaryTest(unittest.TestCase):
                 self.assertEqual(opts['format'], 'bestaudio')
 
     def test_playback_probe_only_emits_selected_tracks_and_media_headers(self):
-        info = {'title': 'fixture', 'requested_formats': [
-            {'url': 'https://media.googlevideo.com/video', 'ext': 'mp4', 'vcodec': 'avc1',
+        info = {'title': 'fixture', 'formats': [
+            {'url': 'https://media.googlevideo.com/video', 'ext': 'mp4', 'vcodec': 'avc1', 'acodec': 'none',
+             'protocol': 'https', 'height': 1080, 'fps': 59.94,
              'http_headers': {'User-Agent': 'fixture', 'Cookie': 'private', 'Authorization': 'private'}},
-            {'url': 'https://media.googlevideo.com/audio', 'ext': 'm4a', 'vcodec': 'none'},
+            {'url': 'https://media.googlevideo.com/audio', 'ext': 'm4a', 'vcodec': 'none',
+             'acodec': 'mp4a.40.2', 'protocol': 'https'},
         ]}
         with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()) as out, \
                 patch.object(ytdlp, 'ensure', return_value=(True, '')), patch.object(ytdlp, 'require'), \
@@ -65,8 +67,28 @@ class FetchBoundaryTest(unittest.TestCase):
             self.assertFalse(extract.call_args.args[-1])
             self.assertEqual(list(Path(root).iterdir()), [])
         done = json.loads(out.getvalue().splitlines()[-1])
-        self.assertEqual([track['kind'] for track in done['tracks']], ['video', 'audio'])
-        self.assertEqual(done['tracks'][0]['headers'], {'User-Agent': 'fixture'})
+        best = done['candidates'][0]
+        self.assertEqual((best['height'], best['fps']), (1080, 59.94))
+        self.assertEqual([track['kind'] for track in best['tracks']], ['video', 'audio'])
+        self.assertEqual(best['tracks'][0]['headers'], {'User-Agent': 'fixture'})
+
+    def test_playback_quality_descends_across_muxed_and_separate_tracks(self):
+        def video(height, fps, muxed=False, **options):
+            return {'url': f'https://media.googlevideo.com/{height}/{fps}', 'ext': 'mp4',
+                    'vcodec': 'avc1', 'acodec': 'mp4a' if muxed else 'none',
+                    'protocol': 'https', 'height': height, 'fps': fps, **options}
+
+        formats = [video(360, 30, True), video(720, 60), video(1080, 30, True),
+                   video(1080, 60), video(2160, 60), video(1080, 120), video(1920, 59.94, width=1080),
+                   {'url': 'https://media.googlevideo.com/audio', 'ext': 'm4a', 'vcodec': 'none',
+                    'acodec': 'mp4a', 'protocol': 'https'}]
+        candidates = fetch_cli.playback_candidates({'formats': formats})
+        self.assertEqual([(c['height'], c['fps']) for c in candidates],
+                         [(1080, 60), (1080, 59.94), (1080, 30), (720, 60), (360, 30)])
+        self.assertEqual(len(candidates[0]['tracks']), 2)
+        self.assertEqual(len(candidates[2]['tracks']), 1)
+        formats = [f for f in formats if f.get('fps') not in (60, 59.94)]
+        self.assertEqual(fetch_cli.playback_candidates({'formats': formats})[0]['fps'], 30)
 
     def test_wheel_paths(self):
         bad = ['/yt_dlp/escape.txt', '\\yt_dlp\\escape.txt', '//yt_dlp/escape.txt',

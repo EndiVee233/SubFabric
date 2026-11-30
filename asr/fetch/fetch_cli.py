@@ -213,6 +213,60 @@ def extract_with_cookie_retry(yt_dlp, opts, url, download):
             raise RuntimeError(hint + '未登录重试也未成功，请检查链接、代理或导入登录态后重试。') from None
 
 
+def playback_candidates(info):
+    """把同一画质的合并流和分轨一起比较，并保留少量可降级的候选。"""
+    formats = [f for f in (info.get("formats") or [])
+               if f.get("url") and f.get("protocol") in ("http", "https")]
+
+    def audio_supported(f):
+        ext, codec = f.get("ext"), str(f.get("acodec") or "")
+        return (ext in ("mp4", "m4a") and codec.startswith(("mp4a", "aac"))
+                or ext == "webm" and codec in ("opus", "vorbis"))
+
+    audio = next((f for f in reversed(formats) if f.get("vcodec") == "none"
+                  and f.get("ext") in ("m4a", "webm") and audio_supported(f)), None)
+    ranked = []
+    for f in formats:
+        ext, codec = f.get("ext"), str(f.get("vcodec") or "")
+        avc = ext == "mp4" and codec.startswith(("avc1", "avc3", "h264"))
+        if not (avc or ext == "mp4" and codec.startswith("av01")
+                or ext == "webm" and codec.startswith(("vp8", "vp9", "vp09", "av01"))):
+            continue
+        height = f.get("height") or 0
+        resolution = min(height, f.get("width") or height)
+        fps = f.get("fps") or (60 if f.get("quality") == 116 else 0)
+        if not (0 < resolution <= 1080 and 0 <= fps <= 60.01):
+            continue
+        silent = f.get("acodec") == "none"
+        if not silent and not audio_supported(f):
+            continue
+        ranked.append(((bool(not silent or audio), resolution, fps, avc,
+                        f.get("quality") or 0, not silent, f.get("tbr") or 0), f, audio if silent else None))
+
+    def track(f, kind):
+        headers = f.get("http_headers") or info.get("http_headers") or {}
+        return {
+            "url": f["url"], "ext": f["ext"], "kind": kind,
+            "headers": {key: value for key, value in headers.items()
+                        if key.lower() in ("user-agent", "referer", "origin")},
+        }
+
+    tiers, candidates = {}, []
+    for key, video, audio_track in sorted(ranked, key=lambda item: item[0], reverse=True):
+        _, resolution, fps, *_ = key
+        tier = (resolution, fps)
+        if tiers.get(tier, 0) >= 2:
+            continue
+        tiers[tier] = tiers.get(tier, 0) + 1
+        tracks = [track(video, "video")]
+        if audio_track is not None:
+            tracks.append(track(audio_track, "audio"))
+        candidates.append({"height": resolution, "fps": fps, "tracks": tracks})
+        if len(candidates) == 12:
+            break
+    return candidates
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="SubFabric 视频下载（bilibili / YouTube）")
     ap.add_argument("--url", required=True)
@@ -285,14 +339,7 @@ def main(argv=None) -> int:
         if a.audio_only:
             fmt = "bestaudio"
         if a.playback:
-            # DASH 同样有可独立 Range 读取的 MP4/WebM 链接。清单与直播流不能直接作为这样的文件播放。
-            direct = "[protocol^=http][protocol!*=dash][protocol!*=m3u8]"
-            avc = direct + "[ext=mp4][vcodec^=avc1]"
-            webm = direct + "[ext=webm]"
-            audio = f"bestaudio{direct}[ext=m4a]/bestaudio{webm}"
-            fmt = f"best{avc}[height<=?1080]/best{webm}[height<=?1080]/" \
-                  f"(bestvideo{avc}[height<=?1080]/bestvideo{webm}[height<=?1080])+({audio})/" \
-                  f"bestvideo{avc}/bestvideo{webm}/best{avc}/best{webm}"
+            fmt = "best*"
         # 日志里只留开头一段: bilibili 的 best 链会枚举"画质×编码×音质"几千字符, 整条打进日志会把界面刷爆
         log("格式选择: " + (fmt if len(fmt) <= 160 else fmt[:160] + " …(共 %d 字符, 完整表达式见 source.json)" % len(fmt)))
 
@@ -382,20 +429,7 @@ def main(argv=None) -> int:
             emit({"type": "error", "msg": "无法读取可跳转的点播视频"})
             return 4
         if a.playback:
-            selected = info.get("requested_formats") or [info]
-            tracks = []
-            for stream in selected:
-                if not stream.get("url"):
-                    continue
-                headers = stream.get("http_headers") or info.get("http_headers") or {}
-                tracks.append({
-                    "url": stream["url"],
-                    "ext": stream.get("ext"),
-                    "kind": "audio" if stream.get("vcodec") == "none" else "video",
-                    "headers": {key: value for key, value in headers.items()
-                                if key.lower() in ("user-agent", "referer", "origin")},
-                })
-            emit({"type": "done", "tracks": tracks, "meta": {"title": info.get("title") or ""}})
+            emit({"type": "done", "candidates": playback_candidates(info), "meta": {"title": info.get("title") or ""}})
             return 0
 
         # 真实落盘文件（合并后的）

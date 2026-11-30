@@ -25,6 +25,12 @@
     <ul id="join-requests"></ul>
     <p id="join-review-status" role="status" hidden></p>
   </section>
+  <section class="allocation" id="room-playback" aria-labelledby="playback-heading" hidden>
+    <h2 id="playback-heading">主机的播放源</h2>
+    <video id="room-video" controls playsinline preload="metadata" hidden></video>
+    <p id="room-media-status" role="status"></p>
+    <button type="button" id="room-media-retry" hidden>重新加载播放源</button>
+  </section>
   <section class="allocation" id="range-section" aria-labelledby="range-heading" hidden>
     <h2 id="range-heading">时间轴与区域认领</h2>
     <div id="time-ruler" aria-hidden="true"></div>
