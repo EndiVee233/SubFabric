@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { syncPayload, digest, sourcePath, sameOrigin, externalURL } = require('../desktop/security.cjs');
+const { syncPayload, digest, sourcePath, sameOrigin, externalURL, collaborationURL } = require('../desktop/security.cjs');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'subfabric-electron-test-'));
 try {
@@ -33,8 +33,19 @@ try {
   for (const url of ['file:///C:/private', 'javascript:alert(1)', 'https://user:pass@host/']) assert.equal(externalURL(url), false);
   for (const value of ['editor/package.json', 'editor/server.js.', 'editor/server.js ', 'editor/con.js', 'asr/custom-data.json']) assert.throws(() => sourcePath(value));
   assert.throws(() => syncPayload(source, data, { format: 1, files: [] }), /manifest/);
+  const studioOrigin = 'http://127.0.0.1:8325';
+  for (const value of ['http://192.168.1.2:59221/collaboration', 'http://127.0.0.1:59221/collaboration#host=' + 'A'.repeat(32)]) {
+    assert.equal(collaborationURL(value, studioOrigin)?.href, value);
+  }
+  for (const value of [studioOrigin + '/collaboration', 'http://192.168.1.2:59221/', 'http://8.8.8.8:59221/collaboration',
+    'http://192.168.1.2:59221/collaboration?q=1', 'https://192.168.1.2:59221/collaboration',
+    'http://192.168.1.2:59221/collaboration#host=short', 'http://name@192.168.1.2:59221/collaboration']) {
+    assert.equal(collaborationURL(value, studioOrigin), null, value);
+  }
   const main = fs.readFileSync(path.join(root, 'desktop/main.cjs'), 'utf8');
   for (const rule of ['nodeIntegration: false', 'contextIsolation: true', 'sandbox: true', 'webSecurity: true', 'requestSingleInstanceLock', 'setWindowOpenHandler', 'will-attach-webview', 'await flush()']) assert.ok(main.includes(rule), rule);
+  assert.match(main, /session\.fromPartition\('collaboration-'/);
+  assert.match(main, /profile\.webRequest\.onBeforeRequest\(\(details, callback\).*cancel: !sameOrigin/);
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'desktop/package.json'), 'utf8'));
   const fileVersion = /const APP_FILE_VERSION = '([^']+)'/.exec(fs.readFileSync(path.join(root,'editor/server.js'),'utf8'))[1];
   assert.equal(pkg.build.buildVersion, fileVersion, 'Windows FileVersion matches backend release version');

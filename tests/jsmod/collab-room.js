@@ -2,6 +2,7 @@ const $ = id => document.getElementById(id);
 const editor = $('editor');
 const credentialKey = 'sf-room-credential';
 const recoveryKey = 'sf-room-recovery';
+const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
 const reasons = {
   locked: '另一位成员正在编辑这条字幕。',
   expired: '编辑锁已过期，输入已保留，可以重试。',
@@ -22,7 +23,10 @@ const reasons = {
   claim_missing: '该申请已撤回或关闭。',
   claim_changed: '字幕边界已更新，请核对新范围后再批准。',
   history_conflict: '这条字幕已被再次修改，无法回退这次操作。',
-  history_changed: '历史记录已更新，请重新核对。'
+  history_changed: '历史记录已更新，请重新核对。',
+  join_busy: '房间正在处理多笔加入申请，请稍后重试。',
+  invalid_nickname: '请填写 1 至 32 个字符的昵称。',
+  join_expired: '加入申请已过期，请重新申请。'
 };
 let token = '', snapshot, rowId = '', baseRow, lease = null, draft = null, pending = null;
 let connected = false, ended = false, busy = false, composing = false;
@@ -152,7 +156,7 @@ function parseClaimTime(input) {
 }
 
 const rangeText = range => formatTime(range.start) + ' – ' + formatTime(range.end);
-const memberName = claim => isMine(claim) ? '我' : '成员 ' + claim.memberId.slice(6);
+const memberName = claim => isMine(claim) ? '我' : snapshot.names[claim.memberId] || '成员 ' + claim.memberId.slice(6);
 
 function renderTimeline(approved) {
   const lastCueEnd = snapshot.entries.reduce((end, row) => Math.max(end, row.end), 1);
@@ -207,6 +211,43 @@ function renderTimeline(approved) {
   });
   $('time-ruler').replaceChildren(...ruler);
 }
+
+function renderJoinRequests() {
+  const box = $('join-requests');
+  const requests = snapshot.joinRequests || [];
+  $('join-requests-panel').hidden = !snapshot.owner || !snapshot.lan || !requests.length;
+  box.replaceChildren(...requests.map(request => {
+    const row = document.createElement('li');
+    row.className = 'claim-row';
+    const name = document.createElement('span');
+    name.textContent = request.nickname;
+    row.append(name);
+    for (const [action, text] of [['approve', '同意加入'], ['reject', '拒绝加入']]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.action = action;
+      button.dataset.memberId = request.id;
+      button.textContent = text;
+      row.append(button);
+    }
+    return row;
+  }));
+}
+
+$('join-requests').addEventListener('click', async event => {
+  const button = event.target.closest('button[data-member-id]');
+  if (!button || !connected || button.disabled) return;
+  const note = $('join-review-status');
+  note.hidden = true;
+  button.disabled = true;
+  try {
+    await api('approve-join', { id: button.dataset.memberId, action: button.dataset.action });
+    await refresh();
+  } catch (err) {
+    note.hidden = false;
+    note.textContent = err.message;
+  } finally { button.disabled = false; }
+});
 
 function renderClaims() {
   const approved = snapshot.claims.filter(claim => claim.status === 'approved')
@@ -331,6 +372,7 @@ async function refresh() {
   if (!changed) return;
   listRows();
   renderClaims();
+  renderJoinRequests();
   if (lease && !canEdit(snapshot.entries.find(row => row.id === lease.entryId))) lease = null;
   if (!hasDraft()) {
     baseRow = currentRow();
@@ -414,7 +456,7 @@ async function applyHistory(direction) {
       const held = shared ? await getLease() : await (await api('lock', { entryId: target.entryId })).json();
       const command = {
         op: direction, historyId: target.id, entryId: target.entryId, version: target.version,
-        sessionId: snapshot.sessionId, requestId: crypto.randomUUID(), token: held.token
+        sessionId: snapshot.sessionId, requestId: requestId(), token: held.token
       };
       historyPending = { command, temporary: !shared };
     }
@@ -508,7 +550,7 @@ editor.addEventListener('submit', async event => {
       }
       const lock = await getLease();
       pending = { ...command, sessionId: snapshot.sessionId, entryId: rowId, version: baseRow.version,
-        requestId: crypto.randomUUID(), token: lock.token };
+        requestId: requestId(), token: lock.token };
       saveRecovery();
     }
     const res = await api('intent', pending);
@@ -579,14 +621,11 @@ window.addEventListener('beforeunload', event => {
   if (hasDraft()) { event.preventDefault(); event.returnValue = ''; }
 });
 
-try {
-  const params = new URLSearchParams(location.hash.slice(1));
-  const invite = params.get('invite'), host = params.get('host');
-  if (location.hash) history.replaceState(null, '', location.pathname);
-  token = host || (invite ? (await (await api('join', {}, invite)).json()).token : stored(credentialKey));
-  if (!token) throw new Error('请从 SubFabric 复制本机协作邀请链接。');
+async function enterRoom() {
   cache(credentialKey, token);
   await refresh();
+  $('join-panel').hidden = true;
+  $('room-work').hidden = false;
   let saved = null;
   try { saved = JSON.parse(stored(recoveryKey)); } catch {}
   if (saved?.sessionId === snapshot.sessionId && saved.draft && snapshot.entries.some(row => row.id === saved.rowId)) {
@@ -607,8 +646,64 @@ try {
     }
   }
   void connect();
+}
+
+async function awaitApproval() {
+  const message = $('join-status');
+  message.hidden = false;
+  message.textContent = '正在等待管理员批准。';
+  for (;;) {
+    const outcome = await (await api('join-status')).json();
+    if (outcome.status === 'approved') return enterRoom();
+    if (outcome.status === 'rejected') throw new Error('管理员拒绝了加入申请。');
+    await new Promise(resolve => setTimeout(resolve, 1250));
+  }
+}
+
+function showJoinError(err) {
+  cache(credentialKey, null);
+  token = '';
+  $('join-submit').disabled = false;
+  const message = $('join-status');
+  message.hidden = false;
+  message.textContent = err.message;
+}
+
+$('join-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if ($('join-submit').disabled) return;
+  $('join-submit').disabled = true;
+  try {
+    const joined = await (await api('join', { nickname: $('join-name').value }, '')).json();
+    token = joined.token;
+    cache(credentialKey, token);
+    await awaitApproval();
+  } catch (err) { showJoinError(err); }
+});
+
+try {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const invite = params.get('invite'), host = params.get('host');
+  if (location.hash) history.replaceState(null, '', location.pathname);
+  const info = await (await api('info', undefined, '')).json();
+  $('room-title').textContent = info.lan ? info.name : '本机协作';
+  document.title = $('room-title').textContent + ' · SubFabric';
+  token = host || stored(credentialKey);
+  if (info.lan && !host) {
+    $('join-panel').hidden = false;
+    $('connection').textContent = '局域网协作';
+    if (token) {
+      $('join-submit').disabled = true;
+      try { await awaitApproval(); } catch (err) { showJoinError(err); }
+    }
+  } else {
+    if (invite && !host) token = (await (await api('join', {}, invite)).json()).token;
+    if (!token) throw new Error('请从 SubFabric 复制本机协作邀请链接。');
+    await enterRoom();
+  }
 } catch (err) {
   ended = true;
   $('connection').textContent = '无法连接房间';
+  $('room-work').hidden = false;
   note(err.message);
 }

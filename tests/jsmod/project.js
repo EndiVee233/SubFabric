@@ -43,6 +43,8 @@ export function initProjects(ctx) {
 
   const elHome = $('#home-view');
   const dashboardView = $('#dashboard-view');
+  const collabView = $('#collab-view');
+  let enterCollab;
   const elList = $('#home-list');
   const elEmpty = $('#home-empty');
   const detailView = $('#detail-view');
@@ -6086,16 +6088,17 @@ async function renderAsrModels(providedStatus = null) {
       settingsOpenedFromApp = !!previousRoute;
     }
     const detailsMatch = /^#\/details\/([A-Za-z0-9_-]{1,64})$/.exec(h);
-    if (!location.hash || !['#/dashboard', '#/home', '#/new', '#/batch', '#/settings', '#/editor', ...androidPages].includes(h) && !h.startsWith('#/project/') && !detailsMatch) {
+    if (!location.hash || !['#/dashboard', '#/home', '#/new', '#/batch', '#/settings', '#/collaboration', '#/editor', ...androidPages].includes(h) && !h.startsWith('#/project/') && !detailsMatch) {
       h = '#/dashboard';
       history.replaceState(null, '', h);
     }
     if (h !== previousRoute && (previousRoute === '#/editor' || previousRoute.startsWith('#/project/'))) onEditorLeave();
     const requestedSeek = workloadSeek;
     workloadSeek = null;
-    $('#app').inert = h === '#/dashboard' || h === '#/home' || h === '#/new' || h === '#/batch' || h === '#/settings' || androidPages.includes(h) || !!detailsMatch;
+    $('#app').inert = h === '#/collaboration' || h === '#/dashboard' || h === '#/home' || h === '#/new' || h === '#/batch' || h === '#/settings' || androidPages.includes(h) || !!detailsMatch;
     setPageVisible(dashboardView, h === '#/dashboard');
     setPageVisible(elHome, h === '#/home');
+    if (collabView) setPageVisible(collabView, h === '#/collaboration');
     setPageVisible(npView, h === '#/new');
     setPageVisible(batchView, h === '#/batch');
     if (storageView) setPageVisible(storageView, h === '#/storage');
@@ -6143,6 +6146,19 @@ async function renderAsrModels(providedStatus = null) {
       if (previousRoute !== h) showHome();
       if (previousRoute === '#/new' || previousRoute === '#/settings')
         requestAnimationFrame(() => $('#btn-new-project').focus({ preventScroll: true }));
+    } else if (h === '#/collaboration' && collabView) {
+      setAudioControlsVisible(false);
+      if (previousRoute !== h) {
+        video.pause();
+        focusPage(collabView);
+        const start = async () => {
+          if (state.project) await flushSave().catch(error => toast(error.message));
+          enterCollab ||= import('./collab-portal.js').then(module => module.initCollabPortal());
+          const open = await enterCollab;
+          if (location.hash === '#/collaboration') await open();
+        };
+        void start().catch(error => toast(error.message));
+      }
     } else if (h === '#/batch') {
       setAudioControlsVisible(false);
       if (previousRoute !== h) {

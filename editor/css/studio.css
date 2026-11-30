@@ -8596,3 +8596,21 @@ body.sf-studio #stage-wrap {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+
+/* Collaboration is a Studio workspace using the current theme tokens. */
+#collab-view .collab-workspace { max-width: 1280px; margin-inline: auto; }
+.collab-workspace-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.collab-workspace-card { padding: 20px; }
+.collab-workspace-card h2 { font-size: 1rem; margin: 0 0 12px; }
+.collab-workspace-card p { color: var(--muted); margin: 8px 0; }
+.collab-workspace-card p:empty { display: none; }
+.collab-card-heading, .collab-inline, #collab-results li { display: flex; gap: 10px; align-items: center; }
+.collab-card-heading, #collab-results li { justify-content: space-between; }
+.collab-workspace-card form { display: grid; gap: 8px; }
+.collab-workspace-card :is(input, select) { min-width: 0; width: 100%; padding: 7px 10px; }
+.collab-inline .btn, #collab-results .btn { flex: none; }
+#collab-results { list-style: none; padding: 0; margin: 14px 0; }
+#collab-results li { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#collab-view [role=status] { overflow-wrap: anywhere; }
+#collab-active label { display: block; margin-top: 12px; }
+@media (max-width: 880px) { .collab-workspace-grid { grid-template-columns: 1fr; } }

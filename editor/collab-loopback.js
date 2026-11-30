@@ -3,10 +3,11 @@
 const http = require('node:http');
 const { randomBytes } = require('node:crypto');
 
-const HOST = '127.0.0.1';
+const { advertiseRoom, belongsTo } = require('./collab-discovery.js');
 const credential = () => randomBytes(24).toString('base64url');
 const assets = new Map([
   ['/', ['editor/collab.html', 'text/html; charset=utf-8']],
+  ['/collaboration', ['editor/collab.html', 'text/html; charset=utf-8']],
   ['/room.js', ['editor/js/collab-room.js', 'text/javascript; charset=utf-8']],
   ['/room.css', ['editor/css/collab.css', 'text/css; charset=utf-8']]
 ]);
@@ -62,7 +63,10 @@ function claimRange(data) {
   return { start, end };
 }
 
-function startCollabLoopback({ session, readAsset, onClose }) {
+function startCollabLoopback({ session, readAsset, onClose, adapter, roomName = 'SubFabric' }) {
+  const address = adapter?.address || '127.0.0.1';
+  const requests = new Map();
+  let stopAdvertising = null, attempts = 0, attemptWindow = 0;
   const host = credential();
   const invite = credential();
   const actors = new Map([[host, { id: 'host', owner: true, stream: null }]]);
@@ -163,6 +167,7 @@ function startCollabLoopback({ session, readAsset, onClose }) {
     if (stopped) return;
     stopped = true;
     clearInterval(ping);
+    stopAdvertising?.();
     for (const actor of actors.values()) {
       sendEvent(actor, { closed: true });
       actor.stream?.end();
@@ -175,7 +180,8 @@ function startCollabLoopback({ session, readAsset, onClose }) {
   }
 
   async function route(req, res) {
-    const authority = HOST + ':' + listener.address()?.port;
+    const authority = address + ':' + listener.address()?.port;
+    if (adapter && !belongsTo(req.socket.remoteAddress, adapter)) return reply(res, 403, { reason: 'forbidden' });
     if (req.headers.host !== authority || (req.headers.origin && req.headers.origin !== 'http://' + authority) ||
         (req.method === 'POST' && req.headers.origin !== 'http://' + authority)) {
       return reply(res, 403, { reason: 'origin' });
@@ -195,12 +201,36 @@ function startCollabLoopback({ session, readAsset, onClose }) {
     }
     if (stopped) return reply(res, 410, { reason: 'ended' });
     const auth = /^Bearer ([A-Za-z0-9_-]{32})$/.exec(req.headers.authorization || '')?.[1];
+    if (path === '/api/info' && req.method === 'GET') return reply(res, 200, { name: roomName, lan: !!adapter });
     if (path === '/api/join' && req.method === 'POST') {
-      if (auth !== invite) return reply(res, 401, { reason: 'unauthorized' });
+      if (!adapter && auth !== invite) return reply(res, 401, { reason: 'unauthorized' });
       if (actors.size >= 5) return reply(res, 409, { reason: 'full' });
       const token = credential();
-      actors.set(token, { id: 'guest-' + (++sequence), owner: false, stream: null, lastSeen: Date.now() });
-      return reply(res, 200, { token });
+      const record = { id: 'guest-' + (++sequence), owner: false, stream: null, lastSeen: Date.now() };
+      if (!adapter) {
+        actors.set(token, record);
+        return reply(res, 200, { token });
+      }
+      const now = Date.now();
+      if (now - attemptWindow >= 1000) { attemptWindow = now; attempts = 0; }
+      if (attempts++ >= 8 || requests.size >= 12) return reply(res, 429, { reason: 'join_busy' });
+      const data = await readJson(req);
+      const nickname = typeof data?.nickname === 'string' ? data.nickname.trim() : '';
+      if (stopped) return reply(res, 410, { reason: 'ended' });
+      if (!nickname || nickname.length > 32 || /[\u0000-\u001f\u007f]/.test(nickname)) {
+        return reply(res, 400, { reason: 'invalid_nickname' });
+      }
+      if (requests.size >= 12) return reply(res, 429, { reason: 'join_busy' });
+      requests.set(token, { ...record, nickname, status: 'pending', expires: now + 120_000 });
+      accessVersion++;
+      broadcast();
+      return reply(res, 202, { token, pending: true });
+    }
+    if (path === '/api/join-status' && req.method === 'GET') {
+      if (actors.has(auth)) return reply(res, 200, { status: 'approved' });
+      const request = requests.get(auth);
+      if (!request || request.expires <= Date.now()) return reply(res, 410, { reason: 'join_expired' });
+      return reply(res, 200, { status: request.status });
     }
     const actor = actors.get(auth);
     if (!actor) return reply(res, 401, { reason: 'unauthorized' });
@@ -211,7 +241,10 @@ function startCollabLoopback({ session, readAsset, onClose }) {
         .map(claim => claim.status === 'pending'
           ? { ...claim, range: expandClaim(claim.requested, snapshot.entries) } : claim);
       return reply(res, 200, { ...snapshot, accessVersion, claims: visibleClaims,
-        history: session.history(actor.id), owner: actor.owner, participant: actor.id });
+        history: session.history(actor.id), owner: actor.owner, participant: actor.id,
+        roomName, lan: !!adapter, names: Object.fromEntries([...actors.values()].filter(peer => peer.nickname).map(peer => [peer.id, peer.nickname])),
+        joinRequests: actor.owner ? [...requests.values()].filter(item => item.status === 'pending' && item.expires > Date.now())
+          .map(({ id, nickname }) => ({ id, nickname })) : [] });
     }
     if (path === '/api/events' && req.method === 'GET') {
       actor.stream?.end();
@@ -221,7 +254,7 @@ function startCollabLoopback({ session, readAsset, onClose }) {
       res.on('close', () => { if (actor.stream === res) { actor.stream = null; actor.lastSeen = Date.now(); } });
       return;
     }
-    if (!['/api/lock', '/api/release', '/api/intent', '/api/receipt', '/api/history/skip', '/api/claims', '/api/end', '/api/leave'].includes(path) || req.method !== 'POST') {
+    if (!['/api/lock', '/api/release', '/api/approve-join', '/api/intent', '/api/receipt', '/api/history/skip', '/api/claims', '/api/end', '/api/leave'].includes(path) || req.method !== 'POST') {
       return reply(res, 404, { reason: 'unknown_route' });
     }
     const data = await readJson(req);
@@ -230,6 +263,21 @@ function startCollabLoopback({ session, readAsset, onClose }) {
     if (path === '/api/claims') {
       const reason = changeClaim(actor, data);
       return reason ? reply(res, reason === 'forbidden' ? 403 : 409, { reason }) : reply(res, 200, { ok: true });
+    }
+    if (path === '/api/approve-join') {
+      if (!actor.owner) return reply(res, 403, { reason: 'forbidden' });
+      if (!['approve', 'reject'].includes(data.action)) return reply(res, 400, { reason: 'invalid_request' });
+      const match = [...requests].find(([, item]) => item.id === data.id && item.status === 'pending' && item.expires > Date.now());
+      if (!match) return reply(res, 409, { reason: 'join_expired' });
+      const [credential, item] = match;
+      if (data.action === 'approve') {
+        if (actors.size >= 5) return reply(res, 409, { reason: 'full' });
+        requests.delete(credential);
+        actors.set(credential, { ...item, lastSeen: Date.now() });
+      } else item.status = 'rejected';
+      accessVersion++;
+      broadcast();
+      return reply(res, 200, { ok: true });
     }
     if (path === '/api/history/skip') {
       if (!session.skipHistory(actor.id, data.direction, data.historyId)) {
@@ -290,6 +338,13 @@ function startCollabLoopback({ session, readAsset, onClose }) {
     socket.once('close', () => sockets.delete(socket));
   });
   const ping = setInterval(() => {
+    let cleared = false;
+    for (const [token, request] of requests) {
+      if (request.expires > Date.now()) continue;
+      requests.delete(token);
+      cleared = true;
+    }
+    if (cleared) { accessVersion++; broadcast(); }
     for (const [token, actor] of actors) {
       if (!actor.owner && !actor.stream && Date.now() - actor.lastSeen > 120_000) {
         dropActor(token, actor);
@@ -300,9 +355,15 @@ function startCollabLoopback({ session, readAsset, onClose }) {
 
   return new Promise((resolve, reject) => {
     listener.on('error', error => { close(); reject(error); });
-    listener.listen(0, HOST, () => {
-      const url = 'http://' + HOST + ':' + listener.address().port + '/';
-      resolve({ hostUrl: url + '#host=' + host, inviteUrl: url + '#invite=' + invite, close });
+    listener.listen(0, address, async () => {
+      const port = listener.address().port;
+      const url = 'http://' + address + ':' + port + '/collaboration';
+      if (adapter) {
+        stopAdvertising = await advertiseRoom(adapter, { roomId: session.sessionId, name: roomName, port });
+        if (stopped) stopAdvertising?.();
+      }
+      resolve({ hostUrl: url + '#host=' + host, inviteUrl: adapter ? url : url + '#invite=' + invite,
+        roomName, lan: !!adapter, discoverable: !!stopAdvertising, close });
     });
   });
 }

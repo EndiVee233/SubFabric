@@ -5,7 +5,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { startBackend } = require('./backend.cjs');
-const { sameOrigin, externalURL } = require('./security.cjs');
+const { sameOrigin, externalURL, collaborationURL } = require('./security.cjs');
 const { createUpdater, fetchWithElectron, ACTIONS } = require('./update.cjs');
 const { createBilibiliLogin, LOGIN_ROUTE } = require('./bilibili-login.cjs');
 const {
@@ -271,6 +271,36 @@ function startWindowsUpdates() {
   updater.start();
 }
 
+const collaborationWindows = new Map();
+function openCollaborationRoom(room) {
+  const key = room.origin + (room.hash.startsWith('#host=') ? '|host' : '|guest');
+  const existing = collaborationWindows.get(key);
+  if (existing && !existing.isDestroyed()) { existing.show(); existing.focus(); return; }
+  const profile = session.fromPartition('collaboration-' + require('node:crypto').randomUUID(), { cache: false });
+  profile.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  profile.setPermissionCheckHandler(() => false);
+  profile.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !sameOrigin(details.url, room.origin) }));
+  const child = new BrowserWindow({
+    width: 1140, height: 850, minWidth: 640, minHeight: 560,
+    title: '共同协作 · SubFabric', backgroundColor: '#16181d',
+    webPreferences: { session: profile, nodeIntegration: false, contextIsolation: true, sandbox: true,
+      webSecurity: true, allowRunningInsecureContent: false }
+  });
+  const guard = (event, url) => {
+    if (!sameOrigin(url, room.origin) || !collaborationURL(url, backend.origin)) event.preventDefault();
+  };
+  child.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  child.webContents.on('will-navigate', guard);
+  child.webContents.on('will-redirect', guard);
+  child.webContents.on('will-attach-webview', event => event.preventDefault());
+  collaborationWindows.set(key, child);
+  child.on('closed', () => {
+    collaborationWindows.delete(key);
+    profile.webRequest.onBeforeRequest(null);
+  });
+  child.loadURL(room.href).catch(() => {});
+}
+
 async function launch() {
   if (storageError) {
     if (smokeReport) fs.writeFileSync(smokeReport, JSON.stringify({ ok: false, error: storageError }, null, 2));
@@ -289,7 +319,12 @@ async function launch() {
     icon: path.join(dataRoot, 'editor/assets/app-logo.png'),
     webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false }
   });
-  window.webContents.setWindowOpenHandler(({ url }) => { external(url).catch(() => {}); return { action: 'deny' }; });
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    const room = collaborationURL(url, backend.origin);
+    if (room) openCollaborationRoom(room);
+    else external(url).catch(() => {});
+    return { action: 'deny' };
+  });
   window.webContents.on('will-navigate', (event, url) => { if (!sameOrigin(url, backend.origin)) { event.preventDefault(); external(url).catch(() => {}); } });
   window.webContents.on('will-redirect', (event, url) => { if (!sameOrigin(url, backend.origin)) event.preventDefault(); });
   window.webContents.on('will-attach-webview', event => event.preventDefault());

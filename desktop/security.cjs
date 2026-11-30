@@ -55,4 +55,18 @@ function sameOrigin(url, origin) {
 function externalURL(url) {
   try { const parsed = new URL(url); return ['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password; } catch { return false; }
 }
-module.exports = { sourcePath, safePath, digest, syncPayload, sameOrigin, externalURL };
+function collaborationURL(value, studioOrigin) {
+  try {
+    const url = new URL(value);
+    const octets = url.hostname.split('.').map(Number);
+    const [a, b] = octets;
+    const ipv4 = octets.length === 4 && octets.every(part => Number.isInteger(part) && part >= 0 && part <= 255)
+      && octets.join('.') === url.hostname;
+    const allowed = ipv4 && (url.hostname === '127.0.0.1' || a === 10 || a === 192 && b === 168 ||
+      a === 172 && b >= 16 && b <= 31);
+    if (!allowed || url.protocol !== 'http:' || !url.port || url.origin === studioOrigin || url.pathname !== '/collaboration' ||
+        url.username || url.password || url.search || (url.hash && !/^#(?:host|invite)=[A-Za-z0-9_-]{32}$/.test(url.hash))) return null;
+    return url;
+  } catch { return null; }
+}
+module.exports = { sourcePath, safePath, digest, syncPayload, sameOrigin, externalURL, collaborationURL };

@@ -46,6 +46,7 @@ const karaokeMod = require('./js/karaoke.js');
 
 const { createCollabSession } = require('./collab-session.js');
 const { startCollabLoopback } = require('./collab-loopback.js');
+const collabDiscovery = require('./collab-discovery.js');
 
 /* 测试用页面：仅 SUBFABRIC_TEST_MODE=1 时 `__test/<name>` 提供 tests 的普通前端文件。
  * 为什么需要：`tests/*.html` 的验证页要用 fetch 调 /api/*，而 file:// 下是跨源、
@@ -334,7 +335,7 @@ const STATIC_RESOURCES = new Set([
   '/editor/studio.html', '/editor/css/studio.css', '/editor/css/classic.css', '/editor/lang/zh-CN.json', '/editor/assets/app-logo.png',
   '/editor/assets/subtitle-preview.webm',
   ...['accent', 'ass', 'assplayer', 'color-picker', 'editor', 'font-picker', 'i18n', 'icons',
-    'karaoke', 'main', 'modal', 'overlay', 'postprocess', 'project', 'segment', 'shortcuts',
+    'karaoke', 'main', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'segment', 'shortcuts',
     'srt', 'timeline', 'util', 'video-hover-tip', 'videoedit', 'studio', 'studio-state',
     'studio-themes', 'studio-progress', 'rim-curve', 'export-video', 'welcome-model', 'welcome-boot', 'glass-contrast',
     'monet', 'zip', 'glossary-review', 'storage', 'style-preset', 'effect-schemes', 'subtitle-scheme-preview',
@@ -14085,7 +14086,18 @@ function guardProjectWrites(req, res, pathname) {
   return true;
 }
 
+let collabSearch = null;
 function handleCollabRoutes(req, res, u) {
+  if (req.method === 'GET' && u.pathname === '/api/collab/options') {
+    const room = collabRoom?.listener;
+    return sendJson(res, 200, { adapters: collabDiscovery.adapters().map(({name, address}) => ({name, address})),
+      active: room ? { hostUrl: room.hostUrl, inviteUrl: room.inviteUrl, roomName: room.roomName,
+        lan: room.lan, discoverable: room.discoverable } : null });
+  }
+  if (req.method === 'GET' && u.pathname === '/api/collab/discover') {
+    collabSearch ||= collabDiscovery.discoverRooms().finally(() => { collabSearch = null; });
+    return collabSearch.then(rooms => sendJson(res, 200, { rooms }));
+  }
   if (req.method !== 'POST' || u.pathname !== '/api/collab/open') return sendJson(res, 404, { error: 'not found' });
   return readBody(req, res, 2048, async (_error, body) => {
     let data;
@@ -14100,7 +14112,7 @@ function handleCollabRoutes(req, res, u) {
         const { hostUrl, inviteUrl } = collabRoom.listener;
         return sendJson(res, 200, { hostUrl, inviteUrl });
       }
-      return sendJson(res, 409, { error: '已有本机协作房间，请先结束该房间' });
+      return sendJson(res, 409, { error: '已有协作房间，请先结束该房间' });
     }
     if (data.existingOnly === true) return sendJson(res, 404, { reason: 'no_room' });
     if (typeof data.revision !== 'string' || !/^[a-f0-9]{64}$/.test(data.revision)) {
@@ -14120,12 +14132,19 @@ function handleCollabRoutes(req, res, u) {
     try {
       if (!source || !/\.(?:ass|ssa|srt)$/i.test(file) || path.dirname(source) !== projDir(id) ||
           fs.lstatSync(projDir(id)).isSymbolicLink() || !fs.lstatSync(source).isFile()) throw new Error();
-      if (fs.statSync(source).size > 4 * 1024 * 1024) return sendJson(res, 413, { error: '本机协作支持最大 4 MiB 的字幕稿件' });
+      if (fs.statSync(source).size > 4 * 1024 * 1024) return sendJson(res, 413, { error: '协作支持最大 4 MiB 的字幕稿件' });
       bytes = fs.readFileSync(source);
       text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     } catch { return sendJson(res, 400, { error: '无法读取该稿件的 UTF-8 字幕' }); }
     if (subtitleRevision(bytes) !== data.revision) return sendJson(res, 409, { error: '稿件已更新，请重新打开项目' });
 
+    const lan = typeof data.adapter === 'string' && data.adapter !== '';
+    const adapter = lan ? collabDiscovery.adapters().find(item => item.address === data.adapter) : null;
+    if (lan && !adapter) return sendJson(res, 400, { error: '当前网卡地址不可用，请重新选择' });
+    const roomName = typeof data.roomName === 'string' ? data.roomName.trim() : '';
+    if (roomName.length > 48 || /[\u0000-\u001f\u007f]/.test(roomName)) {
+      return sendJson(res, 400, { error: '房间名称最多 48 字，且不能包含控制字符' });
+    }
     const room = { projectId: id, listener: null };
     let session;
     try {
@@ -14150,7 +14169,7 @@ function handleCollabRoutes(req, res, u) {
     }
     try {
       room.listener = await startCollabLoopback({
-        session,
+        session, adapter, roomName: roomName || 'SubFabric',
         readAsset: name => fs.readFileSync(path.join(__dirname, '..', name)),
         onClose() {
           if (collabRoom === room) collabRoom = null;
@@ -14161,7 +14180,7 @@ function handleCollabRoutes(req, res, u) {
       return sendJson(res, 200, { hostUrl, inviteUrl });
     } catch {
       if (collabRoom === room) collabRoom = null;
-      return sendJson(res, 500, { error: '无法启动本机协作房间' });
+      return sendJson(res, 500, { error: '无法启动协作房间' });
     }
   });
 }

@@ -9,9 +9,22 @@
 </head>
 <body>
   <header>
-    <div><strong>SubFabric</strong><h1>本机协作</h1><p id="connection" role="status">正在连接房间…</p></div>
+    <div><strong>SubFabric</strong><h1 id="room-title">本机协作</h1><p id="connection" role="status">正在连接房间…</p></div>
     <button type="button" id="exit" hidden>结束协作</button>
   </header>
+  <section class="allocation" id="join-panel" hidden>
+    <h2>申请加入房间</h2>
+    <form id="join-form" class="claim-form">
+      <label>昵称<input id="join-name" maxlength="32" autocomplete="nickname" required></label>
+      <button class="primary" id="join-submit">申请加入</button>
+    </form>
+    <p id="join-status" role="status" hidden></p>
+  </section>
+  <section class="allocation" id="join-requests-panel" hidden>
+    <h2>加入申请</h2>
+    <ul id="join-requests"></ul>
+    <p id="join-review-status" role="status" hidden></p>
+  </section>
   <section class="allocation" id="range-section" aria-labelledby="range-heading" hidden>
     <h2 id="range-heading">时间轴与区域认领</h2>
     <div id="time-ruler" aria-hidden="true"></div>
@@ -25,7 +38,7 @@
     <p id="claim-message" role="status" hidden></p>
     <ul id="claim-list"></ul>
   </section>
-  <main>
+  <main id="room-work" hidden>
     <section class="cue-list" aria-labelledby="list-heading">
       <h2 id="list-heading">字幕</h2>
       <label class="search">查找字幕<input type="search" id="filter"></label>

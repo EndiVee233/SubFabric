@@ -42,10 +42,53 @@
   <span class="sf-nav-label">工作空间</span>
   <a href="#/dashboard" data-route="dashboard" data-ico="home">主页</a>
   <a href="#/home" data-route="home" data-ico="folder">稿件库</a>
+  <a href="#/collaboration" data-route="collaboration" data-ico="globe">共同协作</a>
   <div class="sf-folder-head"><span>文件夹</span><button type="button" id="sf-folder-add" data-ico="plus" aria-label="新建文件夹"></button></div>
   <div id="sf-folders"></div>
   <div class="sf-nav-bottom"><a href="#/settings" data-route="settings" data-ico="sliders">设置</a><p>本地工作空间 · 自动保存</p></div>
 </aside>
+
+<section id="collab-view" class="workspace-page" aria-labelledby="collab-page-title" tabindex="-1" hidden>
+  <div class="page-inner collab-workspace">
+    <header class="page-intro"><h1 id="collab-page-title">共同协作</h1></header>
+    <div class="collab-workspace-grid">
+      <section class="page-surface collab-workspace-card" aria-labelledby="collab-find-title">
+        <div class="collab-card-heading"><h2 id="collab-find-title">局域网房间</h2><button class="btn" type="button" id="collab-scan" data-ico="refresh">重新搜索</button></div>
+        <p id="collab-search-status" role="status">正在搜索局域网房间…</p>
+        <ul id="collab-results"></ul>
+        <form id="collab-join-form">
+          <label for="collab-manual-address">房间地址或邀请链接</label>
+          <div class="collab-inline">
+            <input id="collab-manual-address" type="text" placeholder="例如 192.168.1.20:8326" required>
+            <button class="btn" type="submit">前往房间</button>
+          </div>
+          <p id="collab-join-status" role="status"></p>
+        </form>
+      </section>
+      <section class="page-surface collab-workspace-card" aria-labelledby="collab-host-title">
+        <h2 id="collab-host-title">主持协作</h2>
+        <form id="collab-host-form">
+          <label for="collab-host-project">本机稿件</label>
+          <select id="collab-host-project" required></select>
+          <label for="collab-host-name">房间名称</label>
+          <input id="collab-host-name" type="text" maxlength="48" placeholder="例如 字幕校对小组">
+          <label for="collab-host-network">共享网络</label>
+          <select id="collab-host-network"><option value="">仅本机</option></select>
+          <p>对局域网开放时，请选择与成员相连的网卡。每位成员都须经管理员批准后才能查看稿件。</p>
+          <button class="btn btn-accent" id="collab-create" type="submit" disabled>创建房间</button>
+        </form>
+        <div id="collab-active" hidden>
+          <p id="collab-active-title"></p><p id="collab-room-visibility"></p>
+          <a class="btn btn-accent" id="collab-open-active" target="_blank" rel="noopener noreferrer">打开主机窗口</a>
+          <label for="collab-active-invite">邀请地址</label>
+          <div class="collab-inline"><input id="collab-active-invite" type="text" readonly>
+            <button class="btn" id="collab-copy-active" type="button">复制邀请地址</button></div>
+        </div>
+        <p id="collab-host-status" role="status"></p>
+      </section>
+    </div>
+  </div>
+</section>
 
 <div id="sf-notice" role="status" hidden></div>
 <section id="sf-help" class="sf-page" hidden><div class="sf-page-content"><p class="sf-eyebrow">SUBFABRIC STUDIO</p><h1>让每一句话，清晰可见。</h1><p>真实媒体、字幕与识别任务都在本机处理。编辑器沿用原有操作习惯。</p><div class="sf-help-grid"><article><h2>从视频到稿件</h2><p>新建稿件 → 选择本地视频或链接 → 导入字幕或生成初稿 → 在稿件库看处理进度 → 打开编辑器复核 → 导出字幕或项目包。</p><button class="btn btn-accent" data-go="new">创建稿件</button></article><article><h2>编辑与保存</h2><p>单击字幕就地编辑，Enter 提交，Esc 取消。时间轴拖动句子和逐词边界。角色单击分配，右键修改名字与颜色。项目自动保存；保存冲突会明确提示。</p><p>ASS 字体与颜色写入当前稿件；字幕样式预设把中英样式与后处理特效存成一套，可导入导出。</p></article><article><h2>快捷键与日志</h2><p>可在此查看固定快捷键；操作日志、备注、热词与服务日志保留在编辑器「日志」页。</p><button class="btn" id="sf-shortcuts">查看快捷键</button></article></div></div></section>
