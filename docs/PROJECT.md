@@ -649,7 +649,7 @@
   并行调度原型墙钟 632.2 秒，同次任务各阶段串行回放 876.8 秒，耗时低 27.9%。长尾句实现另用
   真实跨片边界和自动化回归验证，耗时数据不包含说话人分离与字幕写入。
   语义分句 `reseg`（所有引擎必经）→ 可选 `diarize` → 写字幕（逐词 ASS 或 SRT）→ LLM `translate`。
-- **语义分句失败**：任一批或拆分子批重试失败后，初稿和选区重新识别在分句阶段报失败，显示失败批次及接口错误。
+- **语义分句失败**：每批首次未取得有效标点后最多自动重试三次，日志显示重试序号与原因。截断拆批共享计数，只有思考文本且输出额度用尽时逐次提高额度。重试耗尽后，初稿和选区重新识别在分句阶段报失败，显示失败批次及接口错误。
   初稿保留识别结果供重试，仅复用采用当前格式且完整成功的检查点。详情页分句失败提供重试。
 - **OpenAI 云端语音识别**由 `editor/server.js` 内的 `transcribeOpenAiAudio` 对接 `gpt-transcribe`。
   初稿与选区重识别均由 asr-chunks.js 规划约 60 秒一块，优先选择允许区间内接近目标的静音中点。
@@ -2530,9 +2530,9 @@ Electron ASAR 中四个程序模块逐字节等于固定源码，归档仅含它
   输出 `build/electron-stage/{payload,manifest.json,node.exe}`；随包真实 Node 限定 22.12+ 的 22.x
   （当前 `22.22.2`，可用 `SUBFABRIC_NODE` 指定），manifest 记录版本与逐文件 SHA-256。
 - **产品与版本**：产品 `SubFabric`，appId `com.endivee233.subfabric`；
-  `APP_VERSION = 'beta 1.5.19.1'`、`APP_FILE_VERSION = '1.5.19.1'`、npm version `1.5.19-beta.1`。
+  `APP_VERSION = 'beta 1.5.19.2'`、`APP_FILE_VERSION = '1.5.19.2'`、npm version `1.5.19-beta.2`。
   `stage.mjs` 检查子包与后端版本匹配；安装文件名配置同步为
-  `build/electron/build-<id>/SubFabric-1.5.19.1-setup.exe`；`build/electron/latest-build.json`
+  `build/electron/build-<id>/SubFabric-1.5.19.2-setup.exe`；`build/electron/latest-build.json`
   记录最新成功安装包路径与 SHA-256，版本推进沿用下述四段规则。
   旧 `.iss` 版本仅在构建旧链路时同步，不是 Electron 主构建入口。
 - **可自动更新的 Release**：发布 `v<主>.<次>.<补丁>` 或 `v<主>.<次>.<补丁>-beta.<序号>`，

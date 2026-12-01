@@ -190,16 +190,30 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
 
   /* LLM 坏回复 → 重试后成功（逗号不再切句, 但长行会软折） */
   let bad = 0;
-  const flakyChat = async () => { bad++; return bad < 3 ? 'i think the punctuation should be nice' : '[[5, "."]]'; };
+  const flakyChat = async () => { bad++; return bad < 4 ? 'i think the punctuation should be nice' : '[[5, "."]]'; };
   const out2 = await R.resegWithLLM(flakyChat, mockSegs, () => {});
-  ok(out2.length === 3 && bad === 3, 'resegWithLLM 坏回复自动重试', 'calls=' + bad + ' len=' + out2.length);
+  ok(out2.length === 3 && bad === 4, 'resegWithLLM 坏回复自动重试', 'calls=' + bad + ' len=' + out2.length);
   ok(out2.reduce((n, s) => n + s.words.length, 0) === N, '重试后词数仍守恒');
 
-  /* LLM 永远坏 → 抛错（含拆批重试） */
-  const badChat = async () => 'sorry here is the text: ' + text;
-  let threw = false;
-  try { await R.resegWithLLM(badChat, mockSegs, () => {}); } catch (e) { threw = true; }
-  ok(threw, 'resegWithLLM 持续失败抛错');
+  const retryLogs = [], budgets = [];
+  await assert.rejects(R.resegWithLLM(async (_, opts) => {
+    budgets.push(opts.maxTokens);
+    throw Object.assign(new Error('只有思考内容'), { kind: 'empty', finishReason: 'length' });
+  }, mockSegs, null, { onLog: s => retryLogs.push(s), saveCheckpoint: () => assert.fail('无有效输出') }),
+  /语义分句失败.*只有思考内容/);
+  assert.deepEqual(budgets, [1024, 4096, 8192, 16384]);
+  assert.deepEqual(retryLogs.filter(s => s.includes('正在重试')).map(s => s.match(/重试 (\d\/3)/)[1]),
+    ['1/3', '2/3', '3/3']);
+
+  const controller = new AbortController();
+  let cancelledCalls = 0;
+  await assert.rejects(R.resegWithLLM(async () => {
+    cancelledCalls++;
+    throw Object.assign(new Error('限流'), { kind: 'rate', retryAfter: 60 });
+  }, mockSegs, null, { signal: controller.signal, onLog: s => {
+    if (s.includes('正在重试')) controller.abort();
+  } }), { name: 'AbortError' });
+  assert.equal(cancelledCalls, 1);
 
   /* 小模型"每个词都加逗号" → 密度校验必须拒掉, 不能把垃圾落盘 */
   const dirtyWords = Array.from({ length: 20 }, (_, i) => w('w' + i, i * 0.3, i * 0.3 + 0.25));
@@ -350,6 +364,13 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
     }, ckSegs, null, options);
     assert.equal(out.reduce((n, s) => n + s.words.length, 0), 204);
     ok(true, 'HTTP 429 表明失败批次，已完成批次可续跑');
+    checkpoint.batches[1] = [];
+    let outside = 0;
+    await assert.rejects(R.resegWithLLM(async () => {
+      outside++;
+      return '[[0, "."]]';
+    }, ckSegs, null, { ...options, saveCheckpoint: () => assert.fail('跨批标点不可落盘') }), /语义分句失败.*2\/2/);
+    assert.equal(outside, 4);
   }
 
   {
@@ -369,7 +390,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
       loadCheckpoint: () => ({ words: words.length, sig: R.wordsSig(words), batches: { 0: [] } }),
       saveCheckpoint: () => assert.fail('a half-successful batch must not be checkpointed'),
     }), /语义分句失败.*HTTP 429/);
-    assert.equal(calls, 6, 'legacy checkpoints are ignored and an exhausted rate limit is not split again');
+    assert.equal(calls, 5, 'legacy checkpoints are ignored and an exhausted rate limit is not split again');
   }
 
   /* 密度异常 → 抢救：只保留句末标点（逗号全丢）往往就合格了 */
