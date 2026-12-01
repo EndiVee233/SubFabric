@@ -2501,6 +2501,13 @@ Electron ASAR 中四个程序模块逐字节等于固定源码，归档仅含它
 
 ### 当前主链路：Electron + NSIS
 
+- **beta 1.5.19.1（2026-12-01，已完成且已验证）**：Windows x64 NSIS 构建覆盖局域网共同协作、
+  在线播放源、双语重叠排版、分句失败和区域重识别队列。8 项定向回归通过。
+  隔离 Windows Sandbox 静默安装后启动并验证后端版本、退出回收与预置样本文件保留。
+  安装包未签名，158,629,875 字节；从安装包解出的 123 个载荷文件及 Node 摘要已核对。
+  SHA-256 为 `3393702d46f2d98add9ad09368ae296619dc9a328150bbac0f6389b67a8133ba`。
+  本轮未复测真实模型推理或跨设备协作。
+
 - **独立子包**：`desktop/package.json` / 锁文件固定 Electron `45.1.0`、electron-builder `26.18.0`
   （已由 npm 确认），依赖只在 `desktop/`。根目录不建 `package.json`，后端与原生 ESM 前端无 npm 运行依赖。
   `builder.cjs` 合并子包 build 配置，并以 manifest 路径逐文件过滤资源；不清理旧 staging，不将残留文件带入包。
@@ -2515,9 +2522,9 @@ Electron ASAR 中四个程序模块逐字节等于固定源码，归档仅含它
   输出 `build/electron-stage/{payload,manifest.json,node.exe}`；随包真实 Node 限定 22.12+ 的 22.x
   （当前 `22.22.2`，可用 `SUBFABRIC_NODE` 指定），manifest 记录版本与逐文件 SHA-256。
 - **产品与版本**：产品 `SubFabric`，appId `com.endivee233.subfabric`；
-  `APP_VERSION = 'beta 1.5.18.2'`、`APP_FILE_VERSION = '1.5.18.2'`、npm version `1.5.18-beta.2`。
+  `APP_VERSION = 'beta 1.5.19.1'`、`APP_FILE_VERSION = '1.5.19.1'`、npm version `1.5.19-beta.1`。
   `stage.mjs` 检查子包与后端版本匹配；安装文件名配置同步为
-  `build/electron/build-<id>/SubFabric-1.5.18.2-setup.exe`；`build/electron/latest-build.json`
+  `build/electron/build-<id>/SubFabric-1.5.19.1-setup.exe`；`build/electron/latest-build.json`
   记录最新成功安装包路径与 SHA-256，版本推进沿用下述四段规则。
   旧 `.iss` 版本仅在构建旧链路时同步，不是 Electron 主构建入口。
 - **可自动更新的 Release**：发布 `v<主>.<次>.<补丁>` 或 `v<主>.<次>.<补丁>-beta.<序号>`，
