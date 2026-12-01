@@ -1656,6 +1656,7 @@ function assignSpeakers(segments, regions) {
 const ANTHROPIC_PROVIDER = 'anthropic';
 const LLM_PRESETS = [
   { id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { id: 'sensenova', name: 'SenseNova（商汤日日新）', baseUrl: 'https://token.sensenova.cn/v1', model: 'sensenova-6.8-flash-lite' },
   { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
   { id: 'moonshot', name: 'Kimi（Moonshot）', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
   { id: 'zhipu', name: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
@@ -1907,6 +1908,7 @@ function dumpLlmDebug(file, rec) {
  *  ⑤ **可见性**：每次失败都 console.error 一条（进应用「日志」页 SSE），带 HTTP 状态/finish_reason/原始回复前 300 字；
  *     设 SUBFABRIC_LLM_DEBUG=1 还会把完整请求+回复落到 projects/<id>/llm-debug.jsonl。
  * ──────────────────────────────────────────────────────────── */
+const LLM_CONTENT_FILTER_MESSAGE = '服务商内容审核拒绝了本次输入或输出';
 const LLM_TIMEOUT_MS = Number(process.env.SUBFABRIC_LLM_TIMEOUT_MS) || 120000;
 
 function llmEndpoint(cfg, resource) {
@@ -1991,7 +1993,10 @@ async function llmChat(cfg, messages, opts) {
     // JSON 格式由现有提示词约定。新模型可能拒绝显式 temperature。
   } else {
     reqBody.temperature = cfg.temperature != null ? llmText.clampTemperature(cfg.temperature) : 0.3;
-    if (o.jsonMode) reqBody.response_format = { type: 'json_object' };
+    // The official text API uses the prompt for JSON tasks; preserve that contract for saved custom schemes.
+    const senseNova = cfg.provider === 'sensenova' || (cfg.provider === 'custom' &&
+      ['https://token.sensenova.cn', 'https://token.sensetime.com'].includes(url.origin));
+    if (o.jsonMode && !senseNova) reqBody.response_format = { type: 'json_object' };
   }
   let resp, text, body = null;
   try {
@@ -2014,6 +2019,9 @@ async function llmChat(cfg, messages, opts) {
   if (!resp.ok) {
     const rawDetail = (body && body.error && (body.error.message || JSON.stringify(body.error))) || text || ('HTTP ' + resp.status);
     const detail = cfg.apiKey ? String(rawDetail).replaceAll(cfg.apiKey, '[redacted]') : String(rawDetail);
+    if (resp.status === 400 && /inappropriate input\/output rejected for security reasons/i.test(detail)) {
+      throw new LlmError(`HTTP ${resp.status}：${LLM_CONTENT_FILTER_MESSAGE}`, 'content_filter', { status: resp.status });
+    }
     const kind = resp.status === 429 ? 'rate' : (resp.status >= 500 ? 'net' : 'http');
     console.error(`[llm] HTTP ${resp.status}（${kind}）model=${cfg.model}：${String(detail).slice(0, 300)}`);
     throw new LlmError(`HTTP ${resp.status}：${String(detail).slice(0, 300)}`, kind, { status: resp.status, retryAfter });
@@ -2023,6 +2031,9 @@ async function llmChat(cfg, messages, opts) {
   const blocks = anthropic && Array.isArray(body?.content) ? body.content : [];
   const stop = body?.stop_reason;
   const finishReason = anthropic ? (stop === 'max_tokens' ? 'length' : stop) : choice && choice.finish_reason;
+  if (finishReason === 'content_filter') {
+    throw new LlmError(LLM_CONTENT_FILTER_MESSAGE, 'content_filter', { finishReason });
+  }
   const rawContent = anthropic ? blocks.filter(b => b?.type === 'text').map(b => b.text).join('')
     : (message && typeof message.content === 'string' ? message.content : '');
   // 思考文本的字段名各家不同：OpenAI/DeepSeek 用 reasoning_content，**Ollama 用 reasoning**。
@@ -2369,7 +2380,10 @@ function handleSchemeRoutes(req, res, pathname) {
       if (!llmReady(cfg)) return sendJson(res, 400, { error: '请填写 API Key 与模型配置' });
       return llmChat(cfg, [{ role: 'user', content: '只回复一个单词：ok' }], { maxTokens: 512 })
         .then(reply => sendJson(res, 200, { ok: true, reply: String(reply.content).slice(0, 200) }))
-        .catch(() => sendJson(res, 200, { ok: false, error: '连接失败，请检查接口地址、Key、模型和网络' }));
+        .catch(e => {
+          const error = e.kind === 'content_filter' ? LLM_CONTENT_FILTER_MESSAGE : '连接失败，请检查接口地址、Key、模型和网络';
+          return sendJson(res, 200, { ok: false, error: e.status ? `HTTP ${e.status}：${error}` : error });
+        });
     }
     if (!id && items.length >= 100) return sendJson(res, 400, { error: '最多保存 100 个方案' });
     if (items.some(other => other.id !== item.id && other.name === item.name)) return sendJson(res, 409, { error: '已存在同名方案' });
@@ -7788,6 +7802,7 @@ function startPrepare(id, videoPath, mode) {
         catch (e) {
           lastErr = e;
           const kind = e && e.kind;
+          if (kind === 'content_filter') throw e;
           if (kind === 'truncated') break;                       // 截断: 不原地重试
           if (kind === 'net' || kind === 'rate' || kind === 'timeout') {
             const wait = Math.min(10000, (e.retryAfter ? e.retryAfter * 1000 : 900 * Math.pow(3, attempt)));
@@ -7821,13 +7836,17 @@ function startPrepare(id, videoPath, mode) {
         return a.concat(b);
       } catch (e) { lastErr = e; }
     }
+    if (lastErr?.kind === 'content_filter') throw lastErr;
     throw new Error(String((lastErr && lastErr.message) || lastErr || '翻译失败'));
   }
 
   async function translateBatch(cfg, segs, idxs, depth, debugFile, refs, lines = null) {
     const context = lines && { items: segs, idxs, lines };
     try { return { texts: await translateLines(cfg, idxs.map(i => segs[i].text), depth, debugFile, refs, context) }; }
-    catch (e) { return { texts: null, err: String((e && e.message) || e) }; }
+    catch (e) {
+      const range = e?.kind === 'content_filter' ? `（本批字幕范围：第 ${idxs[0] + 1}–${idxs.at(-1) + 1} 行）` : '';
+      return { texts: null, err: String(e?.message || e) + range };
+    }
   }
 
   /** 把当前已有译文写进字幕，并按完成度收尾。
