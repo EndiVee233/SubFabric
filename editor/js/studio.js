@@ -2881,7 +2881,13 @@ function closeRateMenu(restoreFocus = false) {
 }
 function openRateMenu(edge = '') {
   rateMenu.hidden = false; rateToggle.setAttribute('aria-expanded', 'true');
-  const triggerRect = rateToggle.getBoundingClientRect(), menuRect = rateMenu.getBoundingClientRect();
+  const triggerRect = rateShell.getBoundingClientRect();
+  const above = triggerRect.top - 16, below = window.innerHeight - triggerRect.bottom - 16;
+  const down = above < Math.min(320, rateMenu.scrollHeight + rateMenu.offsetHeight - rateMenu.clientHeight) && below > above;
+  rateMenu.style.maxHeight = Math.max(0, Math.min(320, down ? below : above)) + 'px';
+  rateMenu.style.bottom = down ? 'auto' : '';
+  rateMenu.style.top = down ? 'calc(100% + 8px)' : '';
+  const menuRect = rateMenu.getBoundingClientRect();
   popOrigin(rateMenu, triggerRect.left + triggerRect.width / 2, triggerRect.top, menuRect.left, menuRect.top);
   const options = [...rateMenu.querySelectorAll('[data-rate]')];
   const selected = options.find(option => Number(option.dataset.rate) === video.playbackRate);
@@ -3171,21 +3177,27 @@ function installThemeChoices() {
     record.toggle.setAttribute('aria-expanded', 'false'); record.toggle.removeAttribute('aria-activedescendant');
     if (restoreFocus) (themed() ? record.toggle : record.select).focus();
   }
-  function setCursor(next) {
+  function setCursor(next, reveal = true) {
     cursor = next;
     for (const row of menu.querySelectorAll('[data-choice-index]')) row.classList.toggle('is-active', Number(row.dataset.choiceIndex) === cursor);
     const row = menu.querySelector(`[data-choice-index="${cursor}"]`);
-    if (row) { active.toggle.setAttribute('aria-activedescendant', row.id); row.scrollIntoView({ block: 'nearest' }); }
+    if (!row) return;
+    active.toggle.setAttribute('aria-activedescendant', row.id);
+    if (reveal) {
+      const top = row.offsetTop, bottom = top + row.offsetHeight;
+      if (top < menu.scrollTop) menu.scrollTop = top;
+      else if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+    }
   }
   function position() {
-    const r = active.toggle.getBoundingClientRect(), viewport = document.documentElement.getBoundingClientRect();
-    const width = Math.max(0, Math.min(Math.max(r.width, 200), viewport.width - 24));
-    const below = viewport.height - r.bottom - 12, above = r.top - 12;
-    const down = below >= Math.min(280, menu.scrollHeight) || below >= above;
-    const maxHeight = Math.max(0, Math.min(320, down ? below : above));
-    menu.style.width = width + 'px'; menu.style.maxHeight = maxHeight + 'px';
-    const left = Math.max(12, Math.min(r.left, viewport.width - width - 12));
-    const top = down ? r.bottom + 6 : Math.max(12, r.top - menu.getBoundingClientRect().height - 6);
+    const r = active.toggle.getBoundingClientRect();
+    const width = Math.max(0, Math.min(Math.max(r.width, 200), window.innerWidth - 24));
+    menu.style.width = width + 'px';
+    const below = window.innerHeight - r.bottom - 18, above = r.top - 18;
+    const down = below >= Math.min(320, menu.scrollHeight + menu.offsetHeight - menu.clientHeight) || below >= above;
+    menu.style.maxHeight = Math.max(0, Math.min(320, down ? below : above)) + 'px';
+    const left = Math.max(12, Math.min(r.left, window.innerWidth - width - 12));
+    const top = down ? r.bottom + 6 : Math.max(12, r.top - menu.offsetHeight - 6);
     menu.style.left = left + 'px'; menu.style.top = top + 'px';
     popOrigin(menu, r.left + r.width / 2, down ? r.bottom : r.top, left, top);
   }
@@ -3212,8 +3224,8 @@ function installThemeChoices() {
     });
     fingerprint = signature(record);
     const enabled = options(record).map((option, i) => unavailable(option) ? -1 : i).filter(i => i >= 0);
-    setCursor(enabled.includes(cursor) ? cursor : enabled.includes(selected) ? selected : enabled[0] ?? -1);
     position();
+    setCursor(enabled.includes(cursor) ? cursor : enabled.includes(selected) ? selected : enabled[0] ?? -1);
   }
   function sync(record) {
     const select = record.select, selected = options(record)[index(record)];
@@ -3318,7 +3330,7 @@ function installThemeChoices() {
   }
   menu.addEventListener('click', e => { const row = e.target.closest('[data-choice-index]'); if (active && row) choose(Number(row.dataset.choiceIndex)); });
   menu.addEventListener('keydown', e => key(e)); menu.addEventListener('keyup', e => e.stopPropagation());
-  menu.addEventListener('pointermove', e => { const row = e.target.closest('[data-choice-index]'); if (active && row && !row.disabled) setCursor(Number(row.dataset.choiceIndex)); });
+  menu.addEventListener('pointermove', e => { const row = e.target.closest('[data-choice-index]'); if (active && row && !row.disabled) setCursor(Number(row.dataset.choiceIndex), false); });
   document.addEventListener('pointerdown', e => { if (active && !menu.contains(e.target) && !active.toggle.contains(e.target)) close(); }, true);
   document.addEventListener('scroll', e => { if (active && !menu.contains(e.target)) close(); }, true);
   document.addEventListener('click', e => {

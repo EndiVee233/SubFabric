@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "6ec6887624b3acc3ffb7f90929d565b7e3cdc69e6a8e0bfd020123f00a64a104",
+      "sha256": "7b0f779edca6da13e1d18b398461c97031975983449b3bf1d6d5de74295e21ec",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -1840,7 +1840,7 @@
     },
     {
       "file": "editor/js/studio.js",
-      "sha256": "bfbc43126be479c49d852ff675662a692e1570f7a9a250a2f051c9d4b32abfeb",
+      "sha256": "0d86fd45aa62dc09e629b3ed95f5e78cba528f1ec8e474b72e7822dcd2013fa7",
       "ids": [],
       "dynamicIds": [
         "sf-choice-menu",
@@ -2107,55 +2107,55 @@
           "method": "innerHTML"
         },
         {
-          "line": 2942,
+          "line": 2948,
           "method": "innerHTML"
         },
         {
-          "line": 3153,
+          "line": 3159,
           "method": "createElement"
         },
         {
-          "line": 3196,
+          "line": 3208,
           "method": "replaceChildren"
         },
         {
-          "line": 3202,
+          "line": 3214,
           "method": "createElement"
         },
         {
-          "line": 3205,
+          "line": 3217,
           "method": "createElement"
         },
         {
-          "line": 3209,
+          "line": 3221,
           "method": "createElement"
         },
         {
-          "line": 3210,
+          "line": 3222,
           "method": "createElement"
         },
         {
-          "line": 3210,
+          "line": 3222,
           "method": "innerHTML"
         },
         {
-          "line": 3283,
+          "line": 3295,
           "method": "createElement"
         },
         {
-          "line": 3285,
+          "line": 3297,
           "method": "createElement"
         },
         {
-          "line": 3288,
+          "line": 3300,
           "method": "createElement"
         },
         {
-          "line": 3289,
+          "line": 3301,
           "method": "createElement"
         },
         {
-          "line": 3289,
+          "line": 3301,
           "method": "innerHTML"
         }
       ],

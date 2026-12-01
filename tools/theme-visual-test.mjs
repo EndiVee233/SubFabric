@@ -178,6 +178,7 @@ try {
       for (const tab of ['sub','roles','settings','logs']) {
         await b.eval(`window.__panel.showTab(${JSON.stringify(tab)},{instant:true})`);
         await collect('editor-' + tab, '#editor-panel', tab === 'sub');
+        if (tab === 'sub') await checkLongChoice(b, 'sel-role-filter');
       }
       await b.eval('window.__panel.showTab("settings",{instant:true});document.querySelector("#btn-export-advanced").click()');
       await collect('advanced-export', '#adv-export-overlay .modal-surface', true);
@@ -562,4 +563,42 @@ function measure(selector) {
   }
   return {count:roots.length,issues,colors,surfaces:roots.map(el=>({selector:el.id?'#'+el.id:el.className,
     semanticTokens:Object.fromEntries(['--surface','--surface-2','--text','--muted','--accent-text','--success','--warning','--danger'].map(name=>[name,style(el).getPropertyValue(name).trim()]))}))};
+}
+
+async function checkLongChoice(browser, selectId) {
+  const select = `document.getElementById(${JSON.stringify(selectId)})`;
+  const toggle = `document.getElementById(${JSON.stringify(selectId + '-choice')})`;
+  const menu = "document.getElementById('sf-choice-menu')";
+  if (!await browser.eval(`${toggle}.offsetWidth > 0`)) return; // Native theme.
+  const saved = await browser.eval(`${select}.selectedIndex`);
+  await browser.eval(`(() => {
+    for (let i = 0; i < 60; i++) {
+      const option = new Option('Long choice ' + i + ' — a title that can wrap onto another line', 'fixture-' + i);
+      option.dataset.scrollFixture = ''; ${select}.add(option);
+    }
+    ${select}.selectedIndex = 0;
+    ${toggle}.click();
+  })()`);
+  try {
+    const bounds = await browser.eval(`${menu}.getBoundingClientRect().toJSON()`);
+    assert.ok(bounds.height > 0 && bounds.height <= 320 && bounds.top >= 0 &&
+      bounds.bottom <= await browser.eval('innerHeight'), 'long menu stays inside viewport');
+    await browser.send('Input.dispatchMouseEvent', { type: 'mouseWheel', deltaX: 0, deltaY: 500,
+      x: Math.round(bounds.x + bounds.width / 2), y: Math.round(bounds.y + bounds.height / 2) });
+    await browser.waitFor(`!${menu}.hidden && ${menu}.scrollTop > 0`, {label: 'wheel scrolls the open listbox'});
+    await browser.send('Input.dispatchKeyEvent', {type:'keyDown', key:'End', code:'End', windowsVirtualKeyCode:35});
+    await browser.send('Input.dispatchKeyEvent', {type:'keyUp', key:'End', code:'End', windowsVirtualKeyCode:35});
+    const lastVisible = `(() => {
+      const row = ${menu}.lastElementChild, r = row.getBoundingClientRect();
+      return ${toggle}.getAttribute('aria-activedescendant') === row.id &&
+        row.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    })()`;
+    assert.ok(await browser.eval(lastVisible), 'End reveals the last selectable row');
+    await browser.eval(`${toggle}.click(); ${select}.selectedIndex = ${select}.options.length - 1; ${toggle}.click()`);
+    assert.ok(await browser.eval(lastVisible), 'reopening reveals the selected row');
+  } finally {
+    await browser.eval(`if (!${menu}.hidden) ${toggle}.click();
+      ${select}.querySelectorAll('[data-scroll-fixture]').forEach(option => option.remove());
+      ${select}.selectedIndex = ${saved}`);
+  }
 }

@@ -4238,6 +4238,11 @@ body.sf-studio .sf-settings-status .st-msg.err { color:var(--danger); border-col
 .sf-studio .sf-rate-menu button svg { display:block; width:14px; height:14px; margin:0; visibility:hidden; }
 .sf-studio .sf-rate-menu button[aria-checked=true] svg { visibility:visible; }
 .sf-choice-shell { display:contents; }
+/* All themed listboxes scroll inside the popup, including Windows menus. */
+.sf-studio :is(.sf-choice-menu,.sf-rate-menu) {
+  box-sizing:border-box; overflow-x:hidden; overflow-y:auto; overscroll-behavior:contain;
+  scrollbar-width:thin; grid-template-columns:minmax(0,1fr); grid-auto-rows:max-content;
+}
 .sf-choice-toggle,.sf-choice-menu { display:none; }
 .sf-studio[data-design=studio] .sf-choice-shell { display:inline-flex; vertical-align:middle; min-width:0; max-width:100%; }
 .sf-studio[data-design=studio] .sf-choice-shell.sf-choice-wide { width:100%; }
@@ -8066,10 +8071,6 @@ body.sf-welcome-open .sf-vendor-banner { display: none !important; }
 .sf-palette-dot:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .sf-palette-dot.active { border-color:var(--accent); box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 22%, transparent); }
 #sf-palette-row { flex-wrap:wrap; margin-top:20px; }
-
-/* 角色筛选/通用选择菜单：隐藏右侧滚动条，避免盖住圆角背景；滚轮/触控板仍可滚动。 */
-.sf-studio .sf-choice-menu { scrollbar-width:none; -ms-overflow-style:none; }
-.sf-studio .sf-choice-menu::-webkit-scrollbar { width:0; height:0; }
 
 /* 日志页三个 pane 的内容框与子标签对齐留白；底部也留出与面板边缘的间距 */
 #tab-logs .log-pane { padding: 0 8px 10px; }
