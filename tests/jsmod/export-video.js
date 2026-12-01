@@ -325,6 +325,7 @@ export async function openExportVideoDialog(projectId) {
   currentProjectId = projectId || null;
   const el = ensureDialog();
   if (el.hidden) lastFocus = document.activeElement;
+  el.inert = false;
   el.hidden = false;
   document.body.classList.add('sf-ev-open');
   requestAnimationFrame(() => {
@@ -390,6 +391,7 @@ export async function openExportVideoDialog(projectId) {
 
 function closeDialog() {
   if (!dialogEl) return;
+  dialogEl.inert = true;
   dialogEl.hidden = true;
   document.body.classList.remove('sf-ev-open');
   stopPolling();

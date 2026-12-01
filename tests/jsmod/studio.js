@@ -194,6 +194,7 @@ function applyTheme() {
       if (document.body.dataset.design !== 'material') return;
       const h = location.hash || '#/dashboard';
       if (h === '#/home') animateMaterialPage($('home-view'));
+      else if (h === '#/collaboration') animateMaterialPage($('collab-view'));
       else if (h === '#/settings') {
         const panel = [...$('st-view').querySelectorAll('.st-panel:not([hidden])')][0];
         if (panel) animateMaterialPage(panel);
@@ -2094,11 +2095,17 @@ let libraryEnterTimer = 0;
 /* UWP 页面入场：页面整体 .92→1 淡入；元素按可视位置“下→上、右→左”依次
    scale(.94→1)+淡入。所有 UWP 页面共用同一套 keyframes/easing，和主页 Tab 一致。 */
 const SETTINGS_ENTER_ITEMS = '.st-card, .st-scheme, .sf-asr-family, .sm-model, .st-entry, .sf-prerequisite, .ws-panel, .st-hw, .st-subhead, .sf-scheme-empty, .stg-hero, .stg-panel, .stg-card';
+const WORKSPACE_CARD_SELECTORS = {
+  'home-view': '.home-list > .proj-card',
+  'collab-view': '.collab-workspace-card',
+  'batch-view': '.batch-layout .st-card',
+  'storage-view': '.stg-hero, .stg-panel'
+};
 const UWP_ENTER_ITEM_SELECTORS = {
   'dashboard-view': '#sf-widgets > .sf-widget, #sf-uwp-youtube > .sf-uwp-yt-head, #sf-uwp-yt-grid > .sf-uwp-yt-card',
-  'home-view': '.home-list > .proj-card',
-  'np-view': ':scope > .page-intro, .ws-grid .ws-panel',
-  'detail-view': ':scope > .page-intro, .ws-grid > .ws-panel',
+  ...WORKSPACE_CARD_SELECTORS,
+  'np-view': '.page-inner > .page-intro, .ws-grid .ws-panel',
+  'detail-view': '.page-inner > .page-intro, .ws-grid > .ws-panel',
   'sf-help': '.sf-page-content > .sf-eyebrow, .sf-page-content > h1, .sf-page-content > p, .sf-help-grid > article, .sf-help-grid article dl > div'
 };
 function uwpSettingsItems(panel) {
@@ -2134,7 +2141,10 @@ function animateUwpPage(root, itemsOnly = false) {
   if (document.body.dataset.design !== 'uwp' || !root || root.hidden || uwpMotionOff()) return;
   let items = uwpEnterCandidates(root).filter(hasBox);
   /* 页面刚显示时卡片可能还没渲染完；不要先占用节流时间片，否则后面补渲染不会动。 */
-  if (!items.length && !itemsOnly) return;
+  if (!items.length && !itemsOnly) {
+    root.classList.remove('is-uwp-page-entering');
+    return;
+  }
   const now = performance.now();
   /* 同一批 DOM 的重复调用要节流；但项目数据刷新会换掉卡片节点，新节点没有
      data-uwp-enter，必须允许立即补一次动画，否则首屏/刷新后元素静止。 */
@@ -2167,7 +2177,7 @@ function animateUwpPage(root, itemsOnly = false) {
    依次错峰；只作用于稿件库/文件夹/设置/帮助，不接管主页本身。 */
 const MY_SETTINGS_ITEMS = '.st-card, .st-scheme, .sf-asr-family, .sm-model, .st-entry, .sf-prerequisite, .sf-settings-heading, .stg-hero, .stg-panel, .stg-card';
 const MY_ENTER_ITEMS = {
-  'home-view': '.home-list > .proj-card',
+  ...WORKSPACE_CARD_SELECTORS,
   'st-view': `.st-panel:not([hidden]) :is(${MY_SETTINGS_ITEMS})`,
   'sf-help': '.sf-help-grid > article',
   'sf-folders': '.sf-folder'
@@ -2775,11 +2785,12 @@ document.addEventListener('click', e => {
   if (!current) return;
   e.preventDefault();
   if (uwpPageOutTimer) return;
+  const departingHash = location.hash;
   current.classList.add('is-uwp-page-leaving');
   uwpPageOutTimer = setTimeout(() => {
     current.classList.remove('is-uwp-page-leaving');
     uwpPageOutTimer = 0;
-    location.hash = '#/dashboard';
+    if (location.hash === departingHash) location.hash = '#/dashboard';
   }, 190);
 });
 
@@ -2835,10 +2846,12 @@ function refreshLibrary() {
   $('sf-filter-empty').hidden = visible > 0 || projects.length === 0;
   renderWidgets();
   syncDashboardMode();
-  /* 首次项目数据晚于 applyTheme 到达时，卡片此前还不存在；渲染完后补一次
-     Material 入场。类已存在说明本次已播过，轮询重绘不重复触发。 */
-  if (document.body.dataset.design === 'material' && !$('home-view').hidden
-    && !$('home-view').classList.contains('is-my-page-entering')) animateMaterialPage($('home-view'));
+  // Cold entry can precede the first project snapshot. Start once actual cards have arrived.
+  const library = $('home-view');
+  if (!library.hidden) {
+    if (document.body.dataset.design === 'uwp' && !library.classList.contains('is-uwp-page-entering')) animateUwpPage(library);
+    if (document.body.dataset.design === 'material' && !library.classList.contains('is-my-page-entering')) animateMaterialPage(library);
+  }
   window.SF_PROGRESS.mount($('home-list'));
 }
 
@@ -3109,7 +3122,7 @@ window.__sfStudio = {
     /* 所有 UWP 非编辑器页面共用同一套入场：页面 .92→1，元素按几何位置错峰。 */
     if (!editor && document.body.dataset.design === 'uwp') {
       const page = h === '#/dashboard' ? $('dashboard-view') : h === '#/home' ? $('home-view')
-        : h === '#/storage' ? $('storage-view') : h === '#/settings' ? $('st-view')
+        : h === '#/collaboration' ? $('collab-view') : h === '#/storage' ? $('storage-view') : h === '#/settings' ? $('st-view')
           : h === '#/new' ? $('np-view') : h === '#/batch' ? $('batch-view')
             : h === '#/help' ? $('sf-help') : h.startsWith('#/details/') ? $('detail-view') : null;
       if (page && !page.hidden) animateUwpPage(page);
@@ -3119,6 +3132,7 @@ window.__sfStudio = {
     if (!editor) requestAnimationFrame(() => {
       if (document.body.dataset.design !== 'material') return;
       if (h === '#/home') { animateMaterialPage($('home-view')); animateMaterialPage($('sf-folders')); }
+      else if (h === '#/collaboration') animateMaterialPage($('collab-view'));
       else if (h === '#/settings') {
         const panel = [...$('st-view').querySelectorAll('.st-panel:not([hidden])')][0];
         if (panel) animateMaterialPage(panel);

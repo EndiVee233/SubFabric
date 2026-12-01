@@ -212,6 +212,7 @@ globalThis.clearInterval = id => timers.delete(id);
 globalThis.requestAnimationFrame = fn => { const id = ++timerSequence; frames.set(id, fn); return id; };
 globalThis.cancelAnimationFrame = id => frames.delete(id);
 const requests = [], unexpected = [], toasts = [], created = [];
+let testConnectionReply;
 let schemes = [], schemeActive = '', schemeFailure = false, schemeConfirm = true;
 let pythonProbeReady = false;
 let followedChannels = ['@wemmbumc', '@parrotx2', '@spokeishere', '@flamefragsmc'];
@@ -270,7 +271,7 @@ globalThis.fetch = async (url, options = {}) => {
     if (schemeFailure) return new Response(JSON.stringify({error:'Fixture save failure'}),{status:500});
     // GET 只读，绝不能走下面的"新建方案"分支；创建页进入时会读一次方案列表。
     if ((options.method || 'GET') === 'GET') return json({ schemes, activeSchemeId: schemeActive });
-    if (url.endsWith('/test')) return json({ok:true,reply:'ok'});
+    if (url.endsWith('/test')) return json(testConnectionReply ? await testConnectionReply.promise : {ok:true,reply:'ok'});
     if (url.endsWith('/models')) return json({models:['fixture-listed', 'fixture-second']});
     const payload = options.body ? JSON.parse(options.body) : {}, id=url.split('/')[4];
     if (url.endsWith('/activate')) schemeActive=id;
@@ -771,9 +772,39 @@ $('st-model').value='discarded-model'; await click('st-drawer-cancel'); await ru
 assert.equal(schemes[0].model,'first-model','cancel does not mutate saved scheme');
 await click('st-scheme-new'); $('st-scheme-name').value='Second scheme'; $('st-provider').value='fixture'; $('st-provider').dispatchEvent(new Event('change'));
 $('st-model').value='second-model'; $('st-scheme-activate').checked=false;
+assert.ok($('st-scheme-export').hidden, 'a new draft has no saved scheme to export');
 await click('st-scheme-test'); assert.equal(schemes.length,1,'connection test does not persist draft');
+const connectionStatus = $('st-scheme-test-status');
+assert.ok($('st-scheme-test').closest('.st-drawer-head').contains(connectionStatus));
+assert.equal(connectionStatus.textContent,'连接成功');
 await click('st-drawer-save'); await runTimer(320);
 assert.equal(schemes.length,2); assert.equal(schemeActive,'scheme-1');
+$('st-scheme-list').querySelectorAll('.sf-scheme-open')[1].click(); await settle();
+assert.ok(!$('st-scheme-export').hidden && $('st-scheme-test').closest('.st-drawer-head').contains($('st-scheme-export')));
+$('st-scheme-name').value = 'Unsaved';
+$('st-key').value = 'unsaved-test-key';
+let exportedBlob;
+const createObjectURL = URL.createObjectURL;
+try {
+  URL.createObjectURL = blob => { exportedBlob = blob; return createObjectURL.call(URL, blob); };
+  await click('st-scheme-export');
+} finally { URL.createObjectURL = createObjectURL; }
+const exportedFile = await exportedBlob.text(), exportedScheme = JSON.parse(exportedFile);
+assert.deepEqual(exportedScheme.schemes.map(row => row.name), ['Second scheme'], 'only the edited saved scheme is exported');
+assert.equal(exportedScheme.activeSchemeName, '', 'an inactive export does not disclose another scheme name');
+assert.doesNotMatch(exportedFile, /fake-secret|unsaved-test-key|First scheme|Unsaved/);
+testConnectionReply = deferred();
+await click('st-scheme-test');
+assert.equal(connectionStatus.textContent,'正在测试连接…');
+$('st-scheme-list').querySelector('.sf-scheme-open').click(); await settle();
+assert.equal(connectionStatus.textContent, '', 'switching immediately clears the old test status');
+assert.equal($('st-scheme-test').disabled, false, 'the new scheme can test while the previous response is outstanding');
+testConnectionReply.resolve({ok:false,error:'Old connection failure'}); await settle();
+assert.equal(connectionStatus.textContent, '', 'late results never appear under another scheme');
+testConnectionReply = deferred();
+await click('st-scheme-test'); testConnectionReply.resolve({ok:false,error:'Current connection failure'}); await settle();
+assert.equal(connectionStatus.textContent, 'Current connection failure', 'failures are reported in the same header');
+testConnectionReply = null;
 const secondCard=$('st-scheme-list').querySelectorAll('.st-scheme')[1]; secondCard.querySelector('.sf-scheme-use').click(); await settle();
 assert.equal(schemeActive,'scheme-2');
 schemeConfirm=false; $('st-scheme-list').querySelector('.sf-scheme-delete').click(); await settle(); assert.equal(schemes.length,2);
@@ -783,6 +814,14 @@ assert.equal($('st-scheme-drawer').hidden,false);
 $('st-scheme-list').querySelector('.sf-scheme-delete').click(); await settle(); await runTimer(320);
 assert.equal(schemes.length,0);
 assert.equal($('st-scheme-drawer').hidden,true,'deleting the edited scheme closes its drawer');
+const importFile = $('st-scheme-file');
+async function importSchemes(contents) {
+  importFile.files = [{text: async () => JSON.stringify(contents)}];
+  importFile.dispatchEvent(new Event('change')); await settle();
+}
+await importSchemes(exportedScheme);
+await importSchemes({format: 'subfabric.translate-schemes', version: 1, schemes: [{name:'Old A', provider:'fixture'}, {name:'Old B', provider:'fixture'}]});
+assert.deepEqual(schemes.map(row=>row.name), ['Second scheme','Old A','Old B'], 'single exports and legacy bundles both import');
 assert.ok(![...storage.values()].some(value=>value.includes('fake-secret')),'keys never enter localStorage');
 assert.equal(requests.some(request=>request.url==='/api/translate/config'&&request.method==='POST'),false);
 

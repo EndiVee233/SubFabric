@@ -4377,12 +4377,13 @@ async function renderAsrModels(providedStatus = null) {
     drawerPicks: document.getElementById('st-drawer-picks'),
     drawerTitle: document.getElementById('st-scheme-title'),
     drawerCur: document.getElementById('st-scheme-cur'),
+    testStatus: document.getElementById('st-scheme-test-status'),
   };
 
   // Studio 使用独立命名方案；旧入口继续使用原来的单套配置。
   let savedSchemes = [], activeSchemeId = '', editingSchemeId = '', schemeKeyClear = false;
   let schemeSaving = false, defaultSchemePrompt = '';
-  let modelDiscovery;
+  let modelDiscovery, connectionTest;
   const modelDiscoverButton = $('#st-model-discover');
   const modelOptions = $('#st-model-options');
   const modelListStatus = $('#st-model-list-status');
@@ -4404,6 +4405,7 @@ async function renderAsrModels(providedStatus = null) {
     return { provider, baseUrl, ...(apiKey ? { apiKey } : { id: saved.id }) };
   }
   function resetModelDiscovery() {
+    clearConnectionTest();
     if (!modelDiscoverButton) return;
     modelDiscovery?.abort();
     modelDiscovery = null;
@@ -4417,9 +4419,10 @@ async function renderAsrModels(providedStatus = null) {
   }
   for (const field of ['#st-key', '#st-baseurl']) $(field)?.addEventListener('input', resetModelDiscovery);
   modelOptions?.addEventListener('change', () => {
-    if (modelOptions.value) $('#st-model').value = modelOptions.value;
+    if (modelOptions.value) { $('#st-model').value = modelOptions.value; clearConnectionTest(); }
   });
   $('#st-model')?.addEventListener('input', () => {
+    clearConnectionTest();
     if (modelOptions && !modelOptions.hidden) modelOptions.value = '';
   });
   modelDiscoverButton?.addEventListener('click', async () => {
@@ -4533,6 +4536,7 @@ async function renderAsrModels(providedStatus = null) {
   }
   function editSavedScheme(item) {
     editingSchemeId = item?.id || ''; schemeKeyClear = false;
+    if (schemeExport) schemeExport.hidden = !item;
     $('#st-scheme-name').value = item?.name || '';
     $('#st-provider').value = item?.provider || '';
     $('#st-baseurl').value = item?.baseUrl || ''; $('#st-model').value = item?.model || '';
@@ -4571,15 +4575,29 @@ async function renderAsrModels(providedStatus = null) {
     } catch (error) { message.textContent = error.message; }
     finally { schemeSaving = false; drawerSave.disabled = false; }
   }
+  function clearConnectionTest() {
+    if (!schemeEls.testStatus) return;
+    connectionTest?.abort();
+    connectionTest = null;
+    drawerTest.disabled = false;
+    schemeEls.testStatus.textContent = '';
+  }
   async function testNamedScheme() {
-    if (schemeSaving) return;
-    schemeSaving = true; drawerTest.disabled = true;
-    $('#st-drawer-msg').textContent = '正在测试连接…';
+    if (schemeSaving || connectionTest) return;
+    const request = new AbortController();
+    connectionTest = request;
+    drawerTest.disabled = true;
+    const status = schemeEls.testStatus;
+    status.textContent = '正在测试连接…';
     try {
-      const data = await schemeRequest('/api/translate/schemes/test', 'POST', { ...schemeForm(), id: editingSchemeId });
-      $('#st-drawer-msg').textContent = data.ok ? '连接成功' : data.error || '连接失败';
-    } catch (error) { $('#st-drawer-msg').textContent = error.message; }
-    finally { schemeSaving = false; drawerTest.disabled = false; }
+      const data = await schemeRequest('/api/translate/schemes/test', 'POST', { ...schemeForm(), id: editingSchemeId },
+        AbortSignal.any([request.signal, AbortSignal.timeout(90000)]));
+      if (connectionTest === request) status.textContent = data.ok ? '连接成功' : data.error || '连接失败';
+    } catch (error) {
+      if (connectionTest === request) status.textContent = error.message || '连接失败';
+    } finally {
+      if (connectionTest === request) { connectionTest = null; drawerTest.disabled = false; }
+    }
   }
 
   function renderSchemes() {
@@ -4689,37 +4707,26 @@ async function renderAsrModels(providedStatus = null) {
   const SCHEME_FILE_FORMAT = 'subfabric.translate-schemes';
   const schemeFileFields = ['name', 'provider', 'baseUrl', 'model', 'prompt',
     'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows', 'hasKey'];
-  function schemeExportJson() {
-    const schemes = savedSchemes.map(item => {
-      const out = {};
-      for (const field of schemeFileFields) {
-        if (field === 'name') out.name = item.name || '';
-        else if (field === 'hasKey') out.hasKey = !!item.hasKey;
-        else out[field] = item[field];
-      }
-      return out;
-    });
+  function schemeExportJson(item) {
+    const exported = Object.fromEntries(schemeFileFields.map(field => [field, item[field]]));
     return JSON.stringify({
-      format: SCHEME_FILE_FORMAT, version: 1,
-      exportedAt: new Date().toISOString(),
-      activeSchemeName: (savedSchemes.find(item => item.id === activeSchemeId) || {}).name || '',
-      schemes,
+      format: SCHEME_FILE_FORMAT, version: 1, exportedAt: new Date().toISOString(),
+      activeSchemeName: item.id === activeSchemeId ? item.name : '', schemes: [exported],
     }, null, 2);
   }
-  function downloadSchemeFile(text) {
-    const stamp = new Date().toISOString().slice(0, 10);
-    const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+  function downloadSchemeFile(item) {
+    const safeName = item.name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
+    const blob = new Blob([schemeExportJson(item)], { type: 'application/json;charset=utf-8' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `subfabric-translate-schemes-${stamp}.json`;
+    a.download = safeName + '.translate-scheme.json';
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
   const schemeExport = document.getElementById('st-scheme-export');
   if (schemeExport) schemeExport.addEventListener('click', () => {
-    if (!savedSchemes.length) { toast('还没有可导出的翻译方案', 3200); return; }
-    downloadSchemeFile(schemeExportJson());
-    toast(`已导出 ${savedSchemes.length} 个方案（不含 API Key）`, 4200);
+    const item = savedSchemes.find(scheme => scheme.id === editingSchemeId);
+    if (item) { downloadSchemeFile(item); toast('已导出', 2400); }
   });
   const schemeFile = document.getElementById('st-scheme-file');
   const schemeImport = document.getElementById('st-scheme-import');
@@ -4785,6 +4792,7 @@ async function renderAsrModels(providedStatus = null) {
     if ($('#st-baseurl')) $('#st-baseurl').value = p.baseUrl || '';
     if ($('#st-model')) $('#st-model').value = p.model || '';
     if ($('#st-key')) $('#st-key').value = '';
+    resetModelDiscovery();
     const msg = document.getElementById('st-drawer-msg');
     if (msg) msg.textContent = '已恢复该服务商的默认接口地址与模型名（Key 未改动）';
   });

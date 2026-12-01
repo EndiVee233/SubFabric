@@ -2291,7 +2291,7 @@ input[type=number]:focus, textarea:focus, select:focus { box-shadow: 0 0 0 3px v
 #home-list, .gl-rows, .set-panel { scroll-behavior: smooth; }
 
 /* ── 13. 视图切换 / 空状态 / 加载指示 ─────────────────────────── */
-#home-view:not([hidden]) { animation: fade-in var(--dur-3) var(--ease-out) both; }
+#home-view:not([hidden]), #collab-view:not([hidden]) { animation: fade-in var(--dur-3) var(--ease-out) both; }
 #home-empty:not([hidden]) { animation: fade-up var(--dur-4) var(--ease-out) both; }
 /* 仅加载态("<span class=spin>读取中…")居中显示; 真实卡片列表走默认 stretch 让每张卡等宽 */
 .st-models:not(:has(.sm-model)) { display: flex; align-items: center; gap: 8px; }
@@ -3044,6 +3044,9 @@ select.note-dur {
 .st-drawer-title { font-size: 14px; font-weight: 500; }
 .st-scheme-cur { font-size: 10px; color: var(--success); background: rgba(78, 205, 136, .1); padding: 2px 7px; border-radius: 3px; }
 .st-drawer-actions { margin-left: auto; display: flex; gap: 6px; }
+#st-scheme-drawer .st-drawer-head, #st-scheme-drawer .st-drawer-actions { flex-wrap:wrap; }
+#st-scheme-test-status { flex:1 0 100%; min-width:0; overflow-wrap:anywhere; }
+#st-scheme-test-status:empty { display:none; }
 .st-drawer-body { flex: 1; min-height: 0; overflow-y: auto; padding: 18px; }
 .st-drawer-body .st-card { background: var(--bg-2); }
 .st-drawer-foot {
@@ -7072,12 +7075,12 @@ body.sf-ap-open { overflow: hidden; }
 }
 .sf-ap-msg { flex: 1; min-width: 0; font-size: 10.5px; line-height: 1.5; color: var(--muted, #6b756e); }
 .sf-studio[data-theme-pack="material-you"] .sf-ap-panel { border-radius: 26px; }
-.sf-studio[data-theme-pack="windows-uwp"] .sf-ap-panel { border-radius: 4px; }
-.sf-studio[data-theme-pack="windows-uwp"] .sf-ap-backdrop { backdrop-filter: none; }
-.sf-studio[data-theme-pack="windows-uwp"] .sf-ap-field,
-.sf-studio[data-theme-pack="windows-uwp"] .sf-ap-field input[type="number"],
-.sf-studio[data-theme-pack="windows-uwp"] .sf-ap-field select,
-.sf-studio[data-theme-pack="windows-uwp"] .sf-ap-field textarea { border-radius: 2px; }
+.sf-studio[data-design=uwp] .sf-ap-panel { border-radius: 2px; }
+.sf-studio[data-design=uwp] .sf-ap-backdrop { backdrop-filter: none; }
+.sf-studio[data-design=uwp] .sf-ap-field,
+.sf-studio[data-design=uwp] .sf-ap-field input[type="number"],
+.sf-studio[data-design=uwp] .sf-ap-field select,
+.sf-studio[data-design=uwp] .sf-ap-field textarea { border-radius: 2px; }
 @media (max-width: 640px) {
   .sf-ap-backdrop { padding: 0; align-items: flex-end; }
   .sf-ap-panel { width: 100%; max-height: 92vh; border-radius: 18px 18px 0 0; }
@@ -7098,8 +7101,25 @@ body.sf-ap-open { overflow: hidden; }
   padding: 24px;
   background: color-mix(in srgb, #0b0d0c 58%, transparent);
   backdrop-filter: blur(6px);
+  --sf-ev-enter-time:.18s;
+  --sf-ev-enter-y:6px;
+  transition: opacity var(--sf-ev-enter-time) ease-out, display var(--sf-ev-enter-time) allow-discrete;
 }
-.sf-ev-backdrop[hidden] { display: none; }
+.sf-studio[data-design=uwp] .sf-ev-backdrop {
+  --sf-ev-enter-time:.15s;
+  --sf-ev-enter-y:0px;
+}
+.sf-ev-backdrop[hidden] {
+  display:none; opacity:0; pointer-events:none; transition-duration:.12s;
+}
+.sf-ev-backdrop .sf-ev-panel {
+  transition: transform var(--sf-ev-enter-time) cubic-bezier(.2,.8,.2,1);
+}
+.sf-ev-backdrop[hidden] .sf-ev-panel { transform:scale(1.02); transition:transform .12s ease-in; }
+@starting-style {
+  .sf-ev-backdrop:not([hidden]) { opacity:0; }
+  .sf-ev-backdrop:not([hidden]) .sf-ev-panel { transform:scale(.96) translateY(var(--sf-ev-enter-y)); }
+}
 body.sf-ev-open { overflow: hidden; }
 
 .sf-ev-panel {
@@ -7202,10 +7222,10 @@ body.sf-ev-open { overflow: hidden; }
 .sf-studio[data-theme-pack="material-you"] .sf-ev-field select,
 .sf-studio[data-theme-pack="material-you"] .sf-ev-field input { border-radius: 999px; }
 .sf-studio[data-theme-pack="material-you"] .sf-ev-out-list li { border-radius: 12px; }
-.sf-studio[data-theme-pack="windows-uwp"] .sf-ev-out-list li { border-radius: 2px; }
+.sf-studio[data-design=uwp] .sf-ev-out-list li { border-radius: 2px; }
 /* Windows UWP：近直角、无模糊 */
-.sf-studio[data-theme-pack="windows-uwp"] .sf-ev-panel { border-radius: 4px; }
-.sf-studio[data-theme-pack="windows-uwp"] .sf-ev-backdrop { backdrop-filter: none; }
+.sf-studio[data-design=uwp] .sf-ev-panel { border-radius: 2px; }
+.sf-studio[data-design=uwp] .sf-ev-backdrop { backdrop-filter: none; }
 
 @media (max-width: 640px) {
   .sf-ev-backdrop { padding: 0; align-items: flex-end; }
@@ -8027,6 +8047,33 @@ body.sf-welcome-open .sf-vendor-banner { display: none !important; }
 .adv-role-item:hover { background:var(--surface-2); }
 .adv-role-item input { accent-color:var(--accent); }
 .adv-role-item small { margin-left:auto; color:var(--muted); }
+
+/* Windows 控件：这些专用控件没有使用通用 .btn / .modal-surface。 */
+.sf-studio[data-design=uwp] :is(.sf-ev-x,.sf-ap-x) {
+  display:inline-grid; place-items:center; flex:none; box-sizing:border-box;
+  width:32px; height:32px; padding:0; border:1px solid var(--line); border-radius:2px;
+  color:var(--text); background-color:var(--surface); font-size:18px; line-height:1;
+}
+.sf-studio[data-design=uwp] :is(.sf-ev-x,.sf-ap-x):hover {
+  border-color:var(--outline); background-color:var(--surface-2);
+}
+.sf-studio[data-design=uwp] :is(.sf-ev-x,.sf-ap-x):active { background-color:var(--surface-3); }
+.sf-studio[data-design=uwp] :is(.sf-ev-x,.sf-ap-x,.sf-ev-adv summary):focus-visible {
+  outline:2px solid var(--accent); outline-offset:1px;
+}
+.sf-studio[data-design=uwp] :is(.sf-ev-kinds,.sf-ev-kind,.sf-ev-notes,.sf-ap-state,
+  .fr-tabs,.fr-tab,.fr-menu,.fr-menu-item,.fr-hint,.badcat-item,.adv-role-item),
+.sf-studio[data-design=uwp] #range-bar,
+.sf-studio[data-design=uwp] #range-bar .rb-btn,
+.sf-studio[data-design=uwp] #st-panel-theme .sscp-trigger { border-radius:2px; }
+.sf-studio[data-design=uwp] .ws-check {
+  min-height:32px; gap:8px; padding:0; border:0; border-radius:2px;
+  background:transparent; color:var(--text); cursor:pointer;
+}
+.sf-studio[data-design=uwp] :is(.ws-check,.sf-ev-kind,.sf-ev-check):has(input:disabled) {
+  color:var(--muted); cursor:not-allowed; background:transparent;
+}
+.sf-studio[data-design=uwp] .fr-tab.active { color:var(--on-accent); box-shadow:none; }
 .adv-role-empty { padding:14px 4px; color:var(--muted); font-size:12px; }
 .adv-export-format { display:flex; align-items:center; gap:10px; margin:12px 0; font-size:12px; color:var(--muted); }
 .adv-export-format select { flex:1; min-width:0; }
@@ -8227,6 +8274,13 @@ body.sf-welcome-open .sf-vendor-banner { display: none !important; }
 /* ── 确认弹窗 ─────────────────────────────────────────────────────── */
 /* 全局 * { margin:0 } 会盖掉 UA 给 modal dialog 的 margin:auto，必须自己居中。 */
 .stg-dialog { position: fixed; inset: 0; margin: auto; height: fit-content; max-height: calc(100vh - 48px); overflow: auto; width: min(420px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--hair-2); border-radius: var(--r-4); background: var(--bg-1); color: var(--text-0); box-shadow: var(--sh-3); }
+/* Storage, room sharing and provider settings use native dialogs. */
+dialog:is(.stg-dialog,.sf-ap-panel)[open] {
+  animation:sf-dialog-box-in .18s var(--ease-out);
+}
+.sf-studio[data-design=uwp] dialog:is(.stg-dialog,.sf-ap-panel)[open] {
+  animation:uwp-dialog-in .15s cubic-bezier(.2,.8,.2,1);
+}
 .stg-dialog::backdrop { background: rgb(0 0 0 / 45%); backdrop-filter: blur(3px); }
 .stg-dialog-body { padding: 20px 22px 16px; }
 .stg-dialog-body h2 { font-size: 15px; font-weight: 650; }

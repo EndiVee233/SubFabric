@@ -8,6 +8,7 @@ import net from 'node:net';
 import { isolatedServer } from '../tests/helpers/isolated-server.mjs';
 import { makeSyntheticAss } from '../tests/ass-fixture.mjs';
 import { launch } from './lib/cdp.mjs';
+import { checkWorkspaceMotion } from './lib/theme-motion-check.mjs';
 import assert from 'node:assert/strict';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -58,6 +59,10 @@ try {
       if (url.startsWith('/api/asr/hardware')) {
         return json({ok:true,cuda:{available:false},vulkan:{available:true,devices:['Fixture GPU']},npu:{available:false},backends:{vulkan:true}});
       }
+      if (url === '/api/collab/discover') return json({rooms:[{name:'Fixture room', url:'http://127.0.0.1:8326/'}]});
+      if (url === '/api/translate/schemes/test') return new Promise(resolve => {
+        window.finishSchemeTest = () => resolve(json({ok:true}));
+      });
       if (url === '/api/translate/schemes/models') return json({models:['fixture-standard','fixture-compact']});
       // Native encoder probes synchronously start ffmpeg processes. Render the
       // real controls with a stable capability response so later requests can run.
@@ -84,7 +89,7 @@ try {
       await b.shot(path.join(out, file)); report.screenshots.push(file);
     }
   };
-  const packs = await b.eval('SF_THEMES.builtins');
+  const packs = await b.eval('SF_THEMES.visibleBuiltins');
   report.themes = packs.map(pack => pack.id);
   await go('#/batch');
   const negative = await b.eval(`(() => {const el=document.querySelector('#batch-add'),old=el.getAttribute('style');el.style.setProperty('background','#ffffff','important');el.style.setProperty('background-image','none','important');el.style.setProperty('color','#ffffff','important');const result=(${measure.toString()})('#batch-add');if(old===null)el.removeAttribute('style');else el.setAttribute('style',old);return result;})()`);
@@ -95,19 +100,22 @@ try {
     await b.eval('window.__panel.showConfirm("Theme switch", "An existing dialog follows the new theme", "Confirm", "Cancel", ()=>{})');
     await b.eval(`(() => {const key='subfabric-studio-v1';const next=JSON.stringify({...JSON.parse(localStorage.getItem(key)),themePack:${JSON.stringify(pack.id)},accent:${JSON.stringify(pack.seed)},mode:${JSON.stringify(mode)}});localStorage.setItem(key,next);window.dispatchEvent(new StorageEvent('storage',{key,newValue:next}));})()`);
     await settle();
+    assert.deepEqual(await b.eval('({ id:document.body.dataset.themePack, mode:document.body.dataset.theme })'),
+      { id:pack.id, mode }, 'matrix exercises the selected theme and mode');
     await collect('switch-open-dialog', '#confirm-overlay .modal-surface');
     await b.eval('document.querySelector("#confirm-no").click()');
     const tokens = await b.eval(`(() => {const style=getComputedStyle(document.body);return Object.fromEntries(['--bg','--surface','--surface-2','--surface-3','--text','--muted','--outline','--success','--warning','--danger','--info'].map(k=>[k,style.getPropertyValue(k).trim()]));})()`);
     for (const [name, value] of Object.entries(tokens)) if (!value) report.issues.push({theme:pack.id,mode,error:'Missing token',name});
     for (const width of [1440, 900]) {
       await b.setViewport(width, 1000);
-      for (const [route, selector] of [['dashboard','#dashboard-view'],['home','#home-view'],['new','#np-view'],['batch','#batch-view'],['details/p-theme-audit','#detail-view']]) {
+      for (const [route, selector] of [['dashboard','#dashboard-view'],['home','#home-view'],['collaboration','#collab-view'],['new','#np-view'],['batch','#batch-view'],['details/p-theme-audit','#detail-view']]) {
         await go('#/' + route);
         await b.waitFor(`!document.querySelector(${JSON.stringify(selector)}).hidden`);
-        await collect(route.split('/')[0], selector, ['dashboard','batch'].includes(route));
+        if (route === 'collaboration') await b.waitFor('document.querySelector("#collab-results a")?.offsetWidth > 0');
+        await collect(route.split('/')[0], selector, ['dashboard','collaboration','batch'].includes(route));
       }
       await go('#/settings');
-      for (const tab of ['theme','models','translate','enhance','fetch','perf','storage']) {
+      for (const tab of ['theme','models','translate','effects','enhance','fetch','perf','storage']) {
         await b.eval(`document.querySelector('#sf-settings-tab-${tab}').click()`);
         if (tab === 'storage') await b.waitFor('document.querySelector("#stg-scan-state").textContent.includes("上次扫描")');
         await collect('settings-' + tab, '#st-panel-' + tab, ['models','storage'].includes(tab));
@@ -137,6 +145,18 @@ try {
         const heading=drawer.querySelector('.st-drawer-head').getBoundingClientRect();
         return heading.top>=drawer.getBoundingClientRect().top-1 && heading.height>0;
       })()`), `${pack.id} ${mode} ${width}: scheme heading remains visible when the name field gains focus`);
+      await b.eval('document.querySelector("#st-scheme-test").click()');
+      await b.waitFor('typeof window.finishSchemeTest === "function" && document.querySelector("#st-scheme-test-status")?.textContent.includes("正在测试")');
+      const statusVisible = await b.eval(`(() => {
+        const head = document.querySelector('#st-scheme-drawer .st-drawer-head');
+        const status = document.getElementById('st-scheme-test-status');
+        const rect = status.getBoundingClientRect();
+        return head.contains(status) && rect.width > 0 && rect.height > 0 &&
+          rect.top >= head.getBoundingClientRect().top - 1 && rect.bottom <= head.getBoundingClientRect().bottom + 1;
+      })()`);
+      assert.ok(statusVisible, 'connection feedback is visible in the scheme header');
+      await b.eval('window.finishSchemeTest(); delete window.finishSchemeTest');
+      await b.waitFor('document.querySelector("#st-scheme-test-status").textContent.includes("连接成功")');
       await collect('scheme-form', '#st-scheme-drawer', true);
       await b.eval('document.querySelector("#st-drawer-cancel").click()');
       await b.eval('document.querySelector("#sf-settings-tab-models").click()');
@@ -160,6 +180,7 @@ try {
           const detail = await b.eval('({id:document.querySelector(".sm-params")?.dataset.id,model:document.querySelector("#sf-ap-model")?.textContent,fields:document.querySelector("#sf-ap-fields")?.textContent})');
           throw new Error('ASR parameter panel did not render: ' + JSON.stringify(detail), { cause: error });
         }
+        if (pack.design === 'uwp') await checkWindowsClose(b, '#sf-ap-close');
         await collect('asr-parameters', '#sf-asr-params .sf-ap-panel', true);
         await b.eval('document.querySelector("#sf-ap-fields [data-param]").dispatchEvent(new Event("input",{bubbles:true}));document.querySelector(".sf-ap-body").scrollTop=document.querySelector(".sf-ap-body").scrollHeight');
         await collect('asr-parameters-edited-bottom', '#sf-asr-params .sf-ap-panel');
@@ -189,7 +210,17 @@ try {
         const detail = await b.eval('({project:window.__dbg.state.project?.id,capability:document.querySelector("#sf-ev-cap")?.textContent,status:document.querySelector("#sf-ev-status")?.textContent})');
         throw new Error('Export capability fixture did not render: ' + JSON.stringify(detail), {cause:error});
       }
+      if (pack.design === 'uwp') {
+        await checkWindowsClose(b, '#sf-ev-close');
+        for (const selector of ['.sf-ev-kinds', '.sf-ev-kind', 'label.ws-check:has(#dt-set-speakers)']) {
+          const radius = await b.eval(`getComputedStyle(document.querySelector(${JSON.stringify(selector)})).borderTopLeftRadius`);
+          assert.ok(parseFloat(radius) <= 2, selector + ' uses Windows control corners');
+        }
+      }
       await collect('video-export', '#sf-export-video .sf-ev-panel', true);
+      await b.eval('document.querySelector("#sf-ev-adv").open = true');
+      await collect('video-export-options', '#sf-export-video .sf-ev-panel');
+      await b.eval('document.querySelector("#sf-ev-adv").open = false');
       await b.eval('document.querySelector("#sf-ev-close").click()');
       await b.eval('window.__panel.showAddRoleDialog(()=>{})');
       await collect('role-dialog', '#role-new .modal-surface');
@@ -440,7 +471,7 @@ try {
   report.asrDraft = 'actual model badge on cards and list; OpenAI alignment locked on new and batch draft controls';
 
   // Exercise native-only onboarding with the real Studio, isolated settings, and a stable hardware response.
-  await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+  const onboardingOverride = await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `
     Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Electron/45.1.0' });
     const desktopFetch = window.fetch;
     window.fetch = (url, init) => String(url).startsWith('/api/asr/hardware')
@@ -511,6 +542,12 @@ try {
   assert.ok(await b.eval('JSON.parse(localStorage.getItem("sf-welcome-v1")).done'));
   report.desktopWelcome = 'five steps, mouse and keyboard selection, live settings reuse, and completion passed';
 
+  await b.send('Page.removeScriptToEvaluateOnNewDocument', {identifier:onboardingOverride.identifier});
+  await b.goto(server.origin + '/#/dashboard');
+  await b.waitFor('window.__sfStudio && window.__dbg');
+  await checkWorkspaceMotion(b);
+  report.workspaceMotion = 'passed';
+
   report.exceptions = b.logs.filter(line => line.startsWith('[exception]'));
   for (const error of report.exceptions) report.issues.push({error});
   console.log(`Theme render: ${report.samples.length} states, ${report.themes.length} themes, ${report.issues.length} findings; ${out}`);
@@ -563,6 +600,16 @@ function measure(selector) {
   }
   return {count:roots.length,issues,colors,surfaces:roots.map(el=>({selector:el.id?'#'+el.id:el.className,
     semanticTokens:Object.fromEntries(['--surface','--surface-2','--text','--muted','--accent-text','--success','--warning','--danger'].map(name=>[name,style(el).getPropertyValue(name).trim()]))}))};
+}
+
+async function checkWindowsClose(browser, selector) {
+  const button = await browser.eval(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)}), rect = el.getBoundingClientRect();
+    return { width: rect.width, height: rect.height, radius: parseFloat(getComputedStyle(el).borderTopLeftRadius),
+      label: el.getAttribute('aria-label') };
+  })()`);
+  assert.ok(button.width >= 32 && button.height >= 32 && button.radius <= 2 && button.label,
+    selector + ' is a labelled Windows close button with a full hit target');
 }
 
 async function checkLongChoice(browser, selectId) {

@@ -1563,7 +1563,7 @@
         <div class="ws-group-title">识别后处理 · 分角色识别</div>
         <div class="ws-checks">
           <label class="ws-check" hidden><input type="checkbox" id="dt-set-cast" disabled> 开启</label>
-          <label class="ws-check"><input type="checkbox" id="dt-set-speakers"> 自动区分说话人</label>
+          <label class="ws-check"><input type="checkbox" id="dt-set-speakers" disabled> 自动区分说话人</label>
         </div>
         <div class="ws-row" style="margin-top:8px">
           <span class="st-lbl" style="min-width:auto">逐句置信度</span>
@@ -2239,7 +2239,6 @@
           </div>
           <div class="st-scheme-actions">
             <button type="button" class="btn btn-mini" id="st-scheme-import">导入方案</button>
-            <button type="button" class="btn btn-mini" id="st-scheme-export">导出方案</button>
             <button type="button" class="btn btn-mini" id="st-scheme-new">添加方案</button>
             <input type="file" id="st-scheme-file" accept=".json,application/json" hidden>
           </div>
@@ -2257,9 +2256,11 @@
           <span class="st-drawer-title" id="st-scheme-title">大模型方案</span>
           <span class="st-scheme-cur" id="st-scheme-cur" hidden>当前使用</span>
           <span class="st-drawer-actions">
+            <button type="button" class="btn btn-mini" id="st-scheme-export" hidden>导出已保存方案</button>
             <button type="button" class="btn btn-mini" id="st-scheme-test">测试 API</button>
             <button type="button" class="btn btn-mini" id="st-scheme-reset">恢复默认</button>
           </span>
+          <span class="st-msg" id="st-scheme-test-status" role="status"></span>
         </div>
 
         <div class="st-drawer-body">
@@ -2364,7 +2365,6 @@
           <div class="st-subtitle-strong st-scheme-title">方案列表</div>
           <div class="st-scheme-actions">
             <button type="button" class="btn btn-mini" id="st-effect-import">导入方案</button>
-            <button type="button" class="btn btn-mini" id="st-effect-export">导出方案</button>
             <button type="button" class="btn btn-mini" id="st-effect-new">添加方案</button>
             <input type="file" id="st-effect-file" accept=".json,application/json" hidden>
           </div>
@@ -2375,6 +2375,9 @@
           <div class="sf-scheme-content">
             <div class="st-drawer-head">
               <span class="st-drawer-title" id="st-effect-title">添加方案</span>
+              <span class="st-drawer-actions">
+                <button type="button" class="btn btn-mini" id="st-effect-export" hidden>导出已保存方案</button>
+              </span>
             </div>
             <section class="sf-subtitle-sample" aria-labelledby="st-subtitle-preview-title">
               <div class="sf-subtitle-sample-frame">

@@ -8,7 +8,12 @@ const template = fs.readFileSync(path.join(root, 'tools/templates/studio.html'),
 const project = fs.readFileSync(path.join(root, 'editor/js/project.js'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'editor/css/studio.css'), 'utf8');
 assert.match(template, /id="st-scheme-import"/, '方案导入按钮存在');
-assert.match(template, /id="st-scheme-export"/, '方案导出按钮存在');
+for (const [button, drawer] of [['st-scheme-export', 'st-scheme-drawer'], ['st-effect-export', 'st-effect-form']]) {
+  assert.equal(template.split('id="' + button + '"').length - 1, 1, 'one export action per scheme type');
+  const details = template.slice(template.indexOf('id="' + drawer + '"'));
+  const header = details.slice(details.indexOf('class="st-drawer-head"'), details.indexOf('</div>'));
+  assert.ok(header.includes('id="' + button + '"'), 'export is in the opened scheme header');
+}
 assert.match(template, /id="st-scheme-file"[^>]*application\/json/, '导入文件选择器接受 JSON');
 assert.match(project, /subfabric\.translate-schemes/, '导出格式标识');
 assert.match(project, /schemeFileFields[\s\S]*?hasKey/, '导出字段包含 hasKey 但不含 apiKey');

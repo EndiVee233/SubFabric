@@ -164,7 +164,7 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
 
   function renderList(schemes = loadSchemes()) {
     list.replaceChildren();
-    exportButton.disabled = !schemes.length;
+    exportButton.hidden = !schemes.some(scheme => scheme.id === editId);
     if (!schemes.length && !draftConfig) {
       const empty = document.createElement('p');
       empty.className = 'sf-scheme-empty';
@@ -191,8 +191,7 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
           add.focus();
         }
       }));
-      const exportOne = button('导出', 'btn btn-mini', () => exportSchemes([scheme]));
-      card.append(open, exportOne, remove);
+      card.append(open, remove);
       list.append(card);
     }
   }
@@ -215,7 +214,7 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
     draftConfig = cloneConfig(preset.fx);
     name.value = scheme?.name || '';
     name.setCustomValidity('');
-    el('st-effect-title').textContent = t(scheme ? '编辑方案' : '添加方案');
+    el('st-effect-title').textContent = scheme?.name || t('添加方案');
     form.hidden = false;
     form.classList.add('open');
     syncControls(draftConfig);
@@ -235,19 +234,17 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
     (previous || add).focus({ preventScroll: true });
   }
 
-  function exportSchemes(schemes) {
-    if (!schemes.length) return;
-    const title = schemes.length === 1 ? schemes[0].name : t('字幕方案');
-    const safeName = title.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
-    download(safeName + '.style-preset.json', serializePresetFile(schemes), 'application/json;charset=utf-8');
-  }
-
   function announce(message) {
     listStatus.textContent = t(message);
     listStatus.hidden = false;
   }
 
-  exportButton.addEventListener('click', () => exportSchemes(loadSchemes()));
+  exportButton.addEventListener('click', () => {
+    const scheme = loadSchemes().find(row => row.id === editId);
+    if (!scheme) return;
+    const safeName = scheme.name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
+    download(safeName + '.style-preset.json', serializePresetFile([scheme]), 'application/json;charset=utf-8');
+  });
   el('st-effect-import').addEventListener('click', () => file.click());
   file.addEventListener('change', async () => {
     const picked = file.files?.[0];
