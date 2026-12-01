@@ -106,7 +106,7 @@ async function loadRoomMedia() {
     const result = await response.json();
     if (ended || controller.signal.aborted) return;
     const quality = result.height ? result.height + 'p' + (result.fps ? ' · ' + result.fps + ' FPS' : '') : '';
-    $('room-media-status').textContent = [result.title, quality].filter(Boolean).join(' · ');
+    $('room-media-status').textContent = [result.source === 'local' ? '主机的本地视频' : '', result.title, quality].filter(Boolean).join(' · ');
     roomVideo.src = result.video;
     if (result.audio) roomAudio.src = result.audio;
     roomVideo.hidden = false;

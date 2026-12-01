@@ -74,6 +74,9 @@
           <input id="collab-host-name" type="text" maxlength="48" placeholder="例如 字幕校对小组">
           <label for="collab-host-network">共享网络</label>
           <select id="collab-host-network"><option value="">仅本机</option></select>
+          <label id="collab-host-local-row" class="collab-local-choice" hidden>
+            <input type="checkbox" id="collab-host-local-video">与房间成员共享本地视频
+          </label>
           <p>对局域网开放时，请选择与成员相连的网卡。每位成员都须经管理员批准后才能查看稿件。</p>
           <button class="btn btn-accent" id="collab-create" type="submit" disabled>创建房间</button>
         </form>
@@ -2708,6 +2711,17 @@
 
 <!-- 全应用统一取色器：所有 data-color-input 入口都由它接管，不触发浏览器原生颜色弹窗。 -->
 <script type="module" src="js/color-picker.js"></script>
+
+<dialog id="collab-media-choice" class="stg-dialog" aria-labelledby="collab-media-choice-title">
+  <form method="dialog" class="stg-dialog-body">
+    <h2 id="collab-media-choice-title">创建本机协作房间</h2>
+    <label class="collab-local-choice"><input type="checkbox" id="collab-editor-local-video">与房间成员共享本地视频</label>
+    <div class="stg-dialog-actions">
+      <button class="btn" value="cancel">取消</button>
+      <button class="btn btn-accent" value="create">创建房间</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="collab-launch" class="stg-dialog" aria-labelledby="collab-launch-title">
   <form method="dialog" class="stg-dialog-body">

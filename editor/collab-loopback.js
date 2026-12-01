@@ -261,7 +261,7 @@ function startCollabLoopback({ session, readAsset, onClose, adapter, roomName = 
       if (res.destroyed) return;
       if (stopped || actors.get(auth) !== actor) return reply(res, 410, { reason: 'ended' });
       const key = actor.mediaKey ||= credential();
-      return reply(res, 200, { title: playback.title, height: playback.height, fps: playback.fps,
+      return reply(res, 200, { title: playback.title, height: playback.height, fps: playback.fps, source: playback.source,
         video: '/api/media/video?key=' + key, audio: playback.hasAudio ? '/api/media/audio?key=' + key : '' });
     }
     if (path === '/api/snapshot' && req.method === 'GET') {

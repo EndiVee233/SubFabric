@@ -8611,6 +8611,8 @@ body.sf-studio #stage-wrap {
 .collab-card-heading, #collab-results li { justify-content: space-between; }
 .collab-workspace-card form { display: grid; gap: 8px; }
 .collab-workspace-card :is(input, select) { min-width: 0; width: 100%; padding: 7px 10px; }
+.collab-local-choice { display: flex; align-items: center; gap: 8px; }
+.collab-local-choice input[type="checkbox"] { width: auto; margin: 0; padding: 0; }
 .collab-inline .btn, #collab-results .btn { flex: none; }
 #collab-results { list-style: none; padding: 0; margin: 14px 0; }
 #collab-results li { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }

@@ -29,8 +29,17 @@ export function initCollabPortal() {
   const scanButton = $('collab-scan');
   const results = $('collab-results');
   const activeCard = $('collab-active');
+  const projectSelect = $('collab-host-project');
+  const localVideo = $('collab-host-local-video');
   let scanning = null, active = null;
+  let localProjects = new Set();
   const setNotice = (id, message) => { $(id).textContent = message; };
+  function updateLocalVideo(reset) {
+    const available = localProjects.has(projectSelect.value);
+    $('collab-host-local-row').hidden = !available;
+    localVideo.disabled = !available;
+    if (reset || !available) localVideo.checked = false;
+  }
 
   function scan() {
     if (scanning) return scanning;
@@ -85,11 +94,12 @@ export function initCollabPortal() {
     if (adapters.some(item => item.address === previous)) network.value = previous;
     const data = await getJSON('/api/projects');
     const projects = Array.isArray(data) ? data : data.projects || [];
-    const selector = $('collab-host-project');
-    const selected = selector.value;
+    const selected = projectSelect.value;
     const ready = projects.filter(item => ['srt', 'ass', 'ssa'].includes(item.format) && typeof item.id === 'string');
-    selector.replaceChildren(...ready.map(item => new window.Option(item.name || item.id, item.id)));
-    if (ready.some(item => item.id === selected)) selector.value = selected;
+    projectSelect.replaceChildren(...ready.map(item => new window.Option(item.name || item.id, item.id)));
+    if (ready.some(item => item.id === selected)) projectSelect.value = selected;
+    localProjects = new Set(ready.filter(item => item.videoExists).map(item => item.id));
+    updateLocalVideo(projectSelect.value !== selected);
     $('collab-create').disabled = !ready.length;
     setNotice('collab-host-status', ready.length ? '' : '稿件库没有可用于开房的字幕稿件。');
   }
@@ -98,6 +108,7 @@ export function initCollabPortal() {
     void scan();
     void loadRoomOptions().catch(err => setNotice('collab-host-status', err.message));
   });
+  projectSelect.addEventListener('change', () => updateLocalVideo(true));
   $('collab-join-form').addEventListener('submit', event => {
     event.preventDefault();
     const url = roomUrl($('collab-manual-address').value);
@@ -118,8 +129,9 @@ export function initCollabPortal() {
   $('collab-host-form').addEventListener('submit', async event => {
     event.preventDefault();
     const button = $('collab-create');
-    const projectId = $('collab-host-project').value;
+    const projectId = projectSelect.value;
     if (button.disabled || !projectId) return;
+    const shareLocalVideo = localVideo.checked && !localVideo.disabled;
     button.disabled = true;
     setNotice('collab-host-status', '正在创建协作房间…');
     try {
@@ -129,8 +141,10 @@ export function initCollabPortal() {
       if (!response.ok || !revision) throw new Error('无法取得字幕版本，请在稿件库重新打开稿件。');
       await getJSON('/api/collab/open', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectId, revision, adapter: $('collab-host-network').value, roomName: $('collab-host-name').value })
+        body: JSON.stringify({ projectId, revision, adapter: $('collab-host-network').value,
+          roomName: $('collab-host-name').value, shareLocalVideo })
       });
+      localVideo.checked = false;
       await loadRoomOptions();
       void scan();
       setNotice('collab-host-status', '房间已创建。');

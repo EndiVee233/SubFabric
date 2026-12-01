@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "66416239550968d4026deed6b916fc8942cbd6802dedbb87e4ef8905339a2789",
+      "sha256": "6ec6887624b3acc3ffb7f90929d565b7e3cdc69e6a8e0bfd020123f00a64a104",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -530,36 +530,36 @@
     },
     {
       "file": "editor/js/collab-portal.js",
-      "sha256": "5091575e396f207b77c2189eeccfc375737af211d9c6413531b56d81dea025da",
+      "sha256": "a68c4ae4152f7f4fcd22045516fadf001370de6a515b2ca0269faaef5029e1d2",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
         {
-          "line": 44,
+          "line": 53,
           "method": "createElement"
         },
         {
-          "line": 45,
-          "method": "createElement"
-        },
-        {
-          "line": 47,
+          "line": 54,
           "method": "createElement"
         },
         {
           "line": 56,
+          "method": "createElement"
+        },
+        {
+          "line": 65,
           "method": "replaceChildren"
         },
         {
-          "line": 60,
+          "line": 69,
           "method": "replaceChildren"
         },
         {
-          "line": 84,
+          "line": 93,
           "method": "replaceChildren"
         },
         {
-          "line": 91,
+          "line": 99,
           "method": "replaceChildren"
         }
       ],
@@ -567,7 +567,7 @@
     },
     {
       "file": "editor/js/collab-room.js",
-      "sha256": "eda30ab3a2c39a932f44c31a0307ae74896b58e546f7f71d337211c22046c7be",
+      "sha256": "ac0ba8b0a984998464537da09c972afc67413e743bfe07a7bbb63814e1ea1335",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
@@ -1321,7 +1321,7 @@
     },
     {
       "file": "editor/js/project.js",
-      "sha256": "f129dc3835de1ea8e4fa0402bf1ab4d958ad0b53caecbb850ecf17145858d5d1",
+      "sha256": "3f9f18b206c3e761bb47223be91898ab0d09bf8a244bd5fc7dd301069a6a9d99",
       "ids": [],
       "dynamicIds": [
         "${esc(a.id)}",
@@ -1690,23 +1690,23 @@
           "method": "createElement"
         },
         {
-          "line": 6643,
+          "line": 6654,
           "method": "innerHTML"
         },
         {
-          "line": 6784,
+          "line": 6795,
           "method": "innerHTML"
         },
         {
-          "line": 6784,
+          "line": 6795,
           "method": "innerHTML"
         },
         {
-          "line": 7036,
+          "line": 7047,
           "method": "innerHTML"
         },
         {
-          "line": 7053,
+          "line": 7064,
           "method": "innerHTML"
         }
       ],
@@ -2302,7 +2302,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "c19f7f68712873925ab5174245ca93e97a62f23b044cfee005ae1a90c5556319",
+      "sha256": "e1ce8070d63a7ec265b572ea29f38cd593903cf928a24b191d8a36e56b47016e",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -2342,7 +2342,7 @@
     },
     {
       "file": "tools/templates/studio.html",
-      "sha256": "057f837a87d3c133fec7cd6c915b0336e4655b3ba2041e3676a5ad6f437df0da",
+      "sha256": "038ad68e57a5c722235151db45ee1e78f69e67774c1c91b548b5771d56d25392",
       "ids": [
         "adv-export-all",
         "adv-export-cancel",
@@ -2524,9 +2524,12 @@
         "collab-copy",
         "collab-copy-active",
         "collab-create",
+        "collab-editor-local-video",
         "collab-find-title",
         "collab-host-form",
         "collab-host-link",
+        "collab-host-local-row",
+        "collab-host-local-video",
         "collab-host-name",
         "collab-host-network",
         "collab-host-project",
@@ -2538,6 +2541,8 @@
         "collab-launch",
         "collab-launch-title",
         "collab-manual-address",
+        "collab-media-choice",
+        "collab-media-choice-title",
         "collab-open-active",
         "collab-page-title",
         "collab-results",

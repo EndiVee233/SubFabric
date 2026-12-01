@@ -650,6 +650,14 @@ function sendJson(res, code, obj) {
   send(res, code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' }, JSON.stringify(obj));
 }
 
+function fileByteRange(range, total) {
+  const m = /bytes=(\d*)-(\d*)/.exec(range);
+  if (!m) return null;
+  const end = m[2] === '' ? null : Number(m[2]);
+  if (m[1] === '' && end !== null) return { start: Math.max(0, total - end), end: total - 1 };
+  return { start: Number(m[1]), end: end === null ? total - 1 : Math.min(end, total - 1) };
+}
+
 /* opts.media: 视频/音频这类「大文件 + 反复 Range 请求」的资源。差别只在缓存语义与读块大小：
  *   · 带 ETag/Last-Modified 并允许短期缓存 —— 编辑时来回拖进度条会反复请求同一段字节，
  *     原先 no-cache 且没有验证器，等于每次都整段回源。
@@ -697,13 +705,9 @@ function serveFile(req, res, filePath, opts) {
   const readOpts = media ? { highWaterMark: 512 * 1024 } : {};
 
   if (range) {
-    const m = /bytes=(\d*)-(\d*)/.exec(range);
-    if (m) {
-      let start = m[1] === '' ? null : parseInt(m[1], 10);
-      let end = m[2] === '' ? null : parseInt(m[2], 10);
-      if (start === null && end !== null) { start = Math.max(0, total - end); end = total - 1; }
-      if (start === null) start = 0;
-      if (end === null || end > total - 1) end = total - 1;
+    const bytes = fileByteRange(range, total);
+    if (bytes) {
+      const { start, end } = bytes;
       if (start > end || start >= total) {
         return send(res, 416, { 'Content-Range': `bytes */${total}` }, 'Requested Range Not Satisfiable');
       }
@@ -14392,6 +14396,57 @@ function guardProjectWrites(req, res, pathname) {
 }
 
 let collabSearch = null;
+
+function collabLocalVideo(meta) {
+  const input = meta.video?.path;
+  if (typeof input !== 'string' || !path.isAbsolute(input) || !VIDEO_EXTS.includes(path.extname(input).toLowerCase())) return null;
+  try {
+    const file = fs.realpathSync(input);
+    const ext = path.extname(file).toLowerCase();
+    if (!VIDEO_EXTS.includes(ext)) return null;
+    const identity = fs.statSync(file, { bigint: true });
+    if (!identity.isFile() || identity.size === 0n || identity.size > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return {
+      resolve: () => ({ title: path.basename(file), source: 'local' }),
+      stream: (req, res, kind, signal) => serveCollabLocalVideo(req, res, kind, signal, file, identity, MIME[ext])
+    };
+  } catch { return null; }
+}
+
+async function serveCollabLocalVideo(req, res, kind, signal, file, identity, type) {
+  if (kind !== 'video') return sendJson(res, 404, { reason: 'no_playback' });
+  const total = Number(identity.size);
+  const range = req.headers.range;
+  const validRange = /^bytes=(?:\d{1,16}-\d{0,16}|-\d{1,16})$/;
+  const bytes = range && validRange.test(range) ? fileByteRange(range, total) : null;
+  const headers = { 'Content-Type': type || 'application/octet-stream', 'Cache-Control': 'no-store', 'Accept-Ranges': 'bytes' };
+  if (range && (!bytes || bytes.start > bytes.end)) {
+    res.writeHead(416, { ...headers, 'Content-Range': 'bytes */' + total });
+    return res.end();
+  }
+  let handle;
+  try {
+    handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const current = await handle.stat({ bigint: true });
+    if (signal.aborted) return;
+    if (!current.isFile() || ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].some(key => current[key] !== identity[key])) {
+      return sendJson(res, 410, { reason: 'local_video_changed' });
+    }
+    headers['Content-Length'] = bytes ? bytes.end - bytes.start + 1 : total;
+    if (bytes) headers['Content-Range'] = `bytes ${bytes.start}-${bytes.end}/${total}`;
+    res.writeHead(bytes ? 206 : 200, headers);
+    if (req.method === 'HEAD') return res.end();
+    const stream = handle.createReadStream({ ...bytes, highWaterMark: 512 * 1024 });
+    return await pipeline(stream, res, { signal });
+  } catch {
+    if (res.destroyed) return;
+    if (res.headersSent) res.destroy();
+    else sendJson(res, 410, { reason: 'local_video_changed' });
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 function handleCollabRoutes(req, res, u) {
   if (req.method === 'GET' && u.pathname === '/api/collab/options') {
     const room = collabRoom?.listener;
@@ -14451,6 +14506,10 @@ function handleCollabRoutes(req, res, u) {
       return sendJson(res, 400, { error: '房间名称最多 48 字，且不能包含控制字符' });
     }
     const playbackSource = onlinePlaybackSource(meta.playbackSource);
+    const localVideo = data.shareLocalVideo === true ? collabLocalVideo(meta) : null;
+    if (data.shareLocalVideo === true && !localVideo) {
+      return sendJson(res, 400, { error: '稿件的本地视频不可用，请重新关联视频后再开房' });
+    }
     const room = { projectId: id, listener: null };
     let session;
     try {
@@ -14476,13 +14535,13 @@ function handleCollabRoutes(req, res, u) {
     try {
       room.listener = await startCollabLoopback({
         session, adapter, roomName: roomName || 'SubFabric',
-        media: playbackSource && {
+        media: localVideo || (playbackSource && {
           async resolve() {
             const { tracks, title, height, fps } = await resolveOnlinePlayback(id, playbackSource);
             return { title: title || playbackSource.title, height, fps, hasAudio: !!tracks.audio };
           },
           stream: (request, response, kind, signal) => relayOnlinePlayback(request, response, id, playbackSource, kind, signal)
-        },
+        }),
         readAsset: name => fs.readFileSync(path.join(__dirname, '..', name)),
         onClose() {
           if (collabRoom === room) collabRoom = null;

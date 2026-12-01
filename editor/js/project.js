@@ -6539,23 +6539,34 @@ async function renderAsrModels(providedStatus = null) {
   window.addEventListener('hashchange', applyHash);
   const collabButton = $('#btn-collab');
   const collabDialog = $('#collab-launch');
+  const collabMediaChoice = $('#collab-media-choice');
   collabButton?.addEventListener('click', async () => {
     const project = state.project;
     if (!project || !collabDialog || collabButton.disabled) return;
     collabButton.disabled = true;
     try {
-      const requestRoom = existingOnly => fetch('/api/collab/open', {
+      const requestRoom = (existingOnly, shareLocalVideo = false) => fetch('/api/collab/open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectId: project.id, revision: saveRevision, existingOnly })
+        body: JSON.stringify({ projectId: project.id, revision: saveRevision, existingOnly, shareLocalVideo })
       });
       let response = await requestRoom(true);
       if (response.status === 404) {
         if (state.project !== project) return;
+        let shareLocalVideo = false;
+        if (project.meta?.videoExists && collabMediaChoice) {
+          const option = $('#collab-editor-local-video');
+          option.checked = false;
+          collabMediaChoice.returnValue = '';
+          collabMediaChoice.showModal();
+          await new Promise(resolve => collabMediaChoice.addEventListener('close', resolve, { once: true }));
+          if (collabMediaChoice.returnValue !== 'create' || state.project !== project) return;
+          shareLocalVideo = option.checked;
+        }
         if (panel.editItem) panel.commitEdit({ switching: true });
         await flushSave();
         if (state.project !== project) return;
-        response = await requestRoom(false);
+        response = await requestRoom(false, shareLocalVideo);
       }
       const room = await response.json();
       if (state.project !== project) return;
