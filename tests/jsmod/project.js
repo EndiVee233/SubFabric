@@ -1359,7 +1359,7 @@ export function initProjects(ctx) {
   const DP_STEPS = [
     // skipAfterRetries = 重试满 N 次仍失败后允许跳过；语音识别永远不可跳
     { name: '语音识别', enabled: true, skippable: false, skipAfterRetries: false, stages: ['提取音频中', '识别排队中', 'ASR识别中'] },
-    { name: '语义分句', enabled: true, skippable: true, skipAfterRetries: true, stages: ['语义分句中'] },
+    { name: '语义分句', enabled: true, skippable: false, skipAfterRetries: false, stages: ['语义分句中'] },
     { name: '说话人分离', enabled: true, skippable: true, skipAfterRetries: true, stages: ['区分说话人中'] },
     { name: '翻译', enabled: true, skippable: false, skipAfterRetries: true, stages: ['翻译中'] },
     { name: '完成', enabled: true, skippable: false, skipAfterRetries: false, stages: ['完毕'] },
@@ -1472,8 +1472,8 @@ export function initProjects(ctx) {
     skip.disabled = !canSkip;
     skip.title = canSkip
       ? '跳过此步：保留已识别/已翻译的内容，不再继续重试'
-      : (retries >= SKIP_AFTER_RETRIES
-          ? '该步骤不可跳过（语音识别不可跳过）'
+      : (!st.skipAfterRetries
+          ? '该步骤不可跳过'
           : `连续失败 ${SKIP_AFTER_RETRIES} 次后可以跳过（已重试 ${retries} 次）`);
     $('#dp-retry').hidden = dpRunning || !dpRetryable;
     const hint = $('#dp-retries');
@@ -1517,8 +1517,7 @@ export function initProjects(ctx) {
       const m = await r.json();
       if (!r.ok) { toast(m.error || '跳过失败', 4600); return; }
       const d2 = m.draft || {};
-      toast(d2.resegSkipped ? '已跳过语义分句：改用标点和停顿切句，继续处理'
-        : d2.diarizeSkipped ? '已跳过说话人分离：不写角色标注，流水线继续'
+      toast(d2.diarizeSkipped ? '已跳过说话人分离：不写角色标注，流水线继续'
         : '已跳过翻译：保留语音识别结果，之后仍可点「翻译」补中文', 4800);
       startDp();
     } catch (e) { toast('跳过失败: ' + e.message, 3600); }

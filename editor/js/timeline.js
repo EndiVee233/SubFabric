@@ -423,6 +423,7 @@ export class Timeline {
     // 重新识别后台任务的**常驻**区域: {a, b, status, progress, message}
     // 与 rangeSel 互相独立 —— 点别处/播放/编辑其它字幕都不会清掉它, 任务结束才由 main.js 摘除
     this.reRecogRegion = null;
+    this.reRecogQueued = [];
     this.onRangeSelect = null;    // 选区变化回调(拖完 / 清除时触发) → 刷新浮条
     this.onLayout = null;         // 平移/缩放/resize 回调 → 浮条跟着选区重新定位
     // 空闲降耗(见 drawIfNeeded): 脏标记 + 上次实际绘制时刻。
@@ -1587,6 +1588,7 @@ export class Timeline {
     else this._drawLanes(ctx, W, t);
     if (this._drag && this._drag.type === 'create' && this._drag.moved) this._drawCreatePreview(ctx);
     if (this.rangeSel && this.rangeSel.b > this.rangeSel.a) this._drawRangeSel(ctx);
+    if (this.reRecogQueued.length) this._drawReRecogQueued(ctx, W);
     if (this.reRecogRegion) this._drawReRecog(ctx, W);
     this._drawPlayhead(ctx, H, t);
     /* 入场窗口结束：再画一帧全不透明（上面的 _drawLanes 已按 t>=1 画满），然后停掉强制重绘。 */
@@ -1684,6 +1686,44 @@ export class Timeline {
     const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 1800];
     for (const s of steps) if (s * this.pxPerSec >= 120) return s;
     return 3600;
+  }
+
+  _drawReRecogQueued(ctx, W) {
+    const top = this._laneTop(0) - 3;
+    const bottom = Math.min(this._cssH() - 1, this._lanesBottom() + 3);
+    const badges = [];
+    ctx.save();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#d99c16';
+    ctx.fillStyle = 'rgba(251,191,36,.22)';
+    for (const { a, b } of this.reRecogQueued) {
+      const left = Math.max(0, this.t2x(a));
+      const right = Math.min(W, this.t2x(b));
+      if (right <= left) continue;
+      ctx.fillRect(left, top, right - left, bottom - top);
+      ctx.strokeRect(left + 0.5, top + 0.5, Math.max(1, right - left - 1), bottom - top - 1);
+      badges.push(left);
+    }
+    const label = '正在排队';
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    const width = ctx.measureText(label).width + 12;
+    const rows = [];
+    const maxRows = Math.max(1, Math.floor((bottom - top - 4) / 18));
+    for (const left of badges.sort((a, b) => a - b)) {
+      const x = Math.max(2, Math.min(left + 4, W - width - 2));
+      const row = rows.findIndex(end => end + 3 <= x);
+      const slot = row === -1 ? rows.length : row;
+      if (slot >= maxRows) continue;
+      rows[slot] = x + width;
+      this._roundRect(ctx, x, bottom - 19 - slot * 18, width, 16, 3);
+      ctx.fillStyle = '#3b2c09';
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ffe29a';
+      ctx.fillText(label, x + 6, bottom - 7 - slot * 18);
+    }
+    ctx.restore();
   }
 
   /** 重新识别后台任务的常驻区域: 紫色带 + 顶部标签(标题/进度 + 当前阶段)。

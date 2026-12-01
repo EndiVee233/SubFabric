@@ -138,9 +138,7 @@ document.addEventListener('fullscreenchange', () => {
 
 /* 点击视频区 = 播放/暂停（禁全屏不能把单击播放也禁掉）。
  * 双击已不再触发全屏，所以单击要等 ~240ms 排除双击，否则双击会连切两次等于没切。
- * 底部控制条区域交给原生控件，这里不拦。
- * 例外：单击**落在字幕上**不算"点视频" —— 那是"进入就地编辑"的手势（双击才是整行弹窗），
- * 所以这里绝不切播放；分派交给 videoEditor.clickAt()，它内部再等一个双击窗口。 */
+ * 底部控制条区域交给原生控件，字幕上的单击与画面其余区域一致。 */
 let videoClickTimer = 0;
 let videoEditor = null;      // 视频区就地编辑器；实例在下面创建(见"视频区就地编辑"一节)
 video.addEventListener('click', (e) => {
@@ -149,10 +147,7 @@ video.addEventListener('click', (e) => {
   const swallowed = videoEditor ? videoEditor.consumeClick() : false;
   const r = video.getBoundingClientRect();
   if (r.bottom - e.clientY < 72) return;                       // 底部控制条: 原生控件自己处理
-  // 点在字幕上 → 编辑手势（单击就地编辑 / 双击整行弹窗），不切播放
-  const onCue = videoEditor ? videoEditor.clickAt(e.clientX, e.clientY) : false;
   if (videoClickTimer) { clearTimeout(videoClickTimer); videoClickTimer = 0; }
-  if (onCue) return;
   if (swallowed) return;                                       // 这一下本来就只负责"关框"
   videoClickTimer = setTimeout(() => {
     videoClickTimer = 0;
@@ -4637,7 +4632,7 @@ panel.onApply = ({ item: editItem, start, end, dur, text, switching = false }) =
   }
 };
 
-/* ═══════════ 视频区就地编辑（单击字幕 → 就地改那一段；双击字幕 → 整行弹窗） ═
+/* ═══════════ 视频区整行字幕编辑（双击或右键） ═
  * 交互与"画面几何怎么估"见 videoedit.js 头部注释；这里只负责**给数据**和**落盘**。
  * 落盘仍然只有两条老路：中文整句行改事件原文（最小替换）/ 英文逐词行重建切片 ——
  * 不新增第三套写盘逻辑，导出内容与左侧列表编辑完全等价。 */
@@ -4835,8 +4830,7 @@ const cueSegBox = document.getElementById('cue-seg-box');
 const cueInlineBox = document.getElementById('cue-inline-editor');
 const cueInput = document.getElementById('cie-input');
 videoEditor = new VideoCueEditor(
-  { video, stage, layer: document.getElementById('cue-edit-layer'), segBox: cueSegBox, box: cueInlineBox, input: cueInput,
-    shield: document.getElementById('cue-hit-shield') },
+  { video, stage, layer: document.getElementById('cue-edit-layer'), segBox: cueSegBox, box: cueInlineBox, input: cueInput },
   {
     pictureRect, itemsAt: cueEditItemsAt,
     assCanvas: assCanvasEl,
@@ -4846,7 +4840,6 @@ videoEditor = new VideoCueEditor(
     commitWhole: commitCueWhole,
     preview: previewCueEdit,
     endPreview: endCuePreview,
-    contextAt: openCueTextAt,
     toast: (msg) => toast(msg),
     onOpenChange: (open) => { cueEditOpen = open; }
   }
@@ -4866,19 +4859,13 @@ videoEditor.dialog = cueTextDialog;            // 片段框内 Ctrl+Enter 升级
 window.__videoEditor = videoEditor;
 window.__cueTextDialog = cueTextDialog;
 
-/* 视频区手势（与参考图一致）：
- *   单击字幕 → 就地编辑（改被点中的那一段）
- *   双击字幕 → 整行文本弹窗
- *   点其它视频区 → 播放/暂停（上面那个 click 处理器，逻辑未变）
- * 原来的 dblclick 监听器仍只负责"禁掉浏览器原生全屏"，两者互不干扰
- * （同一元素上的多个监听器都会跑；那个监听器里的 stopPropagation 不会拦同元素上的其它监听器）。 */
+/* 双击字幕打开整行弹窗。底部原生控制条保留自己的鼠标事件。 */
 video.addEventListener('dblclick', (e) => {
   if (!video.currentSrc || !state.format) return;
   videoEditor.dblClickAt(e.clientX, e.clientY);
 }, true);
 
-/* 视频区右键某条字幕 = 整行文本弹窗（不是字幕就不拦，保留浏览器原生菜单）。
- * 抽成函数是因为"底部控制条接管层"(#cue-hit-shield) 要用同一条路径 —— 见下面 videoEditor 的 contextAt。 */
+/* 视频区右键某条字幕 = 整行文本弹窗；空白处保留浏览器原生菜单。 */
 function openCueTextAt(clientX, clientY) {
   if (videoEditor.isOpen || !video.currentSrc || !state.format) return false;
   const st = stage.getBoundingClientRect();
@@ -5592,7 +5579,7 @@ async function waitForSubtitleInput(pid, label, valid = () => true) {
     && source === (state.format === 'ass' ? state.assDoc : state.srtCues) && valid();
   let reported = false;
   while (current()) {
-    if (!panel.editItem && !window.__videoEditor?.isOpen) return true;
+    if (!panel.editItem && !window.__videoEditor?.isOpen && !window.__cueTextDialog?.isOpen) return true;
     if (!reported) {
       jobCardShow(label, '已完成，等待当前字幕输入结束后写回…', 100, '不会自动提交或关闭正在输入的字幕');
       reported = true;
@@ -5609,6 +5596,7 @@ function rerecogSignature(regions) {
 
 /** 前端会话队列与服务端的单项目互斥配合：上一条结果收尾后才启动下一条。 */
 const reRecogQueue = [];
+timeline.reRecogQueued = reRecogQueue;
 let reRecogActive = null, reRecogPoll = 0, reRecogPollGeneration = 0;
 function stopRerecogPoll() { clearInterval(reRecogPoll); reRecogPoll = 0; reRecogPollGeneration++; }
 function setReRecogRegion(a, b, patch) {
@@ -5735,6 +5723,7 @@ async function startRerecog(a, b, why, ref = null) {
     toast('这段字幕已在重新识别或排队中', 3400); return false;
   }
   reRecogQueue.push({ a, b, why, ref, project });
+  timeline.touch();
   if (reRecogActive || reRecogBusy || timeline.reRecogRegion || reflectApplying) {
     toast(`已加入重新识别队列：排队第 ${reRecogQueue.length} 位`, 3800);
   }
@@ -5744,14 +5733,21 @@ async function startRerecog(a, b, why, ref = null) {
 
 async function pumpRerecogQueue() {
   if (reRecogActive || reRecogBusy || timeline.reRecogRegion || reflectApplying || !reRecogQueue.length) return;
-  const task = reRecogQueue.shift();
-  if (state.project !== task.project) { reRecogQueue.length = 0; return; }
+  const task = reRecogQueue[0];
+  if (state.project !== task.project) { reRecogQueue.length = 0; timeline.touch(); return; }
   if (task.ref) {
     // Reconciliation rebuilds ASS row wrappers after every completed task.
     const matches = state.items.filter(it => it.ref === task.ref || (Math.abs(it.start - task.a) < 0.001 && Math.abs(it.end - task.b) < 0.001));
     const current = state.items.find(it => it.ref === task.ref) || (matches.length === 1 ? matches[0] : null);
-    if (!current) { toast('排队期间这条字幕已被删除，已跳过重新识别', 5200); queueMicrotask(pumpRerecogQueue); return; }
+    if (!current) {
+      reRecogQueue.shift();
+      timeline.touch();
+      toast('排队期间这条字幕已被删除，已跳过重新识别', 5200);
+      queueMicrotask(pumpRerecogQueue);
+      return;
+    }
     task.a = current.start; task.b = current.end;
+    timeline.touch();
   }
   reRecogActive = task; reRecogBusy = true;
   const { a, b, why } = task, pidAtStart = task.project.id;
@@ -5773,15 +5769,13 @@ async function pumpRerecogQueue() {
     if (!r.ok) {
       // An existing server job may be discovered before the reload/resume request returns.
       if (/已有.*重新识别/.test(m.error || '')) {
-        reRecogQueue.unshift(task);
         await resumeRerecog(pidAtStart);
         if (!current()) return;
         if (timeline.reRecogRegion) { started = true; reRecogActive = null; reRecogBusy = false; return; }
-        reRecogQueue.shift();
       }
       throw new Error(m.error || '重新识别启动失败');
     }
-    if (timeline.rangeSel) timeline.clearRangeSel();   // 选区收起; 常驻区域留在时间轴上直到任务结束
+    reRecogQueue.shift();
     setReRecogRegion(a, b, { status: 'running', progress: 2, message: '正在切出音频片段…', guard });
     startRerecogPoll(pidAtStart);
     started = true;
@@ -5793,7 +5787,12 @@ async function pumpRerecogQueue() {
   } finally {
     if (current()) {
       reRecogBusy = false;
-      if (!started) { reRecogActive = null; queueMicrotask(pumpRerecogQueue); }
+      if (!started) {
+        reRecogQueue.shift();
+        timeline.touch();
+        reRecogActive = null;
+        queueMicrotask(pumpRerecogQueue);
+      }
     }
   }
 }
@@ -6260,10 +6259,10 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && reflectEls.overlay && !reflectEls.overlay.hidden) reflectShow(false);
 });
 
-if (rbReRecog) rbReRecog.addEventListener('click', () => {
+if (rbReRecog) rbReRecog.addEventListener('click', async () => {
   const sel = timeline.rangeSel;
   if (!sel) return;
-  startRerecog(sel.a, sel.b, '时间轴选区');
+  if (await startRerecog(sel.a, sel.b, '时间轴选区') && timeline.rangeSel === sel) timeline.clearRangeSel();
 });
 
 /* 列表里每行的「↻ 重识别」：用**该句自己的区间**。

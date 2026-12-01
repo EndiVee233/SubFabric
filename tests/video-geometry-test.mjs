@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import { VideoCueEditor } from './jsmod/videoedit.js';
 
 const editor = Object.create(VideoCueEditor.prototype);
@@ -17,3 +19,27 @@ assert.ok(Math.abs(layout.adv.at(-1) - 54.48) < 0.001, 'character advances inclu
 assert.ok(Math.abs(layout.x0 - (1920 - 54.48) / 2) < 0.001, 'center alignment uses measured styled width');
 assert.ok(layout.lineH > 50, 'line height accounts for font metrics and vertical scale');
 console.log('Video subtitle geometry: ASS font family, weight, italic, scale and spacing feed hit-box calculations');
+
+const source = fs.readFileSync(new URL('../editor/js/main.js', import.meta.url), 'utf8');
+const from = source.indexOf('let videoClickTimer = 0;');
+const to = source.indexOf('const overlay = new SrtOverlay', from);
+let click, timer, playCalls = 0, pauseCalls = 0;
+const video = {
+  currentSrc: 'fixture', paused: true,
+  getBoundingClientRect: () => ({ bottom: 400 }),
+  addEventListener(type, handler) { assert.equal(type, 'click'); click = handler; },
+  async play() { playCalls++; this.paused = false; },
+  pause() { pauseCalls++; this.paused = true; },
+};
+const context = vm.createContext({
+  video,
+  clearTimeout() { timer = null; },
+  setTimeout(handler) { timer = handler; return 1; },
+});
+vm.runInContext(source.slice(from, to) + '\nvideoEditor = { consumeClick: () => false, clickAt: () => { throw Error("single click opened the editor"); } };', context);
+click({ clientX: 275, clientY: 275 }); timer();
+click({ clientX: 275, clientY: 275 }); timer();
+assert.deepEqual([playCalls, pauseCalls], [1, 1], 'single clicks on the picture toggle playback');
+timer = null;
+click({ clientY: 373 });
+assert.equal(timer, null, 'the native control area handles its own clicks');

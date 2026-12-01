@@ -77,7 +77,7 @@ globalThis.fetch = async (url, options) => {
   fs.appendFileSync(path.join(ROOT, 'openai-calls.jsonl'), JSON.stringify(info) + '\\n');
   if (info.project === 'p-quota') return Response.json({ error: { code: 'credit_balance_exhausted' } }, { status: 429 });
   let text = 'Hello world.';
-  if (info.project === 'p-plain') text = ${JSON.stringify(punctuated)};
+  if (info.project === 'p-plain' || info.project === 'p-reseg-rate') text = ${JSON.stringify(punctuated)};
   const counter = info.project + ':' + info.start;
   counts.set(counter, (counts.get(counter) || 0) + 1);
   if (info.project === 'p-parallel') {
@@ -116,7 +116,16 @@ realignAlignBatch = async (prep, segments) => ({
     return { ok: true, words: ws.map((w, i) => ({ w, s: start + i * step, e: start + (i + 1) * step })) };
   }),
 });
+const productionLlmChat = llmChat;
+llmChat = async (cfg, messages, options) => {
+  if (currentProject === 'p-reseg-rate' && options?.kind === 'reseg') {
+    throw Object.assign(new Error('HTTP 429: inference exceeds tpm/rpm limit'), { kind: 'rate', retryAfter: 0.001 });
+  }
+  return productionLlmChat(cfg, messages, options);
+};
+const productionReseg = runDraftReseg;
 runDraftReseg = async id => {
+  if (id === 'p-reseg-rate') return productionReseg(id);
   const stored = readSegments(id);
   if (!stored.every(seg => seg.words.length > 0)) throw new Error('OpenAI entered reseg before alignment');
 };
@@ -321,6 +330,19 @@ try {
 
   const quota = await draft('p-quota');
   assert.match(quota.draft.error, /OpenAI API 余额不足/);
+  const rate = await draft('p-reseg-rate');
+  assert.equal(rate.draft.failedStage, '语义分句中');
+  assert.match(rate.draft.error, /语义分句失败.*1\/1.*HTTP 429/);
+  assert.equal(fs.existsSync(path.join(rate.dir, 'subtitle.ass')), false, 'failed segmentation must not write fallback subtitles');
+  const rateAsr = path.join(rate.dir, 'asr.json');
+  assert.equal(JSON.parse(fs.readFileSync(rateAsr, 'utf8')).segments[0].text, punctuated);
+  const rateMetaFile = path.join(rate.dir, 'project.json');
+  const rateMeta = JSON.parse(fs.readFileSync(rateMetaFile, 'utf8'));
+  rateMeta.draft.retries = 3;
+  fs.writeFileSync(rateMetaFile, JSON.stringify(rateMeta));
+  const skipRate = await post('/api/projects/p-reseg-rate/skip', {});
+  assert.equal(skipRate.status, 400);
+  assert.match((await skipRate.json()).error, /语义分句失败，请重试此步骤/);
   const calls = fs.readFileSync(path.join(server.root, 'openai-calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(calls.filter(c => c.project === 'p-empty' && c.start === 0).length, 1);
   assert.equal(calls.filter(c => c.project === 'p-empty' && c.start === 60).length, 4);

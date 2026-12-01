@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
+import { Timeline } from '../editor/js/timeline.js';
 
 const source = fs.readFileSync(new URL('../editor/js/main.js', import.meta.url), 'utf8');
 const asyncCode = source.slice(source.indexOf('let subtitleWriteGeneration ='), source.indexOf('/* ═══════════ 右下角进度卡'));
@@ -15,6 +16,7 @@ const marksCode = source.slice(marksAt, source.indexOf('\n}', marksAt) + 2);
 const selectAt = source.indexOf('timeline.onSelect =');
 const selectCode = source.slice(selectAt, source.indexOf('\n};', selectAt) + 3);
 const settle = () => new Promise(resolve => setTimeout(resolve, 15));
+const queued = timeline => Array.from(timeline.reRecogQueued, task => [task.a, task.b]);
 
 function fixture() {
   const posts = [], applied = [], notices = [];
@@ -68,8 +70,11 @@ function fixture() {
   const f = fixture(), { api, state, panel } = f.ctx;
   await api.startRerecog(0, 3, 'first', state.items[0].ref);
   await api.startRerecog(4, 7, 'second', state.items[1].ref);
+  await api.startRerecog(8, 11, 'third');
   assert.equal(await api.startRerecog(4, 7, 'duplicate', state.items[1].ref), false);
   await settle();
+  assert.deepEqual(queued(f.ctx.timeline), [[4, 7], [8, 11]], 'every waiting range is exposed for painting');
+  assert.equal(f.ctx.timeline.reRecogRegion.a, 0, 'only the current job has the active mark');
   assert.equal(f.posts.length, 1, 'only one POST while first task runs');
   panel.editItem = { draft: 'uncommitted', caret: 3 };
   const editor = panel.editItem;
@@ -81,8 +86,13 @@ function fixture() {
   assert.equal(f.applied.length, 1);
   assert.equal(f.posts.length, 2, 'next row survives wrapper reconstruction and starts automatically');
   assert.equal(f.posts[1].start, 4);
+  assert.deepEqual(queued(f.ctx.timeline), [[8, 11]], 'the promoted range no longer has a queued mark');
+  assert.equal(f.ctx.timeline.reRecogRegion.a, 4);
+  f.done(); await f.tick(); await settle();
+  assert.equal(f.ctx.timeline.reRecogRegion.a, 8);
+  assert.deepEqual(queued(f.ctx.timeline), []);
   f.done(); await f.tick();
-  assert.equal(f.applied.length, 2);
+  assert.equal(f.applied.length, 3);
 }
 {
   const f = fixture(); await f.ctx.api.startRerecog(0, 3, 'changed'); await settle();
@@ -128,9 +138,9 @@ function fixture() {
 }
 {
   const f = fixture(); await f.ctx.api.startRerecog(0, 3, 'video editor'); await settle();
-  f.ctx.window.__videoEditor = { isOpen: true }; f.done(); const work = f.tick(); await settle();
-  assert.equal(f.applied.length, 0, 'video subtitle editor also protects its draft');
-  f.ctx.window.__videoEditor.isOpen = false; await work;
+  f.ctx.window.__cueTextDialog = { isOpen: true }; f.done(); const work = f.tick(); await settle();
+  assert.equal(f.applied.length, 0, 'full-line subtitle dialog also protects its draft');
+  f.ctx.window.__cueTextDialog.isOpen = false; await work;
   assert.equal(f.applied.length, 1);
 }
 {
@@ -162,4 +172,24 @@ function fixture() {
   f.alignDone(false); await work;
   assert.equal(f.ctx.realignFailureKeys.size, 0, 'list-origin failure does not add timeline-only acknowledgements');
 }
-console.log('Background subtitle writeback and realignment failure acknowledgement passed');
+{
+  const fills = [], outlines = [], labels = [];
+  const painter = Object.assign(Object.create(Timeline.prototype), {
+    reRecogQueued: [{ a: 1, b: 2 }, { a: 2.1, b: 2.5 }, { a: 15, b: 16 }],
+    t2x: t => t * 10, _laneTop: () => 20, _lanesBottom: () => 105, _cssH: () => 120, _roundRect() {},
+  });
+  const canvas = {
+    save() {}, restore() {}, fill() {}, stroke() {},
+    fillRect(...rect) { fills.push([this.fillStyle, ...rect]); },
+    strokeRect(...rect) { outlines.push([this.strokeStyle, ...rect]); },
+    measureText() { return { width: 48 }; },
+    fillText(text, x, y) { labels.push({ text, x, y }); },
+  };
+  painter._drawReRecogQueued(canvas, 100);
+  assert.equal(fills.length, 2, 'paint every on-screen band and omit off-screen bands');
+  assert.deepEqual(fills.map(x => x[1]), [10, 21], 'bands begin at the actual requested times');
+  assert.ok(outlines.every(x => x[0] === '#d99c16'), 'waiting bands have the yellow outline');
+  assert.deepEqual(labels.map(x => x.text), ['正在排队', '正在排队']);
+  assert.notEqual(labels[0].y, labels[1].y, 'labels for adjacent narrow ranges remain legible');
+}
+console.log('Background subtitle writeback, queue marks and realignment failure acknowledgement passed');

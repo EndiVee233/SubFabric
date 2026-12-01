@@ -8894,22 +8894,18 @@ function startPrepare(id, videoPath, mode) {
           await alignAsrSegments(id, segs, true, (_pct, message) => setRr({ message }));
         }
         if (model.engine !== 'vibevoice') {
-        if (!llmReady(translateCfg())) {
-          throw new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再重新识别这一段');
-        }
-        setRr({ stage: '语义分句中', progress: 72, message: '语义分句中 …' });
-        try {
+          setRr({ stage: STAGE.reseg, progress: 72, message: '语义分句中 …' });
           const cfgR = translateCfg();
+          if (!llmReady(cfgR)) {
+            throw new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再重新识别这一段');
+          }
           const before = segs.length;
           segs = await resegMod.resegWithLLM(
             (messages, o) => llmChat(cfgR, messages, o).then(r => r.content), segs,
-            (frac, msg) => setRr({ stage: '语义分句中', progress: 72 + Math.round((frac || 0) * 3), message: msg || '语义分句中 …' }),
+            (frac, msg) => setRr({ progress: 72 + Math.round((frac || 0) * 3), message: msg || '语义分句中 …' }),
             { extreme: readMeta(id)?.draft?.extremeReseg === true, splitOnComma: resegSplitOnComma(),
               onLog: (m) => setRr({ message: '语义分句中 … ' + m }) });
           setRr({ message: `语义分句完成：${before} 行 → ${segs.length} 行` });
-        } catch (e) {
-          setRr({ message: '语义分句失败，按标点/停顿兜底：' + String((e && e.message) || e).slice(0, 80) });
-        }
         }
 
         // 4) 用设置里的 LLM 翻译（没配 Key 的情况在上面 3.5 就被拦下了, 这里只兜"跑到一半配置被清掉"）
@@ -8962,7 +8958,7 @@ function startPrepare(id, videoPath, mode) {
          *   注意 5340 行那条路（识别器**不抛异常**、只是返回空片段）早就按"跳过"处理了；
          *   这里补的是**同一个语义、另一条实现路径**（抛异常的那条）—— 两者必须一致，
          *   否则同一件事会因为"模型这次是抛还是返回空"而表现完全不同。 */
-        if (o.batch && /未识别到语音|模型输出为空|no speech|empty/i.test(msg)) {
+        if (o.batch && job.stage !== STAGE.reseg && /未识别到语音|模型输出为空|no speech|empty/i.test(msg)) {
           job.regionDone = (job.regionDone || 0) + 1;
           job.warnings = (job.warnings || []).concat(['该区间没有识别到语音']);
           job.message = '该区间没有识别到语音，已跳过';
@@ -9291,14 +9287,12 @@ function startPrepare(id, videoPath, mode) {
     const tmp = p + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(data));
     fs.renameSync(tmp, p);
-    // 统计：抢救 / 放弃 / 续跑各几批 —— 出问题时用户一眼能看出是哪一类
+    // 成功的分句批次才会写回识别结果。
     const stamp1 = '[' + new Date().toLocaleTimeString() + '] ';
     if (stats.salvaged && stats.salvaged.length) pushDraftLog(id, stamp1 + `[分句] ${stats.salvaged.length} 批标点密度异常，已只保留句末标点`);
-    if (stats.skipped && stats.skipped.length) pushDraftLog(id, stamp1 + `[分句] ${stats.skipped.length} 批没做出标点，这些词按停顿兜底（其余批次正常）`);
     const meta = readMeta(id);
     if (meta && meta.draft) { meta.draft.resegDone = true; writeMeta(meta); }
-    pushDraftLog(id, stamp1 + `语义分句完成：${before} 行 → ${segs2.length} 行`
-      + (stats.skipped && stats.skipped.length ? `（${stats.skipped.length} 批按停顿兜底）` : ''));
+    pushDraftLog(id, stamp1 + `语义分句完成：${before} 行 → ${segs2.length} 行`);
   }
 
   /** 识别之后的两步收尾（模块级, retryDraft 也走这里）:
@@ -13742,8 +13736,7 @@ function handleProjectsRoutes(req, res, u) {
     }
 
     // 跳过此步：重试满 SKIP_AFTER_RETRIES 次仍不成功后的出路。
-    // 按失败所在阶段分流: 语义分句/说话人分离跳过后继续流水线, 翻译跳过则保留纯英文初稿。
-    // 语音识别不可跳过。
+    // 说话人分离跳过后继续流水线，翻译跳过则保留纯英文初稿。
     if (action === 'skip' && req.method === 'POST') {
       const d = (metaView(meta) || {}).draft || {};
       if (d.status === 'running') return sendJson(res, 400, { error: '该步骤正在运行，等它结束（或失败）后再跳过' });
@@ -13754,16 +13747,12 @@ function handleProjectsRoutes(req, res, u) {
       if (modelById(d.modelId)?.requiresAlignment && !d.resegDone && !asrHasAlignedSegments(id)) {
         return sendJson(res, 400, { error: 'OpenAI 初稿需要完成对齐才能继续' });
       }
+      if (failedStage === STAGE.reseg) {
+        return sendJson(res, 400, { error: '语义分句失败，请重试此步骤' });
+      }
       const wordLevel = !!meta.draft.wordLevel;
       draftJobs.delete(id);
       pendingAsr.delete(id);
-      if (failedStage === STAGE.reseg && !meta.draft.resegDone) {
-        meta.draft.resegDone = true; meta.draft.resegSkipped = true; writeMeta(meta);
-        pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 已跳过语义分句（按标点/停顿兜底切句）`);
-        setDraft(id, { status: 'running', message: '继续处理（已跳过语义分句）…', error: null, failedStage: '' });
-        Promise.resolve().then(() => continueDraftAfterAsr(id, wordLevel)).catch(e => finishDraft(id, e));
-        return sendJson(res, 200, { skipped: true, draft: (metaView(readMeta(id)) || {}).draft || null });
-      }
       if (failedStage === STAGE.diarize && !meta.draft.diarizeSkipped) {
         meta.draft.diarizeSkipped = true; writeMeta(meta);
         pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 已跳过说话人分离（不写角色标注）`);

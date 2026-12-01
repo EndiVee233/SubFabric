@@ -2,6 +2,7 @@
  * 覆盖用户报的问题: ①批边界切在半句上 ②逗号也切句导致断句很碎 ③小模型"每词加逗号" ④输出被截断 */
 'use strict';
 import { createRequire } from 'module';
+import assert from 'node:assert/strict';
 const require_ = createRequire(import.meta.url);
 const R = require_('../editor/reseg.js');
 
@@ -313,27 +314,62 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
   ok(out7.reduce((n, s) => n + s.words.length, 0) === 10,
     '补出来的"整句词"也进词表（9 词 + 1 句）', String(out7.reduce((n, s) => n + s.words.length, 0)));
 
-  /* ── 用户报"重试点的没用"的两条根因：①单批失败拖垮整步 ②重试从头再来 ──
-   * 201 词 + 3 词：攒够 200 词后遇到停顿就收批 → 正好 2 批；让**第二小批**失败
-   * （3 词 ≤ MIN_SPLIT_WORDS，不会再拆，直接走"放弃这批"，测试也跑得快）。 */
+  /* 201 词后遇到停顿，构造先成功、后失败的两个批次。 */
   const ckWords = [];
   for (let i = 0; i < 201; i++) ckWords.push(w('a' + i, i * 0.2, i * 0.2 + 0.15));
   for (let i = 0; i < 3; i++) { const s = 201 * 0.2 + 1.0 + i * 0.2; ckWords.push(w('b' + i, s, s + 0.15)); }
   const ckSegs = [{ start: 0, end: 50, text: '', words: ckWords }];
   ok(R.planBatches(R.flattenWords(ckSegs)).length === 2, '构造出 2 批（201 + 3）');
 
-  /* 单批失败 → 只放弃这批，整步照常完成，词一个不丢 */
+  /* 任何批次失败都会中止分句，重试只重跑尚未完成的批次。 */
   {
-    const st = {};
+    let checkpoint;
+    const logs = [];
+    const options = {
+      loadCheckpoint: () => checkpoint,
+      saveCheckpoint(index, pairs, meta) {
+        checkpoint ??= { ...meta, batches: {} };
+        checkpoint.batches[index] = pairs;
+      },
+      onLog: line => logs.push(line),
+    };
     const flakyChat = async (messages) => {
       const nums = messages[1].content.split('\n').map(l => parseInt(l, 10));
-      if (nums[0] >= 201) throw Object.assign(new Error('模拟接口抽风'), { kind: 'http' });
+      if (nums[0] >= 201) throw Object.assign(new Error('HTTP 429: inference exceeds tpm/rpm limit'), { kind: 'rate', retryAfter: 0.001 });
       return '[[' + nums[nums.length - 1] + ', "."]]';
     };
-    const out = await R.resegWithLLM(flakyChat, ckSegs, () => {}, { stats: st });
-    ok(st.skipped.length === 1, '单批做不出来 → 只放弃那一批（不再整步抛错）', JSON.stringify(st.skipped.map(x => x.label)));
-    ok(out.reduce((n, s) => n + s.words.length, 0) === 204, '放弃的批次词也没丢（按停顿兜底）',
-      String(out.reduce((n, s) => n + s.words.length, 0)));
+    const before = JSON.stringify(ckSegs);
+    await assert.rejects(R.resegWithLLM(flakyChat, ckSegs, null, options), /语义分句失败.*2\/2.*HTTP 429/);
+    assert.equal(JSON.stringify(ckSegs), before, 'the original recognition input is preserved');
+    assert.deepEqual(Object.keys(checkpoint.batches), ['0']);
+    assert.ok(logs.some(line => /语义分句失败.*HTTP 429/.test(line)));
+    assert.ok(logs.every(line => !/兜底/.test(line)));
+    const out = await R.resegWithLLM(async messages => {
+      assert.match(messages[1].content, /^201 /, 'retry begins at the failed batch');
+      return '[[203, "."]]';
+    }, ckSegs, null, options);
+    assert.equal(out.reduce((n, s) => n + s.words.length, 0), 204);
+    ok(true, 'HTTP 429 表明失败批次，已完成批次可续跑');
+  }
+
+  {
+    const words = Array.from({ length: 60 }, (_, i) => w('word', i * 0.2, i * 0.2 + 0.1));
+    const segments = [{ start: 0, end: 12, text: '', words }];
+    let calls = 0;
+    const chat = async messages => {
+      const rows = messages[1].content.split('\n');
+      calls++;
+      if (rows.length > 30) throw Object.assign(new Error('truncated'), { kind: 'truncated' });
+      if (rows[0].startsWith('30 ')) {
+        throw Object.assign(new Error('HTTP 429'), { kind: 'rate', retryAfter: 0.001 });
+      }
+      return '[[29, "."]]';
+    };
+    await assert.rejects(R.resegWithLLM(chat, segments, null, {
+      loadCheckpoint: () => ({ words: words.length, sig: R.wordsSig(words), batches: { 0: [] } }),
+      saveCheckpoint: () => assert.fail('a half-successful batch must not be checkpointed'),
+    }), /语义分句失败.*HTTP 429/);
+    assert.equal(calls, 6, 'legacy checkpoints are ignored and an exhausted rate limit is not split again');
   }
 
   /* 密度异常 → 抢救：只保留句末标点（逗号全丢）往往就合格了 */
@@ -345,8 +381,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
       return JSON.stringify(nums.map((k, i) => [k, i % 5 === 0 ? '.' : ',']));    // 每词都带标点 → 密度 1.0
     };
     const out = await R.resegWithLLM(denseChat, denseSegs, () => {}, { stats: st });
-    ok(st.salvaged.length === 1 && st.skipped.length === 0, '密度异常 → 抢救成功，不算放弃',
-      JSON.stringify([st.salvaged, st.skipped]));
+    ok(st.salvaged.length === 1, '密度异常 → 从模型回复保留可用的句末标点', JSON.stringify(st.salvaged));
     ok(out.reduce((n, s) => n + s.words.length, 0) === 40, '抢救后词数守恒');
     ok(out.every(s => !/,$/.test(s.text)), '抢救后只剩句末标点（没有逗号结尾的行）', JSON.stringify(out.map(s => s.text).slice(0, 3)));
   }
@@ -358,7 +393,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
     try {
       await R.resegWithLLM(async () => { throw Object.assign(new Error('模型不可用'), { kind: 'http' }); }, bad, () => {}, { stats: {} });
     } catch (e) { msg = String(e.message || e); }
-    ok(/全部没做出标点/.test(msg), '所有批次都没成 → 抛错并说清原因', msg.slice(0, 90));
+    ok(/语义分句失败.*1\/1.*模型不可用/.test(msg), '分句失败 → 抛错并说清原因', msg.slice(0, 90));
   }
 
   /* 断点续跑：第一批跑完把每批落盘 → 再跑一次不再调模型，直接用落盘的批次 */
