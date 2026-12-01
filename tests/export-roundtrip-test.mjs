@@ -14,6 +14,7 @@ import { runInNewContext } from 'node:vm';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { prepareAssPresentation } from '../editor/js/postprocess.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..');
@@ -24,7 +25,7 @@ const { resolveAssFixture } = await import(pathToFileURL(path.join(HERE, 'ass-fi
 const __fx = resolveAssFixture();
 
 const { AssDoc } = await import(pathToFileURL(path.join(JSMOD, 'ass.js')).href);
-const { analyzeKaraoke, buildCleanAss, pairRows } = await import(pathToFileURL(path.join(JSMOD, 'karaoke.js')).href);
+const { analyzeKaraoke, buildCleanAss } = await import(pathToFileURL(path.join(JSMOD, 'karaoke.js')).href);
 
 let pass = 0, fail = 0;
 const ok = (cond, name, extra) => {
@@ -79,8 +80,7 @@ console.log('');
 console.log('== 往返 2：buildCleanAss（「导出干净版」走这条）==');
 try {
   const kar = analyzeKaraoke(doc);
-  const rows = pairRows(kar.sentences, kar.wordStyle);
-  const clean = buildCleanAss(kar, rows);
+  const clean = prepareAssPresentation(buildCleanAss(doc, kar.sentences));
   const cText = typeof clean === 'string' ? clean : (clean && clean.text) || '';
   const cs = spanOf(dialogueSpans(cText));
   if (!cs) {
@@ -115,7 +115,7 @@ runInNewContext(main.slice(handlerStart, handlerEnd), {
   state,
   btnExport: { addEventListener(type, callback) { assert.equal(type, 'click'); clickExport = callback; } },
   download: (name, text) => { downloaded = { name, text }; },
-  applyPostProcess: text => text,
+  presentAss: prepareAssPresentation,
   serializeSRT: () => 'SRT body',
 });
 for (const [meta, videoName, fileName, expected] of [
@@ -128,7 +128,7 @@ for (const [meta, videoName, fileName, expected] of [
 ]) {
   Object.assign(state, { project: meta ? { meta } : null, videoName, fileName });
   clickExport();
-  assert.deepEqual(downloaded, { name: expected, text: outText });
+  assert.deepEqual(downloaded, { name: expected, text: prepareAssPresentation(outText) });
 }
 Object.assign(state, { format: 'srt', fileName: 'subtitle.srt', videoName: '本地素材.mp4' });
 clickExport();

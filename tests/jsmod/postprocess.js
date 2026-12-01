@@ -1,3 +1,5 @@
+import { orderOverlappingBilingualCues } from './karaoke.js';
+
 /**
  * ASS 字幕后处理特效管线（纯文本变换，零侵入编辑层）
  *
@@ -653,6 +655,11 @@ export function applyPostProcess(assText, config, styleTargets) {
   // 开了特效但一条都没命中（比如放大倍数=100、起始不透明度=100）→ 原样返回，
   // 连 CRLF/LF 都不规范化，确保调用方拿到的仍是**逐字节一致**的原文。
   return changedAny ? outputLines.join('\r\n') : assText;
+}
+
+/** Apply the same ASS layout and effects for preview and export. */
+export function prepareAssPresentation(text, config, styleTargets) {
+  return applyPostProcess(orderOverlappingBilingualCues(text), config, styleTargets);
 }
 
 /**

@@ -26,7 +26,7 @@ import { analyzeDamage, planRepair as planWordRepair, repairSummary } from '../r
 // （用户实测：226 句的稿件被读成「区间内 43 行」、逐词高亮全丢）。
 import { groupAssRows } from '../ass-group.js';
 import { AssPlayer } from './assplayer.js';
-import { loadPostProcessConfig, savePostProcessConfig, applyPostProcess, stripEffectTagsSafe, cloneConfig } from './postprocess.js';
+import { loadPostProcessConfig, savePostProcessConfig, prepareAssPresentation, stripEffectTagsSafe, cloneConfig } from './postprocess.js';
 import { initEffectSchemes } from './effect-schemes.js';
 // 字幕样式预设库：命名保存 / 导入 / 导出（样式 + 后处理特效，纯逻辑见 tests/style-preset-test.mjs）
 import {
@@ -174,7 +174,10 @@ const assPlayer = new AssPlayer(video, (msg) => {
   }
 });
 /* 预览通道：带上编辑器已解析好的中英样式名（比纯样式名推断更准 —— 它会结合逐词分析） */
-assPlayer.postProcessor = (text) => applyPostProcess(text, state.postProcessConfig, state.assStyleTargets);
+function presentAss(text) {
+  return prepareAssPresentation(text, state.postProcessConfig, state.assStyleTargets);
+}
+assPlayer.postProcessor = presentAss;
 const timeline = new Timeline(document.getElementById('timeline'), video);
 const panel = new EditorPanel();
 bindModalDrags();
@@ -940,7 +943,7 @@ function refreshOrderControl() {
   const info = currentOrderInfo();
   if (!info) { if (val) val.textContent = '未找到中英重叠的句子'; return; }
   el.value = info.order;
-  if (val) val.textContent = '（按对话行序判定：先写的那行渲染在下面）';
+  if (val) val.textContent = '多句重叠时，每句中文自动排列在对应的英文上方。';
 }
 
 /** 把稿件样式的字体名推给时间轴 —— 字幕块上的字要跟视频里真播出来的字一致。
@@ -8010,7 +8013,7 @@ btnExport.addEventListener('click', () => {
     download(state.fileName.replace(/\.srt$/i, '') + '_edited.srt', serializeSRT(state.srtCues));
   } else if (state.format === 'ass' && state.assDoc) {
     const raw = state.assDoc.serialize();
-    const out = applyPostProcess(raw, state.postProcessConfig, state.assStyleTargets);
+    const out = presentAss(raw);
     download(editedAssFileName(), out);
   }
 });
@@ -8092,13 +8095,13 @@ function advExport() {
       };
       download(`${base}${suffix}_words.json`, JSON.stringify(data, null, 2));
     } else if (fmt === 'clean') {
-      const out = applyPostProcess(buildCleanAss(state.assDoc, filtered), state.postProcessConfig, state.assStyleTargets);
+      const out = presentAss(buildCleanAss(state.assDoc, filtered));
       download(`${base}${suffix}_clean.ass`, out);
     } else if (fmt === 'zh' || fmt === 'en') {
-      const out = applyPostProcess(buildLangAss(state.assDoc, filtered, state.kar.wordStyle, fmt), state.postProcessConfig, state.assStyleTargets);
+      const out = presentAss(buildLangAss(state.assDoc, filtered, state.kar.wordStyle, fmt));
       download(`${base}${suffix}_${fmt}.ass`, out);
     } else {
-      const out = applyPostProcess(buildSpeakerAss(state.assDoc, filtered), state.postProcessConfig, state.assStyleTargets);
+      const out = presentAss(buildSpeakerAss(state.assDoc, filtered));
       download(`${base}${suffix}.ass`, out);
     }
     advClose();
@@ -8125,7 +8128,7 @@ if (btnExportAdvanced) {
 /* 导出无逐词效果的干净 ASS */
 btnExportClean.addEventListener('click', () => {  if (state.format !== 'ass' || !state.kar) return;
   const clean = buildCleanAss(state.assDoc, state.kar.sentences);
-  const out = applyPostProcess(clean, state.postProcessConfig, state.assStyleTargets);
+  const out = presentAss(clean);
   download(state.fileName.replace(/\.(ass|ssa)$/i, '') + '_clean.ass', out);
   toast('已导出干净 ASS(无逐词特效)');
 });
@@ -8154,7 +8157,7 @@ btnExportJson.addEventListener('click', () => {
 btnExportZh.addEventListener('click', () => {
   if (state.format !== 'ass' || !state.kar) return;
   const ass = buildLangAss(state.assDoc, state.kar.sentences, state.kar.wordStyle, 'zh');
-  const out = applyPostProcess(ass, state.postProcessConfig, state.assStyleTargets);
+  const out = presentAss(ass);
   download(state.fileName.replace(/\.(ass|ssa)$/i, '') + '_zh.ass', out);
   toast('已导出仅中文 ASS');
 });
@@ -8163,7 +8166,7 @@ btnExportZh.addEventListener('click', () => {
 btnExportEn.addEventListener('click', () => {
   if (state.format !== 'ass' || !state.kar) return;
   const ass = buildLangAss(state.assDoc, state.kar.sentences, state.kar.wordStyle, 'en');
-  const out = applyPostProcess(ass, state.postProcessConfig, state.assStyleTargets);
+  const out = presentAss(ass);
   download(state.fileName.replace(/\.(ass|ssa)$/i, '') + '_en.ass', out);
   toast('已导出仅英文 ASS');
 });
@@ -8179,7 +8182,7 @@ window.__sfExportContext = {
   getAssDoc: () => (state.format === 'ass' ? state.assDoc : null),
   getPostProcessConfig: () => state.postProcessConfig,
   getStyleTargets: () => state.assStyleTargets,
-  applyPostProcess,
+  applyPostProcess: prepareAssPresentation,
 };
 initExportVideoButton();
 

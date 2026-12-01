@@ -201,6 +201,15 @@ try {
     console.log('  ok  第二个任务完成');
   }
 
+  const base = makeAssText(0);
+  const overlap = [
+    'Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,First original',
+    'Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Second original',
+    'Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,第一句译文',
+    'Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,第二句译文',
+  ];
+  const diskOverlap = base + overlap.join('\n') + '\n';
+  fs.writeFileSync(subPath, diskOverlap, 'utf8');
   const overwriteRun = await server.call(`/api/projects/${id}/export-video`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ kinds: ['subtitle'], outDir, codec: 'h264', accel: 'cpu', quality: 30, overwrite: true }),
@@ -214,7 +223,10 @@ try {
     await new Promise(res => setTimeout(res, 150));
   }
   assert.equal(job3.status, 'done', '开了 overwrite 应成功: ' + JSON.stringify(job3).slice(0, 300));
-  console.log('  ok  overwrite=true 时正常覆盖');
+  assert.equal(fs.readFileSync(byKind.subtitle, 'utf8'),
+    base + [overlap[0], overlap[2], overlap[1], overlap[3]].join('\n') + '\n');
+  assert.equal(fs.readFileSync(subPath, 'utf8'), diskOverlap, '磁盘回退导出不改写稿件');
+  console.log('  ok  overwrite=true 时正常覆盖，磁盘回退导出自动按句配对中英字幕');
 
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.rmSync(videoPath, { force: true });

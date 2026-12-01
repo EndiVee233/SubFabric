@@ -12882,20 +12882,27 @@ function handleProjectsRoutes(req, res, u) {
           /* 字幕来源的优先级：
            *   ① 前端传来的字幕正文（已把微光/淡入等后处理特效烘进去 —— 那份配置存在浏览器
            *      localStorage 里，服务端根本读不到，只有这条路径能保证"压制效果 == 编辑器预览"）
-           *   ② 项目目录里磁盘上的字幕文件（没开项目时直连接口、或前端没带正文时的回退）
-           * 两条都不改写用户的稿件文件：① 落到临时目录，② 只读取。 */
+           *   ② 项目目录里的字幕文件（直连接口或前端没带正文时的回退），ASS/SSA 按句整理重叠区域。
+           * 临时字幕写入任务目录，稿件本身只读。 */
           let subSourcePath = subPath;
           const inlineText = typeof d.subtitleText === 'string' ? d.subtitleText : '';
           let inlineNote = '';
-          if ((kinds.includes('bilingual') || kinds.includes('subtitle')) && inlineText.trim()) {
-            const subExt = (path.extname(subFile).toLowerCase() || '.ass');
-            const inlinePath = path.join(workDir, 'inline' + subExt);
-            fs.writeFileSync(inlinePath, inlineText, 'utf8');
-            subSourcePath = inlinePath;
-            inlineNote = '字幕取自编辑器当前内容（含你在设置里启用的特效）';
-          }
           const outputs = [];
           try {
+            if (kinds.includes('bilingual') || kinds.includes('subtitle')) {
+              const subExt = path.extname(subFile).toLowerCase() || '.ass';
+              let text = inlineText.trim() ? inlineText : null;
+              if (text === null && (subExt === '.ass' || subExt === '.ssa')) {
+                const raw = fs.readFileSync(subPath, 'utf8');
+                const ordered = karaokeMod.orderOverlappingBilingualCues(raw);
+                if (ordered !== raw) text = ordered;
+              }
+              if (text !== null) {
+                subSourcePath = path.join(workDir, 'inline' + subExt);
+                fs.writeFileSync(subSourcePath, text, 'utf8');
+              }
+              if (text === inlineText) inlineNote = '字幕取自编辑器当前内容（含你在设置里启用的特效）';
+            }
             /* 生肉：直接复制原片。链接下载的视频就落在项目目录 video/ 里，
              * 复制一份到目标目录即可；本地引用的原片同理（不移动、不改名原文件）。 */
             if (kinds.includes('raw')) {
