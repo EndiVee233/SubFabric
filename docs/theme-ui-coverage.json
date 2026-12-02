@@ -2342,7 +2342,7 @@
     },
     {
       "file": "tools/templates/studio.html",
-      "sha256": "fb7c7f22cd16d5b997a2a38bba179bd931ad5d6f2241687c7a2157daedd25c2e",
+      "sha256": "a76586f32026d5db1cfe07ca8c10314efdeabab7351d5ea2af5cebe0d3d86745",
       "ids": [
         "adv-export-all",
         "adv-export-cancel",
