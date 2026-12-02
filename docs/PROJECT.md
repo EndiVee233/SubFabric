@@ -161,6 +161,8 @@
   Windows CUDA 对齐将单文件权重按张量边界流式分为标准临时分片，同一张量保持完整。Transformers 从分片读原始 BF16
   权重，原模型文件保留。独立对齐器按任务区间读取音频，减少长稿在加载模型时占用的提交内存。
 
+- **OpenAI 分块对齐的音乐/无语音幻觉（2026-12-02，已完成且已验证：定向范围）**：gpt-transcribe 对某分块的全部尝试都返回空文本、本地回退却"听"出块级文字、独立对齐器又对不出逐词时，判定为音乐/静音上的幻觉。`noSpeechChunkRanges` 读 `asr-chunks.json` 标记这些分块，`alignAsrSegments`/`alignDraftAsrJson` 将其剔除并写日志「剔除 N 个无语音分块（音乐/静音幻觉，不阻塞对齐）」后继续流水线，不再永久卡在「正在对齐逐词时间」。对齐器能补词的真实语音一律保留；OpenAI 有文本而对齐失败的块仍按原逻辑报错，不静默跳过。功能沙箱回归 `tests/music-nospeech-align-test.mjs` 10/10 通过；两份真实卡死稿件重试后各剔除 2 块并进入语义分句。未跑全量回归或整片 GPU 重对齐。
+
 - **Whisper large-v2 CUDA / WhisperX 识别失败（2026-11-29，已完成且已验证：定向范围）**：安装版长视频在 MDX Kim2 的
   `mdx_infer.py → ONNX Runtime.run` 首块退出，历史 WhisperX 预处理复现同一异常。原生日志未
   给出明确 OOM，归因到 MDX 的 CUDA 执行阶段。XXL 还可能在分离失败后继续转写原声。

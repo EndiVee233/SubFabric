@@ -7639,6 +7639,21 @@ function startPrepare(id, videoPath, mode) {
   }
 
 
+  /** 音乐/无语音分块判定：OpenAI(gpt-transcribe) 对该分块的所有尝试都返回空文本，
+   *  说明这块本来就没有语音。若本地回退仍"听"出文字、而对齐器对不出词，那是幻觉，
+   *  不应让整稿对齐永久卡死。返回这些分块的时间区间 [start,end]。 */
+  function noSpeechChunkRanges(id) {
+    try {
+      const rec = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr-chunks.json'), 'utf8'));
+      const out = [];
+      for (const c of (rec.chunks || [])) {
+        const oa = (c.attempts || []).filter(a => a.model === 'gpt-transcribe');
+        if (oa.length && oa.every(a => !a.textChars)) out.push([c.start, c.end]);
+      }
+      return out;
+    } catch { return []; }
+  }
+
   /** 初稿勾了「对齐」但不是 Qwen 引擎：ASR 可能已给原生词，也可能没给。
    *  统一用对齐器按 ASR 的句级文本重算，再写回 asr.json（只改词时间，不动文本）。 */
   async function alignAsrSegments(id, segments, requireAll = false, onProgress = () => {}) {
@@ -7660,19 +7675,30 @@ function startPrepare(id, videoPath, mode) {
       }
     }
     if (requireAll && changed !== segs.length) {
+      const noSpeech = noSpeechChunkRanges(id);
       const failed = [];
+      let dropped = 0;
       for (const [i, chunk] of segs.entries()) {
         const item = r.items[i];
         if (item?.ok && item.words?.length) continue;
         const range = openAiChunkRange(chunk);
+        // OpenAI 全程听空 + 对齐器也对不出词 ⇒ 本地回退在音乐/静音上的幻觉，跳过而非卡死整稿。
+        if (noSpeech.some(([s, e]) => chunk.start < e && (chunk.end || chunk.start) > s)) {
+          chunk.__dropNoSpeech = true;
+          dropped++;
+          pushDraftLog(id, 'OpenAI 跳过无语音分块（音乐/静音幻觉） ' + range);
+          continue;
+        }
         failed.push(range);
         pushDraftLog(id, 'OpenAI 分块对齐失败 ' + range + (item?.note ? ' ' + item.note : ''));
       }
-      const ranges = failed.slice(0, 4).join(' ');
-      const more = failed.length > 4 ? ' 等 ' + failed.length + ' 块' : '';
-      throw new Error('OpenAI 转录有分块对齐失败，请重试对齐 ' + ranges + more);
+      if (changed + dropped !== segs.length) {
+        const ranges = failed.slice(0, 4).join(' ');
+        const more = failed.length > 4 ? ' 等 ' + failed.length + ' 块' : '';
+        throw new Error('OpenAI 转录有分块对齐失败，请重试对齐 ' + ranges + more);
+      }
     }
-    if (!changed) throw new Error('对齐器没有给出有效的逐词时间');
+    if (!changed && !segs.some(s => s.__dropNoSpeech)) throw new Error('对齐器没有给出有效的逐词时间');
     return { changed, total: segs.length };
   }
 
@@ -7698,6 +7724,12 @@ function startPrepare(id, videoPath, mode) {
       if (requireAll && !d.segments.length) throw new Error('OpenAI 没有识别到语音');
       if (pending.length || !requireAll) result = await alignAsrSegments(id, pending, requireAll);
     } finally {
+      // 音乐/静音幻觉块（OpenAI 听空 + 对齐器对不出）直接从稿子里剔除，避免永久卡对齐。
+      const kept = d.segments.filter(s => !s.__dropNoSpeech);
+      if (kept.length !== d.segments.length) {
+        pushDraftLog(id, `[对齐] 剔除 ${d.segments.length - kept.length} 个无语音分块（音乐/静音幻觉，不阻塞对齐）`);
+        d.segments = kept;
+      }
       // Keep measured results when other blocks fail. A retry only aligns the remaining blocks.
       if (result || (requireAll && (d.segments.length !== segments.length || pending.some(hasAlignedWords)))) {
         checkAsrOwner(id);
