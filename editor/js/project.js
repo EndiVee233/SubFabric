@@ -381,6 +381,7 @@ export function initProjects(ctx) {
   }
 
   let detailProjectId = '';
+  let detailProject = null;
   let detailSource = null;
   const detailForm = $('#detail-form');
   const detailName = $('#detail-name');
@@ -491,6 +492,7 @@ export function initProjects(ctx) {
     $('#detail-format').textContent = String((project.subtitle && project.subtitle.format) || (project.draft ? '初稿' : '—')).toUpperCase();
     $('#detail-created').textContent = fmtDate(project.createdAt) || '—';
     $('#detail-modified').textContent = fmtDate(project.modifiedAt) || '—';
+    detailProject = project;
     // 稿件预览：从链接创建的项目带 source（标题/作者/简介/缩略图），本地文件没有
     detailSource = project.source || null;
     fillDetailPreview(detailSource, project.coverAvailable);
@@ -1275,7 +1277,11 @@ export function initProjects(ctx) {
           || (dr.status === 'done' && !dr.translated && !!dr.needTranslate)) && !dr.skippedTranslate;
         const retryLabel = paused ? (dr.pendingTranslate ? '重试' : '开始翻译') : '重试';
         progBtn = '<button type="button" class="btn pc-details">更多</button>';
-        if (canRetry) progBtn += `<button type="button" class="btn btn-accent pc-retry">${esc(retryLabel)}</button><button type="button" class="btn pc-poor" title="付费接口不可用时：复制提示词到任意外部工作流，再把结果粘贴回来">穷人模式</button>`;
+        if (canRetry) {
+          progBtn += `<button type="button" class="btn btn-accent pc-retry">${esc(retryLabel)}</button>`;
+          // 穷人模式只覆盖语义分句/翻译；还没走到这两步（ASR/对齐等）不显示，避免误导
+          if (/分句|翻译/.test(dr.failedStage || dr.stage || '')) progBtn += `<button type="button" class="btn pc-poor" title="付费接口不可用时：复制提示词到任意外部工作流，再把结果粘贴回来">穷人模式</button>`;
+        }
         else if (dr.skippedTranslate) progBtn += '<button type="button" class="btn pc-trans">翻译</button>';
       } else if (st) {
         stChip = ` <span class="pc-st st-${p.prepare.status}">${st}</span>`;
@@ -5788,7 +5794,7 @@ async function renderAsrModels(providedStatus = null) {
       list.innerHTML = '<div class="np-scheme-empty"><b>还没有保存的翻译方案</b><p>到「全局设置 → 翻译」里创建一套，项目会沿用它翻译。</p></div>';
       return;
     }
-    const projectScheme = (state.project && state.project.meta && state.project.meta.translateSchemeId) || '';
+    const projectScheme = (detailProject && detailProject.translateSchemeId) || (state.project && state.project.meta && state.project.meta.translateSchemeId) || '';
     const effective = projectScheme || activeSchemeId;
     list.innerHTML = savedSchemes.map(item => {
       const active = item.id === effective;
@@ -5799,11 +5805,13 @@ async function renderAsrModels(providedStatus = null) {
         <span class="np-scheme-state">${active ? (projectScheme ? '本稿件使用' : '跟随默认') : '可用'}</span>
         <button type="button" class="btn btn-mini${active ? '' : ' btn-accent'}" data-dt-scheme="${escapeHtml(item.id)}"${active ? ' disabled' : ''}>${active ? '已选择' : '使用'}</button>
       </div>`;
-    }).join('');
+    }).join('') + (projectScheme
+      ? '<div style="margin-top:6px"><button type="button" class="btn btn-mini" data-dt-scheme="">改回跟随全局默认</button></div>'
+      : '');
   }
   /* 只写本稿件：全局默认保持不变，别的稿件不受影响。 */
   async function useDtScheme(id) {
-    const pid = state.project && state.project.id;
+    const pid = detailProjectId || (state.project && state.project.id);
     if (!pid) return;
     try {
       const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/translate-config`, {
@@ -5811,12 +5819,12 @@ async function renderAsrModels(providedStatus = null) {
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || '切换失败');
-      state.project.meta.translateSchemeId = d.translateSchemeId || '';
-      delete state.project.meta.translateOverride;
+      if (detailProject) { detailProject.translateSchemeId = d.translateSchemeId || ''; delete detailProject.translateOverride; }
+      if (state.project && state.project.meta) { state.project.meta.translateSchemeId = d.translateSchemeId || ''; delete state.project.meta.translateOverride; }
       renderDtSchemes();
       genTr = await (await fetch('/api/translate/config')).json();
       genRender('dt');
-      toast('已设为本稿件方案（全局默认不变）', 2800);
+      toast(id ? '已设为本稿件方案（全局默认不变）' : '已改回跟随全局默认', 2800);
     } catch (e) {
       toast('切换本稿件方案失败：' + ((e && e.message) || e), 4200);
     }
