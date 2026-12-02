@@ -16,6 +16,7 @@ import { normalizeRegion, filterCues, regionSummary } from '../region.js';
 import { t } from './i18n.js';
 import { ico } from './icons.js';
 import { initWorkloadPanel } from './workload-panel.js';
+import { openPoorMode } from './poor-mode.js';
 import { stripEffectTagsSafe } from './postprocess.js';
 // ⚠ 原来这里漏了 import：perfRenderApplied / perfRenderResult 直接调 escapeHtml，
 //   而它只从 util.js 导出给 editor.js —— 结果是每次渲染"双引擎/性能测试"结果都抛
@@ -1274,7 +1275,7 @@ export function initProjects(ctx) {
           || (dr.status === 'done' && !dr.translated && !!dr.needTranslate)) && !dr.skippedTranslate;
         const retryLabel = paused ? (dr.pendingTranslate ? '重试' : '开始翻译') : '重试';
         progBtn = '<button type="button" class="btn pc-details">更多</button>';
-        if (canRetry) progBtn += `<button type="button" class="btn btn-accent pc-retry">${esc(retryLabel)}</button>`;
+        if (canRetry) progBtn += `<button type="button" class="btn btn-accent pc-retry">${esc(retryLabel)}</button><button type="button" class="btn pc-poor" title="付费接口不可用时：复制提示词到任意外部工作流，再把结果粘贴回来">穷人模式</button>`;
         else if (dr.skippedTranslate) progBtn += '<button type="button" class="btn pc-trans">翻译</button>';
       } else if (st) {
         stChip = ` <span class="pc-st st-${p.prepare.status}">${st}</span>`;
@@ -1330,6 +1331,8 @@ export function initProjects(ctx) {
       if (tb) tb.addEventListener('click', (e) => { e.stopPropagation(); requestTranslate(p.id); });
       const rb = card.querySelector('.pc-retry');
       if (rb) rb.addEventListener('click', (e) => { e.stopPropagation(); requestRetry(p.id); });
+      const pb = card.querySelector('.pc-poor');
+      if (pb) pb.addEventListener('click', (e) => { e.stopPropagation(); openPoorMode(p.id, { toast, refresh: renderList }); });
       card.querySelector('.pc-del').addEventListener('click', (e) => {
         e.stopPropagation();
         panel.showConfirm('删除项目',

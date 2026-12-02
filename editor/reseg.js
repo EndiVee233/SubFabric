@@ -641,7 +641,7 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
 }
 
 module.exports = {
-  SENT_PUNCT, cleanWordText, flattenWords, fusedEnglishNumberParts, repairFusedEnglishNumbers,
+  SENT_PUNCT, EXTREME_PUNCT, cleanWordText, flattenWords, fusedEnglishNumberParts, repairFusedEnglishNumbers,
   parsePunctReply, parsePunctTextReply, applyPunct, groupResegWords, mergeTinyFrags, groupsToSegments, resegWithLLM,
   planBatches, softFold, wordsSig, resegTextOnly, DEFAULT_RESEG_PROMPT: SYS_PROMPT,
 };

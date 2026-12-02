@@ -341,7 +341,7 @@ const STATIC_RESOURCES = new Set([
     'srt', 'timeline', 'util', 'video-hover-tip', 'videoedit', 'studio', 'studio-state',
     'studio-themes', 'studio-progress', 'rim-curve', 'export-video', 'welcome-model', 'welcome-boot', 'glass-contrast',
     'monet', 'zip', 'glossary-review', 'storage', 'style-preset', 'effect-schemes', 'subtitle-scheme-preview',
-    'log-import', 'workload', 'workload-panel'].map(n => '/editor/js/' + n + '.js'),
+    'log-import', 'workload', 'workload-panel', 'poor-mode'].map(n => '/editor/js/' + n + '.js'),
   ...['region', 'region-merge', 'repair-words', 'ass-group', 'danmaku'].map(n => '/editor/' + n + '.js'),
   '/editor/glossary-merge.js',
   '/editor/vendor/subtitles-octopus.js', '/editor/vendor/subtitles-octopus-worker.js',
@@ -8681,6 +8681,120 @@ function startPrepare(id, videoPath, mode) {
     });
   }
 
+  /* ── 穷人模式（手动导出提示词 / 粘贴回填）─────────────────────────────
+   * 付费 LLM 全部不可用（余额耗尽/限流）时的出路：把**下一待处理批**的提示词原样
+   * 导出给用户复制，用户拿任意外部工作流跑出结果再粘贴回来。复用既有解析/校验/落盘，
+   * 全程不调用任何 API。翻译回填 translation.json，分句回填 reseg.json 断点。 */
+  function manualTranslateState(id) {
+    const cfg = translateCfgFor(id);
+    const source = subtitleSource(id);
+    const segs = source.segs;
+    const n = segs.length;
+    const cached = readTranslations(id, n, source.sourceKey) || new Array(n).fill('');
+    const lines = segs.map((s, i) => s.zh || cached[i] || '');
+    const todo = [];
+    for (let i = 0; i < n; i++) if (!lines[i]) todo.push(i);
+    const jobs = llmText.planJobs(segs, transBatchSize(cfg), cfg.contextRows, todo);
+    return { cfg, source, segs, lines, todo, jobs, n };
+  }
+  function manualResegState(id) {
+    const meta = readMeta(id);
+    const extreme = !!(meta && meta.draft && meta.draft.extremeReseg);
+    const data = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr.json'), 'utf8'));
+    const words = resegMod.flattenWords(resegMod.repairFusedEnglishNumbers(data.segments || []), extreme);
+    const batches = resegMod.planBatches(words);
+    const sig = resegMod.wordsSig(words) + '|strict-v1' + (extreme ? '|extreme' : '');
+    let ck = null;
+    try { ck = JSON.parse(fs.readFileSync(path.join(projDir(id), 'reseg.json'), 'utf8')); } catch {}
+    const done = (ck && ck.words === words.length && ck.sig === sig && ck.batches) ? ck.batches : {};
+    const marks = extreme ? resegMod.EXTREME_PUNCT : resegMod.SENT_PUNCT;
+    const usable = batches.map(([lo, hi], i) => Array.isArray(done[i]) && done[i].length > 0
+      && done[i].every(p => Array.isArray(p) && Number.isInteger(p[0]) && p[0] >= lo && p[0] < hi && marks.has(p[1])));
+    const cfg = translateCfgFor(id);
+    const prompt = (cfg.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT)
+      + (extreme ? ' Semicolons, colons and dashes may mark natural boundaries as well.' : '');
+    return { extreme, words, batches, sig, ck, done, usable, marks, prompt, cfg };
+  }
+  /** 导出下一待处理批的提示词（只读，不调用 API）。stage='translate'|'reseg'。 */
+  function manualExport(id, stage) {
+    if (draftJobs.has(id)) throw new Error('该稿件有任务正在运行，等它结束（或失败）后再用穷人模式');
+    if (stage === 'reseg') {
+      const st = manualResegState(id);
+      if (st.words.length < 8) return { done: true, stage, reason: '词数太少，无需语义分句' };
+      const b = st.usable.findIndex(u => !u);
+      if (b < 0) return { done: true, stage, batchTotal: st.batches.length, remainingBatches: 0 };
+      const [lo, hi] = st.batches[b];
+      const user = st.words.slice(lo, hi).map((w, k) => (lo + k) + ' ' + w.word).join('\n');
+      return {
+        done: false, stage, batchIndex: b, batchTotal: st.batches.length,
+        remainingBatches: st.usable.filter(u => !u).length, count: hi - lo, fromWord: lo, toWord: hi - 1,
+        system: st.prompt, user, sig: st.sig, extreme: st.extreme,
+      };
+    }
+    const st = manualTranslateState(id);
+    if (!st.todo.length) return { done: true, stage, totalLines: st.n, remainingLines: 0 };
+    const job = st.jobs[0];
+    const idxs = job.idxs;
+    const texts = idxs.map(i => st.segs[i].text);
+    const refs = llmText.translationRefs(st.segs, idxs[0], st.cfg.contextRows, st.lines);
+    const multi = texts.length > 1;
+    return {
+      done: false, stage, batchIndex: 0, batchTotal: st.jobs.length,
+      remainingBatches: st.jobs.length, remainingLines: st.todo.length, totalLines: st.n,
+      count: texts.length, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1,
+      system: systemPromptWithGlossary(st.cfg, false, multi),
+      user: llmText.buildTranslateUserMessage(texts, refs, multi),
+      sourceKey: st.source.sourceKey,
+    };
+  }
+  /** 粘贴回填：复用既有解析/校验，落盘到对应缓存。返回剩余与是否完成。 */
+  function manualImport(id, stage, content) {
+    assertProjectWritable(id);
+    if (draftJobs.has(id)) throw new Error('该稿件有任务正在运行，等它结束（或失败）后再用穷人模式');
+    const text = String(content == null ? '' : content);
+    if (!text.trim()) throw new Error('粘贴内容为空');
+    if (stage === 'reseg') {
+      const st = manualResegState(id);
+      const b = st.usable.findIndex(u => !u);
+      if (b < 0) return { ok: true, done: true, stage, batchTotal: st.batches.length, remainingBatches: 0 };
+      const [lo, hi] = st.batches[b];
+      const pairs = resegMod.parsePunctTextReply(text, st.words, lo, hi, st.marks)
+        || (resegMod.parsePunctReply(text, st.words.length, st.marks) || []).filter(([i]) => i >= lo && i < hi);
+      if (!pairs || !pairs.length) throw new Error('未解析到本批可用的标点：请按原词顺序复述并在词尾加标点（不要 JSON/编号/解释）');
+      const clean = pairs.filter(p => p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
+      if (!clean.length) throw new Error('解析到的标点都不在本批范围内');
+      const ck = (st.ck && st.ck.sig === st.sig && st.ck.words === st.words.length) ? st.ck : { batches: {} };
+      ck.words = st.words.length; ck.sig = st.sig; ck.batches = ck.batches || {};
+      ck.batches[String(b)] = clean; ck.total = st.batches.length; ck.updatedAt = new Date().toISOString();
+      ck.model = ck.model || 'manual';
+      const p = path.join(projDir(id), 'reseg.json');
+      fs.writeFileSync(p + '.tmp', JSON.stringify(ck)); fs.renameSync(p + '.tmp', p);
+      const remainingBatches = st.usable.filter((u, i) => i !== b && !u).length;
+      pushDraftLog(id, `[穷人模式] 语义分句第 ${b + 1}/${st.batches.length} 批已回填（${clean.length} 个标点）`);
+      return { ok: true, stage, done: remainingBatches === 0, batchIndex: b, batchTotal: st.batches.length, remainingBatches, filled: clean.length };
+    }
+    const st = manualTranslateState(id);
+    if (!st.todo.length) return { ok: true, done: true, stage, totalLines: st.n, remainingLines: 0 };
+    const idxs = st.jobs[0].idxs;
+    const texts = idxs.map(i => st.segs[i].text);
+    const arr = parseTranslationReply(text, texts);
+    if (!arr) throw new Error('译文未通过逐行对应校验（序号、原文或行数不匹配）：请输出与输入等长、按序号对应的译文');
+    idxs.forEach((gi, k) => { st.lines[gi] = String(arr[k] == null ? '' : arr[k]); });
+    saveTranslations(id, st.cfg.model, st.lines, st.source.sourceKey);
+    const remainingLines = st.lines.filter(x => !x).length;
+    pushDraftLog(id, `[穷人模式] 翻译第 ${idxs[0] + 1}–${idxs.at(-1) + 1} 行已回填（${idxs.length} 行）`);
+    if (remainingLines === 0) {
+      finishTranslate(id, st.segs, st.lines, st.source);
+      return { ok: true, stage, done: true, totalLines: st.n, remainingLines: 0, filled: idxs.length };
+    }
+    setDraft(id, {
+      status: 'paused', stage: STAGE.translate, progress: 86, translated: false, needTranslate: true,
+      pendingTranslate: remainingLines, retryable: true, lines: st.n,
+      message: `翻译完成 ${st.n - remainingLines}/${st.n} 行，还有 ${remainingLines} 行没翻。可继续穷人模式或点「重试」`,
+    });
+    return { ok: true, stage, done: false, batchTotal: st.jobs.length, totalLines: st.n, remainingLines, filled: idxs.length };
+  }
+
   /** 把流水线步骤包一层：任何未捕获异常都记成该项目失败，**绝不能带崩整个服务** ——
    *  这些函数都在子进程/回调里被调用，一抛就是进程级崩溃（实测 buildDraftSubtitle
    *  里引用一个未定义变量就把 server 打挂了）。
@@ -13925,6 +14039,26 @@ function handleProjectsRoutes(req, res, u) {
       const r = retryDraft(id);
       if (r.error) return sendJson(res, 400, { error: r.error });
       return sendJson(res, 200, { started: true, from: r.from, draft: (metaView(readMeta(id)) || {}).draft || null });
+    }
+
+    // 穷人模式：导出下一待处理批的提示词（只读，不调用 API）/ 粘贴回填（复用既有校验落盘）。
+    if (action === 'manual-export' && req.method === 'POST') {
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        const stage = data.stage === 'reseg' ? 'reseg' : 'translate';
+        try { return sendJson(res, 200, manualExport(id, stage)); }
+        catch (e) { return sendJson(res, 400, { error: String((e && e.message) || e) }); }
+      });
+    }
+    if (action === 'manual-import' && req.method === 'POST') {
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8')); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        const stage = data.stage === 'reseg' ? 'reseg' : 'translate';
+        try { return sendJson(res, 200, manualImport(id, stage, data.content)); }
+        catch (e) { return sendJson(res, 400, { error: String((e && e.message) || e) }); }
+      });
     }
 
     // 跳过此步：重试满 SKIP_AFTER_RETRIES 次仍不成功后的出路。

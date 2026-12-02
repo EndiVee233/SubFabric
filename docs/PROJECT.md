@@ -163,6 +163,8 @@
 
 - **OpenAI 分块对齐的音乐/无语音幻觉（2026-12-02，已完成且已验证：定向范围）**：gpt-transcribe 对某分块的全部尝试都返回空文本、本地回退却"听"出块级文字、独立对齐器又对不出逐词时，判定为音乐/静音上的幻觉。`noSpeechChunkRanges` 读 `asr-chunks.json` 标记这些分块，`alignAsrSegments`/`alignDraftAsrJson` 将其剔除并写日志「剔除 N 个无语音分块（音乐/静音幻觉，不阻塞对齐）」后继续流水线，不再永久卡在「正在对齐逐词时间」。对齐器能补词的真实语音一律保留；OpenAI 有文本而对齐失败的块仍按原逻辑报错，不静默跳过。功能沙箱回归 `tests/music-nospeech-align-test.mjs` 10/10 通过；两份真实卡死稿件重试后各剔除 2 块并进入语义分句。未跑全量回归或整片 GPU 重对齐。
 
+- **穷人模式（手动导出提示词 / 粘贴回填，2026-12-02，已实现但未验证：真实外部工作流往返）**：付费 LLM 全部不可用（余额耗尽/限流）时的出路。`POST /api/projects/:id/manual-export {stage}` 只读导出**下一待处理批**的提示词（`stage='translate'|'reseg'`），不调用任何 API：翻译复用 `systemPromptWithGlossary` + `llmText.buildTranslateUserMessage`（绑定序号原文的 JSON 输入），分句复用 `reseg.DEFAULT_RESEG_PROMPT`（极端模式追加边界后缀）+「全局序号 原词」列表。`POST /api/projects/:id/manual-import {stage,content}` 把用户从任意外部工作流粘贴回来的结果复用既有解析校验落盘：翻译走 `parseTranslationReply` 逐行对应校验 → `saveTranslations`（沿用 sourceKey），全部完成调 `finishTranslate` 收尾、否则置 paused 续翻；分句走 `parsePunctTextReply`/`parsePunctReply` → 写 `reseg.json` 断点（指纹一致才复用）。两接口都拒绝运行中任务（`draftJobs`）与空内容，校验失败明确报错不静默。按批粒度（翻译沿用 `transBatchSize`，分句沿用 `planBatches`），与既有缓存/续跑口径一致。功能沙箱回归 `tests/budget-mode-test.mjs` 20/20 通过（真实 llm-text/reseg 解析）。
+
 - **Whisper large-v2 CUDA / WhisperX 识别失败（2026-11-29，已完成且已验证：定向范围）**：安装版长视频在 MDX Kim2 的
   `mdx_infer.py → ONNX Runtime.run` 首块退出，历史 WhisperX 预处理复现同一异常。原生日志未
   给出明确 OOM，归因到 MDX 的 CUDA 执行阶段。XXL 还可能在分离失败后继续转写原声。
@@ -925,6 +927,8 @@
   关房后重新打开原稿件，同一标签页可恢复暂存输入或下载恢复记录。
 
 - **初稿极端断句**：新建初稿和批量建稿可勾选「极端断句」。批量队列可设置默认值并按稿件覆盖。
+
+- **穷人模式入口与面板（2026-12-02）**：稿件库卡片在可重试（失败/暂停）时于「重试」旁追加「穷人模式」按钮（`js/project.js` `renderList` 的 `.pc-poor`）。打开 `js/poor-mode.js` 弹窗（复用 `sf-ev-*` 主题弹窗类继承进出场动效，自带最小 scoped 样式）：翻译/语义分句两个阶段页签、本批进度信息、只读提示词框 +「复制提示词」、结果粘贴框 +「提交回填」。复制走 `navigator.clipboard`（失败回退选中 execCommand）；提交调 `manual-import`，成功后清空结果框、刷新卡片（`renderList`）并自动导出下一批；本阶段全部完成时提示点卡片「重试」继续流水线。提示词框为 TEXTAREA，i18n 跳过不翻译正文；新文案登记 `lang/zh-CN.json`（键=原文，动态用 ◇）。
 
 - **既有 ASS 的中文译文**：载入整句轨时同步归一标点。保留英文原文、逐词样式、角色标签、ASS 覆盖标签与手动换行。
   归一后的改动沿用项目自动保存，保存目标为项目内的字幕副本。

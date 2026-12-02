@@ -1,0 +1,193 @@
+/* 穷人模式：付费 LLM 不可用时，把翻译/语义分句的提示词按批导出给用户复制，
+ * 用户拿任意外部工作流跑出结果再粘贴回来，后端复用既有校验落盘续跑。
+ * 复用 export-video 的主题弹窗类（sf-ev-*）继承进出场动效；自带最小 scoped 样式。 */
+let dialogEl = null, lastFocus = null, hooks = null;
+let curId = null, stage = 'translate', exData = null, busy = false;
+const $ = (id) => document.getElementById(id);
+
+function injectStyle() {
+  if (document.getElementById('sf-pm-style')) return;
+  const s = document.createElement('style');
+  s.id = 'sf-pm-style';
+  s.textContent = `
+  #sf-poor-mode .sf-pm-tabs{display:flex;gap:8px;margin-bottom:10px}
+  #sf-poor-mode .sf-pm-tab{flex:1;padding:8px 10px;border:1px solid var(--sf-border,#888);border-radius:8px;background:transparent;cursor:pointer;font:inherit;color:inherit}
+  #sf-poor-mode .sf-pm-tab[aria-selected="true"]{border-color:var(--sf-accent,#4a90d9);box-shadow:inset 0 0 0 1px var(--sf-accent,#4a90d9);font-weight:600}
+  #sf-poor-mode .sf-pm-info{margin:6px 0 10px;opacity:.85;font-size:13px}
+  #sf-poor-mode .sf-pm-sec{margin-bottom:12px}
+  #sf-poor-mode .sf-pm-lab{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:13px;font-weight:600}
+  #sf-poor-mode textarea{width:100%;box-sizing:border-box;min-height:120px;resize:vertical;font:12px/1.5 ui-monospace,Consolas,monospace;padding:8px;border:1px solid var(--sf-border,#888);border-radius:8px;background:var(--sf-field,#fff);color:inherit}
+  #sf-poor-mode .sf-pm-prompt{min-height:160px;max-height:240px}
+  #sf-poor-mode .sf-pm-status{font-size:13px;min-height:18px}
+  #sf-poor-mode .sf-pm-done{color:var(--sf-accent,#4a90d9);font-weight:600}
+  `;
+  document.head.appendChild(s);
+}
+
+function ensureDialog() {
+  if (dialogEl) return dialogEl;
+  injectStyle();
+  const el = document.createElement('div');
+  el.id = 'sf-poor-mode';
+  el.className = 'sf-ev-backdrop';
+  el.hidden = true;
+  el.innerHTML = `
+    <div class="sf-ev-panel" role="dialog" aria-modal="true" aria-labelledby="sf-pm-title">
+      <div class="sf-ev-head">
+        <h2 id="sf-pm-title">穷人模式 · 手动翻译 / 分句</h2>
+        <button type="button" class="sf-ev-x" id="sf-pm-close" aria-label="关闭">×</button>
+      </div>
+      <div class="sf-ev-body">
+        <div class="sf-pm-tabs" role="tablist">
+          <button type="button" class="sf-pm-tab" id="sf-pm-tab-translate" role="tab" aria-selected="true">翻译</button>
+          <button type="button" class="sf-pm-tab" id="sf-pm-tab-reseg" role="tab" aria-selected="false">语义分句</button>
+        </div>
+        <div class="sf-pm-info" id="sf-pm-info">正在读取待处理批…</div>
+        <div class="sf-pm-sec">
+          <div class="sf-pm-lab"><span>① 复制提示词，交给任意外部工作流</span>
+            <button type="button" class="btn btn-mini" id="sf-pm-copy">复制提示词</button></div>
+          <textarea class="sf-pm-prompt" id="sf-pm-prompt" readonly spellcheck="false"></textarea>
+        </div>
+        <div class="sf-pm-sec">
+          <div class="sf-pm-lab"><span>② 把跑出的结果粘贴回来</span>
+            <button type="button" class="btn btn-accent btn-mini" id="sf-pm-submit">提交回填</button></div>
+          <textarea id="sf-pm-result" spellcheck="false" placeholder="粘贴外部工作流的输出（翻译：与输入等长、按序号对应的 JSON；分句：按原词顺序复述并加标点）"></textarea>
+        </div>
+        <div class="sf-pm-status" id="sf-pm-status"></div>
+      </div>
+      <div class="sf-ev-foot">
+        <span class="sf-ev-status" id="sf-pm-foot"></span>
+        <button type="button" class="btn" id="sf-pm-dismiss">关闭</button>
+      </div>
+    </div>`;
+  document.body.appendChild(el);
+  $('sf-pm-close').addEventListener('click', closeDialog);
+  $('sf-pm-dismiss').addEventListener('click', closeDialog);
+  el.addEventListener('mousedown', (e) => { if (e.target === el) closeDialog(); });
+  el.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDialog(); });
+  $('sf-pm-tab-translate').addEventListener('click', () => switchStage('translate'));
+  $('sf-pm-tab-reseg').addEventListener('click', () => switchStage('reseg'));
+  $('sf-pm-copy').addEventListener('click', copyPrompt);
+  $('sf-pm-submit').addEventListener('click', submitResult);
+  return (dialogEl = el);
+}
+
+function setStatus(msg, done) {
+  const s = $('sf-pm-status');
+  s.textContent = msg || '';
+  s.classList.toggle('sf-pm-done', !!done);
+}
+
+async function api(action, payload) {
+  const r = await fetch(`/api/projects/${encodeURIComponent(curId)}/${action}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+  return d;
+}
+
+function renderExport(ex) {
+  exData = ex;
+  const info = $('sf-pm-info'), prompt = $('sf-pm-prompt');
+  if (ex.done) {
+    info.textContent = ex.stage === 'reseg'
+      ? `语义分句已全部完成（共 ${ex.batchTotal || 0} 批）。点卡片「重试」继续流水线。`
+      : `翻译已全部完成（共 ${ex.totalLines || 0} 行）。点卡片「重试」收尾出稿。`;
+    prompt.value = '';
+    $('sf-pm-submit').disabled = true;
+    $('sf-pm-copy').disabled = true;
+    setStatus('本阶段没有待处理批了。', true);
+    return;
+  }
+  $('sf-pm-submit').disabled = false;
+  $('sf-pm-copy').disabled = false;
+  if (ex.stage === 'reseg') {
+    info.textContent = `语义分句 第 ${ex.batchIndex + 1}/${ex.batchTotal} 批 · 本批 ${ex.count} 词（${ex.fromWord}–${ex.toWord}）· 剩余 ${ex.remainingBatches} 批`;
+  } else {
+    info.textContent = `翻译 第 ${ex.batchIndex + 1}/${ex.batchTotal} 批 · 本批 ${ex.count} 行（第 ${ex.fromLine}–${ex.toLine} 行）· 剩余 ${ex.remainingLines} 行`;
+  }
+  prompt.value = `【系统指令】\n${ex.system}\n\n【输入】\n${ex.user}`;
+  setStatus('');
+}
+
+async function loadExport() {
+  const info = $('sf-pm-info');
+  info.textContent = '正在读取待处理批…';
+  setStatus('');
+  try {
+    const ex = await api('manual-export', { stage });
+    renderExport(ex);
+  } catch (e) {
+    info.textContent = '';
+    setStatus('读取失败：' + e.message);
+  }
+}
+
+function switchStage(s) {
+  if (busy || s === stage) return;
+  stage = s;
+  $('sf-pm-tab-translate').setAttribute('aria-selected', String(s === 'translate'));
+  $('sf-pm-tab-reseg').setAttribute('aria-selected', String(s === 'reseg'));
+  $('sf-pm-result').value = '';
+  loadExport();
+}
+
+async function copyPrompt() {
+  const text = $('sf-pm-prompt').value;
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    setStatus('提示词已复制，去外部工作流跑吧。');
+  } catch {
+    const ta = $('sf-pm-prompt'); ta.focus(); ta.select();
+    try { document.execCommand('copy'); setStatus('提示词已复制。'); }
+    catch { setStatus('复制失败，请手动全选复制。'); }
+  }
+}
+
+async function submitResult() {
+  if (busy || !exData || exData.done) return;
+  const content = $('sf-pm-result').value;
+  if (!content.trim()) { setStatus('请先粘贴结果。'); return; }
+  busy = true;
+  $('sf-pm-submit').disabled = true;
+  setStatus('正在校验回填…');
+  try {
+    const r = await api('manual-import', { stage, content });
+    if (hooks && hooks.toast) hooks.toast(r.done ? '本阶段全部回填完成！点卡片「重试」继续。' : `已回填 ${r.filled || ''}，自动读取下一批…`);
+    $('sf-pm-result').value = '';
+    if (hooks && hooks.refresh) hooks.refresh();
+    if (r.done) { renderExport({ done: true, stage, batchTotal: r.batchTotal, totalLines: r.totalLines }); }
+    else await loadExport();
+  } catch (e) {
+    setStatus('回填失败：' + e.message);
+    $('sf-pm-submit').disabled = false;
+  } finally {
+    busy = false;
+  }
+}
+
+function closeDialog() {
+  if (!dialogEl) return;
+  dialogEl.inert = true;
+  dialogEl.hidden = true;
+  document.body.classList.remove('sf-ev-open');
+  if (lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus({ preventScroll: true });
+  lastFocus = null;
+}
+
+/** 打开穷人模式。hooks: { toast(msg), refresh() } 由稿件库注入。 */
+export async function openPoorMode(projectId, h) {
+  curId = projectId; hooks = h || null;
+  const el = ensureDialog();
+  if (el.hidden) lastFocus = document.activeElement;
+  el.inert = false; el.hidden = false;
+  document.body.classList.add('sf-ev-open');
+  stage = 'translate';
+  $('sf-pm-tab-translate').setAttribute('aria-selected', 'true');
+  $('sf-pm-tab-reseg').setAttribute('aria-selected', 'false');
+  $('sf-pm-result').value = '';
+  requestAnimationFrame(() => { const t = $('sf-pm-copy'); if (t) t.focus({ preventScroll: true }); });
+  await loadExport();
+}
