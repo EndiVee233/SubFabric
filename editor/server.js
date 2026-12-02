@@ -8813,13 +8813,20 @@ function startPrepare(id, videoPath, mode) {
 
   /** 重试：按现有产物决定从哪一步续跑 —— 有识别结果就只补翻译（已有译文不重翻），
    *  识别结果都没有才重跑识别。不会重头再来，所以已有进度不会丢。 */
-  function retryDraft(id) {
+  function retryDraft(id, modelId) {
     const meta = readMeta(id);
     if (!meta) return { error: '项目不存在' };
     if (!meta.draft) return { error: '该项目不是「创建初稿」项目，无法重试' };
     // 同一步正在跑就拒绝：再点一次会开出第二个任务，两个任务抢同一份 asr.json / reseg.json
     if (draftJobs.has(id) || pendingAsr.has(id)) {
       return { error: '这一步正在跑（进度见「详细信息」里的日志），别重复点；它跑完自己会往下走' };
+    }
+    // 用户在详情页显式换了识别模型：落到本稿 modelId，续跑就用新模型（不静默换，只认显式选择）
+    if (modelId) {
+      const m = modelById(modelId);
+      if (!m) return { error: '未知模型' };
+      if (!draftAllowedOf(m)) return { error: '「' + m.name + '」只能用于重新识别，不能创建初稿' };
+      if (meta.draft.modelId !== m.id) { meta.draft.modelId = m.id; touchMeta(meta); }
     }
     const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
     const wordLevel = !!meta.draft.wordLevel;
@@ -14037,9 +14044,29 @@ function handleProjectsRoutes(req, res, u) {
 
     // 重试：按现有产物决定从哪一步续跑（有识别结果就只补翻译，不重头来）
     if (action === 'retry' && req.method === 'POST') {
-      const r = retryDraft(id);
-      if (r.error) return sendJson(res, 400, { error: r.error });
-      return sendJson(res, 200, { started: true, from: r.from, draft: (metaView(readMeta(id)) || {}).draft || null });
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data = {}; try { data = JSON.parse(body.toString('utf8') || '{}') || {}; } catch {}
+        const r = retryDraft(id, String(data.modelId || ''));
+        if (r.error) return sendJson(res, 400, { error: r.error });
+        return sendJson(res, 200, { started: true, from: r.from, draft: (metaView(readMeta(id)) || {}).draft || null });
+      });
+    }
+
+    // 本稿件的识别模型：只写 meta.draft.modelId，不动全局 selectedModel（别的稿件不受影响）
+    if (action === 'asr-config' && req.method === 'POST') {
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data = {}; try { data = JSON.parse(body.toString('utf8') || '{}') || {}; } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        const meta = readMeta(id);
+        if (!meta || !meta.draft) return sendJson(res, 404, { error: '项目不存在或不是初稿项目' });
+        const m = modelById(String(data.modelId || ''));
+        if (!m) return sendJson(res, 400, { error: '未知模型' });
+        if (!draftAllowedOf(m)) return sendJson(res, 400, { error: '「' + m.name + '」只能用于重新识别，不能创建初稿' });
+        meta.draft.modelId = m.id;
+        touchMeta(meta);
+        return sendJson(res, 200, { ok: true, modelId: m.id });
+      });
     }
 
     // 穷人模式：导出下一待处理批的提示词（只读，不调用 API）/ 粘贴回填（复用既有校验落盘）。

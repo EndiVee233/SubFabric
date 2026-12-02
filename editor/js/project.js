@@ -290,7 +290,7 @@ export function initProjects(ctx) {
         }),
       ];
       if (e.asr && e.asr.value) {
-        jobs.push(fetch('/api/asr/select', {
+        jobs.push(fetch(dtPid ? `/api/projects/${encodeURIComponent(dtPid)}/asr-config` : '/api/asr/select', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ modelId: e.asr.value }),
         }));
@@ -1550,7 +1550,11 @@ export function initProjects(ctx) {
     const label = btn.textContent;
     btn.disabled = true; btn.textContent = '重试中…';
     try {
-      const r = await fetch('/api/projects/' + dpId + '/retry', { method: 'POST' });
+      const sel = document.querySelector('#dt-model-sel');
+      const r = await fetch('/api/projects/' + dpId + '/retry', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId: sel ? sel.value : '' }),
+      });
       const m = await r.json();
       if (!r.ok) { toast(m.error || '重试失败', 4600); return; }
       const from = m.from === 'translate' ? '翻译' : (m.from === 'asr' ? '语音识别' : (m.from === 'reseg' ? '语义分句' : '音频提取'));
