@@ -2,24 +2,56 @@
  * 用户拿任意外部工作流跑出结果再粘贴回来，后端复用既有校验落盘续跑。
  * 复用 export-video 的主题弹窗类（sf-ev-*）继承进出场动效；自带最小 scoped 样式。 */
 let dialogEl = null, lastFocus = null, hooks = null;
-let curId = null, stage = 'translate', exData = null, busy = false;
+let curId = null, stage = 'translate', exData = null, busy = false, lockedStage = null;
 const $ = (id) => document.getElementById(id);
+const RESEG_LOCKED = '语义分句已完成，无需回填';
+const TRANSLATE_LOCKED = '语义分句未完成：先完成分句才能翻译（顺序不可逆）';
+
+/* 流水线顺序固定为 语义分句→翻译。停在哪个阶段就只开放哪个页签：
+   停在翻译=分句已完成（禁回分句）；停在分句=翻译未开始（禁进翻译）。 */
+function stageOfDraft(d) {
+  const s = (d && (d.failedStage || d.stage)) || '';
+  if (s.includes('分句')) return 'reseg';
+  if (s.includes('翻译')) return 'translate';
+  return null;
+}
 
 function injectStyle() {
   if (document.getElementById('sf-pm-style')) return;
   const s = document.createElement('style');
   s.id = 'sf-pm-style';
   s.textContent = `
-  #sf-poor-mode .sf-pm-tabs{display:flex;gap:8px;margin-bottom:10px}
-  #sf-poor-mode .sf-pm-tab{flex:1;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:transparent;cursor:pointer;font:inherit;color:inherit}
-  #sf-poor-mode .sf-pm-tab[aria-selected="true"]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);font-weight:600}
-  #sf-poor-mode .sf-pm-info{margin:6px 0 10px;opacity:.85;font-size:13px}
-  #sf-poor-mode .sf-pm-sec{margin-bottom:12px}
-  #sf-poor-mode .sf-pm-lab{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:13px;font-weight:600}
-  #sf-poor-mode textarea{width:100%;box-sizing:border-box;min-height:120px;resize:vertical;font:12px/1.5 ui-monospace,Consolas,monospace;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2);color:inherit}
-  #sf-poor-mode .sf-pm-prompt{min-height:160px;max-height:240px}
-  #sf-poor-mode .sf-pm-status{font-size:13px;min-height:18px}
-  #sf-poor-mode .sf-pm-done{color:var(--accent);font-weight:600}
+  #sf-poor-mode .sf-ev-panel{width:min(760px,100%)}
+  #sf-poor-mode .sf-pm-tabs{display:flex;gap:8px;margin-bottom:4px}
+  #sf-poor-mode .sf-pm-tab{flex:1;padding:8px 12px;border:1px solid var(--line,#d8ddd9);border-radius:10px;background:var(--surface,#fff);color:var(--text,#1b201c);cursor:pointer;font:inherit;font-size:12.5px;font-weight:600}
+  #sf-poor-mode .sf-pm-tab:hover{background:var(--surface-2,#f3f5f3);border-color:var(--accent,#ff7a45)}
+  #sf-poor-mode .sf-pm-tab[aria-selected="true"]{border-color:var(--accent,#ff7a45);color:var(--accent-text,var(--accent,#ff7a45));box-shadow:inset 0 0 0 1px var(--accent,#ff7a45)}
+  #sf-poor-mode .sf-pm-info{margin:2px 0 4px;color:var(--muted,#6b756e);font-size:12px}
+  #sf-poor-mode .sf-pm-sec{display:grid;gap:6px}
+  #sf-poor-mode .sf-pm-lab{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:var(--muted,#6b756e)}
+  #sf-poor-mode textarea{width:100%;box-sizing:border-box;min-height:120px;resize:vertical;font:12px/1.55 ui-monospace,"Cascadia Mono",Consolas,monospace;padding:9px 12px;border:1px solid var(--line,#d8ddd9);border-radius:10px;background:var(--surface-2,#f3f5f3);color:var(--text,#1b201c)}
+  #sf-poor-mode textarea:focus{outline:2px solid var(--accent,#ff7a45);outline-offset:1px}
+  #sf-poor-mode textarea::placeholder{color:var(--muted,#6b756e)}
+  #sf-poor-mode .sf-pm-prompt{min-height:170px;max-height:260px}
+  #sf-poor-mode .sf-pm-status{font-size:12px;min-height:18px;color:var(--muted,#6b756e)}
+  #sf-poor-mode .sf-pm-done{color:var(--accent-text,var(--accent,#ff7a45));font-weight:600}
+  #sf-poor-mode .sf-pm-tab:disabled{opacity:.45;cursor:not-allowed}
+  #sf-poor-mode .sf-pm-tab:disabled:hover{background:var(--surface,#fff);border-color:var(--line,#d8ddd9)}
+  /* Windows UWP：近直角、完整点击区域、主题边框与焦点，复用 .btn 的 uwp 口径 */
+  .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab,
+  .sf-studio[data-design=uwp] #sf-poor-mode textarea{border-radius:2px}
+  .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab{min-height:32px;background:var(--surface);color:var(--text);border:1px solid var(--line);box-shadow:0 1px 2px #00000014}
+  .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab:hover{background:var(--surface-2);border-color:var(--accent)}
+  .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab:disabled:hover{background:var(--surface);border-color:var(--line)}
+  .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab[aria-selected="true"]{border-color:var(--accent);color:var(--accent-text,var(--accent));box-shadow:inset 0 0 0 1px var(--accent)}
+  .sf-studio[data-design=uwp] #sf-poor-mode .btn{min-height:32px;padding:7px 14px;border-radius:2px;background:var(--surface);color:var(--text);border:1px solid var(--line);box-shadow:0 1px 2px #00000014;font-size:12px;font-weight:600}
+  .sf-studio[data-design=uwp] #sf-poor-mode .btn:hover{background:var(--surface-2);border-color:var(--accent)}
+  .sf-studio[data-design=uwp] #sf-poor-mode .btn-mini{min-height:28px;padding:4px 9px;font-size:11px}
+  .sf-studio[data-design=uwp] #sf-poor-mode .btn-accent,
+  .sf-studio[data-design=uwp] #sf-poor-mode .btn-accent:hover{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+  /* Material You：更圆的角 */
+  .sf-studio[data-theme-pack="material-you"] #sf-poor-mode .sf-pm-tab,
+  .sf-studio[data-theme-pack="material-you"] #sf-poor-mode textarea{border-radius:12px}
   `;
   document.head.appendChild(s);
 }
@@ -125,7 +157,7 @@ async function loadExport() {
 }
 
 function switchStage(s) {
-  if (busy || s === stage) return;
+  if (busy || s === stage || s !== lockedStage) return;
   stage = s;
   $('sf-pm-tab-translate').setAttribute('aria-selected', String(s === 'translate'));
   $('sf-pm-tab-reseg').setAttribute('aria-selected', String(s === 'reseg'));
@@ -177,17 +209,34 @@ function closeDialog() {
   lastFocus = null;
 }
 
-/** 打开穷人模式。hooks: { toast(msg), refresh() } 由稿件库注入。 */
-export async function openPoorMode(projectId, h) {
+/** 打开穷人模式。hooks: { toast(msg), refresh() } 由稿件库注入；draft 用于判定停留阶段。 */
+export async function openPoorMode(projectId, h, draft) {
   curId = projectId; hooks = h || null;
   const el = ensureDialog();
   if (el.hidden) lastFocus = document.activeElement;
   el.inert = false; el.hidden = false;
   document.body.classList.add('sf-ev-open');
-  stage = 'translate';
-  $('sf-pm-tab-translate').setAttribute('aria-selected', 'true');
-  $('sf-pm-tab-reseg').setAttribute('aria-selected', 'false');
   $('sf-pm-result').value = '';
+  lockedStage = stageOfDraft(draft);
+  const tT = $('sf-pm-tab-translate'), tR = $('sf-pm-tab-reseg');
+  tT.disabled = lockedStage !== 'translate';
+  tR.disabled = lockedStage !== 'reseg';
+  tT.title = lockedStage === 'translate' ? '' : RESEG_LOCKED;
+  tR.title = lockedStage === 'reseg' ? '' : TRANSLATE_LOCKED;
+  tT.setAttribute('aria-selected', String(lockedStage === 'translate'));
+  tR.setAttribute('aria-selected', String(lockedStage === 'reseg'));
+  if (!lockedStage) {
+    stage = null; exData = null;
+    const name = (draft && (draft.failedStage || draft.stage)) || '未知阶段';
+    $('sf-pm-info').textContent = `当前停在「${name}」，穷人模式仅覆盖语义分句与翻译`;
+    $('sf-pm-prompt').value = '';
+    $('sf-pm-copy').disabled = true;
+    $('sf-pm-submit').disabled = true;
+    setStatus('先让流水线走到语义分句或翻译，再用穷人模式。');
+    requestAnimationFrame(() => { const c = $('sf-pm-close'); if (c) c.focus({ preventScroll: true }); });
+    return;
+  }
+  stage = lockedStage;
   requestAnimationFrame(() => { const t = $('sf-pm-copy'); if (t) t.focus({ preventScroll: true }); });
   await loadExport();
 }

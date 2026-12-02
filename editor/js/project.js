@@ -1332,7 +1332,7 @@ export function initProjects(ctx) {
       const rb = card.querySelector('.pc-retry');
       if (rb) rb.addEventListener('click', (e) => { e.stopPropagation(); requestRetry(p.id); });
       const pb = card.querySelector('.pc-poor');
-      if (pb) pb.addEventListener('click', (e) => { e.stopPropagation(); openPoorMode(p.id, { toast, refresh: renderList }); });
+      if (pb) pb.addEventListener('click', (e) => { e.stopPropagation(); openPoorMode(p.id, { toast, refresh: renderList }, p.draft); });
       card.querySelector('.pc-del').addEventListener('click', (e) => {
         e.stopPropagation();
         panel.showConfirm('删除项目',
