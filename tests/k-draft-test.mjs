@@ -30,7 +30,7 @@ assert.equal(draftKaraokeOptions({ karaokeStyle: 'invalid', karaokeBase: 'bad' }
     modelById: () => ({ id: 'fixture', engine: 'test' }), resolveAsrModel: () => ({ id: 'fixture' }), draftAllowedOf: () => true,
     projDir: id => '/isolated/' + id, fs: { mkdirSync() {} }, draftOutputPlan: async () => ({ wordLevel: true, align: false }),
     draftKaraokeOptions, FETCH_STAGE: 'fetch', writeMeta: m => { saved = m; }, readMeta: () => saved,
-    metaView: x => x, pushDraftLog() {}, normalizePart: () => 1, startFetchJob: async (_id, opts) => { fetchOptions = opts; }, finishDraft() {},
+    metaView: x => x, pushDraftLog() {}, normalizePart: () => 1, projectSchemeId: x => String(x || ''), startFetchJob: async (_id, opts) => { fetchOptions = opts; }, finishDraft() {},
     res: {}, sendJson: (_res, status, data) => { response = { status, data }; } };
   await vm.runInNewContext('(async()=>{' + source.slice(a,b) + '})()', ctx);
   assert.equal(response.status, 200);
@@ -38,6 +38,7 @@ assert.equal(draftKaraokeOptions({ karaokeStyle: 'invalid', karaokeBase: 'bad' }
   assert.equal(saved.draft.karaokeSweep, true, 'link draft keeps sweep');
   assert.equal(saved.draft.karaokeBase, '#123ABC', 'link draft keeps unsung color');
   assert.equal(saved.playbackSource.url, ctx.data.fetch.url);
+  assert.equal(saved.translateSchemeId, undefined, '没选方案时不写稿件级方案，跟随全局');
   assert.equal(saved.video.path, '');
   assert.equal(fetchOptions.audioOnly, true, 'link draft sends only audio to the download pipeline');
 }

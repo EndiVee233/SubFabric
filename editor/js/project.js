@@ -275,14 +275,17 @@ export function initProjects(ctx) {
     const oldLabel = btn ? btn.textContent : '';
     if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
     try {
+      const trFields = {
+        provider: e.provider ? e.provider.value : undefined,
+        model: e.model ? e.model.value.trim() : undefined,
+        prompt: e.prompt ? e.prompt.value : undefined,
+      };
+      /* 详情页改的是**本稿件**的参数；新建页还没有稿件，改的才是全局默认。 */
+      const dtPid = scope === 'dt' && state.project && state.project.id;
       const jobs = [
-        fetch('/api/translate/config', {
+        fetch(dtPid ? `/api/projects/${encodeURIComponent(dtPid)}/translate-config` : '/api/translate/config', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            provider: e.provider ? e.provider.value : undefined,
-            model: e.model ? e.model.value.trim() : undefined,
-            prompt: e.prompt ? e.prompt.value : undefined,
-          }),
+          body: JSON.stringify(trFields),
         }),
       ];
       if (e.asr && e.asr.value) {
@@ -1969,16 +1972,12 @@ export function initProjects(ctx) {
         if (!up.ok || !um.path) throw new Error(um.error || ('上传失败 HTTP ' + up.status));
         const opts = batchEffective(item, global);
         const desiredScheme = opts.schemeId || originalScheme;
-        if (desiredScheme && desiredScheme !== batchState.activeScheme) {
-          const act = await fetch('/api/translate/schemes/' + encodeURIComponent(desiredScheme) + '/activate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-          if (!act.ok) { const am = await act.json().catch(() => ({})); throw new Error(am.error || '切换翻译方案失败'); }
-          batchState.activeScheme = desiredScheme;
-        }
         const payload = {
           name: item.name, video: { path: um.path, name: um.name || item.file.name }, draft: true,
           modelId: opts.modelId, wordLevel: opts.wordLevel, align: opts.align, extremeReseg: opts.extremeReseg,
           speakers: opts.speakers && opts.wordLevel, speakerCount: 6, confidence: 'full',
         };
+        if (desiredScheme) payload.translateSchemeId = desiredScheme;
         if (payload.wordLevel || payload.align) payload.karaokeStyle = 'color';
         const r = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
         const m = await r.json().catch(() => ({}));
@@ -1994,10 +1993,6 @@ export function initProjects(ctx) {
         failed++;
       }
       batchRender();
-    }
-    if (originalScheme && batchState.activeScheme !== originalScheme) {
-      try { await fetch('/api/translate/schemes/' + encodeURIComponent(originalScheme) + '/activate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); } catch {}
-      batchState.activeScheme = originalScheme;
     }
     batchState.running = false;
     batchState.stop = false;
@@ -5362,7 +5357,7 @@ async function renderAsrModels(providedStatus = null) {
   const npView = $('#np-view');
   const batchView = $('#batch-view');
   let npSubmitting = false;
-  let npSchemesLoaded = false, npSchemeBusy = false;
+  let npSchemesLoaded = false, npSchemeBusy = false, npPendingScheme = '';
   let npProviders = new Map();
   const npVideo = { path: '', name: '' };
   const npSub = { name: '', text: '' };
@@ -5758,13 +5753,14 @@ async function renderAsrModels(providedStatus = null) {
       list.innerHTML = `<div class="np-scheme-empty"><b>还没有保存的翻译方案</b><p>创建一套方案后，新稿件会自动使用它翻译。</p><button type="button" class="btn btn-accent" id="np-scheme-create">创建方案</button></div>`;
       return;
     }
+    const effective = npPendingScheme || activeSchemeId;
     list.innerHTML = savedSchemes.map(item => {
-      const active = item.id === activeSchemeId;
+      const active = item.id === effective;
       let host = '';
       try { host = new URL(item.baseUrl).host; } catch { /* 本地/空地址 */ }
       return `<div class="np-scheme-card${active ? ' is-active' : ''}">
         <div class="np-scheme-main"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(npSchemeProviderName(item.provider))}${item.model ? ' · ' + escapeHtml(item.model) : ''}${host ? ' · ' + escapeHtml(host) : ''}</small></div>
-        <span class="np-scheme-state">${active ? '当前使用' : '可用'}</span>
+        <span class="np-scheme-state">${active ? (npPendingScheme ? '本稿件使用' : '跟随默认') : '可用'}</span>
         <button type="button" class="btn btn-mini${active ? '' : ' btn-accent'}" data-np-scheme="${escapeHtml(item.id)}"${active ? ' disabled' : ''}>${active ? '已选择' : '使用'}</button>
       </div>`;
     }).join('');
@@ -5779,16 +5775,38 @@ async function renderAsrModels(providedStatus = null) {
       list.innerHTML = '<div class="np-scheme-empty"><b>还没有保存的翻译方案</b><p>到「全局设置 → 翻译」里创建一套，项目会沿用它翻译。</p></div>';
       return;
     }
+    const projectScheme = (state.project && state.project.meta && state.project.meta.translateSchemeId) || '';
+    const effective = projectScheme || activeSchemeId;
     list.innerHTML = savedSchemes.map(item => {
-      const active = item.id === activeSchemeId;
+      const active = item.id === effective;
       let host = '';
       try { host = new URL(item.baseUrl).host; } catch { /* 本地/空地址 */ }
       return `<div class="np-scheme-card${active ? ' is-active' : ''}">
         <div class="np-scheme-main"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(npSchemeProviderName(item.provider))}${item.model ? ' · ' + escapeHtml(item.model) : ''}${host ? ' · ' + escapeHtml(host) : ''}</small></div>
-        <span class="np-scheme-state">${active ? '当前使用' : '可用'}</span>
+        <span class="np-scheme-state">${active ? (projectScheme ? '本稿件使用' : '跟随默认') : '可用'}</span>
         <button type="button" class="btn btn-mini${active ? '' : ' btn-accent'}" data-dt-scheme="${escapeHtml(item.id)}"${active ? ' disabled' : ''}>${active ? '已选择' : '使用'}</button>
       </div>`;
     }).join('');
+  }
+  /* 只写本稿件：全局默认保持不变，别的稿件不受影响。 */
+  async function useDtScheme(id) {
+    const pid = state.project && state.project.id;
+    if (!pid) return;
+    try {
+      const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/translate-config`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ schemeId: id }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || '切换失败');
+      state.project.meta.translateSchemeId = d.translateSchemeId || '';
+      delete state.project.meta.translateOverride;
+      renderDtSchemes();
+      genTr = await (await fetch('/api/translate/config')).json();
+      genRender('dt');
+      toast('已设为本稿件方案（全局默认不变）', 2800);
+    } catch (e) {
+      toast('切换本稿件方案失败：' + ((e && e.message) || e), 4200);
+    }
   }
   async function loadNpSchemes(force = false) {
     if (npSchemeBusy || (npSchemesLoaded && !force)) { renderNpSchemes(); return; }
@@ -5814,24 +5832,12 @@ async function renderAsrModels(providedStatus = null) {
       npSchemeBusy = false;
     }
   }
-  async function useNpScheme(id) {
-    if (npSchemeBusy) return;
-    npSchemeBusy = true;
-    try {
-      const r = await fetch('/api/translate/schemes/' + encodeURIComponent(id) + '/activate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.error || '切换失败');
-      savedSchemes = d.schemes || savedSchemes;
-      activeSchemeId = d.activeSchemeId || '';
-      renderNpSchemes();
-      genTr = await (await fetch('/api/translate/config')).json();
-      genRender('np');
-      toast('已选择翻译方案', 2400);
-    } catch (e) {
-      toast('切换翻译方案失败：' + ((e && e.message) || e), 4200);
-    } finally {
-      npSchemeBusy = false;
-    }
+  /* 新建页选方案只作用于**将要创建的这份稿件**，随创建请求带上，不改全局默认。 */
+  function useNpScheme(id) {
+    npPendingScheme = id === activeSchemeId ? '' : id;
+    renderNpSchemes();
+    setNpSchemeBadge();
+    toast(npPendingScheme ? '本稿件将使用此方案（全局默认不变）' : '本稿件跟随全局默认', 2800);
   }
   function openSchemeSettings() {
     settingsReturnRoute = '#/new';
@@ -5850,7 +5856,7 @@ async function renderAsrModels(providedStatus = null) {
   $('#dt-scheme-manage').addEventListener('click', openSchemeSettings);
   $('#dt-scheme-list').addEventListener('click', (e) => {
     const use = e.target.closest('[data-dt-scheme]');
-    if (use && !use.disabled) useNpScheme(use.dataset.dtScheme).then(renderDtSchemes);
+    if (use && !use.disabled) useDtScheme(use.dataset.dtScheme);
   });
   $('#np-scheme-list').addEventListener('click', (e) => {
     if (e.target.closest('#np-scheme-create')) { openSchemeSettings(); return; }
@@ -6253,6 +6259,7 @@ async function renderAsrModels(providedStatus = null) {
           confidence: ($('#np-confidence') || {}).value || 'full',
           fetch: { url: npUrl, part: Math.max(1, parseInt((npPartEl || {}).value, 10) || 1) },
         };
+        if (npPendingScheme) payload0.translateSchemeId = npPendingScheme;
         if (payload0.wordLevel || payload0.align) payload0.karaokeStyle = 'color';
         if (payload0.speakers) localStorage.setItem('ss-role-annot', '1');
         const r0 = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload0) });
@@ -6366,6 +6373,7 @@ async function renderAsrModels(providedStatus = null) {
         }
         if (clipped) toast(clipped.summary, 6000);
       }
+      if (npPendingScheme) payload.translateSchemeId = npPendingScheme;
       const r = await fetch('/api/projects', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)

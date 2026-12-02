@@ -535,6 +535,9 @@ async function resegRange(chat, words, lo, hi, state, budget, label, extreme) {
         await delay(wait, undefined, { signal: state.signal });
         continue;
       }
+      /* 确定性失败：Key 错、模型名错、地址错、内容审核 —— 重试和换提示词都是同一个结果，
+       * 白发三次请求只是浪费额度和时间。 */
+      if (kind === 'content_filter' || kind === 'http') return { failed: true, kind, err: reason };
       if (state.retries >= MAX_RESEG_RETRIES) return { failed: true, kind, err: reason };
       state.retries++;
       state.onLog(`批次 ${label} 正在重试 ${state.retries}/${MAX_RESEG_RETRIES}（${reason}）`);

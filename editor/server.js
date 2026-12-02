@@ -1976,6 +1976,58 @@ function translateCfg() {
   };
 }
 
+/** 由已保存方案直接构造配置。不走 readLlmKey —— 那个函数会把 legacy key 迁写进全局 translate。 */
+function schemeTranslateCfg(item) {
+  const c = schemeConfig(item);
+  let apiKey = '';
+  try { apiKey = item.apiKeyEnc ? secretStore.decrypt(item.apiKeyEnc) : ''; } catch {}
+  const preset = LLM_PRESETS.find(p => p.id === c.provider) || null;
+  return {
+    provider: c.provider || 'deepseek',
+    baseUrl: c.baseUrl || (preset ? preset.baseUrl : ''),
+    apiKey,
+    model: c.model || (preset ? preset.model : ''),
+    autoTranslate: true,
+    prompt: c.prompt || DEFAULT_TRANSLATE_PROMPT,
+    glossary: desktopGlossary(c.glossary, c.glossaryLang),
+    glossaryLang: c.glossaryLang || '简体',
+    batchSize: desktopBatchSize(c.batchSize),
+    temperature: llmText.clampTemperature(c.temperature),
+    contextRows: llmText.clampContextRows(c.contextRows),
+    hasKey: !!apiKey,
+  };
+}
+
+/** 稿件选中的方案 id：只认已保存的方案，空值表示跟随全局默认。 */
+function projectSchemeId(raw) {
+  const id = String(raw || '').trim();
+  if (!id) return '';
+  return (readAsrSettings().translateSchemes || []).some(x => x.id === id) ? id : '';
+}
+
+/** 本稿件的翻译配置。稿件选过方案就只用它，没选才跟随全局默认。
+ *  稿件里的选择绝不回写全局 —— 以前详情页选方案会 activate 全局，
+ *  同时跑的别的稿件会被换掉模型，批量流程还得先切过去再切回来。 */
+function translateCfgFor(id) {
+  const meta = id ? readMeta(id) : null;
+  const schemeId = (meta && meta.translateSchemeId) || '';
+  const ov = (meta && meta.translateOverride) || null;
+  if (!schemeId && !ov) return translateCfg();
+  let cfg = translateCfg();
+  if (schemeId) {
+    const item = (readAsrSettings().translateSchemes || []).find(x => x.id === schemeId);
+    if (item) cfg = schemeTranslateCfg(item);
+  }
+  if (ov) {
+    if (ov.provider) cfg.provider = ov.provider;
+    if (ov.baseUrl) cfg.baseUrl = ov.baseUrl;
+    if (ov.model) cfg.model = ov.model;
+    if (ov.prompt) cfg.prompt = ov.prompt;
+    cfg.hasKey = !!cfg.apiKey;
+  }
+  return cfg;
+}
+
 /* ── 自动纠错用的 LLM 配置 ────────────────────────────────────────
  * 默认**跟随翻译配置**（用户不必配两遍）。想单独用别的模型时，在 asr/settings.json 的
  * correct 段覆盖 —— 典型用途：翻译用在线 API，纠错用**本地部署的模型**
@@ -6738,7 +6790,7 @@ function startPrepare(id, videoPath, mode) {
     throw new Error('这个稿件的字幕里没有可校对的文本');
   }
   async function reviewGlossary(id) {
-    const cfg = translateCfg();
+    const cfg = translateCfgFor(id);
     if (!llmReady(cfg)) {
       throw new Error('术语表校对要用「字幕翻译」的模型：先到「设置 → 大模型方案」把接口地址、模型和 API Key 配好');
     }
@@ -8261,13 +8313,13 @@ function startPrepare(id, videoPath, mode) {
     if (segs.every(s => String(s.zh || '').trim())) {
       try {
         const source = subtitleSource(id);
-        if (source.segs.length === segs.length) saveTranslations(id, translateCfg().model, segs.map(s => s.zh), source.sourceKey);
+        if (source.segs.length === segs.length) saveTranslations(id, translateCfgFor(id).model, segs.map(s => s.zh), source.sourceKey);
       } catch (error) { return finishDraft(id, error); }
       return finishDraft(id, null, { translated: true, needTranslate: false, pendingTranslate: 0,
         lines: segs.length, words: info.totalWords,
         message: `初稿已生成：${segs.length} 行（含中文译文）` });
     }
-    if (!llmReady(translateCfg())) {
+    if (!llmReady(translateCfgFor(id))) {
       return finishDraft(id, null, { status: 'paused', stage: STAGE.translate, progress: 86,
         translated: false, needTranslate: true, lines: segs.length, words: info.totalWords,
         message: '语音识别完成。请在「设置 → 大模型方案」配置翻译模型后继续。' });
@@ -8463,14 +8515,16 @@ function startPrepare(id, videoPath, mode) {
           signal?.throwIfAborted();
           lastErr = e;
           const kind = e && e.kind;
-          if (kind === 'content_filter') throw e;
+          /* 确定性失败：Key 错、模型名错、地址错、内容审核 —— 再发多少次都是同一个结果。
+           * 以前这些也走重试+递归拆批，实测 100 行能打出 48 次注定失败的请求。 */
+          if (kind === 'content_filter' || kind === 'http') throw e;
           if (kind === 'truncated') break;                       // 截断: 不原地重试
           if (kind === 'net' || kind === 'rate' || kind === 'timeout') {
             const wait = Math.min(10000, (e.retryAfter ? e.retryAfter * 1000 : 900 * Math.pow(3, attempt)));
             await new Promise(r => setTimeout(r, wait));
-          } else {
-            await new Promise(r => setTimeout(r, 500));
+            continue;
           }
+          break;                                                 // 格式/空回复: 换严格提示词，不重复同一份
         }
       }
       if (lastErr && lastErr.kind === 'truncated') break;
@@ -8481,7 +8535,10 @@ function startPrepare(id, videoPath, mode) {
         return await translateOnce(cfg, texts, 'strict', { maxTokens: Math.min(131072, maxTokens * 2), debugFile, refs, signal });
       } catch (e) { lastErr = e; }
     }
-    if (texts.length > 1 && depth < 5) {
+    /* 拆批只服务"这批太大/模型没按格式回"，且只拆两层。
+     * 限流与网络故障拆批只会把请求数翻倍；递归到单行更是灾难（实测 112 次请求）。 */
+    const splittable = ['format', 'empty', 'truncated'].includes(lastErr && lastErr.kind);
+    if (texts.length > 1 && depth < 2 && splittable) {
       /* 降批走阶梯（一次砍到 1/3 左右），而不是死板折半：
          每档失败都要付一次完整请求（100 行约 90 秒），少一层无效请求就是省时间。 */
       const mid = Math.min(llmText.nextBatchSize(texts.length), texts.length - 1);
@@ -8506,7 +8563,7 @@ function startPrepare(id, videoPath, mode) {
     try { return { texts: await translateLines(cfg, idxs.map(i => segs[i].text), depth, debugFile, refs, context) }; }
     catch (e) {
       const range = e?.kind === 'content_filter' ? `（本批字幕范围：第 ${idxs[0] + 1}–${idxs.at(-1) + 1} 行）` : '';
-      return { texts: null, err: String(e?.message || e) + range };
+      return { texts: null, err: String(e?.message || e) + range, kind: e?.kind || '' };
     }
   }
 
@@ -8575,7 +8632,7 @@ function startPrepare(id, videoPath, mode) {
     }
     // 先做校验再计数：配置不全、点了也不会真正跑的情况，不该消耗重试次数
     const needsReseg = !meta.draft.resegDone;
-    if (hasAsr && !llmReady(translateCfg())) {
+    if (hasAsr && !llmReady(translateCfgFor(id))) {
       return { error: '还没配置 LLM（语义分句和翻译都要用）：在右上角「设置」里填接口地址、API Key 和模型名' };
     }
     draftJobs.delete(id);
@@ -8921,7 +8978,7 @@ function startPrepare(id, videoPath, mode) {
         }
         if (model.engine !== 'vibevoice') {
           setRr({ stage: STAGE.reseg, progress: 72, message: '语义分句中 …' });
-          const cfgR = translateCfg();
+          const cfgR = translateCfgFor(id);
           if (!llmReady(cfgR)) {
             throw new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再重新识别这一段');
           }
@@ -8935,7 +8992,7 @@ function startPrepare(id, videoPath, mode) {
         }
 
         // 4) 用设置里的 LLM 翻译（没配 Key 的情况在上面 3.5 就被拦下了, 这里只兜"跑到一半配置被清掉"）
-        const cfg = translateCfg();
+        const cfg = translateCfgFor(id);
         let warning = null;
         if (llmReady(cfg)) {
           setRr({ stage: '翻译中', progress: 76, message: '翻译中 …' });
@@ -9159,7 +9216,7 @@ function startPrepare(id, videoPath, mode) {
 
   async function startTranslate(id, opts = {}) {
     assertProjectWritable(id);
-    const cfg = translateCfg();
+    const cfg = translateCfgFor(id);
     if (!llmReady(cfg)) return finishDraft(id, new Error('还没配置翻译：在主界面右上角「设置」里填接口地址、API Key 和模型名'));
     if (draftJobs.has(id)) return;
 
@@ -9203,6 +9260,12 @@ function startPrepare(id, videoPath, mode) {
       } else {
         failedBatches++;
         pushDraftLog(id, `[错误] 第 ${bi + 1}/${jobs.length} 批失败（${idxs.length} 行）：${r.err}`);
+        /* 接口级错误（Key/模型名/地址）对每一批都一样，继续跑只是把同一个错误撞 N 遍。
+         * 内容审核不在此列：那是这一批的台词问题，别的批照常能翻。 */
+        if (r.kind === 'http') {
+          pushDraftLog(id, `[错误] 接口配置有问题，已停下整轮翻译，改好方案后再重试（已译的行不会丢）`);
+          break;
+        }
       }
       saveTranslations(id, cfg.model, lines, source.sourceKey);
       setDraft(id, {
@@ -9261,7 +9324,7 @@ function startPrepare(id, videoPath, mode) {
 
   /** 初稿语义分句：读入识别结果，补标点和切句，写回并标记 resegDone。 */
   async function runDraftReseg(id) {
-    const cfg = translateCfg();
+    const cfg = translateCfgFor(id);
     // 进度条与服务端流水线的顺序一致(识别 → 语义分句 → 说话人分离 → 翻译), 而且不许倒退:
     // 语义分句占 76~82, 说话人分离接在 82 之后; 从当前值接着走, 绝不硬跳回 76。
     const curDraft = (readMeta(id) || {}).draft || {};
@@ -9341,7 +9404,7 @@ function startPrepare(id, videoPath, mode) {
     const wantSpk = !!d0.speakers && diarizeReady() && !d0.diarizeSkipped;
 
     const stamp = () => '[' + new Date().toLocaleTimeString() + '] ';
-    const cfgLLM = castEnabled() ? translateCfg() : null;
+    const cfgLLM = castEnabled() ? translateCfgFor(id) : null;
     const castUsable = () => llmReady(cfgLLM);
     // 注意: llmChat 返回的是 { content, finishReason, ... } —— 必须取 .content（分句那边也是这么用的）
     const llmCall = (msgs) => llmChat(cfgLLM, msgs, { jsonMode: true, maxTokens: 1200 }).then((r) => r.content);
@@ -10003,7 +10066,7 @@ function startPrepare(id, videoPath, mode) {
     // Engines with a separate whole-file aligner need its word times before semantic work.
     const needsWholeAlignment = align && !['qwen', 'whisperx'].includes(model.engine);
     const canStream = chunkPlan && !needsWholeAlignment && (!mp.language || ['en', 'auto'].includes(mp.language));
-    const streamCfg = canStream ? translateCfg() : null;
+    const streamCfg = canStream ? translateCfgFor(id) : null;
     const chunkPost = streamCfg?.provider !== 'nllb-local' && llmReady(streamCfg)
       ? startChunkPost(id, meta0.draft || {}, streamCfg, confMode) : null;
     pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 开始语音识别（模型：${model.name}，逐词：${wordLevel ? '开' : '关'}）`);
@@ -10099,7 +10162,7 @@ function startPrepare(id, videoPath, mode) {
         }
       }
       // 逐词语义分句需要 LLM 配置。
-      if (!llmReady(translateCfg())) {
+      if (!llmReady(translateCfgFor(id))) {
         setDraft(id, { stage: STAGE.reseg, message: '语义分句需要 LLM …', error: null, failedStage: '' });
         pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [错误] 没配置 LLM，语义分句走不了，流水线停在这一步`);
         return finishDraft(id, new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再点「重试」'));
@@ -12496,7 +12559,8 @@ function handleProjectsRoutes(req, res, u) {
         video: meta.video, videoExists: v.videoExists, playbackSource: v.playbackSource, hasAudio: v.hasAudio,
         source: meta.source || null, cover: v.cover,
         fetching: !!v.fetching, format: meta.subtitle && meta.subtitle.format,
-        subName: meta.subtitle && meta.subtitle.name, prepare: meta.prepare, draft: v.draft });
+        subName: meta.subtitle && meta.subtitle.name, prepare: meta.prepare, draft: v.draft,
+        translateSchemeId: meta.translateSchemeId || '' });
     }
     items.sort((a, b) => String(b.modifiedAt || '').localeCompare(String(a.modifiedAt || '')));
     return sendJson(res, 200, { projects: items });
@@ -12542,6 +12606,7 @@ function handleProjectsRoutes(req, res, u) {
         const spkCountF = Math.max(1, Math.min(12, parseInt(data.speakerCount, 10) || 6));
         const metaF = {
           id: idF, name: nameF, nameCustomized: !!String(data.name || '').trim(), createdAt: nowF, modifiedAt: nowF,
+          ...(projectSchemeId(data.translateSchemeId) ? { translateSchemeId: projectSchemeId(data.translateSchemeId) } : {}),
           video: { path: '', name: '' },
           ...(onlineSource ? { playbackSource: onlineSource } : {}),
           prepare: { status: 'none' },
@@ -12621,7 +12686,8 @@ function handleProjectsRoutes(req, res, u) {
         nameCustomized: !!String(data.name || '').trim(),
         createdAt: now, modifiedAt: now,
         video: { path: vp, name: path.basename(vp) },
-        prepare: { status: 'none' }
+        prepare: { status: 'none' },
+        ...(projectSchemeId(data.translateSchemeId) ? { translateSchemeId: projectSchemeId(data.translateSchemeId) } : {})
       };
       if (file) meta.subtitle = { format, file, name: subName };
       /* 本地视频 + 手动解析的在线链接：只存元数据（标题/作者/封面），不下载链接视频。 */
@@ -13282,7 +13348,7 @@ function handleProjectsRoutes(req, res, u) {
           start: Number(r && r.start) || 0, end: Number(r && r.end) || 0,
         })).filter(r => r.zh && r.en);
         if (!rows.length) return sendJson(res, 400, { error: '没有可重分句的字幕行（需要中英都有文本）' });
-        const cfg = translateCfg();
+        const cfg = translateCfgFor(id);
         if (!llmReady(cfg)) {
           return sendJson(res, 400, { error: '重分句要用「字幕翻译」的模型：先到「设置 → 大模型方案」把接口地址、模型和 API Key 配好' });
         }
@@ -13860,9 +13926,39 @@ function handleProjectsRoutes(req, res, u) {
       return sendJson(res, 200, { job });
     }
 
+    /* 本稿件的翻译方案与参数覆盖。只写稿件 meta，绝不动全局 translateSchemeId ——
+     * 以前详情页选方案走的是全局 activate，会把同时在跑的别的稿件一起换掉。 */
+    if (action === 'translate-config' && req.method === 'POST') {
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: '请求体过大或读取失败' });
+        let p;
+        try { p = JSON.parse(body.toString('utf8') || '{}') || {}; } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        const current = readMeta(id);
+        if (!current) return sendJson(res, 404, { error: '项目不存在' });
+        if (Object.prototype.hasOwnProperty.call(p, 'schemeId')) {
+          const sid = projectSchemeId(p.schemeId);
+          if (String(p.schemeId || '').trim() && !sid) return sendJson(res, 404, { error: '方案不存在' });
+          if (sid) current.translateSchemeId = sid; else delete current.translateSchemeId;
+          delete current.translateOverride;      // 换方案就丢掉旧的手改参数
+        }
+        const ov = { ...(current.translateOverride || {}) };
+        for (const field of ['provider', 'model', 'prompt']) {
+          if (!Object.prototype.hasOwnProperty.call(p, field)) continue;
+          const value = String(p[field] == null ? '' : p[field]);
+          if (value) ov[field] = value; else delete ov[field];
+        }
+        if (Object.keys(ov).length) current.translateOverride = ov; else delete current.translateOverride;
+        touchMeta(current);
+        const cfg = translateCfgFor(id);
+        return sendJson(res, 200, { ok: true, translateSchemeId: current.translateSchemeId || '',
+          translateOverride: current.translateOverride || null,
+          config: { provider: cfg.provider, model: cfg.model, prompt: cfg.prompt, hasKey: cfg.hasKey } });
+      });
+    }
+
     // 手动触发翻译，例如保存方案后继续暂挂的初稿。
     if (action === 'translate' && req.method === 'POST') {
-      const cfg = translateCfg();
+      const cfg = translateCfgFor(id);
       if (!llmReady(cfg)) return sendJson(res, 400, { error: '还没配置翻译：在主界面右上角「设置」里填接口地址、API Key 和模型名' });
       // 识别/提取还在跑时字幕文件还不存在 —— 此时允许**排队**，而不是报"没有字幕"
       const inFlight = draftJobs.has(id) || pendingAsr.has(id);
