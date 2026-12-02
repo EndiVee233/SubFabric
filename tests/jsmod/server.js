@@ -1918,7 +1918,7 @@ function llmEndpoint(cfg, resource) {
   }
   const prefix = endpoint.pathname.replace(/\/+$/, '');
   const anthropic = cfg.provider === ANTHROPIC_PROVIDER;
-  const base = prefix.replace(anthropic ? /\/(?:messages|models)$/ : /\/(?:chat\/completions|models)$/, '');
+  const base = prefix.replace(anthropic ? /\/(?:messages|models)$/ : /\/(?:chat\/completions|responses|models)$/, '');
   const version = anthropic && base === prefix && !base.endsWith('/v1') ? '/v1' : '';
   endpoint.pathname = base + version + '/' + resource;
   endpoint.hash = '';
@@ -1984,16 +1984,21 @@ async function llmChat(cfg, messages, opts) {
   const timeoutMs = Number(cfg.timeoutMs || o.timeoutMs) || LLM_TIMEOUT_MS;
   /* 采样温度：以前写死 0.3。现在可在「设置 → 大模型方案 → 采样温度」里调，
    * 走 cfg.temperature（saveTranslateCfg 已夹到 0~2）。没设过就还是旧值 —— 默认行为不变。 */
-  const reqBody = { model: cfg.model, messages, max_tokens: maxTokens };
-  const headers = { 'Content-Type': 'application/json', ...llmAuthHeaders(cfg) };
   const url = llmEndpoint(cfg, anthropic ? 'messages' : 'chat/completions');
+  /* OpenAI 新模型只接受 max_completion_tokens，传 max_tokens 直接 400。
+   * 其他 OpenAI 兼容网关多数只认 max_tokens，按服务商/主机分别选字段。 */
+  const openAi = cfg.provider === 'openai' || url.hostname === 'api.openai.com';
+  const tokenField = !anthropic && openAi ? 'max_completion_tokens' : 'max_tokens';
+  const reqBody = { model: cfg.model, messages, [tokenField]: maxTokens };
+  const headers = { 'Content-Type': 'application/json', ...llmAuthHeaders(cfg) };
   if (anthropic) {
     const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
     if (system) reqBody.system = system;
     reqBody.messages = messages.filter(m => m.role !== 'system');
     // JSON 格式由现有提示词约定。新模型可能拒绝显式 temperature。
   } else {
-    reqBody.temperature = cfg.temperature != null ? llmText.clampTemperature(cfg.temperature) : 0.3;
+    // OpenAI 推理模型只接受默认 temperature，显式传值会 400；与 Anthropic 一样交给服务商默认。
+    if (!openAi) reqBody.temperature = cfg.temperature != null ? llmText.clampTemperature(cfg.temperature) : 0.3;
     // The official text API uses the prompt for JSON tasks; preserve that contract for saved custom schemes.
     const senseNova = cfg.provider === 'sensenova' || (cfg.provider === 'custom' &&
       ['https://token.sensenova.cn', 'https://token.sensetime.com'].includes(url.origin));

@@ -650,6 +650,12 @@
   真实跨片边界和自动化回归验证，耗时数据不包含说话人分离与字幕写入。
   语义分句 `reseg`（所有引擎必经）→ 可选 `diarize` → 写字幕（逐词 ASS 或 SRT）→ LLM `translate`。
 - **语义分句失败**：每批首次未取得有效标点后最多自动重试三次，日志显示重试序号与原因。截断拆批共享计数，只有思考文本且输出额度用尽时逐次提高额度。重试耗尽后，初稿和选区重新识别在分句阶段报失败，显示失败批次及接口错误。
+- **OpenAI（ChatGPT）方案**：内置 `openai` 预设指向 `https://api.openai.com/v1`。新一代模型只接受
+  `max_completion_tokens`，传 `max_tokens` 会 400；推理模型也只接受默认 `temperature`，因此对 OpenAI
+  官方主机（含自定义方案指向 `api.openai.com`）改发 `max_completion_tokens` 且不传 `temperature`，
+  与 Anthropic 的既有口径一致。其他 OpenAI 兼容网关仍发 `max_tokens` 与方案温度。
+  接口地址粘贴完整端点时归一化：`/chat/completions`、`/responses`、`/models` 结尾都还原成基址再拼接，
+  不会重复拼成 `/chat/completions/chat/completions`。翻译方案的 Key 与语音识别的 OpenAI Key 各自独立存储。
 - **思考输出只作过程，不作结果**：分句与翻译不向服务商发送关闭思考的参数，模型照常思考；回复只取 `message.content`，
   `reasoning` / `reasoning_content` 永不参与标点或译文。思维链与正文共用 `max_tokens`，因此分句和翻译在按量估算之外
   额外预留 32768 思考余量，上限 131072，正文为空且 `finish_reason=length` 时逐轮翻倍；分句请求超时放宽到 300s。
