@@ -201,7 +201,8 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
     throw Object.assign(new Error('只有思考内容'), { kind: 'empty', finishReason: 'length' });
   }, mockSegs, null, { onLog: s => retryLogs.push(s), saveCheckpoint: () => assert.fail('无有效输出') }),
   /语义分句失败.*只有思考内容/);
-  assert.deepEqual(budgets, [1024, 4096, 8192, 16384]);
+  // 思考与正文共用额度：首轮就留足思考余量，再逐轮翻倍到上限。
+  assert.deepEqual(budgets, [33792, 67584, 131072, 131072]);
   assert.deepEqual(retryLogs.filter(s => s.includes('正在重试')).map(s => s.match(/重试 (\d\/3)/)[1]),
     ['1/3', '2/3', '3/3']);
 

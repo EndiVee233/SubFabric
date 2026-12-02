@@ -1977,7 +1977,8 @@ async function listLlmModels(cfg, url) {
 async function llmChat(cfg, messages, opts) {
   const o = opts || {};
   const anthropic = cfg.provider === ANTHROPIC_PROVIDER;
-  const maxTokens = Math.max(256, Math.min(16384, Number(o.maxTokens) || 4096));
+  // 思考模型的思维链与正文共用这个上限，调用方留了思考余量，这里不能再压回去。
+  const maxTokens = Math.max(256, Math.min(131072, Number(o.maxTokens) || 4096));
   /* 超时：优先 cfg.timeoutMs（按次覆盖，热词分析会用 —— 推理模型慢），
    * 其次 opts.timeoutMs，最后默认值。 */
   const timeoutMs = Number(cfg.timeoutMs || o.timeoutMs) || LLM_TIMEOUT_MS;
@@ -7794,7 +7795,8 @@ function startPrepare(id, videoPath, mode) {
    *  成功返回与 texts 等长的译文数组；最终失败抛错（调用方决定怎么兜底）。 */
   async function translateLines(cfg, texts, depth = 0, debugFile = null, refs = null, context = null) {
     if (context) refs = llmText.translationRefs(context.items, context.idxs[0], cfg.contextRows, context.lines);
-    const maxTokens = Math.min(8192, Math.max(1024, texts.length * 220 + 512));
+    // 思考模型的思维链与译文共用 max_tokens，留出思考余量，否则译文被挤空。
+    const maxTokens = Math.min(131072, Math.max(1024, texts.length * 220 + 512) + 32768);
     let lastErr = null;
     for (const strict of [false, true]) {
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -7817,7 +7819,7 @@ function startPrepare(id, videoPath, mode) {
     // 单行仍然被截断 → 把 max_tokens 放大一倍再试（不能再拆了）
     if (texts.length === 1 && lastErr && lastErr.kind === 'truncated' && depth < 6) {
       try {
-        return await translateOnce(cfg, texts, 'strict', { maxTokens: Math.min(16384, maxTokens * 2), debugFile, refs });
+        return await translateOnce(cfg, texts, 'strict', { maxTokens: Math.min(131072, maxTokens * 2), debugFile, refs });
       } catch (e) { lastErr = e; }
     }
     if (texts.length > 1 && depth < 5) {

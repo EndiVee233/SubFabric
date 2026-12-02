@@ -462,13 +462,19 @@ const STRICT_PROMPT = '【极其重要】上一次的回复没有按原词逐字
 
 const { setTimeout: delay } = require('node:timers/promises');
 const MAX_RESEG_RETRIES = 3;
+/* 思考模型的思维链和正文共用 max_tokens。只按词数估正文会让思考吃光额度、
+ * 正文为空（finish_reason=length）。这里额外留出思考余量，正文才挤得进来。 */
+const THINKING_HEADROOM = 32768;
+const MAX_RESEG_TOKENS = 131072;
+/* 思考几万字的批次远超默认 120s，按后台任务放宽，避免思考没写完就被掐断。 */
+const RESEG_TIMEOUT_MS = 300000;
 
 /** 只接受本区间内可映射回原词的标点。密集逗号可以丢弃，句末标点仍须来自模型。 */
 async function askBatch(chat, words, lo, hi, prompt, maxTokens, extreme) {
   const marks = extreme ? EXTREME_PUNCT : SENT_PUNCT;
   const list = words.slice(lo, hi).map((w, k) => (lo + k) + ' ' + w.word).join('\n');
   const content = await chat([{ role: 'system', content: prompt }, { role: 'user', content: list }],
-    { maxTokens, kind: 'reseg' });
+    { maxTokens, kind: 'reseg', timeoutMs: RESEG_TIMEOUT_MS });
   const pairs = parsePunctTextReply(content, words, lo, hi, marks)
     || parsePunctReply(content, words.length, marks)?.filter(([i]) => i >= lo && i < hi);
   if (!pairs?.length) throw new LlmError('未返回本批可用的标点', 'format');
@@ -503,7 +509,8 @@ async function resegRange(chat, words, lo, hi, state, budget, label, extreme) {
   let strict = false;
   for (;;) {
     state.signal?.throwIfAborted();
-    const maxTokens = Math.max(budget.min, Math.min(8192, Math.max(1024, count * 3 + 512)));
+    const maxTokens = Math.max(budget.min,
+      Math.min(MAX_RESEG_TOKENS, Math.max(1024, count * 3 + 512) + THINKING_HEADROOM));
     const prompt = (strict ? STRICT_PROMPT : SYS_PROMPT)
       + (extreme ? ' Semicolons, colons and dashes may mark natural boundaries as well.' : '');
     try {
@@ -526,11 +533,14 @@ async function resegRange(chat, words, lo, hi, state, budget, label, extreme) {
         return { pairs: head.pairs.concat(tail.pairs), salvaged: head.salvaged || tail.salvaged };
       }
       if (kind === 'truncated' || (kind === 'empty' && error.finishReason === 'length')) {
-        budget.min = Math.min(16384, Math.max(4096, maxTokens * 2));
+        budget.min = Math.min(MAX_RESEG_TOKENS, Math.max(4096, maxTokens * 2));
       }
       if (kind === 'format') strict = true;
       if (['rate', 'net', 'timeout'].includes(kind)) {
-        const wait = error.retryAfter > 0 ? error.retryAfter * 1000 : 900 * 3 ** (state.retries - 1);
+        // 限流按分钟窗口计（tpm/rpm），秒级重试只会继续撞墙。
+        const floor = kind === 'rate' ? 30000 : 900;
+        const wait = error.retryAfter > 0 ? error.retryAfter * 1000
+          : Math.max(floor, 900 * 3 ** (state.retries - 1));
         await delay(Math.min(120000, wait), undefined, { signal: state.signal });
       }
     }
