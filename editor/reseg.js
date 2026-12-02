@@ -462,6 +462,8 @@ const STRICT_PROMPT = '【极其重要】上一次的回复没有按原词逐字
 
 const { setTimeout: delay } = require('node:timers/promises');
 const MAX_RESEG_RETRIES = 3;
+/* 限流是"根本没拿到输出"，不占用三次内容重试；按分钟窗口等，最多等这么多轮。 */
+const MAX_RATE_WAITS = 30;
 /* 思考模型的思维链和正文共用 max_tokens。只按词数估正文会让思考吃光额度、
  * 正文为空（finish_reason=length）。这里额外留出思考余量，正文才挤得进来。 */
 const THINKING_HEADROOM = 32768;
@@ -520,6 +522,15 @@ async function resegRange(chat, words, lo, hi, state, budget, label, extreme) {
       if (error?.name === 'AbortError') throw error;
       const kind = error?.kind || 'unknown';
       const reason = error?.message || String(error);
+      if (kind === 'rate') {
+        state.rateWaits = (state.rateWaits || 0) + 1;
+        if (state.rateWaits > MAX_RATE_WAITS) return { failed: true, kind, err: reason };
+        state.onLog(`批次 ${label} 等待配额 ${state.rateWaits}/${MAX_RATE_WAITS}（${reason}）`);
+        const wait = error.retryAfter > 0 ? error.retryAfter * 1000
+          : Math.min(120000, 30000 * state.rateWaits);
+        await delay(wait, undefined, { signal: state.signal });
+        continue;
+      }
       if (state.retries >= MAX_RESEG_RETRIES) return { failed: true, kind, err: reason };
       state.retries++;
       state.onLog(`批次 ${label} 正在重试 ${state.retries}/${MAX_RESEG_RETRIES}（${reason}）`);
@@ -536,11 +547,8 @@ async function resegRange(chat, words, lo, hi, state, budget, label, extreme) {
         budget.min = Math.min(MAX_RESEG_TOKENS, Math.max(4096, maxTokens * 2));
       }
       if (kind === 'format') strict = true;
-      if (['rate', 'net', 'timeout'].includes(kind)) {
-        // 限流按分钟窗口计（tpm/rpm），秒级重试只会继续撞墙。
-        const floor = kind === 'rate' ? 30000 : 900;
-        const wait = error.retryAfter > 0 ? error.retryAfter * 1000
-          : Math.max(floor, 900 * 3 ** (state.retries - 1));
+      if (kind === 'net' || kind === 'timeout') {
+        const wait = error.retryAfter > 0 ? error.retryAfter * 1000 : 900 * 3 ** (state.retries - 1);
         await delay(Math.min(120000, wait), undefined, { signal: state.signal });
       }
     }

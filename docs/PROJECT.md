@@ -653,7 +653,8 @@
 - **思考输出只作过程，不作结果**：分句与翻译不向服务商发送关闭思考的参数，模型照常思考；回复只取 `message.content`，
   `reasoning` / `reasoning_content` 永不参与标点或译文。思维链与正文共用 `max_tokens`，因此分句和翻译在按量估算之外
   额外预留 32768 思考余量，上限 131072，正文为空且 `finish_reason=length` 时逐轮翻倍；分句请求超时放宽到 300s。
-  限流按分钟窗口退避（至少 30s，尊重 `Retry-After`），避免秒级重试继续撞 tpm/rpm 上限。
+  限流按分钟窗口退避（30s 起逐轮加长，尊重 `Retry-After`），且属于「没拿到输出」，不占用三次内容重试，
+  最多等 30 轮；等待期间取消立即生效。
   DeepSeek 与商汤网关走同一套口径。
   初稿保留识别结果供重试，仅复用采用当前格式且完整成功的检查点。详情页分句失败提供重试。
 - **OpenAI 云端语音识别**由 `editor/server.js` 内的 `transcribeOpenAiAudio` 对接 `gpt-transcribe`。

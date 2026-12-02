@@ -212,9 +212,9 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
     cancelledCalls++;
     throw Object.assign(new Error('限流'), { kind: 'rate', retryAfter: 60 });
   }, mockSegs, null, { signal: controller.signal, onLog: s => {
-    if (s.includes('正在重试')) controller.abort();
+    if (s.includes('等待配额')) controller.abort();
   } }), { name: 'AbortError' });
-  assert.equal(cancelledCalls, 1);
+  assert.equal(cancelledCalls, 1, '等待配额期间取消必须立即生效');
 
   /* 小模型"每个词都加逗号" → 密度校验必须拒掉, 不能把垃圾落盘 */
   const dirtyWords = Array.from({ length: 20 }, (_, i) => w('w' + i, i * 0.3, i * 0.3 + 0.25));
@@ -391,7 +391,8 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
       loadCheckpoint: () => ({ words: words.length, sig: R.wordsSig(words), batches: { 0: [] } }),
       saveCheckpoint: () => assert.fail('a half-successful batch must not be checkpointed'),
     }), /语义分句失败.*HTTP 429/);
-    assert.equal(calls, 5, 'legacy checkpoints are ignored and an exhausted rate limit is not split again');
+    // 限流不占用三次内容重试：整批拆 2 次 + 首批成功 1 次 + 限流 1 次首发和 30 轮等待。
+    assert.equal(calls, 33, 'legacy checkpoints are ignored and an exhausted rate limit is not split again');
   }
 
   /* 密度异常 → 抢救：只保留句末标点（逗号全丢）往往就合格了 */
