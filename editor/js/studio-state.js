@@ -61,7 +61,11 @@ export function materialGreeting(hour) {
   return '夜深了，早点休息';
 }
 export function projectPhase(project) {  if (project.fetching || project.prepare?.status === 'running' || project.draft?.status === 'running') return 'active';
-  if (['error', 'paused'].includes(project.draft?.status) || project.prepare?.status === 'error' || project.videoExists === false) return 'attention';
+  /* 纯音频初稿与绑定在线播放源的稿件本地本来就没有视频文件，不算媒体丢失。
+   * 与详情页 proj-missing 同一口径，否则做完的在线稿件永远留在「需处理」。 */
+  const mediaMissing = project.videoExists === false && !project.hasAudio
+    && !project.playbackSource && !project.fetching;
+  if (['error', 'paused'].includes(project.draft?.status) || project.prepare?.status === 'error' || mediaMissing) return 'attention';
   if (project.format) return 'ready';
   return project.draft?.status ? 'attention' : 'active';
 }

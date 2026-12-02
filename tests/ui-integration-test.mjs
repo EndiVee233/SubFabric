@@ -64,6 +64,16 @@ assert.equal(projectPhase(active), 'active'); assert.equal(projectPhase(ready), 
 assert.ok(matchesProject(active, { route: '#/tasks', filter: 'active', folder: 'f-one', search: 'MOV' }, prefs.assignments));
 assert.equal(matchesProject(ready, { route: '#/tasks' }), false);
 assert.equal(matchesProject(error, { filter: 'ready' }), false);
+/* 在线源纯音频初稿本地就没有视频文件，做完必须进「可编辑」，不能永远留在「需处理」 */
+const online = { id: 'p-online', name: 'Online', format: 'ass', videoExists: false, hasAudio: true,
+  playbackSource: { url: 'https://example.com/watch?v=x' }, draft: { status: 'done', progress: 100 } };
+assert.equal(projectPhase(online), 'ready');
+assert.ok(matchesProject(online, { filter: 'ready' }));
+assert.equal(matchesProject(online, { filter: 'attention' }), false);
+assert.equal(projectPhase({ ...online, playbackSource: null }), 'ready', '只有本地音频也算媒体齐全');
+assert.equal(projectPhase({ ...online, hasAudio: false }), 'ready', '只绑在线播放源也算媒体齐全');
+assert.equal(projectPhase({ ...online, hasAudio: false, playbackSource: null }), 'attention', '真的没有任何媒体才进需处理');
+assert.equal(projectPhase({ ...online, draft: { status: 'error' } }), 'attention', '在线稿件失败仍要进需处理');
 assert.ok(matchesProject({ id: 'p-window', name: 'Creating', prepare: {} }, { route: '#/tasks' }), 'new prepare window remains in task center');
 const fresh = fs.readFileSync(path.join(root, 'editor/studio.html'), 'utf8');
 const studioCss = fs.readFileSync(path.join(root, 'editor/css/studio.css'), 'utf8');
