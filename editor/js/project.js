@@ -1290,10 +1290,12 @@ export function initProjects(ctx) {
       const fmt = p.format;
       const badge = fmt === 'srt' ? 'SRT' : (fmt === 'ass' ? 'ASS' : (dr ? '初稿' : 'ASS'));
       const locked = !!dr && !hasSub;           // 还没有字幕文件时进去也没内容可读（失败在识别阶段就是这种）
+      // 翻译没跑完（穷人模式/重试续翻中、部分译文、翻译失败）不算可编辑：进去也是半份字幕
+      const translateIncomplete = !!dr && !dr.skippedTranslate && !!dr.needTranslate && !dr.translated;
       const missingTag = mediaAvailable ? '' : ` <span class="pc-missing">${ico('alert')}找不到这个视频</span>`;
       /* UWP 设计稿的 cover/body/badges/actions：状态与“可编辑”放在独立 badges 行，
          标题只保留项目名，避免徽标挤进标题造成换行。 */
-      const badges = `${stChip}${hasSub && !locked ? `<span class="pc-st st-done">${t('可编辑')}</span>` : ''}`;
+      const badges = `${stChip}${hasSub && !locked && !translateIncomplete ? `<span class="pc-st st-done">${t('可编辑')}</span>` : ''}`;
       const modelLabel = draftModelLabel(dr);
       const modelBadge = modelLabel ? `<span class="pc-asr" title="${esc(dr.usedModelId || dr.modelId || modelLabel)}">${esc(modelLabel)}</span>` : '';
       card.innerHTML = `
