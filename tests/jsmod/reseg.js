@@ -193,7 +193,11 @@ function parsePunctTextReply(content, words, lo, hi) {
   for (let oi = 0; oi < tokens.length; oi++) {
     let token = tokens[oi];
     // 容忍模型顺手保留输入编号："12. word" / "12 word"。
-    token = token.replace(/^\d+[.):、：-](?=\S)/, '');
+    // 只有剥掉前缀后正好等于本格该出现的词才剥：否则 "2:30" 会被当成编号 "2:" 剥成 "30"，
+    // 明明复述正确的时间词对不上，整批被判不可用，且换模型重试也一样失败。
+    const numbered = token.match(/^\d+[.):、：-](?=\S)/);
+    if (numbered && si < src.length
+      && clean(token.slice(numbered[0].length)) === clean(src[si].word)) token = token.slice(numbered[0].length);
     if ((/^\d+$/.test(token) || /^\d+[.):、：-]$/.test(token))
       && si < src.length && Number(token.replace(/[.):、：-]$/, '')) === lo + si) continue;
     // 独立标点 token 贴回前一个词；模型偶尔会把句号单独换行。

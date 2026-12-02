@@ -650,6 +650,11 @@
   真实跨片边界和自动化回归验证，耗时数据不包含说话人分离与字幕写入。
   语义分句 `reseg`（所有引擎必经）→ 可选 `diarize` → 写字幕（逐词 ASS 或 SRT）→ LLM `translate`。
 - **语义分句失败**：每批首次未取得有效标点后最多自动重试三次，日志显示重试序号与原因。截断拆批共享计数，只有思考文本且输出额度用尽时逐次提高额度。重试耗尽后，初稿和选区重新识别在分句阶段报失败，显示失败批次及接口错误。
+- **时间词不是行号（2026-12-02 修）**：`parsePunctTextReply` 容忍模型回显输入编号（`12. word`），
+  但原先无条件剥掉 `\d+[.):、：-]` 前缀，把 `2:30` 剥成 `30`、`10:40` 剥成 `40`。模型明明复述正确，
+  却判「未返回本批可用的标点」，同一批次每次都失败且换模型无效。现在只有剥掉前缀后正好等于本格该出现的词才剥。
+  回归见 `tests/reseg-time-token-test.mjs`。排查这类失败可用 `SUBFABRIC_LLM_DEBUG=1`，
+  但它只转储空回复/截断/思维链；「有回复但解析不通过」需按 `askBatch`的提示词与词表重放该批次取原始回复。
 - **OpenAI（ChatGPT）方案**：内置 `openai` 预设指向 `https://api.openai.com/v1`。新一代模型只接受
   `max_completion_tokens`，传 `max_tokens` 会 400；推理模型也只接受默认 `temperature`，因此对 OpenAI
   官方主机（含自定义方案指向 `api.openai.com`）改发 `max_completion_tokens` 且不传 `temperature`，
