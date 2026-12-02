@@ -9280,9 +9280,13 @@ function startPrepare(id, videoPath, mode) {
     const saveCheckpoint = (idx, pairs, meta) => {
       try {
         const ck = loadCheckpoint() || {};
-        if (ck.model !== cfg.model || ck.words !== meta.words || ck.sig !== meta.sig) {
-          ck.model = cfg.model; ck.words = meta.words; ck.sig = meta.sig; ck.batches = {};
+        /* 只有词表或断句模式变了才作废：批次下标是相对词表的，标点在词表里的位置仍然成立。
+         * 换模型不作废 —— resegWithLLM 复用断点时也不看模型，在这里清空会把本轮刚跳过的
+         * 几十批一起丢掉（跳过的批次不回写），下一轮只剩本轮新做的几批，又从头跑。 */
+        if (ck.words !== meta.words || ck.sig !== meta.sig) {
+          ck.words = meta.words; ck.sig = meta.sig; ck.batches = {};
         }
+        ck.model = cfg.model;
         ck.batches = ck.batches || {};
         ck.batches[String(idx)] = pairs;
         ck.total = meta.total; ck.updatedAt = new Date().toISOString();
