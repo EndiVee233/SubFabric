@@ -2431,7 +2431,7 @@ export function initProjects(ctx) {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
     stPresets = data.presets || [];
-    if (studioUI) { acceptSchemes(data); defaultSchemePrompt = data.defaultPrompt || ''; }
+    if (studioUI) { acceptSchemes(data); defaultSchemePrompt = data.defaultPrompt || ''; defaultResegPrompt = data.defaultResegPrompt || ''; }
     const drawerOpen = studioUI && schemeEls.drawer && !schemeEls.drawer.hidden && !schemeEls.drawer.inert;
     const selectedProvider = $('#st-provider').value;
     $('#st-provider').innerHTML = (studioUI ? '<option value="">选择服务商</option>' : '') + stPresets
@@ -2451,6 +2451,9 @@ export function initProjects(ctx) {
       if ($('#st-temp')) $('#st-temp').value = c.temperature ?? 0.3;
       if ($('#st-ctx')) $('#st-ctx').value = c.contextRows ?? 0;
       $('#st-prompt').value = c.prompt || data.defaultPrompt || '';
+      if ($('#st-reseg-prompt')) $('#st-reseg-prompt').value = c.resegPrompt || data.defaultResegPrompt || '';
+      if ($('#st-effort-translate')) $('#st-effort-translate').value = c.translateEffort || '';
+      if ($('#st-effort-reseg')) $('#st-effort-reseg').value = c.resegEffort || '';
       glLoad(c.glossary, c.glossaryLang);
     }
     // 方案列表/胶囊用的是刚拿到的 stPresets 与当前 provider，必须在这之后画
@@ -4596,7 +4599,7 @@ async function renderAsrModels(providedStatus = null) {
 
   // Studio 使用独立命名方案；旧入口继续使用原来的单套配置。
   let savedSchemes = [], activeSchemeId = '', editingSchemeId = '', schemeKeyClear = false;
-  let schemeSaving = false, defaultSchemePrompt = '';
+  let schemeSaving = false, defaultSchemePrompt = '', defaultResegPrompt = '';
   let modelDiscovery, connectionTest;
   const modelDiscoverButton = $('#st-model-discover');
   const modelOptions = $('#st-model-options');
@@ -4680,6 +4683,8 @@ async function renderAsrModels(providedStatus = null) {
       prompt: $('#st-prompt').value,
       batchSize: Number($('#st-batch').value) || 75, temperature: Number($('#st-temp').value),
       contextRows: Number($('#st-ctx').value), activate: $('#st-scheme-activate').checked,
+      resegPrompt: $('#st-reseg-prompt').value,
+      translateEffort: $('#st-effort-translate').value, resegEffort: $('#st-effort-reseg').value,
     };
     const glossary = glSerialize();
     if (glossary !== loadedGlossary) payload.glossary = glSaveText(glossary);
@@ -4758,6 +4763,8 @@ async function renderAsrModels(providedStatus = null) {
     $('#st-key').placeholder = item?.hasKey ? '已保存（留空不修改）' : 'sk-…'; refreshKeyHint(item);
     $('#st-temp').value = item?.temperature ?? 0.3; $('#st-ctx').value = item?.contextRows ?? 0;
     $('#st-batch').value = item?.batchSize ?? 75; $('#st-prompt').value = item?.prompt || defaultSchemePrompt;
+    $('#st-reseg-prompt').value = item?.resegPrompt || defaultResegPrompt;
+    $('#st-effort-translate').value = item?.translateEffort || ''; $('#st-effort-reseg').value = item?.resegEffort || '';
     $('#st-scheme-activate').checked = !item || item.id === activeSchemeId;
     $('#st-drawer-msg').textContent = ''; $('#st-msg').textContent = '';
     glLoad(item?.glossary || '', item?.glossaryLang || '简体');
@@ -4920,7 +4927,8 @@ async function renderAsrModels(providedStatus = null) {
    * 这样配置文件可以安全备份/分享，不需要把凭证写进明文。 */
   const SCHEME_FILE_FORMAT = 'subfabric.translate-schemes';
   const schemeFileFields = ['name', 'provider', 'baseUrl', 'model', 'prompt',
-    'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows', 'hasKey'];
+    'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows', 'hasKey',
+    'resegPrompt', 'translateEffort', 'resegEffort'];
   function schemeExportJson(item) {
     const exported = Object.fromEntries(schemeFileFields.map(field => [field, item[field]]));
     return JSON.stringify({
@@ -5270,6 +5278,8 @@ async function renderAsrModels(providedStatus = null) {
       temperature: Number($('#st-temp').value),
       contextRows: Number($('#st-ctx').value) || 0,
       prompt: $('#st-prompt').value,
+      resegPrompt: $('#st-reseg-prompt').value,
+      translateEffort: $('#st-effort-translate').value, resegEffort: $('#st-effort-reseg').value,
     };
     const glossary = glSerialize();
     if (glossary !== loadedGlossary) payload.glossary = glSaveText(glossary);

@@ -2307,6 +2307,16 @@
               <input type="number" id="st-batch" class="st-input" min="5" max="100" step="5" value="75" style="max-width:120px">
               <span class="st-lbl">上下文行数</span>
               <input type="number" id="st-ctx" class="st-input" min="0" max="200" step="5" value="0" style="max-width:120px">
+              <span class="st-lbl">翻译思考档位</span>
+              <select id="st-effort-translate" class="st-input" style="max-width:160px">
+                <option value="">跟随服务商默认</option><option value="low">低</option><option value="high">高</option><option value="max">最高</option>
+              </select>
+              <span class="st-lbl">分句思考档位</span>
+              <select id="st-effort-reseg" class="st-input" style="max-width:160px">
+                <option value="">跟随服务商默认</option><option value="low">低</option><option value="high">高</option><option value="max">最高</option>
+              </select>
+            </div>
+            <p class="gl-hint">思考档位：思考始终开启，这里只控制模型想多久。留空＝用服务商默认（DeepSeek、商汤默认是最高档，加标点这种机械活会白想几万字）。分句和翻译分开设置。</p>
             </div>
             <p class="gl-hint">
               每批行数：一次请求最多带多少行给翻译模型（5~100）。批越大请求越少，但译文行数一旦和输入对不上，整批都要重来；批越小越稳，请求也越多。失败时程序会自动拆成两半重试。
@@ -2328,8 +2338,14 @@
           </div>
 
           <div class="st-card">
-            <div class="st-card-title">LLM 提示词 <span class="st-card-note">随此方案保存</span></div>
+            <div class="st-card-title">翻译提示词 <span class="st-card-note">随此方案保存</span></div>
             <textarea id="st-prompt" class="st-area" spellcheck="false" rows="7"></textarea>
+          </div>
+
+          <div class="st-card">
+            <div class="st-card-title">分句提示词 <span class="st-card-note">随此方案保存</span></div>
+            <textarea id="st-reseg-prompt" class="st-area" spellcheck="false" rows="7"></textarea>
+            <p class="gl-hint">语义分句用：把逐词识别结果按原顺序复述并补标点，程序再按标点切句。留空＝用内置提示词。重试时会换成内置的严格提示词。</p>
           </div>
 
           <!-- ⚠ 设计稿 ③ 里的「中间 API」**没有实装**，而且不是忘了：

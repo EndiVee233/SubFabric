@@ -1972,6 +1972,8 @@ function translateCfg() {
     // 采样温度 / 上下文行数（同上那两栏；都由 llm-text.js 的纯函数夹范围 + 单测钉住）
     temperature: llmText.clampTemperature(t.temperature),
     contextRows: llmText.clampContextRows(t.contextRows),
+    resegPrompt: t.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT,
+    translateEffort: clampEffort(t.translateEffort), resegEffort: clampEffort(t.resegEffort),
     hasKey: !!apiKey,
   };
 }
@@ -1994,6 +1996,7 @@ function schemeTranslateCfg(item) {
     batchSize: desktopBatchSize(c.batchSize),
     temperature: llmText.clampTemperature(c.temperature),
     contextRows: llmText.clampContextRows(c.contextRows),
+    resegPrompt: c.resegPrompt, translateEffort: c.translateEffort, resegEffort: c.resegEffort,
     hasKey: !!apiKey,
   };
 }
@@ -2157,6 +2160,38 @@ function dumpLlmDebug(file, rec) {
 const LLM_CONTENT_FILTER_MESSAGE = '服务商内容审核拒绝了本次输入或输出';
 const LLM_TIMEOUT_MS = Number(process.env.SUBFABRIC_LLM_TIMEOUT_MS) || 120000;
 
+/* LLM 用量账本。以前完全不读 usage，花了多少 token 谁也看不见。
+ * 借鉴 chatgpt-subtitle-translator 的 recordWaste：失败请求单独计账。 */
+const llmUsage = { calls: 0, prompt: 0, completion: 0, reasoning: 0, failedCalls: 0, failedTokens: 0, byKind: {} };
+function llmUsageOf(body, anthropic) {
+  const u = (body && body.usage) || {};
+  const prompt = Number(anthropic ? u.input_tokens : u.prompt_tokens) || 0;
+  const completion = Number(anthropic ? u.output_tokens : u.completion_tokens) || 0;
+  const reasoning = Number(u.completion_tokens_details?.reasoning_tokens ?? u.reasoning_tokens) || 0;
+  return { prompt, completion, reasoning };
+}
+function noteLlmUsage(kind, usage, failed) {
+  const k = kind || 'other';
+  const slot = llmUsage.byKind[k] || (llmUsage.byKind[k] = { calls: 0, prompt: 0, completion: 0, reasoning: 0, failedCalls: 0 });
+  const total = usage.prompt + usage.completion;
+  llmUsage.calls++; slot.calls++;
+  llmUsage.prompt += usage.prompt; slot.prompt += usage.prompt;
+  llmUsage.completion += usage.completion; slot.completion += usage.completion;
+  llmUsage.reasoning += usage.reasoning; slot.reasoning += usage.reasoning;
+  if (failed) { llmUsage.failedCalls++; slot.failedCalls++; llmUsage.failedTokens += total; }
+}
+function noteLlmRejected(kind, usage) {
+  const k = kind || 'other';
+  const slot = llmUsage.byKind[k] || (llmUsage.byKind[k] = { calls: 0, prompt: 0, completion: 0, reasoning: 0, failedCalls: 0 });
+  llmUsage.failedCalls++; slot.failedCalls++;
+  llmUsage.failedTokens += (usage?.prompt || 0) + (usage?.completion || 0);
+}
+function llmUsageSnapshot() { return { calls: llmUsage.calls, prompt: llmUsage.prompt, completion: llmUsage.completion, reasoning: llmUsage.reasoning }; }
+function llmUsageSince(before) {
+  const d = k => llmUsage[k] - before[k];
+  return `本次用量：${d('calls')} 次请求 · 输入 ${d('prompt')} · 输出 ${d('completion')} · 其中思考 ${d('reasoning')} tokens`;
+}
+
 function llmEndpoint(cfg, resource) {
   const endpoint = URL.parse(cfg.baseUrl);
   if (!endpoint || !['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
@@ -2250,6 +2285,13 @@ async function llmChat(cfg, messages, opts) {
       ['https://token.sensenova.cn', 'https://token.sensetime.com'].includes(url.origin));
     if (o.jsonMode && !senseNova) reqBody.response_format = { type: 'json_object' };
   }
+  /* 思考档位：不选就不发送，保持服务商默认（DeepSeek/商汤默认是 high）。
+   * 选了才发 —— 思考全程仍然开着，只是控制它想多久。分句和翻译各自独立。 */
+  const effort = clampEffort(o.effort || (o.kind === 'reseg' ? cfg.resegEffort : cfg.translateEffort));
+  if (effort) {
+    if (anthropic) reqBody.output_config = { effort };
+    else reqBody.reasoning_effort = effort;
+  }
   let resp, text, body = null;
   try {
     resp = await fetch(url, {
@@ -2276,6 +2318,7 @@ async function llmChat(cfg, messages, opts) {
       throw new LlmError(`HTTP ${resp.status}：${LLM_CONTENT_FILTER_MESSAGE}`, 'content_filter', { status: resp.status });
     }
     const kind = resp.status === 429 ? 'rate' : (resp.status >= 500 ? 'net' : 'http');
+    noteLlmUsage(o.kind, llmUsageOf(body, anthropic), true);
     console.error(`[llm] HTTP ${resp.status}（${kind}）model=${cfg.model}：${String(detail).slice(0, 300)}`);
     throw new LlmError(`HTTP ${resp.status}：${String(detail).slice(0, 300)}`, kind, { status: resp.status, retryAfter });
   }
@@ -2301,12 +2344,14 @@ async function llmChat(cfg, messages, opts) {
     const why = reasoning
       ? `模型只返回了思考过程，content 为空（思考 ${reasoning.length} 字, finish_reason=${finishReason || '?'}）。多为 max_tokens 不够，或该模型不支持非流式输出`
       : `接口返回内容为空（finish_reason=${finishReason || '?'}）`;
+    noteLlmUsage(o.kind, llmUsageOf(body, anthropic), true);
     console.error(`[llm] ${why} model=${cfg.model}`);
     dumpLlmDebug(o.debugFile, Object.assign({ error: why, messages, raw: rawContent.slice(0, 20000), reasoning: reasoning.slice(0, 4000) }, debugBase));
     throw new LlmError(why, 'empty', { finishReason });
   }
   if (finishReason === 'length') {
     const why = `输出被 max_tokens 截断（finish_reason=length, max_tokens=${maxTokens}, 已收到 ${content.length} 字）。把「每批行数」调小后重试`;
+    noteLlmUsage(o.kind, llmUsageOf(body, anthropic), true);
     console.error(`[llm] ${why}`);
     dumpLlmDebug(o.debugFile, Object.assign({ error: why, messages, raw: rawContent.slice(0, 20000) }, debugBase));
     throw new LlmError(why, 'truncated', { finishReason, partial: content, maxTokens });
@@ -2314,7 +2359,9 @@ async function llmChat(cfg, messages, opts) {
   if (llmText.looksLikeReasoning(rawContent)) {
     dumpLlmDebug(o.debugFile, Object.assign({ note: '含思维链，已剥离', messages, raw: rawContent.slice(0, 20000), stripped: content.slice(0, 4000) }, debugBase));
   }
-  return { content, finishReason, status: resp.status, maxTokens, strippedReasoning: rawContent.length !== content.length };
+  const usage = llmUsageOf(body, anthropic);
+  noteLlmUsage(o.kind, usage, false);
+  return { content, finishReason, status: resp.status, maxTokens, usage, strippedReasoning: rawContent.length !== content.length };
 }
 
 async function analyzeHotwordsWithLlm(edits) {
@@ -2495,7 +2542,10 @@ function saveTranslateCfg(patch) {
   return translateCfg();
 }
 // 命名翻译方案只在服务端保存；凭证不回传、不写入浏览器存储。
-const TRANSLATE_FIELDS = ['provider', 'baseUrl', 'model', 'autoTranslate', 'prompt', 'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows'];
+const TRANSLATE_FIELDS = ['provider', 'baseUrl', 'model', 'autoTranslate', 'prompt', 'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows',
+  'resegPrompt', 'translateEffort', 'resegEffort'];
+const LLM_EFFORTS = ['', 'low', 'high', 'max'];
+const clampEffort = v => LLM_EFFORTS.includes(String(v || '')) ? String(v || '') : '';
 function schemeConfig(raw = {}) {
   const preset = LLM_PRESETS.find(p => p.id === raw.provider);
   return {
@@ -2504,6 +2554,8 @@ function schemeConfig(raw = {}) {
     prompt: raw.prompt || DEFAULT_TRANSLATE_PROMPT, glossary: raw.glossary || '',
     glossaryLang: raw.glossaryLang || '简体', batchSize: desktopBatchSize(raw.batchSize),
     temperature: llmText.clampTemperature(raw.temperature), contextRows: llmText.clampContextRows(raw.contextRows),
+    resegPrompt: raw.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT,
+    translateEffort: clampEffort(raw.translateEffort), resegEffort: clampEffort(raw.resegEffort),
   };
 }
 function schemesPublic(settings = readAsrSettings()) {
@@ -8488,6 +8540,7 @@ function startPrepare(id, videoPath, mode) {
     const arr = parseTranslationReply(r.content, texts);
     if (!arr) {
       const head = String(r.content).slice(0, 300);
+      noteLlmRejected('translate', r.usage);
       console.error(`[llm] 译文回复不合规（${texts.length} 行, finish_reason=${r.finishReason || '?'}）：${head}`);
       throw new LlmError('译文未通过逐行对应校验（序号、原文或行数不匹配）：' + String(r.content).slice(0, 300), 'format', { rawHead: head });
     }
@@ -8987,6 +9040,7 @@ function startPrepare(id, videoPath, mode) {
             (messages, o) => llmChat(cfgR, messages, o).then(r => r.content), segs,
             (frac, msg) => setRr({ progress: 72 + Math.round((frac || 0) * 3), message: msg || '语义分句中 …' }),
             { extreme: readMeta(id)?.draft?.extremeReseg === true, splitOnComma: resegSplitOnComma(),
+              prompt: cfgR.resegPrompt,
               onLog: (m) => setRr({ message: '语义分句中 … ' + m }) });
           setRr({ message: `语义分句完成：${before} 行 → ${segs.length} 行` });
         }
@@ -9227,6 +9281,7 @@ function startPrepare(id, videoPath, mode) {
     setDraft(id, { status: 'running', stage: STAGE.translate, progress: 86, message: '准备翻译…' });
     pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 开始翻译（模型 ${cfg.model}）`);
 
+    const usageBefore = llmUsageSnapshot();
     const n = segs.length;
     const cached = readTranslations(id, n, source.sourceKey) || new Array(n).fill('');
     const lines = opts.redo ? new Array(n).fill('') : segs.map((s, i) => s.zh || cached[i] || '');
@@ -9274,6 +9329,7 @@ function startPrepare(id, videoPath, mode) {
       });
     }
     if (failedBatches) pushDraftLog(id, `本轮流式结束：${failedBatches}/${jobs.length} 批未成功`);
+    pushDraftLog(id, '[用量] ' + llmUsageSince(usageBefore));
     return finishTranslate(id, segs, lines, source);
   }
 
@@ -9298,7 +9354,7 @@ function startPrepare(id, videoPath, mode) {
         const onCarry = keepTail ? tail => { carry = tail; } : undefined;
         const segments = await resegMod.resegWithLLM(
           (messages, options) => llmChat(cfg, messages, { ...options, debugFile, signal }).then(r => r.content),
-          input, null, { extreme: draft.extremeReseg === true, splitOnComma, signal, onLog: log, onCarry });
+          input, null, { extreme: draft.extremeReseg === true, splitOnComma, signal, onLog: log, onCarry, prompt: cfg.resegPrompt });
         if (confMode !== 'off') carryConfidence(input, segments.concat(carry));
         return { segments, carry };
       },
@@ -9324,6 +9380,7 @@ function startPrepare(id, videoPath, mode) {
 
   /** 初稿语义分句：读入识别结果，补标点和切句，写回并标记 resegDone。 */
   async function runDraftReseg(id) {
+    const usageBefore = llmUsageSnapshot();
     const cfg = translateCfgFor(id);
     // 进度条与服务端流水线的顺序一致(识别 → 语义分句 → 说话人分离 → 翻译), 而且不许倒退:
     // 语义分句占 76~82, 说话人分离接在 82 之后; 从当前值接着走, 绝不硬跳回 76。
@@ -9366,6 +9423,7 @@ function startPrepare(id, videoPath, mode) {
       (frac, msg) => setDraft(id, { stage: STAGE.reseg, progress: base + Math.round((frac || 0) * span), message: msg || '语义分句中 …' }),
       {
         extreme, splitOnComma: resegSplitOnComma(),
+        prompt: cfg.resegPrompt,
         model: cfg.model,
         stats, loadCheckpoint, saveCheckpoint,
         onLog: (m) => pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [分句] ${m}`),
@@ -9386,6 +9444,7 @@ function startPrepare(id, videoPath, mode) {
     const meta = readMeta(id);
     if (meta && meta.draft) { meta.draft.resegDone = true; writeMeta(meta); }
     pushDraftLog(id, stamp1 + `语义分句完成：${before} 行 → ${segs2.length} 行`);
+    pushDraftLog(id, '[用量] ' + llmUsageSince(usageBefore));
   }
 
   /** 识别之后的两步收尾（模块级, retryDraft 也走这里）:
@@ -12143,10 +12202,15 @@ function handleLlmRoutes(req, res, u) {
   const pathname = u.pathname;
   if (pathname.startsWith('/api/translate/schemes')) return handleSchemeRoutes(req, res, pathname);
   /* ═══════════ 翻译(LLM) 配置 ═══════════ */
+  /* LLM 用量账本：调用次数、输入/输出/思考 token，以及失败请求白花的部分。 */
+  if (pathname === '/api/translate/usage' && req.method === 'GET') {
+    return sendJson(res, 200, { ...llmUsage, since: '服务本次启动以来' });
+  }
+
   if (pathname === '/api/translate/config' && req.method === 'GET') {
     const c = translateCfg();
     return sendJson(res, 200, {
-      presets: LLM_PRESETS, cfg: translateCfgPublic(c), ready: llmReady(c), defaultPrompt: DEFAULT_TRANSLATE_PROMPT, ...schemesPublic(),
+      presets: LLM_PRESETS, cfg: translateCfgPublic(c), ready: llmReady(c), defaultPrompt: DEFAULT_TRANSLATE_PROMPT, defaultResegPrompt: resegMod.DEFAULT_RESEG_PROMPT, ...schemesPublic(),
     });
   }
 

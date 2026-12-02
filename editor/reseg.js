@@ -517,7 +517,7 @@ async function resegRange(chat, words, lo, hi, state, budget, label, extreme) {
     state.signal?.throwIfAborted();
     const maxTokens = Math.max(budget.min,
       Math.min(MAX_RESEG_TOKENS, Math.max(1024, count * 3 + 512) + THINKING_HEADROOM));
-    const prompt = (strict ? STRICT_PROMPT : SYS_PROMPT)
+    const prompt = (strict ? STRICT_PROMPT : (state.prompt || SYS_PROMPT))
       + (extreme ? ' Semicolons, colons and dashes may mark natural boundaries as well.' : '');
     try {
       return await askBatch(chat, words, lo, hi, prompt, maxTokens, extreme);
@@ -610,7 +610,7 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
     if (usable[b]) {
       pairs = done[b];
     } else {
-      const r = await resegRange(chat, words, lo, hi, { retries: 0, onLog, signal: o.signal }, budget, label, o.extreme);
+      const r = await resegRange(chat, words, lo, hi, { retries: 0, onLog, signal: o.signal, prompt: o.prompt }, budget, label, o.extreme);
       o.signal?.throwIfAborted();
       if (r.failed) {
         const error = `语义分句失败（批次 ${label}）：${r.err || '未知原因'}`;
@@ -643,5 +643,5 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
 module.exports = {
   SENT_PUNCT, cleanWordText, flattenWords, fusedEnglishNumberParts, repairFusedEnglishNumbers,
   parsePunctReply, parsePunctTextReply, applyPunct, groupResegWords, mergeTinyFrags, groupsToSegments, resegWithLLM,
-  planBatches, softFold, wordsSig, resegTextOnly,
+  planBatches, softFold, wordsSig, resegTextOnly, DEFAULT_RESEG_PROMPT: SYS_PROMPT,
 };
