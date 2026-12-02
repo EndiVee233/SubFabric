@@ -5237,7 +5237,8 @@ function deleteItem(item, silent) {
   if (!removeItemData(item)) return;
   if (!silent) logOp('delete', `第 ${item.no || '?'} 条 ${fmtTime(item.start)}~${fmtTime(item.end)}`,
     `删除字幕：${String(item.l2 || item.l1 || '').slice(0, 60)}`, '',
-    { version: 1, global: false, ranges: [{ start: item.start, end: item.end }] });
+    { version: 1, global: false, ranges: [{ start: item.start, end: item.end }] },
+    [item.l1, item.l2].map(s => String(s || '').trim()).filter((s, i, a) => s && a.indexOf(s) === i).join('\n'));
   state.selected = null;
   rebuildItemsAndLanes(true, true);
   toast(silent ? '未输入内容，已撤销这条新字幕' : '已删除 #' + item.no);
@@ -8384,11 +8385,29 @@ let opLogPending = [];            // 攒一小批再发，避免每次编辑都�
 let opLogFlushTimer = 0;
 let opLogFlushPromise = null;
 
-/** 记一条用户操作。detail = 做了什么，why = 为什么/依据。失败静默（日志不该挡住编辑）。 */
-function logOp(action, target, detail, why, scope) {
+/** 从「第 N 条」目标反查当前行的中文/英文正文（删除行之后 state.items 里已没有，
+ *  那条路径必须由调用方显式传入文本）。 */
+function opTextForTarget(target) {
+  const m = /第\s*(\d+)\s*条/.exec(String(target || ''));
+  if (!m) return '';
+  const no = Number(m[1]);
+  const item = (state.items || []).find(it => Number(it && it.no) === no);
+  if (!item) return '';
+  const lines = [];
+  for (const value of [item.l1, item.l2]) {
+    const s = String(value || '').trim();
+    if (s && !lines.includes(s)) lines.push(s);
+  }
+  return lines.join('\n');
+}
+
+/** 记一条用户操作。detail = 做了什么，why = 为什么/依据，text = 受影响行的字幕正文。
+ *  失败静默（日志不该挡住编辑）。 */
+function logOp(action, target, detail, why, scope, text) {
   if (!state.project) return;     // 非项目模式没有地方存
+  const body = String(text != null ? text : opTextForTarget(target)).slice(0, 1000);
   const entry = { id: crypto.randomUUID(), scope: scope || captureLogScope(target, detail, why, state.items), action: String(action || '').slice(0, 60),
-    target: String(target || '').slice(0, 120), detail: String(detail || '').slice(0, 400), why: String(why || '').slice(0, 400) };
+    target: String(target || '').slice(0, 120), detail: String(detail || '').slice(0, 400), text: body, why: String(why || '').slice(0, 400) };
   opLogPending.push({ pid: state.project.id, entry });
   if (opLogPending.length >= 20) return flushOpLogQuietly();
   clearTimeout(opLogFlushTimer);
@@ -8489,6 +8508,7 @@ function renderOpLog(entries, stats = { total: 0, byAction: {} }, append = false
       + `<span class="oplog-body">`
       + (e.target ? `<span class="oplog-target">${escapeHtml(e.target)}</span>` : '')
       + (e.detail ? (e.target ? ' · ' : '') + `<span class="oplog-detail">${escapeHtml(e.detail)}</span>` : '')
+      + (e.text ? `<br><span class="oplog-text">${escapeHtml(e.text)}</span>` : '')
       + (e.why ? `<br><span class="oplog-why">原因：${escapeHtml(e.why)}</span>` : '')
       + `</span></div>`;
   }).join('');
@@ -8546,8 +8566,8 @@ function opLogExportText(entries, stats, format, project) {
   };
   const rows = [['稿件', project.name || project.id], ['总操作次数', stats.total], [],
     ['操作类型', '操作代码', '操作次数'], ...actions.map(a => [a.label, a.action, a.count]), [],
-    ['时间', '操作类型', '操作代码', '目标', '操作详情', '原因'],
-    ...entries.map(e => [e?.t, opActionLabel(e?.action), e?.action || 'other', e?.target, e?.detail, e?.why])];
+    ['时间', '操作类型', '操作代码', '目标', '操作详情', '字幕正文', '原因'],
+    ...entries.map(e => [e?.t, opActionLabel(e?.action), e?.action || 'other', e?.target, e?.detail, e?.text, e?.why])];
   return '\uFEFF' + rows.map(row => row.map(cell).join(',')).join('\r\n');
 }
 

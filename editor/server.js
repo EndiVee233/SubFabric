@@ -5288,6 +5288,7 @@ const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
           action: String((entry && entry.action) || '').slice(0, 60),
           target: String((entry && entry.target) || '').slice(0, 120),
           detail: String((entry && entry.detail) || '').slice(0, 400),
+          text: String((entry && entry.text) || '').slice(0, 1000),
           why: String((entry && entry.why) || '').slice(0, 400),
         });
         if (eid) ids.add(eid);

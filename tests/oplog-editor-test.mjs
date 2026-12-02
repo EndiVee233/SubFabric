@@ -20,7 +20,7 @@ const entries=[{t:'2026-11-06T01:02:03Z',action:'edit',target:'<unsafe>',detail:
   {t:'2026-11-06T01:03:03Z',action:'__proto__',detail:'quotes,"newline\nkept'}];
 const stats={total:2,byAction:JSON.parse('{"edit":1,"__proto__":1}')};
 {
-  const {api,elements}=setup(()=>response({}));
+  const {api,elements,state}=setup(()=>response({}));
   assert.equal(api.opLogViewVisible(),false,'hidden logs tab does not trigger background list reads');
   elements.set('tab-logs',{classList:{contains:()=>true}});assert.equal(api.opLogViewVisible(),true);
   api.renderOpLog(entries,stats);
@@ -32,6 +32,16 @@ const stats={total:2,byAction:JSON.parse('{"edit":1,"__proto__":1}')};
   assert.ok(csv.startsWith('\uFEFF'));assert.ok(csv.includes('"总操作次数","2"'));
   assert.ok(csv.includes('"\'=HYPERLINK(""bad"")"'),'spreadsheet formula is exported as text');
   assert.ok(csv.includes('line1\nline2'),'multiline details survive');
+  // 字幕正文：按「第 N 条」自动取行文本；删除路径（行已移除）显式保留被删正文
+  state.items=[{no:7,l1:'你好',l2:'Hello'}];
+  api.logOp('edit','第 7 条','改文本');
+  assert.equal(api.pending()[0].entry.text,'你好\nHello','正文按目标行自动带出');
+  api.logOp('delete','第 7 条 0:01~0:02','删除字幕','',null,'你好\nHello');
+  assert.equal(api.pending()[1].entry.text,'你好\nHello','删除记录保留被删正文');
+  api.renderOpLog([{t:'2026-11-06T01:04:03Z',action:'delete',target:'第 7 条',text:'你好'}],{total:1,byAction:{delete:1}});
+  assert.ok(elements.get('oplog-view').innerHTML.includes('oplog-text'),'正文在列表里单独一行');
+  const csv2=api.opLogExportText([{t:'2026-11-06T01:04:03Z',action:'delete',target:'第 7 条',text:'你好'}],{total:1,byAction:{delete:1}},'csv',{id:'p',name:'T'});
+  assert.ok(csv2.includes('"字幕正文"') && csv2.includes('"你好"'),'CSV 含正文字段');
   const json=JSON.parse(api.opLogExportText(entries,stats,'json',{id:'p'}));
   assert.deepEqual(json.entries,entries);assert.deepEqual(json.stats,stats);
   api.renderOpLog([],{total:0,byAction:{}});assert.equal(elements.get('oplog-empty').hidden,false);

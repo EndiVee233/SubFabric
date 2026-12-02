@@ -11,12 +11,14 @@ try {
   const batch=Array.from({length:200},(_,i)=>({id:'fixture-'+i,action:'adjust',detail:'new-'+i}));
   batch[0].scope={version:1,global:false,ranges:[{start:1,end:3,ignored:'not persisted'}]};
   batch[1].scope={version:1,global:false,ranges:[{start:9,end:2}]};
+  batch[2].text='字'.repeat(2500);
   const saved=await (await post(batch)).json();assert.equal(saved.written,200);
   let all=await (await server.call('/api/projects/p-log/oplog')).json();
   assert.equal(all.entries.length,730,'all records beyond 500 are retained');assert.equal(all.entries[0].target,'old-0');
   assert.deepEqual(all.stats,{total:730,byAction:{edit:265,split:265,adjust:200}});
   assert.deepEqual(all.entries[530].scope,{version:1,global:false,ranges:[{start:1,end:3}]});
   assert.deepEqual(all.entries[531].scope,{version:1,global:true,ranges:[]},'invalid scope cannot authorize automatic overwrite');
+  assert.equal(all.entries[532].text.length,1000,'字幕正文最多保存 1000 字');
   assert.equal((await (await post(batch)).json()).written,0,'retries do not inflate operation counts');
   const first=await (await server.call('/api/projects/p-log/oplog?limit=100')).json();assert.equal(first.entries.length,100);
   assert.equal(first.stats.total,730);assert.equal(first.nextOffset,100);

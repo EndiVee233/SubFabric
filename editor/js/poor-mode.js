@@ -10,34 +10,16 @@ function injectStyle() {
   const s = document.createElement('style');
   s.id = 'sf-pm-style';
   s.textContent = `
-  #sf-poor-mode .sf-ev-panel{width:min(760px,100%)}
-  #sf-poor-mode .sf-pm-tabs{display:flex;gap:8px;margin-bottom:4px}
-  #sf-poor-mode .sf-pm-tab{flex:1;padding:8px 12px;border:1px solid var(--line,#d8ddd9);border-radius:10px;background:var(--surface,#fff);color:var(--text,#1b201c);cursor:pointer;font:inherit;font-size:12.5px;font-weight:600}
-  #sf-poor-mode .sf-pm-tab:hover{background:var(--surface-2,#f3f5f3);border-color:var(--accent,#ff7a45)}
-  #sf-poor-mode .sf-pm-tab[aria-selected="true"]{border-color:var(--accent,#ff7a45);color:var(--accent-text,var(--accent,#ff7a45));box-shadow:inset 0 0 0 1px var(--accent,#ff7a45)}
-  #sf-poor-mode .sf-pm-info{margin:2px 0 4px;color:var(--muted,#6b756e);font-size:12px}
-  #sf-poor-mode .sf-pm-sec{display:grid;gap:6px}
-  #sf-poor-mode .sf-pm-lab{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:var(--muted,#6b756e)}
-  #sf-poor-mode textarea{width:100%;box-sizing:border-box;min-height:120px;resize:vertical;font:12px/1.55 ui-monospace,"Cascadia Mono",Consolas,monospace;padding:9px 12px;border:1px solid var(--line,#d8ddd9);border-radius:10px;background:var(--surface-2,#f3f5f3);color:var(--text,#1b201c)}
-  #sf-poor-mode textarea:focus{outline:2px solid var(--accent,#ff7a45);outline-offset:1px}
-  #sf-poor-mode textarea::placeholder{color:var(--muted,#6b756e)}
-  #sf-poor-mode .sf-pm-prompt{min-height:170px;max-height:260px}
-  #sf-poor-mode .sf-pm-status{font-size:12px;min-height:18px;color:var(--muted,#6b756e)}
-  #sf-poor-mode .sf-pm-done{color:var(--accent-text,var(--accent,#ff7a45));font-weight:600}
-  /* Windows UWP：近直角、完整点击区域、主题边框与焦点，复用 .btn 的 uwp 口径 */
-  .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab,
-  .sf-studio[data-design=uwp] #sf-poor-mode textarea{border-radius:2px}
-  .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab{min-height:32px;background:var(--surface);color:var(--text);border:1px solid var(--line);box-shadow:0 1px 2px #00000014}
-  .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab:hover{background:var(--surface-2);border-color:var(--accent)}
-  .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab[aria-selected="true"]{border-color:var(--accent);color:var(--accent-text,var(--accent));box-shadow:inset 0 0 0 1px var(--accent)}
-  .sf-studio[data-design=uwp] #sf-poor-mode .btn{min-height:32px;padding:7px 14px;border-radius:2px;background:var(--surface);color:var(--text);border:1px solid var(--line);box-shadow:0 1px 2px #00000014;font-size:12px;font-weight:600}
-  .sf-studio[data-design=uwp] #sf-poor-mode .btn:hover{background:var(--surface-2);border-color:var(--accent)}
-  .sf-studio[data-design=uwp] #sf-poor-mode .btn-mini{min-height:28px;padding:4px 9px;font-size:11px}
-  .sf-studio[data-design=uwp] #sf-poor-mode .btn-accent,
-  .sf-studio[data-design=uwp] #sf-poor-mode .btn-accent:hover{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
-  /* Material You：更圆的角 */
-  .sf-studio[data-theme-pack="material-you"] #sf-poor-mode .sf-pm-tab,
-  .sf-studio[data-theme-pack="material-you"] #sf-poor-mode textarea{border-radius:12px}
+  #sf-poor-mode .sf-pm-tabs{display:flex;gap:8px;margin-bottom:10px}
+  #sf-poor-mode .sf-pm-tab{flex:1;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:transparent;cursor:pointer;font:inherit;color:inherit}
+  #sf-poor-mode .sf-pm-tab[aria-selected="true"]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);font-weight:600}
+  #sf-poor-mode .sf-pm-info{margin:6px 0 10px;opacity:.85;font-size:13px}
+  #sf-poor-mode .sf-pm-sec{margin-bottom:12px}
+  #sf-poor-mode .sf-pm-lab{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:13px;font-weight:600}
+  #sf-poor-mode textarea{width:100%;box-sizing:border-box;min-height:120px;resize:vertical;font:12px/1.5 ui-monospace,Consolas,monospace;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2);color:inherit}
+  #sf-poor-mode .sf-pm-prompt{min-height:160px;max-height:240px}
+  #sf-poor-mode .sf-pm-status{font-size:13px;min-height:18px}
+  #sf-poor-mode .sf-pm-done{color:var(--accent);font-weight:600}
   `;
   document.head.appendChild(s);
 }
