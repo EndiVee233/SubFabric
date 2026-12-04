@@ -1758,6 +1758,66 @@
       ]
     },
     {
+      "file": "editor/js/poor-mode.js",
+      "literals": [
+        {
+          "value": "background:var(--surface,#fff)",
+          "count": 2,
+          "reason": "Poor-mode dialog scoped styles; light token fallbacks allowed by UI.md rule 1, same idiom as the export-video dialog."
+        },
+        {
+          "value": "background:var(--surface-2,#f3f5f3)",
+          "count": 2,
+          "reason": "Poor-mode dialog scoped styles; light token fallbacks allowed by UI.md rule 1, same idiom as the export-video dialog."
+        },
+        {
+          "value": "border-color:var(--accent,#ff7a45)",
+          "count": 2,
+          "reason": "Poor-mode dialog tab hover/selected border; accent token with the UI.md light fallback."
+        },
+        {
+          "value": "border-color:var(--line,#d8ddd9)",
+          "count": 1,
+          "reason": "Poor-mode dialog disabled tab hover border; line token with the UI.md light fallback."
+        },
+        {
+          "value": "border:1px solid var(--line,#d8ddd9)",
+          "count": 2,
+          "reason": "Poor-mode dialog tab/textarea border; line token with the UI.md light fallback."
+        },
+        {
+          "value": "box-shadow:0 1px 2px #00000014",
+          "count": 2,
+          "reason": "Poor-mode dialog UWP tile shadow; neutral 8% black depth cue, same idiom as existing UWP tiles."
+        },
+        {
+          "value": "box-shadow:inset 0 0 0 1px var(--accent,#ff7a45)",
+          "count": 1,
+          "reason": "Poor-mode dialog selected tab inset ring; accent selection indicator with light fallback."
+        },
+        {
+          "value": "color:var(--accent-text,var(--accent,#ff7a45))",
+          "count": 2,
+          "reason": "Poor-mode dialog selected tab/done text; readable accent-text token with accent fallback."
+        },
+        {
+          "value": "color:var(--muted,#6b756e)",
+          "count": 4,
+          "reason": "Poor-mode dialog info/label/status/placeholder text; muted token with the UI.md light fallback."
+        },
+        {
+          "value": "color:var(--text,#1b201c)",
+          "count": 2,
+          "reason": "Poor-mode dialog tab/textarea text; text token with the UI.md light fallback."
+        },
+        {
+          "value": "outline:2px solid var(--accent,#ff7a45)",
+          "count": 1,
+          "reason": "Poor-mode dialog textarea focus outline; accent focus ring per the UI.md dialog example."
+        }
+      ]
+    },
+    {
       "file": "editor/js/project.js",
       "literals": [
         {

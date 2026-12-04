@@ -20,6 +20,9 @@ function injectStyle() {
   if (document.getElementById('sf-pm-style')) return;
   const s = document.createElement('style');
   s.id = 'sf-pm-style';
+  /* 主题适配说明（放在模板串外：串内中文注释会被 i18n 文案扫描当成可见文案）：
+     Windows UWP 近直角、完整点击区域、主题边框与焦点，复用 .btn 的 uwp 口径；
+     Material You 更圆的角。 */
   s.textContent = `
   #sf-poor-mode .sf-ev-panel{width:min(760px,100%)}
   #sf-poor-mode .sf-pm-tabs{display:flex;gap:8px;margin-bottom:4px}
@@ -37,7 +40,6 @@ function injectStyle() {
   #sf-poor-mode .sf-pm-done{color:var(--accent-text,var(--accent,#ff7a45));font-weight:600}
   #sf-poor-mode .sf-pm-tab:disabled{opacity:.45;cursor:not-allowed}
   #sf-poor-mode .sf-pm-tab:disabled:hover{background:var(--surface,#fff);border-color:var(--line,#d8ddd9)}
-  /* Windows UWP：近直角、完整点击区域、主题边框与焦点，复用 .btn 的 uwp 口径 */
   .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab,
   .sf-studio[data-design=uwp] #sf-poor-mode textarea{border-radius:2px}
   .sf-studio[data-design=uwp] #sf-poor-mode .sf-pm-tab{min-height:32px;background:var(--surface);color:var(--text);border:1px solid var(--line);box-shadow:0 1px 2px #00000014}
@@ -49,7 +51,6 @@ function injectStyle() {
   .sf-studio[data-design=uwp] #sf-poor-mode .btn-mini{min-height:28px;padding:4px 9px;font-size:11px}
   .sf-studio[data-design=uwp] #sf-poor-mode .btn-accent,
   .sf-studio[data-design=uwp] #sf-poor-mode .btn-accent:hover{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
-  /* Material You：更圆的角 */
   .sf-studio[data-theme-pack="material-you"] #sf-poor-mode .sf-pm-tab,
   .sf-studio[data-theme-pack="material-you"] #sf-poor-mode textarea{border-radius:12px}
   `;

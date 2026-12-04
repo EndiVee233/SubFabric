@@ -11,15 +11,28 @@
 
 ## 1. 快速开始
 
-**接管基线（2026-11-06）**：项目结构与入口核对已完成且已验证；当前工作区功能完整验收仍为进行中。
-本地 Git 无有效 HEAD，已有 639 个索引新增条目（其中 25 个另有工作区修改）及 3 个未跟踪文件；
-接管时已记录文件哈希，保留全部已有工作，不能把索引或旧测试结果视为当前功能已验收。
-`main.js` 静态导入的 `style-preset.js` / `log-import.js` 仍未进入本地既有索引；当前 stage 已显式补入
-这两个既有模块、新工作量模块和 WhisperX worker。打包前仍须核对 manifest 的相对导入闭包，不以索引推断齐全。
-本次 Node 22.22.2 定向回归：7 组中 6 组最终通过；`electron-desktop-test` 首次临时目录 rename
-遇 EPERM，改用工作区隔离临时目录复跑通过；`ui-integration-test` 两次均在隔离服务就绪检查超时，尚未通过。
-报告位于 `_test/maintenance/takeover-*-20261106.json`（本机生成，不入库）。远程接管基线提交的 CI 成功
-仅属历史验证，不覆盖本机功能增量；本次未跑全量 JS、Python、真实 GUI、GPU/ASR、媒体导出或安装验收。
+**接管基线（2026-12-04）**：项目结构与入口核对已完成且已验证；当前工作区功能完整验收仍为进行中。
+`git fetch` 直连 GitHub 被重置，改用 GitHub API 取远程 `main` HEAD `a8ac59ff` 完整树，按 Git blob SHA-1
+逐文件比对：1,306 个远程文件中 1,300 个与工作区逐字节一致、0 缺失、6 个差异——4 个源码
+（`poor-mode.js`/`project.js`/`server.js`/`zh-CN.json`）严格落后于远程已提交修复，2 个仅行尾差异
+（`npu-mel-reference.json` 内容深度相等、`whisper-mdx-retry-test.mjs` 1 字节）；全部采用远程规范版，
+同步前备份在 `_test/maintenance/takeover-sync-20261204/local-backup/`（本机，不入库）。本地 Git 仍无有效 HEAD，
+639 个索引条目（历史遗留，未改动）、302 个未跟踪条目；未做本地暂存/提交/推送。本地独有工作全部保留：
+`tests/diarize-download-test.mjs`（从未入库，断言的 `downloadFilePowerShell`/`diarizeFileOk` 在工作区、
+远程历史与安装版均不存在，同步前即失败，原样保留待决）、`tests/jsmod/collab-{discovery,loopback,session}.js`
+镜像、`prototypes/storage-cleanup|uwp-home-redesign`、`output/` 报告与根目录临时脚本。
+远程 HEAD 的 JS CI 自穷人模式首个提交 `1519c92ce1` 起（含 HEAD）持续失败，本次定位并修复两处守卫：
+① i18n-coverage 把 `poor-mode.js` CSS 模板串内的中文注释当成可见文案、且漏登「未知阶段」键——注释移出
+模板串（CSS 规则不变）、词典追加该键；② theme-audit 清单过期（poor-mode/project/zh-CN 条目）且 21 条
+字面量未登记——按 UI.md 浅色回退口径登记 11 条例外并重新生成清单，差异已审阅（仅上述三文件条目变化）。
+另修复本地 stage 白名单缺口：索引快照后新增的 collab 族 7 文件与 `poor-mode`/`effect-schemes`/
+`subtitle-scheme-preview` 共 10 个模块未被 `desktop/stage.mjs` 显式补入，致 `electron-backend-smoke`
+自 11-01 旧 payload 起即失败（同步前已存在）；按既有机制补入后重新 stage（123 文件），两个 Electron 测试通过。
+本次 Node 22.22.2（随包）全量 JS 回归 **225 通过 / 8 部分 / 1 诊断 / 1 失败 / 2 排除**；唯一失败为上述
+孤儿 `diarize-download-test`（同步前已存在，非本次回归）；8 部分受私有夹具/GUI/Python/模型运行时限制，
+诊断项 `rows-timeline-test` 不计断言通过。定向 i18n-coverage/theme-audit/budget-mode/project-scheme/
+whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-20261204/`（本机，不入库）。
+本次未跑 Python、真实 GUI、GPU/ASR、媒体导出或安装验收；历史验证（含 2026-11-06 接管）不覆盖本次增量。
 
 - **当前桌面链路**：`SubFabric`（产品名与旧版一致），Windows x64 用 NSIS 安装，源码版本 `beta 1.5.13.4` / 文件版本
   `1.5.13.4`（npm `1.5.13-beta.4`）。两条链路的安装包命名分别为 `SubFabric-1.5.13.4-setup.exe` 与

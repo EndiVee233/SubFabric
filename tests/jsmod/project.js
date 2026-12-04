@@ -16,6 +16,7 @@ import { normalizeRegion, filterCues, regionSummary } from '../region.js';
 import { t } from './i18n.js';
 import { ico } from './icons.js';
 import { initWorkloadPanel } from './workload-panel.js';
+import { openPoorMode } from './poor-mode.js';
 import { stripEffectTagsSafe } from './postprocess.js';
 // ⚠ 原来这里漏了 import：perfRenderApplied / perfRenderResult 直接调 escapeHtml，
 //   而它只从 util.js 导出给 editor.js —— 结果是每次渲染"双引擎/性能测试"结果都抛
@@ -30,6 +31,27 @@ export function initProjects(ctx) {
     onProjectChanged = () => {}, waitForEffectSave = () => {}, readWorkloadItems } = ctx;
   const $ = (s) => document.querySelector(s);
   const studioUI = document.body?.classList?.contains('sf-studio') === true;
+  const alignmentPreferences = new WeakMap();
+  const alignmentLockLabel = 'OpenAI 必须开启对齐，生成逐词 ASS';
+
+  function syncRequiredAlignment(word, align, required) {
+    if (!word || !align) return;
+    for (const [input, enabled] of [[word, false], [align, true]]) {
+      const field = input.type === 'checkbox' ? 'checked' : 'value';
+      const saved = alignmentPreferences.get(input);
+      if (required) {
+        if (!saved) alignmentPreferences.set(input, { value: input[field], disabled: input.disabled, title: input.title });
+        input[field] = field === 'checked' ? enabled : (enabled ? '1' : '0');
+        input.disabled = true;
+        input.title = t(alignmentLockLabel);
+      } else if (saved) {
+        input[field] = saved.value;
+        input.disabled = saved.disabled;
+        input.title = saved.title;
+        alignmentPreferences.delete(input);
+      }
+    }
+  }
 
   let lastSavedText = '';      // 上次保存成功的字幕内容(脏检查用)
   let saveTimer = 0;
@@ -254,18 +276,21 @@ export function initProjects(ctx) {
     const oldLabel = btn ? btn.textContent : '';
     if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
     try {
+      const trFields = {
+        provider: e.provider ? e.provider.value : undefined,
+        model: e.model ? e.model.value.trim() : undefined,
+        prompt: e.prompt ? e.prompt.value : undefined,
+      };
+      /* 详情页改的是**本稿件**的参数；新建页还没有稿件，改的才是全局默认。 */
+      const dtPid = scope === 'dt' && state.project && state.project.id;
       const jobs = [
-        fetch('/api/translate/config', {
+        fetch(dtPid ? `/api/projects/${encodeURIComponent(dtPid)}/translate-config` : '/api/translate/config', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            provider: e.provider ? e.provider.value : undefined,
-            model: e.model ? e.model.value.trim() : undefined,
-            prompt: e.prompt ? e.prompt.value : undefined,
-          }),
+          body: JSON.stringify(trFields),
         }),
       ];
       if (e.asr && e.asr.value) {
-        jobs.push(fetch('/api/asr/select', {
+        jobs.push(fetch(dtPid ? `/api/projects/${encodeURIComponent(dtPid)}/asr-config` : '/api/asr/select', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ modelId: e.asr.value }),
         }));
@@ -290,7 +315,10 @@ export function initProjects(ctx) {
   }
   for (const scope of ['np', 'dt']) {
     const e = genEls(scope);
-    if (scope === 'np' && e.asr) e.asr.addEventListener('change', () => npSyncVibeVoice());
+    if (scope === 'np' && e.asr) e.asr.addEventListener('change', () => {
+      npSyncVibeVoice();
+      npMaybeEnable();
+    });
     if (e.save) e.save.addEventListener('click', () => genSave(scope));
     for (const k of ['provider', 'model', 'prompt']) {
       const el = e[k];
@@ -353,6 +381,7 @@ export function initProjects(ctx) {
   }
 
   let detailProjectId = '';
+  let detailProject = null;
   let detailSource = null;
   const detailForm = $('#detail-form');
   const detailName = $('#detail-name');
@@ -463,6 +492,7 @@ export function initProjects(ctx) {
     $('#detail-format').textContent = String((project.subtitle && project.subtitle.format) || (project.draft ? '初稿' : '—')).toUpperCase();
     $('#detail-created').textContent = fmtDate(project.createdAt) || '—';
     $('#detail-modified').textContent = fmtDate(project.modifiedAt) || '—';
+    detailProject = project;
     // 稿件预览：从链接创建的项目带 source（标题/作者/简介/缩略图），本地文件没有
     detailSource = project.source || null;
     fillDetailPreview(detailSource, project.coverAvailable);
@@ -1094,12 +1124,24 @@ export function initProjects(ctx) {
   let listAnim = false;                             // 入场动画开关(轮询刷新时不重播, 否则每 1.5s 抖一次)
   const lastSig = new Map();                        // 项目 id → 上次渲染内容的签名(定点更新用)
   const pctAnimations = new WeakMap();              // 新进度使旧动画失效，避免快速轮询时两个动画互相写数字
+  function draftModelLabel(draft) {
+    const id = String(draft?.usedModelId || draft?.modelId || draft?.engine || '').toLowerCase();
+    if (id.includes('whisper')) return 'Whisper';
+    if (id.includes('qwen')) return 'Qwen';
+    if (id.includes('parakeet') || ['crispasr', 'openvino', 'dual'].includes(id)) return 'Parakeet';
+    if (id === 'gpt-transcribe' || id === 'openai-asr') return 'OpenAI';
+    if (id.startsWith('bcut')) return t('必剪');
+    if (id.startsWith('capcut')) return t('剪映');
+    if (id.startsWith('vibevoice')) return 'VibeVoice';
+    return draft?.usedModelId || draft?.modelId || '';
+  }
+
   /** 结构字段变化才重建卡片；进度、消息与修改时间就地更新，避免每次 touchMeta 重建动画。 */
   function cardSig(p) {
     const dr = p.draft || null;
     return [p.name, p.format, p.videoExists ? 1 : 0, p.fetching ? 1 : 0, p.playbackSource?.url, p.hasAudio,
       (p.prepare && p.prepare.status) || '', p.video && p.video.name, p.subName || '',
-      dr ? [dr.status, dr.stage, dr.pendingTranslate, dr.lines,
+      dr ? [dr.status, dr.stage, dr.pendingTranslate, dr.lines, dr.usedModelId, dr.modelId, dr.engine,
         dr.translated ? 1 : 0, dr.skippedTranslate ? 1 : 0].join('|') : '',
     ].join('\u0001');
   }
@@ -1235,7 +1277,11 @@ export function initProjects(ctx) {
           || (dr.status === 'done' && !dr.translated && !!dr.needTranslate)) && !dr.skippedTranslate;
         const retryLabel = paused ? (dr.pendingTranslate ? '重试' : '开始翻译') : '重试';
         progBtn = '<button type="button" class="btn pc-details">更多</button>';
-        if (canRetry) progBtn += `<button type="button" class="btn btn-accent pc-retry">${esc(retryLabel)}</button>`;
+        if (canRetry) {
+          progBtn += `<button type="button" class="btn btn-accent pc-retry">${esc(retryLabel)}</button>`;
+          // 穷人模式只覆盖语义分句/翻译；还没走到这两步（ASR/对齐等）不显示，避免误导
+          if (/分句|翻译/.test(dr.failedStage || dr.stage || '')) progBtn += `<button type="button" class="btn pc-poor" title="付费接口不可用时：复制提示词到任意外部工作流，再把结果粘贴回来">穷人模式</button>`;
+        }
         else if (dr.skippedTranslate) progBtn += '<button type="button" class="btn pc-trans">翻译</button>';
       } else if (st) {
         stChip = ` <span class="pc-st st-${p.prepare.status}">${st}</span>`;
@@ -1244,10 +1290,14 @@ export function initProjects(ctx) {
       const fmt = p.format;
       const badge = fmt === 'srt' ? 'SRT' : (fmt === 'ass' ? 'ASS' : (dr ? '初稿' : 'ASS'));
       const locked = !!dr && !hasSub;           // 还没有字幕文件时进去也没内容可读（失败在识别阶段就是这种）
+      // 翻译没跑完（穷人模式/重试续翻中、部分译文、翻译失败）不算可编辑：进去也是半份字幕
+      const translateIncomplete = !!dr && !dr.skippedTranslate && !!dr.needTranslate && !dr.translated;
       const missingTag = mediaAvailable ? '' : ` <span class="pc-missing">${ico('alert')}找不到这个视频</span>`;
       /* UWP 设计稿的 cover/body/badges/actions：状态与“可编辑”放在独立 badges 行，
          标题只保留项目名，避免徽标挤进标题造成换行。 */
-      const badges = `${stChip}${hasSub && !locked ? `<span class="pc-st st-done">${t('可编辑')}</span>` : ''}`;
+      const badges = `${stChip}${hasSub && !locked && !translateIncomplete ? `<span class="pc-st st-done">${t('可编辑')}</span>` : ''}`;
+      const modelLabel = draftModelLabel(dr);
+      const modelBadge = modelLabel ? `<span class="pc-asr" title="${esc(dr.usedModelId || dr.modelId || modelLabel)}">${esc(modelLabel)}</span>` : '';
       card.innerHTML = `
         <span class="pc-badge ${fmt === 'srt' ? 'srt' : ''}">${badge}</span>
         <div class="pc-main">
@@ -1260,6 +1310,7 @@ export function initProjects(ctx) {
           ${progBtn}
           <button type="button" class="btn btn-accent pc-open" ${locked ? 'disabled' : ''}>打开</button>
           <button type="button" class="btn pc-del ico-only" title="删除项目（音频、波形、字幕副本一起删）" aria-label="删除项目">${ico('trash')}</button>
+          ${modelBadge}
         </div>`;
       /* 处理中（提取/识别/翻译还没跑完）点卡片进**详情页**看进度；完成后再进编辑器。
        * 以前只有"还没字幕"时才拦，识别中已有部分字幕的卡片会直接跳编辑器，
@@ -1288,6 +1339,8 @@ export function initProjects(ctx) {
       if (tb) tb.addEventListener('click', (e) => { e.stopPropagation(); requestTranslate(p.id); });
       const rb = card.querySelector('.pc-retry');
       if (rb) rb.addEventListener('click', (e) => { e.stopPropagation(); requestRetry(p.id); });
+      const pb = card.querySelector('.pc-poor');
+      if (pb) pb.addEventListener('click', (e) => { e.stopPropagation(); openPoorMode(p.id, { toast, refresh: renderList }, p.draft); });
       card.querySelector('.pc-del').addEventListener('click', (e) => {
         e.stopPropagation();
         panel.showConfirm('删除项目',
@@ -1499,7 +1552,11 @@ export function initProjects(ctx) {
     const label = btn.textContent;
     btn.disabled = true; btn.textContent = '重试中…';
     try {
-      const r = await fetch('/api/projects/' + dpId + '/retry', { method: 'POST' });
+      const sel = document.querySelector('#dt-model-sel');
+      const r = await fetch('/api/projects/' + dpId + '/retry', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId: sel ? sel.value : '' }),
+      });
       const m = await r.json();
       if (!r.ok) { toast(m.error || '重试失败', 4600); return; }
       const from = m.from === 'translate' ? '翻译' : (m.from === 'asr' ? '语音识别' : (m.from === 'reseg' ? '语义分句' : '音频提取'));
@@ -1630,8 +1687,9 @@ export function initProjects(ctx) {
       const sel = $('#bd-model');
       if (sel) {
         sel.innerHTML = models.length
-          ? models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name || m.id)}</option>`).join('')
+          ? models.map(m => `<option value="${escapeHtml(m.id)}" data-requires-alignment="${m.requiresAlignment ? '1' : '0'}">${escapeHtml(m.name || m.id)}</option>`).join('')
           : '<option value="">没有可用模型</option>';
+        bdSyncAlignment();
       }
       const items = ps.map(p => ({ id: p.id, name: p.name, meta: [p.video && p.video.name, p.duration ? fmtTime(p.duration) : ''].filter(Boolean).join(' · '), checked: true }));
       bdRenderList(items, false);
@@ -1690,6 +1748,11 @@ export function initProjects(ctx) {
     }
   }
   $('#btn-batch-draft')?.addEventListener('click', () => { location.hash = '#/batch'; });
+  function bdSyncAlignment() {
+    const option = $('#bd-model')?.selectedOptions[0];
+    syncRequiredAlignment($('#bd-word'), $('#bd-align'), option?.dataset.requiresAlignment === '1');
+  }
+  $('#bd-model')?.addEventListener('change', bdSyncAlignment);
   $('#bd-close')?.addEventListener('click', () => { const ov = $('#batch-draft-overlay'); if (ov) ov.hidden = true; });
   $('#bd-start')?.addEventListener('click', async () => {
     if (bdBusy) return;
@@ -1707,6 +1770,7 @@ export function initProjects(ctx) {
           modelId,
           wordLevel: !!($('#bd-word') && $('#bd-word').checked),
           align: !!($('#bd-align') && $('#bd-align').checked),
+          extremeReseg: !!$('#bd-extreme-reseg')?.checked,
           speakers: !!($('#bd-speakers') && $('#bd-speakers').checked),
         } }),
       });
@@ -1783,6 +1847,7 @@ export function initProjects(ctx) {
         sel.innerHTML = (extra ? extra : '') + (options || '<option value="">没有可用模型</option>');
         if (old && [...sel.options].some(o => o.value === old)) sel.value = old;
       }
+      batchSyncAlignment();
       for (const [id, extra] of [['#batch-scheme', '<option value="">跟随当前方案</option>'], ['#batch-item-scheme', '<option value="">跟随默认</option>']]) {
         const sel = $(id);
         if (!sel) continue;
@@ -1794,22 +1859,41 @@ export function initProjects(ctx) {
       toast('读取批量初稿设置失败：' + ((e && e.message) || e), 4600);
     }
   }
+  function batchRequiresAlignment(modelId) {
+    return batchState.models.some(model => model.id === modelId && model.requiresAlignment);
+  }
+  function batchSyncAlignment() {
+    const modelId = $('#batch-model')?.value;
+    syncRequiredAlignment($('#batch-word'), $('#batch-align'), batchRequiresAlignment(modelId));
+  }
+  function batchItemSyncAlignment() {
+    const modelId = $('#batch-item-model')?.value || $('#batch-model')?.value;
+    syncRequiredAlignment($('#batch-item-word'), $('#batch-item-align'), batchRequiresAlignment(modelId));
+  }
   function batchGlobalOptions() {
+    const requested = id => {
+      const input = $(id);
+      return input ? (alignmentPreferences.get(input)?.value ?? input.checked) : false;
+    };
     return {
       modelId: ($('#batch-model') || {}).value || '',
       schemeId: ($('#batch-scheme') || {}).value || '',
-      wordLevel: !!($('#batch-word') && $('#batch-word').checked),
-      align: !!($('#batch-align') && $('#batch-align').checked),
+      wordLevel: requested('#batch-word'),
+      align: requested('#batch-align'),
+      extremeReseg: !!$('#batch-extreme-reseg')?.checked,
       speakers: !!($('#batch-speakers') && $('#batch-speakers').checked),
     };
   }
   function batchEffective(item, global) {
     const pick = (v, fallback) => v === null || v === undefined ? fallback : v;
+    const modelId = item.modelId || global.modelId;
+    const required = batchRequiresAlignment(modelId);
     return {
-      modelId: item.modelId || global.modelId,
+      modelId,
       schemeId: item.schemeId || global.schemeId,
-      wordLevel: pick(item.wordLevel, global.wordLevel),
-      align: pick(item.align, global.align),
+      wordLevel: !required && pick(item.wordLevel, global.wordLevel),
+      align: required || pick(item.align, global.align),
+      extremeReseg: pick(item.extremeReseg, global.extremeReseg),
       speakers: pick(item.speakers, global.speakers),
     };
   }
@@ -1819,7 +1903,7 @@ export function initProjects(ctx) {
     for (const file of videos) {
       batchState.items.push({
         id: ++batchState.seq, file, name: file.name.replace(/\.[^.]+$/, ''), status: 'queued',
-        pct: 0, message: '', modelId: null, schemeId: null, wordLevel: null, align: null, speakers: null,
+        pct: 0, message: '', modelId: null, schemeId: null, wordLevel: null, align: null, speakers: null, extremeReseg: null,
       });
     }
     batchRender();
@@ -1828,23 +1912,31 @@ export function initProjects(ctx) {
     const item = batchState.items[index];
     if (!item || batchState.running) return;
     batchState.editing = item;
+    syncRequiredAlignment($('#batch-item-word'), $('#batch-item-align'), false);
     $('#batch-item-name').textContent = item.name || item.file?.name || '';
     const set = (id, value) => { const el = $(id); if (el) el.value = value == null ? '' : String(value); };
     set('#batch-item-model', item.modelId || '');
     set('#batch-item-scheme', item.schemeId || '');
     set('#batch-item-word', item.wordLevel == null ? '' : (item.wordLevel ? '1' : '0'));
     set('#batch-item-align', item.align == null ? '' : (item.align ? '1' : '0'));
+    set('#batch-item-extreme-reseg', item.extremeReseg == null ? '' : (item.extremeReseg ? '1' : '0'));
     set('#batch-item-speakers', item.speakers == null ? '' : (item.speakers ? '1' : '0'));
+    batchItemSyncAlignment();
     const ov = $('#batch-item-overlay'); if (ov) ov.hidden = false;
   }
   function batchSaveItem() {
     const item = batchState.editing;
     if (!item) return;
-    const tri = id => { const v = ($(id) || {}).value; return v === '' ? null : v === '1'; };
+    const tri = id => {
+      const input = $(id);
+      const value = alignmentPreferences.get(input)?.value ?? input?.value;
+      return value === '' ? null : value === '1';
+    };
     item.modelId = ($('#batch-item-model') || {}).value || null;
     item.schemeId = ($('#batch-item-scheme') || {}).value || null;
     item.wordLevel = tri('#batch-item-word');
     item.align = tri('#batch-item-align');
+    item.extremeReseg = tri('#batch-item-extreme-reseg');
     item.speakers = tri('#batch-item-speakers');
     batchState.editing = null;
     const ov = $('#batch-item-overlay'); if (ov) ov.hidden = true;
@@ -1895,16 +1987,12 @@ export function initProjects(ctx) {
         if (!up.ok || !um.path) throw new Error(um.error || ('上传失败 HTTP ' + up.status));
         const opts = batchEffective(item, global);
         const desiredScheme = opts.schemeId || originalScheme;
-        if (desiredScheme && desiredScheme !== batchState.activeScheme) {
-          const act = await fetch('/api/translate/schemes/' + encodeURIComponent(desiredScheme) + '/activate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-          if (!act.ok) { const am = await act.json().catch(() => ({})); throw new Error(am.error || '切换翻译方案失败'); }
-          batchState.activeScheme = desiredScheme;
-        }
         const payload = {
           name: item.name, video: { path: um.path, name: um.name || item.file.name }, draft: true,
-          modelId: opts.modelId, wordLevel: opts.wordLevel, align: opts.align,
+          modelId: opts.modelId, wordLevel: opts.wordLevel, align: opts.align, extremeReseg: opts.extremeReseg,
           speakers: opts.speakers && opts.wordLevel, speakerCount: 6, confidence: 'full',
         };
+        if (desiredScheme) payload.translateSchemeId = desiredScheme;
         if (payload.wordLevel || payload.align) payload.karaokeStyle = 'color';
         const r = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
         const m = await r.json().catch(() => ({}));
@@ -1921,10 +2009,6 @@ export function initProjects(ctx) {
       }
       batchRender();
     }
-    if (originalScheme && batchState.activeScheme !== originalScheme) {
-      try { await fetch('/api/translate/schemes/' + encodeURIComponent(originalScheme) + '/activate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); } catch {}
-      batchState.activeScheme = originalScheme;
-    }
     batchState.running = false;
     batchState.stop = false;
     batchRender();
@@ -1935,6 +2019,8 @@ export function initProjects(ctx) {
   $('#batch-files')?.addEventListener('change', (e) => {
     batchAddFiles(e.target.files || []); e.target.value = '';
   });
+  $('#batch-model')?.addEventListener('change', batchSyncAlignment);
+  $('#batch-item-model')?.addEventListener('change', batchItemSyncAlignment);
   $('#batch-start')?.addEventListener('click', batchStart);
   $('#batch-stop')?.addEventListener('click', () => { batchState.stop = true; toast('已请求停止：当前视频处理完后不再开始下一个', 4800); });
   $('#batch-clear')?.addEventListener('click', () => {
@@ -2360,7 +2446,7 @@ export function initProjects(ctx) {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
     stPresets = data.presets || [];
-    if (studioUI) { acceptSchemes(data); defaultSchemePrompt = data.defaultPrompt || ''; }
+    if (studioUI) { acceptSchemes(data); defaultSchemePrompt = data.defaultPrompt || ''; defaultResegPrompt = data.defaultResegPrompt || ''; }
     const drawerOpen = studioUI && schemeEls.drawer && !schemeEls.drawer.hidden && !schemeEls.drawer.inert;
     const selectedProvider = $('#st-provider').value;
     $('#st-provider').innerHTML = (studioUI ? '<option value="">选择服务商</option>' : '') + stPresets
@@ -2380,6 +2466,9 @@ export function initProjects(ctx) {
       if ($('#st-temp')) $('#st-temp').value = c.temperature ?? 0.3;
       if ($('#st-ctx')) $('#st-ctx').value = c.contextRows ?? 0;
       $('#st-prompt').value = c.prompt || data.defaultPrompt || '';
+      if ($('#st-reseg-prompt')) $('#st-reseg-prompt').value = c.resegPrompt || data.defaultResegPrompt || '';
+      if ($('#st-effort-translate')) $('#st-effort-translate').value = c.translateEffort || '';
+      if ($('#st-effort-reseg')) $('#st-effort-reseg').value = c.resegEffort || '';
       glLoad(c.glossary, c.glossaryLang);
     }
     // 方案列表/胶囊用的是刚拿到的 stPresets 与当前 provider，必须在这之后画
@@ -3330,12 +3419,152 @@ function openAiAsrKeyDialog(hasKey) {
   dialog.showModal();
 }
 
+function openAiFallbackDialog() {
+  const title = t('OpenAI 回退设置');
+  const dialog = document.createElement('dialog');
+  dialog.className = 'sf-ap-panel';
+  dialog.dataset.openaiFallbackPanel = '';
+  dialog.setAttribute('aria-label', title);
+  dialog.innerHTML = `
+    <form>
+      <div class="sf-ap-head"><div class="sf-ap-heading"><h2>${esc(title)}</h2></div></div>
+      <div class="sf-ap-body">
+        <label class="sf-ap-switch"><input type="checkbox" name="enabled" disabled> ${esc(t('空转录时尝试本地模型'))}</label>
+        <p class="sf-ap-note">${esc(t('OpenAI 尝试三次后，按下列顺序使用本地模型，不可用的模型会自动跳过。关闭后，未识别的分块会报错并提示重试。'))}</p>
+        <p class="sf-ap-note">${esc(t('可拖动模型排序，或用上移和下移按钮。保存后对下一次识别任务生效。'))}</p>
+        <ol class="sf-asr-fallback-order" aria-label="${esc(t('本地模型回退顺序'))}"></ol>
+      </div>
+      <div class="sf-ap-foot">
+        <span class="sf-ap-msg" role="status"></span>
+        <button type="button" class="btn" data-fallback-cancel>${esc(t('取消'))}</button>
+        <button type="submit" class="btn btn-accent" disabled>${esc(t('保存'))}</button>
+      </div>
+    </form>`;
+  const form = dialog.querySelector('form');
+  const enabled = form.elements.namedItem('enabled');
+  const list = form.querySelector('ol');
+  const msg = form.querySelector('[role="status"]');
+  const save = form.querySelector('[type="submit"]');
+  let order = [];
+  let names = new Map();
+  let dragged = '';
+  let saving = false;
+  const rowOf = event => event.target.closest('li[data-model]');
+  const clearDrop = () => list.querySelector('[data-drop-edge]')?.removeAttribute('data-drop-edge');
+  const render = () => {
+    const active = enabled.checked && !saving;
+    list.innerHTML = order.map((id, index) => {
+      const name = names.get(id);
+      return `<li data-model="${esc(id)}" draggable="${active}">
+        <span class="sf-asr-fallback-handle" aria-hidden="true">⠿</span>
+        <span class="sf-asr-fallback-name">${esc(name)}</span>
+        <button type="button" class="btn btn-mini" data-direction="-1" aria-label="${esc(t('上移') + ' ' + name)}"${active && index > 0 ? '' : ' disabled'}>${esc(t('上移'))}</button>
+        <button type="button" class="btn btn-mini" data-direction="1" aria-label="${esc(t('下移') + ' ' + name)}"${active && index < order.length - 1 ? '' : ' disabled'}>${esc(t('下移'))}</button>
+      </li>`;
+    }).join('');
+  };
+  const move = (id, index, direction) => {
+    const from = order.indexOf(id);
+    if (from < 0 || index < 0 || index >= order.length || index === from) return;
+    order.splice(from, 1);
+    order.splice(index, 0, id);
+    render();
+    if (direction) {
+      const row = list.children[index];
+      const button = row.querySelector(`[data-direction="${direction}"]:enabled`) || row.querySelector('button:enabled');
+      button?.focus();
+    }
+  };
+  list.addEventListener('click', event => {
+    const button = event.target.closest('button[data-direction]');
+    if (!button || !enabled.checked || saving) return;
+    const id = rowOf(event).dataset.model;
+    move(id, order.indexOf(id) + Number(button.dataset.direction), button.dataset.direction);
+  });
+  list.addEventListener('dragstart', event => {
+    const row = rowOf(event);
+    if (!enabled.checked || saving || !row || event.target.closest('button')) {
+      event.preventDefault();
+      return;
+    }
+    dragged = row.dataset.model;
+    event.dataTransfer.setData('text/plain', dragged);
+    event.dataTransfer.effectAllowed = 'move';
+  });
+  list.addEventListener('dragover', event => {
+    const row = rowOf(event);
+    if (!dragged || !row) return;
+    event.preventDefault();
+    clearDrop();
+    const { top, height } = row.getBoundingClientRect();
+    row.dataset.dropEdge = event.clientY >= top + height / 2 ? 'after' : 'before';
+    event.dataTransfer.dropEffect = 'move';
+  });
+  list.addEventListener('drop', event => {
+    const row = rowOf(event);
+    if (!dragged || !row) return;
+    event.preventDefault();
+    const from = order.indexOf(dragged);
+    const target = order.indexOf(row.dataset.model);
+    if (from !== target) {
+      const insertion = target + Number(row.dataset.dropEdge === 'after');
+      move(dragged, insertion - Number(from < insertion));
+    }
+    dragged = '';
+    clearDrop();
+  });
+  list.addEventListener('dragend', () => { dragged = ''; clearDrop(); });
+  list.addEventListener('dragleave', event => {
+    if (!list.contains(event.relatedTarget)) clearDrop();
+  });
+  enabled.addEventListener('change', render);
+  const request = async (options = {}) => {
+    const response = await fetch('/api/asr/openai-fallback', { ...options, signal: AbortSignal.timeout(10000) });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+    return data;
+  };
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (save.disabled || saving) return;
+    saving = save.disabled = enabled.disabled = true;
+    msg.textContent = t('保存中…');
+    render();
+    try {
+      await request({ method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: enabled.checked, order }) });
+      dialog.close();
+    } catch (e) {
+      msg.textContent = String(e.message || e);
+      saving = save.disabled = enabled.disabled = false;
+      render();
+    }
+  });
+  form.querySelector('[data-fallback-cancel]').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  msg.textContent = t('正在读取当前参数…');
+  request().then(data => {
+    order = [...data.order];
+    names = new Map(data.models.map(({ id, name }) => [id, name]));
+    enabled.checked = data.enabled;
+    save.disabled = enabled.disabled = false;
+    msg.textContent = '';
+    render();
+  }).catch(e => { msg.textContent = String(e.message || e); });
+}
+
 function initAsrParams() {
   const box = $('#sf-asr-catalog');
   if (!box || box.dataset.asrParamsBound) return;
   box.dataset.asrParamsBound = '1';
   box.addEventListener('click', (e) => {
-    const btn = e.target.closest('.sm-params, [data-openai-key]');
+    const btn = e.target.closest('.sm-params, [data-openai-key], [data-openai-fallback]');
+    if (btn?.dataset.openaiFallback === '1') {
+      openAiFallbackDialog();
+      return;
+    }
     if (btn?.dataset.openaiKey) {
       openAiAsrKeyDialog(btn.dataset.openaiKey === '1');
       return;
@@ -3553,7 +3782,10 @@ function modelRowHtml(m, d, dlOf) {
   } else if (m.ready) state = '<span class="sm-state ok">✓ 已就绪</span>';
   else state = `<span class="sm-state">未下载 · ${m.sizeMB} MB</span>`;
   if (dlThis) btn = '';
-  else if (m.engine === 'openai-asr') btn = `<button type="button" class="btn btn-mini" data-openai-key="${m.ready ? '1' : '0'}">${esc(t('配置 API Key'))}</button>`;
+  else if (m.engine === 'openai-asr') {
+    btn = `<button type="button" class="btn btn-mini" data-openai-fallback="1">${esc(t('回退设置'))}</button>
+      <button type="button" class="btn btn-mini" data-openai-key="${m.ready ? '1' : '0'}">${esc(t('配置 API Key'))}</button>`;
+  }
   else if (m.cloud) btn = '';       // 云端模型没有本地文件: 不给「下载/删除」按钮(服务端也拦了删除接口)
   else if (m.partial) {
     btn = `<button type="button" class="btn btn-mini sm-del" data-id="${esc(m.id)}" title="删除模型文件（释放磁盘）">删除</button>`;
@@ -4382,7 +4614,7 @@ async function renderAsrModels(providedStatus = null) {
 
   // Studio 使用独立命名方案；旧入口继续使用原来的单套配置。
   let savedSchemes = [], activeSchemeId = '', editingSchemeId = '', schemeKeyClear = false;
-  let schemeSaving = false, defaultSchemePrompt = '';
+  let schemeSaving = false, defaultSchemePrompt = '', defaultResegPrompt = '';
   let modelDiscovery, connectionTest;
   const modelDiscoverButton = $('#st-model-discover');
   const modelOptions = $('#st-model-options');
@@ -4466,6 +4698,8 @@ async function renderAsrModels(providedStatus = null) {
       prompt: $('#st-prompt').value,
       batchSize: Number($('#st-batch').value) || 75, temperature: Number($('#st-temp').value),
       contextRows: Number($('#st-ctx').value), activate: $('#st-scheme-activate').checked,
+      resegPrompt: $('#st-reseg-prompt').value,
+      translateEffort: $('#st-effort-translate').value, resegEffort: $('#st-effort-reseg').value,
     };
     const glossary = glSerialize();
     if (glossary !== loadedGlossary) payload.glossary = glSaveText(glossary);
@@ -4544,6 +4778,8 @@ async function renderAsrModels(providedStatus = null) {
     $('#st-key').placeholder = item?.hasKey ? '已保存（留空不修改）' : 'sk-…'; refreshKeyHint(item);
     $('#st-temp').value = item?.temperature ?? 0.3; $('#st-ctx').value = item?.contextRows ?? 0;
     $('#st-batch').value = item?.batchSize ?? 75; $('#st-prompt').value = item?.prompt || defaultSchemePrompt;
+    $('#st-reseg-prompt').value = item?.resegPrompt || defaultResegPrompt;
+    $('#st-effort-translate').value = item?.translateEffort || ''; $('#st-effort-reseg').value = item?.resegEffort || '';
     $('#st-scheme-activate').checked = !item || item.id === activeSchemeId;
     $('#st-drawer-msg').textContent = ''; $('#st-msg').textContent = '';
     glLoad(item?.glossary || '', item?.glossaryLang || '简体');
@@ -4706,7 +4942,8 @@ async function renderAsrModels(providedStatus = null) {
    * 这样配置文件可以安全备份/分享，不需要把凭证写进明文。 */
   const SCHEME_FILE_FORMAT = 'subfabric.translate-schemes';
   const schemeFileFields = ['name', 'provider', 'baseUrl', 'model', 'prompt',
-    'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows', 'hasKey'];
+    'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows', 'hasKey',
+    'resegPrompt', 'translateEffort', 'resegEffort'];
   function schemeExportJson(item) {
     const exported = Object.fromEntries(schemeFileFields.map(field => [field, item[field]]));
     return JSON.stringify({
@@ -5056,6 +5293,8 @@ async function renderAsrModels(providedStatus = null) {
       temperature: Number($('#st-temp').value),
       contextRows: Number($('#st-ctx').value) || 0,
       prompt: $('#st-prompt').value,
+      resegPrompt: $('#st-reseg-prompt').value,
+      translateEffort: $('#st-effort-translate').value, resegEffort: $('#st-effort-reseg').value,
     };
     const glossary = glSerialize();
     if (glossary !== loadedGlossary) payload.glossary = glSaveText(glossary);
@@ -5143,7 +5382,7 @@ async function renderAsrModels(providedStatus = null) {
   const npView = $('#np-view');
   const batchView = $('#batch-view');
   let npSubmitting = false;
-  let npSchemesLoaded = false, npSchemeBusy = false;
+  let npSchemesLoaded = false, npSchemeBusy = false, npPendingScheme = '';
   let npProviders = new Map();
   const npVideo = { path: '', name: '' };
   const npSub = { name: '', text: '' };
@@ -5227,6 +5466,7 @@ async function renderAsrModels(providedStatus = null) {
     add('#np-row-word', !draft);
     add('#np-row-align', !draft || !!(word && word.checked));
     add('#np-row-conf', !draft);
+    add('#np-row-extreme-reseg', !draft);
     add('#np-row-spk', !draft);
     for (const sel of ['#np-voice-group', '#np-cast-group']) add(sel, !draft);
     return entries;
@@ -5427,8 +5667,10 @@ async function renderAsrModels(providedStatus = null) {
     npVideoFile = null;
     npProbeSource = null;
     $('#np-name').value = '';
+    syncRequiredAlignment($('#np-word'), $('#np-align'), false);
     $('#np-word').checked = true;
     $('#np-remove-linebreaks').checked = true;
+    $('#np-extreme-reseg').checked = false;
     $('#np-word-desc').textContent = '开启 → 生成 ASS 逐词字幕';
     if ($('#np-align')) { $('#np-align').checked = false; delete $('#np-align').dataset.touched; }
     delete $('#np-word').dataset.touched;
@@ -5492,11 +5734,14 @@ async function renderAsrModels(providedStatus = null) {
     // 填了非法区间就别让点（提示已经在 npRegionFeedback 里给了）
     const regionOk = npReadRegion().ok;
     // 初稿模式必须有可用的识别模型（导入模式不需要）
-    const draftReady = npMode !== 'draft' || !!asrStatus.ready;
+    const model = npSelectedModel();
+    const missingRequiredAligner = npMode === 'draft' && model?.requiresAlignment && !npAlignerReady(model);
+    const draftReady = npMode !== 'draft' || (!!asrStatus.ready && !missingRequiredAligner);
     let why = '';
     if (!hasSource) why = npMode === 'draft' ? '先粘贴视频链接（或选择视频文件）' : '先选择要导入的字幕文件或项目包';
     else if (!hasSubOrPack) why = '先选择字幕文件或项目包';
     else if (!hasModel) why = '先在「语音识别」里选一个模型';
+    else if (missingRequiredAligner) why = npAlignerHint(model);
     else if (!regionOk) why = '时间区间无效：结束时间要晚于开始时间';
     else if (!draftReady) why = npModelBlockReason();
     $('#np-create').disabled = !!why;
@@ -5533,13 +5778,14 @@ async function renderAsrModels(providedStatus = null) {
       list.innerHTML = `<div class="np-scheme-empty"><b>还没有保存的翻译方案</b><p>创建一套方案后，新稿件会自动使用它翻译。</p><button type="button" class="btn btn-accent" id="np-scheme-create">创建方案</button></div>`;
       return;
     }
+    const effective = npPendingScheme || activeSchemeId;
     list.innerHTML = savedSchemes.map(item => {
-      const active = item.id === activeSchemeId;
+      const active = item.id === effective;
       let host = '';
       try { host = new URL(item.baseUrl).host; } catch { /* 本地/空地址 */ }
       return `<div class="np-scheme-card${active ? ' is-active' : ''}">
         <div class="np-scheme-main"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(npSchemeProviderName(item.provider))}${item.model ? ' · ' + escapeHtml(item.model) : ''}${host ? ' · ' + escapeHtml(host) : ''}</small></div>
-        <span class="np-scheme-state">${active ? '当前使用' : '可用'}</span>
+        <span class="np-scheme-state">${active ? (npPendingScheme ? '本稿件使用' : '跟随默认') : '可用'}</span>
         <button type="button" class="btn btn-mini${active ? '' : ' btn-accent'}" data-np-scheme="${escapeHtml(item.id)}"${active ? ' disabled' : ''}>${active ? '已选择' : '使用'}</button>
       </div>`;
     }).join('');
@@ -5554,16 +5800,40 @@ async function renderAsrModels(providedStatus = null) {
       list.innerHTML = '<div class="np-scheme-empty"><b>还没有保存的翻译方案</b><p>到「全局设置 → 翻译」里创建一套，项目会沿用它翻译。</p></div>';
       return;
     }
+    const projectScheme = (detailProject && detailProject.translateSchemeId) || (state.project && state.project.meta && state.project.meta.translateSchemeId) || '';
+    const effective = projectScheme || activeSchemeId;
     list.innerHTML = savedSchemes.map(item => {
-      const active = item.id === activeSchemeId;
+      const active = item.id === effective;
       let host = '';
       try { host = new URL(item.baseUrl).host; } catch { /* 本地/空地址 */ }
       return `<div class="np-scheme-card${active ? ' is-active' : ''}">
         <div class="np-scheme-main"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(npSchemeProviderName(item.provider))}${item.model ? ' · ' + escapeHtml(item.model) : ''}${host ? ' · ' + escapeHtml(host) : ''}</small></div>
-        <span class="np-scheme-state">${active ? '当前使用' : '可用'}</span>
+        <span class="np-scheme-state">${active ? (projectScheme ? '本稿件使用' : '跟随默认') : '可用'}</span>
         <button type="button" class="btn btn-mini${active ? '' : ' btn-accent'}" data-dt-scheme="${escapeHtml(item.id)}"${active ? ' disabled' : ''}>${active ? '已选择' : '使用'}</button>
       </div>`;
-    }).join('');
+    }).join('') + (projectScheme
+      ? '<div style="margin-top:6px"><button type="button" class="btn btn-mini" data-dt-scheme="">改回跟随全局默认</button></div>'
+      : '');
+  }
+  /* 只写本稿件：全局默认保持不变，别的稿件不受影响。 */
+  async function useDtScheme(id) {
+    const pid = detailProjectId || (state.project && state.project.id);
+    if (!pid) return;
+    try {
+      const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/translate-config`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ schemeId: id }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || '切换失败');
+      if (detailProject) { detailProject.translateSchemeId = d.translateSchemeId || ''; delete detailProject.translateOverride; }
+      if (state.project && state.project.meta) { state.project.meta.translateSchemeId = d.translateSchemeId || ''; delete state.project.meta.translateOverride; }
+      renderDtSchemes();
+      genTr = await (await fetch('/api/translate/config')).json();
+      genRender('dt');
+      toast(id ? '已设为本稿件方案（全局默认不变）' : '已改回跟随全局默认', 2800);
+    } catch (e) {
+      toast('切换本稿件方案失败：' + ((e && e.message) || e), 4200);
+    }
   }
   async function loadNpSchemes(force = false) {
     if (npSchemeBusy || (npSchemesLoaded && !force)) { renderNpSchemes(); return; }
@@ -5589,24 +5859,12 @@ async function renderAsrModels(providedStatus = null) {
       npSchemeBusy = false;
     }
   }
-  async function useNpScheme(id) {
-    if (npSchemeBusy) return;
-    npSchemeBusy = true;
-    try {
-      const r = await fetch('/api/translate/schemes/' + encodeURIComponent(id) + '/activate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.error || '切换失败');
-      savedSchemes = d.schemes || savedSchemes;
-      activeSchemeId = d.activeSchemeId || '';
-      renderNpSchemes();
-      genTr = await (await fetch('/api/translate/config')).json();
-      genRender('np');
-      toast('已选择翻译方案', 2400);
-    } catch (e) {
-      toast('切换翻译方案失败：' + ((e && e.message) || e), 4200);
-    } finally {
-      npSchemeBusy = false;
-    }
+  /* 新建页选方案只作用于**将要创建的这份稿件**，随创建请求带上，不改全局默认。 */
+  function useNpScheme(id) {
+    npPendingScheme = id === activeSchemeId ? '' : id;
+    renderNpSchemes();
+    setNpSchemeBadge();
+    toast(npPendingScheme ? '本稿件将使用此方案（全局默认不变）' : '本稿件跟随全局默认', 2800);
   }
   function openSchemeSettings() {
     settingsReturnRoute = '#/new';
@@ -5625,7 +5883,7 @@ async function renderAsrModels(providedStatus = null) {
   $('#dt-scheme-manage').addEventListener('click', openSchemeSettings);
   $('#dt-scheme-list').addEventListener('click', (e) => {
     const use = e.target.closest('[data-dt-scheme]');
-    if (use && !use.disabled) useNpScheme(use.dataset.dtScheme).then(renderDtSchemes);
+    if (use && !use.disabled) useDtScheme(use.dataset.dtScheme);
   });
   $('#np-scheme-list').addEventListener('click', (e) => {
     if (e.target.closest('#np-scheme-create')) { openSchemeSettings(); return; }
@@ -5723,6 +5981,15 @@ async function renderAsrModels(providedStatus = null) {
     const m = npSelectedModel();
     const vibe = (m && m.id === 'vibevoice-asr-4bit') || $('#np-model-sel')?.value === 'vibevoice-asr-4bit';
     const native = !m || m.nativeWordLevel !== false;
+    const required = !!m?.requiresAlignment;
+    syncRequiredAlignment(word, align, required);
+    if (required) {
+      rowAlign.hidden = false;
+      $('#np-word-desc').textContent = t(alignmentLockLabel);
+      $('#np-align-desc').textContent = t(npAlignerReady(m) ? alignmentLockLabel : npAlignerHint(m));
+      npSyncSpeakers();
+      return;
+    }
     if (vibe) {
       word.disabled = true; word.checked = false;
     } else if (!native) {
@@ -5737,8 +6004,7 @@ async function renderAsrModels(providedStatus = null) {
       align.disabled = true;
     } else {
       align.disabled = false;
-      if (m?.engine === 'openai-asr' && !align.dataset.touched) align.checked = false;
-      else if (!native && !align.dataset.touched) align.checked = true;
+      if (!native && !align.dataset.touched) align.checked = true;
     }
     if (word.checked) { align.checked = false; rowAlign.hidden = true; }
     else rowAlign.hidden = false;
@@ -6013,12 +6279,14 @@ async function renderAsrModels(providedStatus = null) {
           draft: true,
           wordLevel: !!$('#np-word').checked,
           align: !!($('#np-align') && $('#np-align').checked),
+          extremeReseg: !!$('#np-extreme-reseg')?.checked,
           modelId: $('#np-model-sel') ? $('#np-model-sel').value : '',
           speakers: !!($('#np-speakers') && $('#np-speakers').checked),
           speakerCount: parseInt($('#np-spk-count') ? $('#np-spk-count').value : '', 10) || 6,
           confidence: ($('#np-confidence') || {}).value || 'full',
           fetch: { url: npUrl, part: Math.max(1, parseInt((npPartEl || {}).value, 10) || 1) },
         };
+        if (npPendingScheme) payload0.translateSchemeId = npPendingScheme;
         if (payload0.wordLevel || payload0.align) payload0.karaokeStyle = 'color';
         if (payload0.speakers) localStorage.setItem('ss-role-annot', '1');
         const r0 = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload0) });
@@ -6109,6 +6377,7 @@ async function renderAsrModels(providedStatus = null) {
         payload.draft = true;
         payload.wordLevel = !!$('#np-word').checked;
         payload.align = !!($('#np-align') && $('#np-align').checked);
+        payload.extremeReseg = !!$('#np-extreme-reseg')?.checked;
         payload.modelId = $('#np-model-sel') ? $('#np-model-sel').value : '';
         payload.speakers = !!($('#np-speakers') && $('#np-speakers').checked);
         payload.speakerCount = parseInt($('#np-spk-count') ? $('#np-spk-count').value : '', 10) || 6;
@@ -6131,6 +6400,7 @@ async function renderAsrModels(providedStatus = null) {
         }
         if (clipped) toast(clipped.summary, 6000);
       }
+      if (npPendingScheme) payload.translateSchemeId = npPendingScheme;
       const r = await fetch('/api/projects', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)

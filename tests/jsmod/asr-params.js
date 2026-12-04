@@ -49,6 +49,9 @@ const PROFILES = {
       options: [{value: 'window', label: '每个识别窗口'}, {value: 'global', label: '整段音频（兼容）'}],
       help: '长音频建议按窗口归一化，避免响亮旁白影响后续轻声对话。' },
   ],
+  'whisper-npu': [
+    { key: 'language', label: '识别语言', type: 'select', default: 'en', options: LANGUAGE_OPTIONS_AUTO },
+  ],
   'whisperx': [
     { key: 'language', label: '识别语言', type: 'select', default: 'en', options: LANGUAGE_OPTIONS_AUTO,
       help: '英语对齐权重随模型下载；其它语言首次使用会下载对应对齐模型。' },
@@ -247,6 +250,7 @@ function summaryFor(model, values) {
     return `blank 惩罚 ${v.blankPenalty} · 单帧 ${v.maxSymbolsPerFrame} token · ${v.normalizationScope}`;
   }
   const v = resolveFor(model, values);
+  if (model && model.engine === 'whisper-npu') return `OpenVINO INT8 · Intel NPU · ${v.language}`;
   if (model && model.engine === 'whisperx') return `WhisperX · ${v.language} · 批量 ${v.batchSize} · ${v.computeType} · MDX ${v.vocalExtract ? '开' : '关'} · wav2vec2 对齐`;
   if (model && model.engine === 'faster-whisper') {
     return `VAD ${v.vad ? '开' : '关'} · 阈值 ${v.vadThreshold} · MDX ${v.vocalExtract ? '开' : '关'} · 逐词 ${v.wordTimestamps ? '开' : '关'}`;

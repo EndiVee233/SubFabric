@@ -22,9 +22,7 @@
  *    multitalker.py 拿不到词级时间时的兜底段）。这种段用整句当「一个词」补进词表（时间取
  *    [start, end]），否则 flattenWords 会把它整段吃掉 —— 分句这一步绝不能减少文本。
  *  - 极短碎片(<2词且<1s)并入下一句，免得「uh,」这种独行闪一下就没了。
- *  - **单批失败不拖垮整步**：某批（大喊大叫、标点给得过密的段落）几轮都做不出来时，不抛错结束整条流水线 ——
- *    只放弃这批（这些词不加标点、按停顿兜底），其余批次照常做完；只有**所有**批次都没成（模型配错/不可用）
- *    才抛错。另有一道抢救：密度异常时先"只保留句末标点"重判一次（逗号全丢往往就正常了）。
+ *  - 标点密度过高时可以只保留句末标点再校验。任何批次重试后仍失败，整个分句步骤报错。
  *  - **断点续跑**：每批成功就通过 opts.saveCheckpoint 落盘，重试/服务重启后按词表指纹跳过做过的批次 ——
  *    1.2 万词 = 52 批，重跑一遍要几分钟、几十次模型调用，不能每次重试都从头来。
  *  - 防小模型抽风: 标点密度合理性校验（每词都加逗号 → 判失败重试/拆批），见 llm-text.js 的 punctPairsSane。
@@ -38,9 +36,11 @@ const { punctPairsSane, LlmError } = require('./llm-text.js');
 
 /** LLM 允许返回的标点 */
 const SENT_PUNCT = new Set([',', '.', '?', '!', '…']);
+const EXTREME_PUNCT = new Set([...SENT_PUNCT, ';', ':', '—', '–']);
 
 /** 句末标点：一定切句 */
 const SENT_END_RE = /[.?!…]$/;
+const EXTREME_END_RE = /[,.;:?!…—–]$/;
 /** 句内停顿：只在整行过长时用来软折（逗号/分号/破折号） */
 const SOFT_END_RE = /[,;:—–]$/;
 
@@ -120,30 +120,54 @@ function repairFusedEnglishNumbers(segs) {
  *  其时间并入前一个词（前词 end 延到标点 end）。
  *  **整段没有 words 但有 text**（multitalker 的兜底段 / 云端某句没给词级时间）时，
  *  用整句当「一个词」补进来 —— 宁可切不细，也不能把这段文本丢掉。 */
-function flattenWords(segs) {
+function trailingPunctuation(token, marks) {
+  const match = String(token || '').match(/([,.;:?!…—–]+)(?:["'”’»\])}]*)$/);
+  if (!match) return '';
+  const mark = [...match[1]].reverse().find(p => marks.has(p));
+  return mark === '…' ? '.' : (mark || '');
+}
+
+function flattenWords(segs, extreme = false) {
   const words = [];
   for (const s of (segs || [])) {
     const before = words.length;
     for (const w of (s && s.words) || []) {
       if (!w) continue;
       const c = cleanWordText(w.word);
+      const punct = extreme ? trailingPunctuation(w.word, EXTREME_PUNCT) : '';
       if (!c) {
-        if (words.length) words[words.length - 1].end = Math.max(words[words.length - 1].end, w.end);
+        if (words.length) {
+          const prev = words[words.length - 1];
+          prev.end = Math.max(prev.end, w.end);
+          if (punct) prev.punct = punct;
+        }
         continue;
       }
-      words.push({ word: c, start: w.start, end: w.end });
+      words.push({ word: c, start: w.start, end: w.end, ...(punct ? { punct } : {}) });
     }
     if (words.length !== before) continue;                 // 这段有词级时间, 正常走
     const text = cleanWordText((s && s.text) || '');       // 只有标点的段不算内容, 丢掉无妨
     const start = Number(s && s.start), end = Number(s && s.end);
-    if (text && end > start) words.push({ word: text, start, end });
+    if (!text || !(end > start)) continue;
+    if (!extreme) { words.push({ word: text, start, end }); continue; }
+    // Text-only ASR has block timing. Use character offsets to place cue boundaries and
+    // keep these internal estimates out of exported word timings.
+    const body = String(s.text).trim();
+    const timeAt = offset => start + (end - start) * offset / body.length;
+    for (const token of body.matchAll(/\S+/g)) {
+      const word = cleanWordText(token[0]);
+      const punct = trailingPunctuation(token[0], EXTREME_PUNCT);
+      const endAt = timeAt(token.index + token[0].length);
+      if (word) words.push({ word, punct, start: timeAt(token.index), end: endAt, textBlock: s });
+      else if (punct && words.length > before) Object.assign(words.at(-1), { punct, end: endAt });
+    }
   }
   return words;
 }
 
 /** 兼容解析旧版 JSON 标点对 → 合法的 [[idx, punct], …]（升序、去重、范围校验）。
  *  默认纯文本格式由 parsePunctTextReply 解析；这里保留 JSON 仅用于旧模型/缓存兼容。 */
-function parsePunctReply(content, n) {
+function parsePunctReply(content, n, marks = SENT_PUNCT) {
   const { parseJsonArray } = require('./llm-text.js');
   const arr = parseJsonArray(content);
   if (!Array.isArray(arr)) return null;
@@ -153,7 +177,7 @@ function parsePunctReply(content, n) {
     const i = Number(it[0]);
     const p = String(it[1] || '').trim();
     if (!Number.isInteger(i) || i < 0 || i >= n) continue;
-    if (!SENT_PUNCT.has(p)) continue;
+    if (!marks.has(p)) continue;
     if (!seen.has(i)) seen.set(i, p === '…' ? '.' : p);   // 省略号按句号切
   }
   if (!seen.size) return null;
@@ -167,7 +191,7 @@ function parsePunctReply(content, n) {
  * `, . ? !`，程序再按词序映射回逐词时间轴。JSON 标点对仍由
  * parsePunctReply 兼容解析，便于旧模型/缓存平滑过渡。
  */
-function parsePunctTextReply(content, words, lo, hi) {
+function parsePunctTextReply(content, words, lo, hi, marks = SENT_PUNCT) {
   const { stripReasoning } = require('./llm-text.js');
   let text = stripReasoning(content);
   text = text.replace(/```(?:text|plaintext|markdown)?/gi, '').replace(/```/g, '').trim();
@@ -179,14 +203,6 @@ function parsePunctTextReply(content, words, lo, hi) {
     .replace(/^[.,!?;:…—–\-"'“”‘’(){}\[\]«»]+/, '')
     .replace(/[.,!?;:…—–\-"'“”‘’(){}\[\]«»]+$/, '')
     .toLowerCase();
-  const trailingPunct = (token) => {
-    const m = String(token || '').match(/([,.?!…]+)(?:["'”’»\])}]*)$/);
-    if (!m) return '';
-    const marks = m[1];
-    const end = [...marks].reverse().find(p => SENT_PUNCT.has(p));
-    return end === '…' ? '.' : (end || '');
-  };
-
   const tokens = text.match(/\S+/g) || [];
   const pairs = [];
   let si = 0;
@@ -201,13 +217,24 @@ function parsePunctTextReply(content, words, lo, hi) {
     if ((/^\d+$/.test(token) || /^\d+[.):、：-]$/.test(token))
       && si < src.length && Number(token.replace(/[.):、：-]$/, '')) === lo + si) continue;
     // 独立标点 token 贴回前一个词；模型偶尔会把句号单独换行。
-    if (/^[,.?!…]+$/.test(token)) {
-      const p = [...token].reverse().find(x => SENT_PUNCT.has(x));
-      if (p && si > 0) pairs.push([lo + si - 1, p === '…' ? '.' : p]);
+    if ([...token].every(mark => marks.has(mark))) {
+      if (si > 0) pairs.push([lo + si - 1, trailingPunctuation(token, marks)]);
       continue;
     }
-    if (si >= src.length || clean(token) !== clean(src[si].word)) return null;
-    const p = trailingPunct(token);
+    if (si >= src.length) return null;
+    const expected = clean(src[si].word);
+    if (marks === EXTREME_PUNCT && clean(token) !== expected) {
+      // Recover joined output such as "Wait,go!" only if the prefix is the exact source word.
+      const cut = [...token.matchAll(/[,.;:?!…—–]+(?=\p{L}|\d)/gu)]
+        .find(mark => clean(token.slice(0, mark.index)) === expected);
+      if (cut) {
+        const next = cut.index + cut[0].length;
+        tokens.splice(oi + 1, 0, token.slice(next));
+        token = token.slice(0, next);
+      }
+    }
+    if (clean(token) !== expected) return null;
+    const p = trailingPunctuation(token, marks);
     if (p) pairs.push([lo + si, p]);
     si++;
   }
@@ -219,10 +246,14 @@ function parsePunctTextReply(content, words, lo, hi) {
 }
 
 /** 把标点贴回词上（词尾直接拼，"pearl" → "pearl,"） */
-function applyPunct(words, pairs) {
+function applyPunct(words, pairs, extreme = false) {
   for (const [i, p] of (pairs || [])) {
-    if (words[i]) words[i].word += p;
+    if (words[i]) {
+      if (extreme) words[i].punct = p;
+      else words[i].word += p;
+    }
   }
+  if (extreme) for (const w of words) if (w.punct) w.word += w.punct;
   return words;
 }
 
@@ -266,14 +297,20 @@ function planBatches(words) {
  * opts.splitOnComma === true 恢复旧行为（遇到逗号也切），供 settings 回退。
  */
 function groupResegWords(words, opts) {
-  const splitOnComma = !!(opts && opts.splitOnComma);
+  const splitOnComma = !!opts?.splitOnComma;
+  const endMark = opts?.extreme ? EXTREME_END_RE : SENT_END_RE;
   const raw = [];
   let cur = [];
   for (const w of (words || [])) {
     if (cur.length) {
       const prev = cur[cur.length - 1];
-      const split = SENT_END_RE.test(prev.word)
-        || (w.start - prev.end) > 0.8
+      const gap = w.start - prev.end;
+      // Text-only blocks have estimated positions, so use the shorter pause threshold
+      // only for measured word timings. Allow for floating-point roundoff at 0.5 s.
+      const splitForPause = opts?.extreme && !w.textBlock ? gap > 0.5 + 1e-9 : gap > 0.8;
+      const split = endMark.test(prev.word)
+        || prev.textBlock !== w.textBlock
+        || splitForPause
         || (splitOnComma && /,$/.test(prev.word));
       if (split) { raw.push(cur); cur = []; }
     }
@@ -284,6 +321,30 @@ function groupResegWords(words, opts) {
   const out = [];
   for (const g of raw) for (const part of softFold(g)) out.push(part);
   return out;
+}
+
+/** Reserve the entire last sentence before display wrapping or merging tiny fragments. */
+function reserveLastSentence(words, onCarry) {
+  let start = words.length - 1;
+  while (start > 0) {
+    const prev = words[start - 1];
+    if (SENT_END_RE.test(prev.word) || words[start].start - prev.end > 0.8) break;
+    start--;
+  }
+  onCarry(words.length ? groupsToSegments([words.splice(start)]) : []);
+}
+
+/** Very short inputs bypass the LLM. Their original cue boundaries remain available. */
+function shortInput(segments, onCarry) {
+  if (!onCarry) return segments;
+  let start = Math.max(0, segments.length - 1);
+  while (start > 0) {
+    const prev = segments[start - 1];
+    if (SENT_END_RE.test(String(prev.text || '').trim()) || segments[start].start - prev.end > 0.8) break;
+    start--;
+  }
+  onCarry(segments.slice(start));
+  return segments.slice(0, start);
 }
 
 /** 把过长的组折成多段：30 词 / 10 秒以内为一段；折点优先取段内最后一个逗号 */
@@ -316,6 +377,44 @@ function softFold(group) {
   return [head].concat(softFold(tail));
 }
 
+const textSentences = new Intl.Segmenter(undefined, { granularity: 'sentence' });
+const textWords = new Intl.Segmenter(undefined, { granularity: 'word' });
+
+/** 只有块级时间的转录：用原文句读与长行规则分句，在本块内按文字位置估算句级时间。 */
+function resegTextOnly(segs, { splitOnComma = false } = {}) {
+  const out = [];
+  for (const seg of segs || []) {
+    const text = String(seg.text || '').replace(/\s+/g, ' ').trim();
+    const start = Number(seg.start), end = Number(seg.end);
+    if (!text || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    const timeAt = index => index === text.length ? end : start + (end - start) * (index / text.length);
+    for (const { segment, index } of textSentences.segment(text)) {
+      const starts = [...textWords.segment(segment)].filter(part => part.isWordLike).map(part => part.index);
+      const cuts = [0, ...starts.slice(1), segment.length];
+      let units = [];
+      for (let i = 0; i < cuts.length - 1; i++) {
+        const from = index + cuts[i], to = index + cuts[i + 1];
+        const word = text.slice(from, to).trim().replace(/，$/, ',');
+        units.push({ word, start: timeAt(from), end: timeAt(to), from, to });
+        if (splitOnComma && word.endsWith(',')) {
+          appendTextCues(out, text, units);
+          units = [];
+        }
+      }
+      appendTextCues(out, text, units);
+    }
+  }
+  return out;
+}
+
+function appendTextCues(out, text, units) {
+  for (const group of softFold(units)) {
+    const first = group[0], last = group[group.length - 1];
+    const body = text.slice(first.from, last.to).trim();
+    if (body) out.push({ start: first.start, end: last.end, text: body, words: [] });
+  }
+}
+
 /** 极短碎片（<2 词且 <1s）并入**更近**的一侧。
  *
  *  旧实现一律并进下一句：用户实测问句后面的「,Spoke」被并到下一句，下一句的文本和时间
@@ -345,7 +444,7 @@ function groupsToSegments(groups) {
     start: +ws[0].start.toFixed(3),
     end: +ws[ws.length - 1].end.toFixed(3),
     text: ws.map(w => w.word).join(' ').trim(),
-    words: ws.map(w => ({ word: w.word, start: +w.start.toFixed(3), end: +w.end.toFixed(3) })),
+    words: ws[0].textBlock ? [] : ws.map(w => ({ word: w.word, start: +w.start.toFixed(3), end: +w.end.toFixed(3) })),
   }));
   for (let i = 1; i < segs.length; i++) if (segs[i].start < segs[i - 1].end) segs[i].start = segs[i - 1].end;
   return segs;
@@ -365,62 +464,30 @@ const STRICT_PROMPT = '【极其重要】上一次的回复没有按原词逐字
   + '把输入词按原顺序完整复述一遍，只在需要的位置给词尾加 , . ? !；不要 JSON、编号、markdown 或解释。'
   + '不要给每个词都加逗号，只在真正需要停顿或断句的地方加。';
 
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const { setTimeout: delay } = require('node:timers/promises');
+const MAX_RESEG_RETRIES = 3;
+/* 限流是"根本没拿到输出"，不占用三次内容重试；按分钟窗口等，最多等这么多轮。 */
+const MAX_RATE_WAITS = 30;
+/* 思考模型的思维链和正文共用 max_tokens。只按词数估正文会让思考吃光额度、
+ * 正文为空（finish_reason=length）。这里额外留出思考余量，正文才挤得进来。 */
+const THINKING_HEADROOM = 32768;
+const MAX_RESEG_TOKENS = 131072;
+/* 思考几万字的批次远超默认 120s，按后台任务放宽，避免思考没写完就被掐断。 */
+const RESEG_TIMEOUT_MS = 300000;
 
-/**
- * 请一批词的标点。返回：
- *   { pairs }              —— 正常拿到标点对（索引是**全局**词序号）
- *   { pairs, salvaged }    —— 密度异常但抢救成功（只保留句末标点，逗号全丢）
- *   { failed: true, err }  —— 这批没做出标点（由调用方决定：拆半 / 放弃这批）
- *   null                   —— 输出被截断（直接交给调用方拆半，不浪费重试）
- *  重试策略按错误类型分流:
- *   · truncated（输出被截断）→ 直接返回 null 交给调用方拆批，不浪费重试
- *   · net/rate/timeout      → 指数退避（尊重 Retry-After）
- *   · format（解析不出来/密度异常）→ 换 strict 提示词再来
- */
-async function askBatch(chat, words, lo, hi, onProgress, label) {
-  const n = words.length;
+/** 只接受本区间内可映射回原词的标点。密集逗号可以丢弃，句末标点仍须来自模型。 */
+async function askBatch(chat, words, lo, hi, prompt, maxTokens, extreme) {
+  const marks = extreme ? EXTREME_PUNCT : SENT_PUNCT;
   const list = words.slice(lo, hi).map((w, k) => (lo + k) + ' ' + w.word).join('\n');
-  // 输出长度按"每个词都可能被标点"估：模型在大喊大叫的段落会给出很密的标点对，
-  // 低估就会被 max_tokens 截断，整批白白重来一次（实测 261 词的批 825 tokens 不够用）。
-  const maxTokens = Math.min(8192, Math.max(1024, Math.round((hi - lo) * 3) + 512));
-  let lastErr = '';
-  let dense = null;                                  // 解析出来但密度异常的最后一版, 留着抢救
-  for (const s of ['', STRICT_PROMPT]) {
-    for (let a = 0; a < 2; a++) {
-      try {
-        const content = await chat([{ role: 'system', content: s || SYS_PROMPT }, { role: 'user', content: list }],
-          { maxTokens, kind: 'reseg' });
-        // 首选纯文本解析；JSON 标点对作为兼容输入保留。
-        const pairs = parsePunctTextReply(content, words, lo, hi) || parsePunctReply(content, n);
-        if (!pairs) { lastErr = '未返回合法标点对: ' + String(content || '').slice(0, 160); }
-        else if (!punctPairsSane(pairs, hi - lo)) {
-          lastErr = `标点密度异常（${pairs.length} 个标点 / ${hi - lo} 词）—— 疑似"每词都加逗号"，已丢弃`;
-          dense = pairs;
-          console.error('[reseg] ' + lastErr);
-        } else return { pairs };
-      } catch (e) {
-        lastErr = String((e && e.message) || e);
-        const kind = e && e.kind;
-        if (kind === 'truncated') { lastErr = '输出被截断'; return null; }     // 交给调用方拆批
-        if (kind === 'net' || kind === 'rate' || kind === 'timeout') {
-          const wait = Math.min(8000, (e.retryAfter ? e.retryAfter * 1000 : 900 * Math.pow(3, a)));
-          await sleep(wait);
-        } else await sleep(600);
-      }
-    }
-  }
-  // 抢救: 密度异常通常是"逗号给太密"（喊叫、感叹的段落）—— 把逗号全丢掉、只留句末标点再判一次。
-  // 有标点总比整批退回"按停顿兜底"好，而且句末标点的密度天然低。
-  if (dense) {
-    const only = dense.filter(p => p[1] !== ',');
-    if (only.length && punctPairsSane(only, hi - lo)) {
-      console.error(`[reseg] 批次 ${label} 密度异常, 已抢救: 只保留句末标点（${only.length} 个 / ${hi - lo} 词）`);
-      return { pairs: only, salvaged: true };
-    }
-  }
-  console.error(`[reseg] 批次 ${label} 失败：${lastErr}`);
-  return { failed: true, err: lastErr };
+  const content = await chat([{ role: 'system', content: prompt }, { role: 'user', content: list }],
+    { maxTokens, kind: 'reseg', timeoutMs: RESEG_TIMEOUT_MS });
+  const pairs = parsePunctTextReply(content, words, lo, hi, marks)
+    || parsePunctReply(content, words.length, marks)?.filter(([i]) => i >= lo && i < hi);
+  if (!pairs?.length) throw new LlmError('未返回本批可用的标点', 'format');
+  if (extreme || punctPairsSane(pairs, hi - lo)) return { pairs };
+  const only = pairs.filter(p => p[1] !== ',');
+  if (only.length && punctPairsSane(only, hi - lo)) return { pairs: only, salvaged: true };
+  throw new LlmError(`标点密度异常（${pairs.length} 个标点 / ${hi - lo} 词）`, 'format');
 }
 
 /** 词表指纹：断点续跑的凭据（词数 + 首尾几个词），asr.json 换了就作废 */
@@ -442,46 +509,77 @@ function findSplit(words, lo, hi) {
   return best < 0 ? -1 : best + 1;                     // 拆点 = 下一批的 lo
 }
 
-/** 递归处理一个批次：失败就拆半（优先在停顿处拆），拆到 MIN_SPLIT_WORDS 为止。
- *  返回 { pairs[, salvaged][, partial] }（partial = 有一半没做出来，那半的词按停顿兜底）；
- *  两半都做不出来 → 返回 { failed: true }，由**调用方**决定这批怎么办（不再一路抛到顶）。 */
-async function resegRange(chat, words, lo, hi, depth, onProgress, label) {
-  const r = await askBatch(chat, words, lo, hi, onProgress, label);
-  if (r && !r.failed) return r;                        // { pairs } / { pairs, salvaged }
-  const len = hi - lo;
-  if (len > MIN_SPLIT_WORDS && depth < 4) {
-    let cut = findSplit(words, lo, hi);
-    if (cut < 0) cut = lo + Math.ceil(len / 2);
-    console.error(`[reseg] 批次 ${label} 拆半重试：${lo}-${cut - 1} / ${cut}-${hi - 1}`);
-    const head = await resegRange(chat, words, lo, cut, depth + 1, onProgress, `${label}a`);
-    const tail = await resegRange(chat, words, cut, hi, depth + 1, onProgress, `${label}b`);
-    const bad = (x) => !x || x.failed;
-    if (bad(head) && bad(tail)) return head || tail;   // 两半都不行 → 报失败（由调用方放弃这批）
-    return {
-      pairs: (bad(head) ? [] : head.pairs).concat(bad(tail) ? [] : tail.pairs),
-      salvaged: !!((head && head.salvaged) || (tail && tail.salvaged)),
-      partial: bad(head) || bad(tail),
-    };
+/** 同一批次的所有子区间共用三次重试。只有所有子区间成功后，调用方才会保存检查点。 */
+async function resegRange(chat, words, lo, hi, state, budget, label, extreme) {
+  const count = hi - lo;
+  let strict = false;
+  for (;;) {
+    state.signal?.throwIfAborted();
+    const maxTokens = Math.max(budget.min,
+      Math.min(MAX_RESEG_TOKENS, Math.max(1024, count * 3 + 512) + THINKING_HEADROOM));
+    const prompt = (strict ? STRICT_PROMPT : (state.prompt || SYS_PROMPT))
+      + (extreme ? ' Semicolons, colons and dashes may mark natural boundaries as well.' : '');
+    try {
+      return await askBatch(chat, words, lo, hi, prompt, maxTokens, extreme);
+    } catch (error) {
+      state.signal?.throwIfAborted();
+      if (error?.name === 'AbortError') throw error;
+      const kind = error?.kind || 'unknown';
+      const reason = error?.message || String(error);
+      if (kind === 'rate') {
+        state.rateWaits = (state.rateWaits || 0) + 1;
+        if (state.rateWaits > MAX_RATE_WAITS) return { failed: true, kind, err: reason };
+        state.onLog(`批次 ${label} 等待配额 ${state.rateWaits}/${MAX_RATE_WAITS}（${reason}）`);
+        const wait = error.retryAfter > 0 ? error.retryAfter * 1000
+          : Math.min(120000, 30000 * state.rateWaits);
+        await delay(wait, undefined, { signal: state.signal });
+        continue;
+      }
+      /* 确定性失败：Key 错、模型名错、地址错、内容审核 —— 重试和换提示词都是同一个结果，
+       * 白发三次请求只是浪费额度和时间。 */
+      if (kind === 'content_filter' || kind === 'http') return { failed: true, kind, err: reason };
+      if (state.retries >= MAX_RESEG_RETRIES) return { failed: true, kind, err: reason };
+      state.retries++;
+      state.onLog(`批次 ${label} 正在重试 ${state.retries}/${MAX_RESEG_RETRIES}（${reason}）`);
+      if (kind === 'truncated' && count > MIN_SPLIT_WORDS) {
+        const split = findSplit(words, lo, hi);
+        const cut = split > lo ? split : lo + Math.ceil(count / 2);
+        const head = await resegRange(chat, words, lo, cut, state, budget, label, extreme);
+        if (head.failed) return head;
+        const tail = await resegRange(chat, words, cut, hi, state, budget, label, extreme);
+        if (tail.failed) return tail;
+        return { pairs: head.pairs.concat(tail.pairs), salvaged: head.salvaged || tail.salvaged };
+      }
+      if (kind === 'truncated' || (kind === 'empty' && error.finishReason === 'length')) {
+        budget.min = Math.min(MAX_RESEG_TOKENS, Math.max(4096, maxTokens * 2));
+      }
+      if (kind === 'format') strict = true;
+      if (kind === 'net' || kind === 'timeout') {
+        const wait = error.retryAfter > 0 ? error.retryAfter * 1000 : 900 * 3 ** (state.retries - 1);
+        await delay(Math.min(120000, wait), undefined, { signal: state.signal });
+      }
+    }
   }
-  return { failed: true, err: (r && r.err) || '未知原因' };
 }
 
 /** 语义分句主入口。chat(messages, opts) → Promise<string>（llmChat 的包装）。
  *  opts.splitOnComma 恢复"逗号也切句"的旧行为；opts.onLog 写进度日志。
- *  opts.stats        收集统计（skipped / salvaged / partial / fromCheckpoint），调用方负责展示。
+ *  opts.stats        收集统计（salvaged / fromCheckpoint），调用方负责展示。
  *  opts.loadCheckpoint() / opts.saveCheckpoint(i, pairs, meta)  断点续跑（存储由调用方负责，
  *                    本模块保持纯净）：每批成功就落盘，重试 / 服务重启后跳过做过的批次。
- *  单个批次做不出来**不再拖垮整步**：这些词不加标点、按停顿兜底，其余批次照常；
- *  只有**所有批次**都没做出标点（模型根本不能用）才抛错。
+ *  任一批次失败即停止。完整成功的批次保存在检查点，供重试复用。
  *  词太少(<8)跳过 LLM 标点处理；入口仍会先修复有明确边界特征的英数粘连。 */
 async function resegWithLLM(chat, segs, onProgress, opts) {
   const repairedSegs = repairFusedEnglishNumbers(segs);
-  const words = flattenWords(repairedSegs);
-  if (words.length < 8) return repairedSegs;
   const o = opts || {};
+  const words = flattenWords(repairedSegs, o.extreme);
+  if (words.length < 8) {
+    if (o.onCarry) return shortInput(repairedSegs, o.onCarry);
+    return o.extreme && words.length
+      ? groupsToSegments(groupResegWords(applyPunct(words, [], true), o)) : repairedSegs;
+  }
   const onLog = o.onLog || (() => {});
   const stats = o.stats || {};
-  stats.skipped = stats.skipped || [];
   stats.salvaged = stats.salvaged || [];
   stats.fromCheckpoint = stats.fromCheckpoint || 0;
 
@@ -489,46 +587,46 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
   onLog(`切批方案：${words.length} 词 → ${batches.length} 批（批边界优先落在停顿处）`);
 
   // 断点续跑：上一轮已经做好的批次直接用（词表指纹对得上才算数）
-  const sig = wordsSig(words);
+  // 旧检查点可能把只完成一半的批次记成成功。
+  const sig = wordsSig(words) + '|strict-v1' + (o.extreme ? '|extreme' : '');
   const ck = (typeof o.loadCheckpoint === 'function') ? o.loadCheckpoint() : null;
   const done = (ck && ck.words === words.length && ck.sig === sig && ck.batches) ? ck.batches : {};
-  const doneIdx = Object.keys(done).filter(k => Array.isArray(done[k]));
+  const usable = batches.map(([lo, hi], i) => Array.isArray(done[i]) && done[i].length > 0
+    && done[i].every(p => Array.isArray(p) && Number.isInteger(p[0]) && p[0] >= lo && p[0] < hi
+      && (o.extreme ? EXTREME_PUNCT : SENT_PUNCT).has(p[1])));
+  const doneIdx = usable.filter(Boolean);
   if (doneIdx.length) {
     stats.fromCheckpoint = doneIdx.length;
     onLog(`断点续跑：${doneIdx.length}/${batches.length} 批上一轮已经做过，跳过`);
   }
 
+  const budget = { min: 0 };
   const allPairs = [];
   for (let b = 0; b < batches.length; b++) {
+    o.signal?.throwIfAborted();
     const [lo, hi] = batches[b];
     const label = `${b + 1}/${batches.length}`;
     let pairs = null;
-    if (Array.isArray(done[b])) {
+    if (usable[b]) {
       pairs = done[b];
     } else {
-      try {
-        const r = await resegRange(chat, words, lo, hi, 0, onProgress, label);
-        if (r && r.failed) {
-          stats.skipped.push({ label, err: r.err || '未知原因' });
-          onLog(`批次 ${label} 没做出标点（${String(r.err || '').slice(0, 80)}），这些词按停顿兜底`);
-        } else {
-          pairs = ((r && r.pairs) || []).filter(p => p[0] >= lo && p[0] < hi);   // 保险: 只接受本批范围内的标点
-          if (r.salvaged) stats.salvaged.push(label);
-          if (r.partial) stats.partial = (stats.partial || 0) + 1;
-        }
-      } catch (e) {
-        stats.skipped.push({ label, err: String((e && e.message) || e) });
-        onLog(`批次 ${label} 没做出标点（${String((e && e.message) || e).slice(0, 80)}），这些词按停顿兜底`);
-        pairs = null;
+      const r = await resegRange(chat, words, lo, hi, { retries: 0, onLog, signal: o.signal, prompt: o.prompt }, budget, label, o.extreme);
+      o.signal?.throwIfAborted();
+      if (r.failed) {
+        const error = `语义分句失败（批次 ${label}）：${r.err || '未知原因'}`;
+        onLog(error);
+        throw new LlmError(error, r.kind || 'format');
       }
+      pairs = r.pairs.filter(p => p[0] >= lo && p[0] < hi);
+      if (r.salvaged) stats.salvaged.push(label);
     }
-    if (pairs) {
-      allPairs.push(...pairs);
+    allPairs.push(...pairs);
+    if (!usable[b]) {
       if (typeof o.saveCheckpoint === 'function') {
         try { o.saveCheckpoint(b, pairs, { words: words.length, sig, total: batches.length, model: o.model || '' }); } catch {}
       }
       // 每批完成写一行日志：52 批要跑几分钟，没有这行用户只能看到进度条"不动"（实测被当成卡死）
-      if (!Array.isArray(done[b])) onLog(`批次 ${label} 完成（累计 ${hi}/${words.length} 词）`);
+      onLog(`批次 ${label} 完成（累计 ${hi}/${words.length} 词）`);
     }
     if (onProgress) {
       const frac = (b + 1) / batches.length;
@@ -536,17 +634,14 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
     }
   }
 
-  // 整批全军覆没 = 模型根本不能用（配错模型/额度/接口），这时抛错让用户去修，别静默退回引擎断句
-  if (batches.length && stats.skipped.length === batches.length) {
-    throw new LlmError(`语义分句失败（${batches.length} 批全部没做出标点）：${stats.skipped[0].err}`, 'format');
-  }
-  applyPunct(words, allPairs);
-  const groups = mergeTinyFrags(groupResegWords(words, o));
-  return groupsToSegments(groups);
+  applyPunct(words, allPairs, o.extreme);
+  if (o.onCarry) reserveLastSentence(words, o.onCarry);
+  const groups = groupResegWords(words, o);
+  return groupsToSegments(o.extreme ? groups : mergeTinyFrags(groups));
 }
 
 module.exports = {
-  SENT_PUNCT, cleanWordText, flattenWords, fusedEnglishNumberParts, repairFusedEnglishNumbers,
+  SENT_PUNCT, EXTREME_PUNCT, cleanWordText, flattenWords, fusedEnglishNumberParts, repairFusedEnglishNumbers,
   parsePunctReply, parsePunctTextReply, applyPunct, groupResegWords, mergeTinyFrags, groupsToSegments, resegWithLLM,
-  planBatches, softFold, wordsSig,
+  planBatches, softFold, wordsSig, resegTextOnly, DEFAULT_RESEG_PROMPT: SYS_PROMPT,
 };

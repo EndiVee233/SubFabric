@@ -9,6 +9,8 @@
 'use strict';
 
 const http = require('http');
+const https = require('https');
+const tls = require('tls');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -43,6 +45,10 @@ const gluedWordsMod = require('./glued-words.js');  // 扫"单词被粘住"(toes
 const assSentencesMod = require('./ass-sentences.js'); // 从 karaoke 式 ASS 还原"句子+逐词"(服务端, 无 DOM)
 const { AssDoc } = require('./js/ass.js');
 const karaokeMod = require('./js/karaoke.js');
+
+const { createCollabSession } = require('./collab-session.js');
+const { startCollabLoopback } = require('./collab-loopback.js');
+const collabDiscovery = require('./collab-discovery.js');
 
 /* 测试用页面：仅 SUBFABRIC_TEST_MODE=1 时 `__test/<name>` 提供 tests 的普通前端文件。
  * 为什么需要：`tests/*.html` 的验证页要用 fetch 调 /api/*，而 file:// 下是跨源、
@@ -131,8 +137,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.5.13.3'; // 产品显示版本
-const APP_FILE_VERSION = '1.5.13.3'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.5.19.2'; // 产品显示版本
+const APP_FILE_VERSION = '1.5.19.2'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -331,11 +337,11 @@ const STATIC_RESOURCES = new Set([
   '/editor/studio.html', '/editor/css/studio.css', '/editor/css/classic.css', '/editor/lang/zh-CN.json', '/editor/assets/app-logo.png',
   '/editor/assets/subtitle-preview.webm',
   ...['accent', 'ass', 'assplayer', 'color-picker', 'editor', 'font-picker', 'i18n', 'icons',
-    'karaoke', 'main', 'modal', 'overlay', 'postprocess', 'project', 'segment', 'shortcuts',
+    'karaoke', 'main', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'segment', 'shortcuts',
     'srt', 'timeline', 'util', 'video-hover-tip', 'videoedit', 'studio', 'studio-state',
     'studio-themes', 'studio-progress', 'rim-curve', 'export-video', 'welcome-model', 'welcome-boot', 'glass-contrast',
     'monet', 'zip', 'glossary-review', 'storage', 'style-preset', 'effect-schemes', 'subtitle-scheme-preview',
-    'log-import', 'workload', 'workload-panel'].map(n => '/editor/js/' + n + '.js'),
+    'log-import', 'workload', 'workload-panel', 'poor-mode'].map(n => '/editor/js/' + n + '.js'),
   ...['region', 'region-merge', 'repair-words', 'ass-group', 'danmaku'].map(n => '/editor/' + n + '.js'),
   '/editor/glossary-merge.js',
   '/editor/vendor/subtitles-octopus.js', '/editor/vendor/subtitles-octopus-worker.js',
@@ -644,6 +650,14 @@ function sendJson(res, code, obj) {
   send(res, code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' }, JSON.stringify(obj));
 }
 
+function fileByteRange(range, total) {
+  const m = /bytes=(\d*)-(\d*)/.exec(range);
+  if (!m) return null;
+  const end = m[2] === '' ? null : Number(m[2]);
+  if (m[1] === '' && end !== null) return { start: Math.max(0, total - end), end: total - 1 };
+  return { start: Number(m[1]), end: end === null ? total - 1 : Math.min(end, total - 1) };
+}
+
 /* opts.media: 视频/音频这类「大文件 + 反复 Range 请求」的资源。差别只在缓存语义与读块大小：
  *   · 带 ETag/Last-Modified 并允许短期缓存 —— 编辑时来回拖进度条会反复请求同一段字节，
  *     原先 no-cache 且没有验证器，等于每次都整段回源。
@@ -691,13 +705,9 @@ function serveFile(req, res, filePath, opts) {
   const readOpts = media ? { highWaterMark: 512 * 1024 } : {};
 
   if (range) {
-    const m = /bytes=(\d*)-(\d*)/.exec(range);
-    if (m) {
-      let start = m[1] === '' ? null : parseInt(m[1], 10);
-      let end = m[2] === '' ? null : parseInt(m[2], 10);
-      if (start === null && end !== null) { start = Math.max(0, total - end); end = total - 1; }
-      if (start === null) start = 0;
-      if (end === null || end > total - 1) end = total - 1;
+    const bytes = fileByteRange(range, total);
+    if (bytes) {
+      const { start, end } = bytes;
       if (start > end || start >= total) {
         return send(res, 416, { 'Content-Range': `bytes */${total}` }, 'Requested Range Not Satisfiable');
       }
@@ -718,7 +728,7 @@ function serveFile(req, res, filePath, opts) {
   fs.createReadStream(filePath, readOpts).pipe(res);
 }
 
-const coverJobs = new Set();
+const coverJobs = new Map();
 
 /* ═══════════ 项目系统 · 跨请求状态 ═══════════
  * prepareJobs 必须放模块作用域: 若放进下方请求回调, 每个请求都会得到新的空 Set,
@@ -734,8 +744,12 @@ const draftProcs = new Map();    // 项目 id → 正在跑的识别子进程(Ch
 /* 批量创建初稿：一个作业串行处理多个已有视频/无字幕项目，避免同时开多个 ASR 抢显卡。 */
 const batchDraftJobs = new Map();
 let batchDraftSeq = 0;
+const draftChunkPosts = new Map();
 const draftAborts = new Map();   // 项目 id → AbortController(云端识别没有子进程, 靠它取消)
 const pendingAsr = new Map();    // prepare 成功后待跑识别的项目 id -> { wordLevel }
+const draftAsrSlots = new Map(); // 初稿项目 id -> 释放识别名额
+const asrWaiting = new Set();
+const asrActive = new Set();
 const rerecogJobs = new Map();   // 选区重新识别的后台任务: projectId -> job
 /* ⚠ 全片逐词重校对的作业也属于这一类。一开始把它写在 handleRequest 里
  *   （`const realignJobs = new Map()`），结果 POST 里 set 成功（size=1）
@@ -744,6 +758,15 @@ const rerecogJobs = new Map();   // 选区重新识别的后台任务: projectId
  *   教训：**凡是跨请求的作业状态，一律放这一段。** */
 const realignJobs = new Map();   // 全片逐词重校对: projectId -> job
 const diarizeJobs = new Map();   // 高级字幕操作里的说话人分离: projectId -> job
+let collabRoom = null;
+const projectWrites = new Map();
+const COLLAB_BUSY = '稿件正在本机协作，请结束房间后再试';
+const projectWriteKey = id => process.platform === 'win32' ? id.toLowerCase() : id;
+const collabOwns = id => !!collabRoom && projectWriteKey(collabRoom.projectId) === projectWriteKey(id);
+function assertProjectWritable(id) {
+  if (collabOwns(id)) throw Object.assign(new Error(COLLAB_BUSY), { statusCode: 409 });
+}
+
 const subtitleCommits = new Map(); // 项目最后提交：同一窗口 PUT/beacon 有序衔接，其他窗口走版本冲突
 const deletedProjects = new Set();
 const subtitleRevision = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -821,6 +844,28 @@ const ASR_MODELS = [
     runtimeKey: 'runtime:faster-whisper',
     runtimeName: 'Faster-Whisper-XXL',
     runtimeSizeMB: 1450,
+  },
+  {
+    id: 'whisper-large-v2-npu',
+    name: 'Whisper large-v2（Intel NPU · OpenVINO INT8）',
+    engine: 'whisper-npu',
+    repo: 'OpenVINO/whisper-large-v2-int8-ov',
+    revision: '64d610787b33f4cfdb7503642b009903c0a920f8',
+    files: ['config.json', 'generation_config.json', 'preprocessor_config.json',
+      'openvino_encoder_model.xml', 'openvino_encoder_model.bin', 'openvino_decoder_model.xml',
+      'openvino_decoder_model.bin', 'openvino_tokenizer.xml', 'openvino_tokenizer.bin',
+      'openvino_detokenizer.xml', 'openvino_detokenizer.bin'],
+    fileSizes: { 'openvino_encoder_model.bin': 645148272, 'openvino_decoder_model.bin': 910371507,
+      'openvino_tokenizer.bin': 1898933, 'openvino_detokenizer.bin': 736181 },
+    sizeMB: 1567,
+    desc: '官方 OpenVINO INT8 权重，使用 Intel AI Boost NPU 转写并输出句级时间戳。',
+    dirName: 'whisper-large-v2-npu',
+    draftAllowed: true,
+    nativeWordLevel: false,
+    needRuntime: true,
+    runtimeKey: 'runtime:whisper-npu',
+    runtimeName: 'Whisper NPU OpenVINO GenAI',
+    runtimeSizeMB: 300,
   },
   {
     id: 'whisperx-large-v2',
@@ -1053,6 +1098,18 @@ const ASR_MODELS = [
     dirName: '',
     draftAllowed: true,
   },
+  {
+    id: 'gpt-transcribe',
+    name: 'OpenAI GPT-Transcribe（云端）',
+    engine: 'openai-asr',
+    cloud: true,
+    nativeWordLevel: false,
+    requiresAlignment: true,
+    files: [],
+    sizeMB: 0,
+    dirName: '',
+    desc: '需要已激活 API 赠额的 ChatGPT Pro，或有可用 API 余额的 OpenAI 项目。使用该项目的 API Key，音频上传至 OpenAI 按量识别。音频分块并行上传并提供英语提示。失败块最多请求三次，之后按「回退设置」处理。必须使用对齐模型生成逐词 ASS。',
+  },
 ];
 /* 对齐模型独立于 ASR：下载 Qwen3-ASR 时不再夹带对齐器；realign / 初稿「对齐」都从这里取。 */
 const ALIGNER_MODELS = [
@@ -1141,12 +1198,13 @@ function draftAlignerMissingHint(m) {
 /** 初稿输出计划：原生逐词 / 对齐 / SRT 三者互斥。
  *  没有原生逐词的模型（Qwen ASR、Whisper Vulkan）禁止 wordLevel=true，只能 align=true 生成 ASS。 */
 async function draftOutputPlan(m, data) {
+  if (m.engine === 'openai-asr' && !openAiAsrKey()) throw new Error(OPENAI_ASR_KEY_MISSING);
   const native = nativeWordLevelOf(m);
-  const nativeWanted = !!data.wordLevel;
+  const nativeWanted = !m.requiresAlignment && !!data.wordLevel;
   if (nativeWanted && !native) {
     throw new Error('「' + m.name + '」没有原生逐词时间；请取消「逐词」，改勾「对齐」用对齐模型生成逐词');
   }
-  const align = !nativeWanted && !!data.align;
+  const align = !!m.requiresAlignment || (!nativeWanted && !!data.align);
   if (align && !(await draftAlignerReady(m))) {
     throw new Error(draftAlignerMissingHint(m));
   }
@@ -1349,6 +1407,72 @@ function startWhisperxRuntimeInstall() {
   })();
 }
 
+const WHISPER_NPU_RUNTIME = { key: 'runtime:whisper-npu', version: '2026.4.1',
+  dir: path.join(ASR_DIR, 'runtime-whisper-npu'), sizeMB: 300 };
+const whisperNpuPython = () => process.env.SUBFABRIC_WHISPER_NPU_PYTHON || path.join(WHISPER_NPU_RUNTIME.dir, 'python.exe');
+function whisperNpuRuntimeOk() {
+  try {
+    const mark = JSON.parse(fs.readFileSync(path.join(WHISPER_NPU_RUNTIME.dir, 'ready.json'), 'utf8'));
+    return mark.version === WHISPER_NPU_RUNTIME.version && mark.device === 'NPU'
+      && mark.python === whisperNpuPython() && mark.pythonMtime === fs.statSync(whisperNpuPython()).mtimeMs;
+  } catch { return false; }
+}
+
+function startWhisperNpuRuntimeInstall() {
+  const { key, dir, version } = WHISPER_NPU_RUNTIME;
+  if (dlState(key).running) return;
+  const prog = (pct, msg, error = null) => dlState(key, { running: !error && pct < 100, kind: key, pct, msg, error });
+  prog(1, '准备 Whisper NPU 独立运行时…');
+  (async () => {
+    const py = whisperNpuPython();
+    const cache = path.join(dir, 'cache');
+    const temp = path.join(cache, 'tmp');
+    const env = { TEMP: temp, TMP: temp, PIP_CACHE_DIR: path.join(cache, 'pip') };
+    const capture = (args, timeout) => runCapture(py, args, timeout, undefined, env);
+    try {
+      fs.mkdirSync(temp, { recursive: true });
+      const ready = path.join(dir, 'ready.json');
+      fs.rmSync(ready, { force: true });
+      if (process.env.SUBFABRIC_WHISPER_NPU_PYTHON) {
+        if (!fs.existsSync(py)) throw new Error('指定的 Whisper NPU Python 不存在');
+      } else {
+        if (process.platform !== 'win32') throw new Error('请通过 SUBFABRIC_WHISPER_NPU_PYTHON 指定独立 Python 环境');
+        if (!fs.existsSync(py)) {
+          const zip = path.join(dir, 'python-embed.zip');
+          await downloadAny(EMBEDDED_PY.zipUrls, zip, () => {});
+          const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+          await runCapture(tar, ['-xf', zip, '-C', dir], 300000, undefined, env);
+          fs.unlinkSync(zip);
+        }
+        const pth = fs.readdirSync(dir).find(name => /^python\d+\._pth$/i.test(name));
+        if (!pth) throw new Error('Whisper NPU 独立 Python 缺少 _pth 配置');
+        fs.writeFileSync(path.join(dir, pth), 'python312.zip\n.\nLib/site-packages\nimport site\n');
+        try { await capture(['-m', 'pip', '--version'], 30000); }
+        catch {
+          const getPip = path.join(dir, 'get-pip.py');
+          await downloadAny([EMBEDDED_PY.getPipUrl], getPip, () => {});
+          await capture([getPip, '--isolated', '--no-warn-script-location', '--cache-dir', env.PIP_CACHE_DIR,
+            '-i', EMBEDDED_PY.pipIndex], 300000);
+          fs.unlinkSync(getPip);
+        }
+        prog(30, '安装 OpenVINO GenAI 与 NPU 运行时…');
+        await pipInstallRetry(py, ['-m', 'pip', '--isolated', '--cache-dir', env.PIP_CACHE_DIR, 'install',
+          'openvino-genai==' + version, '--no-warn-script-location', '-i', EMBEDDED_PY.pipIndex], 900000, undefined, 3, env);
+      }
+      const probe = await capture([path.join(ASR_DIR, 'whisper_npu.py'), '--probe'], 30000);
+      const info = JSON.parse(probe.stdout.trim().split(/\r?\n/).at(-1));
+      if (info.device !== 'NPU' || !String(info.genai).startsWith(version + '.')) throw new Error('Whisper NPU 运行时版本或设备验证失败');
+      const mark = { version, device: info.device, python: py, pythonMtime: fs.statSync(py).mtimeMs };
+      fs.writeFileSync(ready + '.tmp', JSON.stringify(mark));
+      fs.renameSync(ready + '.tmp', ready);
+      prog(100, 'Whisper NPU 运行时就绪');
+    } catch (err) {
+      const msg = String(err.message || err).slice(0, 400);
+      prog(0, 'Whisper NPU 运行时安装失败：' + msg, msg);
+    }
+  })();
+}
+
 /* Qwen3 复用 runtime-vibevoice 的 CUDA PyTorch，但要求 Transformers 5.20+。
  * 装好后写一个标记文件；不再让每个状态轮询都 import torch。 */
 const QWEN_RUNTIME_MARK = path.join(ASR_DIR, '.qwen-runtime-ok.json');
@@ -1454,6 +1578,9 @@ function asrGpuGateError(model) {
   // 所以这里不能套用下面"必须是 CUDA 版 sherpa-onnx"的那条判断, 否则没有 N 卡的机器
   // 会在创建初稿前就被挡下来。
   if (model && model.engine === 'openvino') return null;
+  if (model?.engine === 'whisper-npu') {
+    return whisperNpuRuntimeOk() ? null : 'Whisper NPU 运行时未就绪，请在 Whisper 系列安装 OpenVINO GenAI 运行时';
+  }
   if (model?.engine === 'whisperx') {
     if (!whisperxRuntimeOk()) return 'WhisperX 独立运行时未就绪，请到「设置 → 语音识别 → Whisper 系列」安装运行时';
     // The worker validates CUDA again; a cold nvidia-smi cache must not reject an installed runtime.
@@ -1613,6 +1740,7 @@ function probeVibeVoice(force) {
  * diarize / reseg(语义分句, 所有引擎都走) 均已实现。 */
 const STAGE = {
   extract: '提取音频中',
+  asrQueued: '识别排队中',
   asr: 'ASR识别中',
   diarize: '区分说话人中',
   cast: '分角色中',
@@ -1623,6 +1751,72 @@ const STAGE = {
 
 // 用户手动续跑满这么多次仍不成功, 就放开「跳过此步」(LLM 偶发怎么重试都不对, 得留条出路)
 const SKIP_AFTER_RETRIES = 3;
+
+const ASR_QUEUE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const ASR_WAITING_MESSAGE = '等待语音识别名额…';
+
+function asrEngineGroup(model) {
+  if (model.id.includes('parakeet')) return 'parakeet';
+  if (model.engine.includes('whisper')) return 'whisper';
+  if (model.engine.includes('qwen')) return 'qwen';
+  return model.engine;
+}
+
+function dispatchAsrQueue() {
+  if (shuttingDown) return;
+  const counts = new Map();
+  for (const task of asrActive) counts.set(task.group, (counts.get(task.group) || 0) + 1);
+  for (const task of asrWaiting) {
+    const { group } = task;
+    const count = counts.get(group) || 0;
+    if (count >= (group === 'parakeet' ? 4 : 2)) continue;
+    if ((group === 'whisper' || group === 'qwen')
+        && (counts.get('whisper') || 0) + (counts.get('qwen') || 0) >= 3) continue;
+    asrWaiting.delete(task);
+    clearTimeout(task.timer);
+    counts.set(group, count + 1);
+    asrActive.add(task);
+    task.resolve(() => { if (asrActive.delete(task)) dispatchAsrQueue(); });
+  }
+}
+
+function checkAsrOwner(owner) {
+  if (shuttingDown || deletedProjects.has(owner)) throw new Error('语音识别任务已取消');
+}
+
+async function acquireAsrSlot(model, owner, onQueued) {
+  checkAsrOwner(owner);
+  if (model.cloud) return () => {};
+  return new Promise((resolve, reject) => {
+    const task = { owner, group: asrEngineGroup(model), resolve, reject, timer: null };
+    asrWaiting.add(task);
+    dispatchAsrQueue();
+    if (asrWaiting.has(task)) {
+      try { onQueued(); }
+      catch (error) { asrWaiting.delete(task); reject(error); return; }
+      task.timer = setTimeout(() => {
+        asrWaiting.delete(task);
+        reject(new Error('等待语音识别名额超时，请重试'));
+      }, ASR_QUEUE_TIMEOUT_MS);
+      task.timer.unref();
+    }
+  });
+}
+
+function cancelAsrWaiters(owner) {
+  for (const task of asrWaiting) {
+    if (owner !== undefined && task.owner !== owner) continue;
+    asrWaiting.delete(task);
+    clearTimeout(task.timer);
+    task.reject(new Error('语音识别任务已取消'));
+  }
+}
+
+function releaseDraftAsrSlot(id) {
+  const release = draftAsrSlots.get(id);
+  draftAsrSlots.delete(id);
+  release?.();
+}
 
 /* 说话人角色色板(轮转使用): #RRGGBB, 写进中文行行首色标 —— 编辑器的角色色来源。
  * 与编辑器的角色色板共用 karaoke.js 那一份，避免初稿与手动说话人分离给出两套颜色。 */
@@ -1778,8 +1972,63 @@ function translateCfg() {
     // 采样温度 / 上下文行数（同上那两栏；都由 llm-text.js 的纯函数夹范围 + 单测钉住）
     temperature: llmText.clampTemperature(t.temperature),
     contextRows: llmText.clampContextRows(t.contextRows),
+    resegPrompt: t.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT,
+    translateEffort: clampEffort(t.translateEffort), resegEffort: clampEffort(t.resegEffort),
     hasKey: !!apiKey,
   };
+}
+
+/** 由已保存方案直接构造配置。不走 readLlmKey —— 那个函数会把 legacy key 迁写进全局 translate。 */
+function schemeTranslateCfg(item) {
+  const c = schemeConfig(item);
+  let apiKey = '';
+  try { apiKey = item.apiKeyEnc ? secretStore.decrypt(item.apiKeyEnc) : ''; } catch {}
+  const preset = LLM_PRESETS.find(p => p.id === c.provider) || null;
+  return {
+    provider: c.provider || 'deepseek',
+    baseUrl: c.baseUrl || (preset ? preset.baseUrl : ''),
+    apiKey,
+    model: c.model || (preset ? preset.model : ''),
+    autoTranslate: true,
+    prompt: c.prompt || DEFAULT_TRANSLATE_PROMPT,
+    glossary: desktopGlossary(c.glossary, c.glossaryLang),
+    glossaryLang: c.glossaryLang || '简体',
+    batchSize: desktopBatchSize(c.batchSize),
+    temperature: llmText.clampTemperature(c.temperature),
+    contextRows: llmText.clampContextRows(c.contextRows),
+    resegPrompt: c.resegPrompt, translateEffort: c.translateEffort, resegEffort: c.resegEffort,
+    hasKey: !!apiKey,
+  };
+}
+
+/** 稿件选中的方案 id：只认已保存的方案，空值表示跟随全局默认。 */
+function projectSchemeId(raw) {
+  const id = String(raw || '').trim();
+  if (!id) return '';
+  return (readAsrSettings().translateSchemes || []).some(x => x.id === id) ? id : '';
+}
+
+/** 本稿件的翻译配置。稿件选过方案就只用它，没选才跟随全局默认。
+ *  稿件里的选择绝不回写全局 —— 以前详情页选方案会 activate 全局，
+ *  同时跑的别的稿件会被换掉模型，批量流程还得先切过去再切回来。 */
+function translateCfgFor(id) {
+  const meta = id ? readMeta(id) : null;
+  const schemeId = (meta && meta.translateSchemeId) || '';
+  const ov = (meta && meta.translateOverride) || null;
+  if (!schemeId && !ov) return translateCfg();
+  let cfg = translateCfg();
+  if (schemeId) {
+    const item = (readAsrSettings().translateSchemes || []).find(x => x.id === schemeId);
+    if (item) cfg = schemeTranslateCfg(item);
+  }
+  if (ov) {
+    if (ov.provider) cfg.provider = ov.provider;
+    if (ov.baseUrl) cfg.baseUrl = ov.baseUrl;
+    if (ov.model) cfg.model = ov.model;
+    if (ov.prompt) cfg.prompt = ov.prompt;
+    cfg.hasKey = !!cfg.apiKey;
+  }
+  return cfg;
 }
 
 /* ── 自动纠错用的 LLM 配置 ────────────────────────────────────────
@@ -1911,6 +2160,38 @@ function dumpLlmDebug(file, rec) {
 const LLM_CONTENT_FILTER_MESSAGE = '服务商内容审核拒绝了本次输入或输出';
 const LLM_TIMEOUT_MS = Number(process.env.SUBFABRIC_LLM_TIMEOUT_MS) || 120000;
 
+/* LLM 用量账本。以前完全不读 usage，花了多少 token 谁也看不见。
+ * 借鉴 chatgpt-subtitle-translator 的 recordWaste：失败请求单独计账。 */
+const llmUsage = { calls: 0, prompt: 0, completion: 0, reasoning: 0, failedCalls: 0, failedTokens: 0, byKind: {} };
+function llmUsageOf(body, anthropic) {
+  const u = (body && body.usage) || {};
+  const prompt = Number(anthropic ? u.input_tokens : u.prompt_tokens) || 0;
+  const completion = Number(anthropic ? u.output_tokens : u.completion_tokens) || 0;
+  const reasoning = Number(u.completion_tokens_details?.reasoning_tokens ?? u.reasoning_tokens) || 0;
+  return { prompt, completion, reasoning };
+}
+function noteLlmUsage(kind, usage, failed) {
+  const k = kind || 'other';
+  const slot = llmUsage.byKind[k] || (llmUsage.byKind[k] = { calls: 0, prompt: 0, completion: 0, reasoning: 0, failedCalls: 0 });
+  const total = usage.prompt + usage.completion;
+  llmUsage.calls++; slot.calls++;
+  llmUsage.prompt += usage.prompt; slot.prompt += usage.prompt;
+  llmUsage.completion += usage.completion; slot.completion += usage.completion;
+  llmUsage.reasoning += usage.reasoning; slot.reasoning += usage.reasoning;
+  if (failed) { llmUsage.failedCalls++; slot.failedCalls++; llmUsage.failedTokens += total; }
+}
+function noteLlmRejected(kind, usage) {
+  const k = kind || 'other';
+  const slot = llmUsage.byKind[k] || (llmUsage.byKind[k] = { calls: 0, prompt: 0, completion: 0, reasoning: 0, failedCalls: 0 });
+  llmUsage.failedCalls++; slot.failedCalls++;
+  llmUsage.failedTokens += (usage?.prompt || 0) + (usage?.completion || 0);
+}
+function llmUsageSnapshot() { return { calls: llmUsage.calls, prompt: llmUsage.prompt, completion: llmUsage.completion, reasoning: llmUsage.reasoning }; }
+function llmUsageSince(before) {
+  const d = k => llmUsage[k] - before[k];
+  return `本次用量：${d('calls')} 次请求 · 输入 ${d('prompt')} · 输出 ${d('completion')} · 其中思考 ${d('reasoning')} tokens`;
+}
+
 function llmEndpoint(cfg, resource) {
   const endpoint = URL.parse(cfg.baseUrl);
   if (!endpoint || !['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
@@ -2004,6 +2285,13 @@ async function llmChat(cfg, messages, opts) {
       ['https://token.sensenova.cn', 'https://token.sensetime.com'].includes(url.origin));
     if (o.jsonMode && !senseNova) reqBody.response_format = { type: 'json_object' };
   }
+  /* 思考档位：不选就不发送，保持服务商默认（DeepSeek/商汤默认是 high）。
+   * 选了才发 —— 思考全程仍然开着，只是控制它想多久。分句和翻译各自独立。 */
+  const effort = clampEffort(o.effort || (o.kind === 'reseg' ? cfg.resegEffort : cfg.translateEffort));
+  if (effort) {
+    if (anthropic) reqBody.output_config = { effort };
+    else reqBody.reasoning_effort = effort;
+  }
   let resp, text, body = null;
   try {
     resp = await fetch(url, {
@@ -2011,10 +2299,11 @@ async function llmChat(cfg, messages, opts) {
       headers,
       redirect: anthropic ? 'error' : 'follow', // fetch 不会跨域自动移除 x-api-key
       body: JSON.stringify(reqBody),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: o.signal ? AbortSignal.any([o.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
     });
     text = await resp.text();
   } catch (e) {
+    o.signal?.throwIfAborted();
     const timeout = e && (e.name === 'TimeoutError' || e.name === 'AbortError');
     const msg = timeout ? `请求超时（${Math.round(timeoutMs / 1000)}s）` : ('网络错误：' + ((e && e.message) || e));
     console.error(`[llm] ${msg}  model=${cfg.model}`);
@@ -2029,6 +2318,7 @@ async function llmChat(cfg, messages, opts) {
       throw new LlmError(`HTTP ${resp.status}：${LLM_CONTENT_FILTER_MESSAGE}`, 'content_filter', { status: resp.status });
     }
     const kind = resp.status === 429 ? 'rate' : (resp.status >= 500 ? 'net' : 'http');
+    noteLlmUsage(o.kind, llmUsageOf(body, anthropic), true);
     console.error(`[llm] HTTP ${resp.status}（${kind}）model=${cfg.model}：${String(detail).slice(0, 300)}`);
     throw new LlmError(`HTTP ${resp.status}：${String(detail).slice(0, 300)}`, kind, { status: resp.status, retryAfter });
   }
@@ -2054,12 +2344,14 @@ async function llmChat(cfg, messages, opts) {
     const why = reasoning
       ? `模型只返回了思考过程，content 为空（思考 ${reasoning.length} 字, finish_reason=${finishReason || '?'}）。多为 max_tokens 不够，或该模型不支持非流式输出`
       : `接口返回内容为空（finish_reason=${finishReason || '?'}）`;
+    noteLlmUsage(o.kind, llmUsageOf(body, anthropic), true);
     console.error(`[llm] ${why} model=${cfg.model}`);
     dumpLlmDebug(o.debugFile, Object.assign({ error: why, messages, raw: rawContent.slice(0, 20000), reasoning: reasoning.slice(0, 4000) }, debugBase));
     throw new LlmError(why, 'empty', { finishReason });
   }
   if (finishReason === 'length') {
     const why = `输出被 max_tokens 截断（finish_reason=length, max_tokens=${maxTokens}, 已收到 ${content.length} 字）。把「每批行数」调小后重试`;
+    noteLlmUsage(o.kind, llmUsageOf(body, anthropic), true);
     console.error(`[llm] ${why}`);
     dumpLlmDebug(o.debugFile, Object.assign({ error: why, messages, raw: rawContent.slice(0, 20000) }, debugBase));
     throw new LlmError(why, 'truncated', { finishReason, partial: content, maxTokens });
@@ -2067,7 +2359,9 @@ async function llmChat(cfg, messages, opts) {
   if (llmText.looksLikeReasoning(rawContent)) {
     dumpLlmDebug(o.debugFile, Object.assign({ note: '含思维链，已剥离', messages, raw: rawContent.slice(0, 20000), stripped: content.slice(0, 4000) }, debugBase));
   }
-  return { content, finishReason, status: resp.status, maxTokens, strippedReasoning: rawContent.length !== content.length };
+  const usage = llmUsageOf(body, anthropic);
+  noteLlmUsage(o.kind, usage, false);
+  return { content, finishReason, status: resp.status, maxTokens, usage, strippedReasoning: rawContent.length !== content.length };
 }
 
 async function analyzeHotwordsWithLlm(edits) {
@@ -2248,7 +2542,10 @@ function saveTranslateCfg(patch) {
   return translateCfg();
 }
 // 命名翻译方案只在服务端保存；凭证不回传、不写入浏览器存储。
-const TRANSLATE_FIELDS = ['provider', 'baseUrl', 'model', 'autoTranslate', 'prompt', 'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows'];
+const TRANSLATE_FIELDS = ['provider', 'baseUrl', 'model', 'autoTranslate', 'prompt', 'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows',
+  'resegPrompt', 'translateEffort', 'resegEffort'];
+const LLM_EFFORTS = ['', 'low', 'high', 'max'];
+const clampEffort = v => LLM_EFFORTS.includes(String(v || '')) ? String(v || '') : '';
 function schemeConfig(raw = {}) {
   const preset = LLM_PRESETS.find(p => p.id === raw.provider);
   return {
@@ -2257,6 +2554,8 @@ function schemeConfig(raw = {}) {
     prompt: raw.prompt || DEFAULT_TRANSLATE_PROMPT, glossary: raw.glossary || '',
     glossaryLang: raw.glossaryLang || '简体', batchSize: desktopBatchSize(raw.batchSize),
     temperature: llmText.clampTemperature(raw.temperature), contextRows: llmText.clampContextRows(raw.contextRows),
+    resegPrompt: raw.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT,
+    translateEffort: clampEffort(raw.translateEffort), resegEffort: clampEffort(raw.resegEffort),
   };
 }
 function schemesPublic(settings = readAsrSettings()) {
@@ -2672,7 +2971,7 @@ function asrBackends() {
 /** 模型属于哪个后端；云端独立，永远可用。 */
 function modelBackendOf(m) {
   if (!m || m.cloud) return 'cloud';
-  if (m.engine === 'openvino') return 'npu';
+  if (m.engine === 'openvino' || m.engine === 'whisper-npu') return 'npu';
   if (m.engine === 'dual') return 'dual';
   if (m.engine === 'whisper.cpp' || isCrispEngine(m.engine)) return 'vulkan';
   return 'cuda';                       // sherpa / faster-whisper / nemo / vibevoice
@@ -2750,6 +3049,13 @@ const asrEngineArgs = (model) => {
     };
   }
   const mp = modelParamsFor(model);
+  if (eng === 'whisper-npu') {
+    return {
+      script: path.join(ASR_DIR, 'whisper_npu.py'), provider: 'npu', python: whisperNpuPython(),
+      noThreads: true, noTta: true, extra: ['--language', mp.language,
+        '--cache-dir', path.join(WHISPER_NPU_RUNTIME.dir, 'cache', 'compiled')],
+    };
+  }
   if (eng === 'whisperx') {
     return {
       script: path.join(ASR_DIR, 'whisperx_asr.py'), provider: 'cuda', python: whisperxPython(),
@@ -2907,6 +3213,26 @@ function writeAsrSettings(obj) {
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
   fs.renameSync(tmp, ASR_SETTINGS);
 }
+
+const OPENAI_ASR_KEY_MISSING = '请到「设置 → 语音识别 → 云端识别」填写 OpenAI API Key';
+
+function openAiAsrKey(settings = readAsrSettings()) {
+  try { return secretStore.decrypt(settings.openAiAsrKeyEnc || ''); }
+  catch { return ''; }
+}
+
+function openAiFallbackModels() {
+  return ['qwen', 'whisper', 'parakeet'].flatMap(group => ASR_MODELS.filter(model =>
+    !model.cloud && draftAllowedOf(model) && asrEngineGroup(model) === group));
+}
+
+function openAiFallbackConfig(saved) {
+  const models = openAiFallbackModels();
+  const defaults = models.map(model => model.id);
+  const stored = Array.isArray(saved?.order) ? saved.order.filter(id => defaults.includes(id)) : [];
+  return { enabled: saved?.enabled !== false, order: [...new Set([...stored, ...defaults])] };
+}
+
 
 /** 某个模型实际生效的参数：保存值 + 当前 schema 的默认值；非法/过期的键会被忽略。 */
 function modelParamsFor(model) {
@@ -3119,6 +3445,7 @@ async function verifyDownloadedModelFiles(dir, model) {
 function modelReady(modelId) {
   const m = anyModelById(modelId);
   if (!m) return false;
+  if (m.engine === 'openai-asr') return !!openAiAsrKey();
   if (m.cloud) return true;        // 云端识别: 没有本地文件可查(能不能用取决于联网, 由识别时报错说清)
   const dir = modelDirFor(modelId);
   if (!dir || !modelFilesOk(dir, m)) return false;
@@ -3127,6 +3454,7 @@ function modelReady(modelId) {
   if (m.engine === 'faster-whisper' && !fasterWhisperRuntimeOk()) return false;
   if (m.engine === 'qwen' && !qwenRuntimeOk()) return false;
   if (m.engine === 'whisperx' && !whisperxRuntimeOk()) return false;
+  if (m.engine === 'whisper-npu' && !whisperNpuRuntimeOk()) return false;
   if (m.engine === 'aligner') {
     if (m.runtimeKey === 'runtime:qwen' && !qwenRuntimeOk()) return false;
     if (m.runtimeKey === 'runtime:crispasr' && !crispasrRuntimeOk()) return false;
@@ -3188,9 +3516,13 @@ function resolveRerecogModel(meta) {
   const sel = rerecogModelId();
   if (sel) {
     const m = modelById(sel);
+    if (m.engine === 'openai-asr' && !openAiAsrKey()) return { error: OPENAI_ASR_KEY_MISSING };
     if (!modelReady(m.id)) return { error: '「重新识别模型」选中的「' + m.name + '」还没装好，先到设置里下载模型' };
     if (!modelAllowedForUser(m)) return { error: '「重新识别模型」选中的「' + m.name + '」不属于当前启用的加速方式，请到设置 → 性能与调度重新配置加速方式' };
     return { model: m };
+  }
+  if (modelById(meta?.draft?.modelId)?.engine === 'openai-asr' && !openAiAsrKey()) {
+    return { error: OPENAI_ASR_KEY_MISSING };
   }
   const dm = resolveDraftModel(meta);
   if (dm) return { model: dm };
@@ -4288,186 +4620,206 @@ async function runFasterWhisper(wav, modelDir, onProgress, opts) {
   if (!modelDir) throw new Error('缺少 Whisper large-v2 模型目录');
   const o = opts || {};
   const help = await fasterWhisperHelp();
+  o.signal?.throwIfAborted();
   let parent = path.dirname(modelDir);
   let linkRoot = '';
-  if (path.basename(modelDir).toLowerCase() !== 'faster-whisper-large-v2') {
-    // 自定义目录名：建 junction 让 XXL 仍能按 <model_dir>/faster-whisper-large-v2 找到权重
-    linkRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-fw-model-'));
-    fs.symlinkSync(modelDir, path.join(linkRoot, 'faster-whisper-large-v2'), 'junction');
-    parent = linkRoot;
-  }
-  /* 输出目录必须跟着**输入音频**所在的目录走（通常是 projects/<id>/）。
-   * 实测：XXL 的 PyInstaller 子进程在 %TEMP% 与 asr/logs 下写 audio.json 会报
-   * PermissionError，而写项目目录（同一用户/完整性级别创建）正常。服务端进程可能
-   * 运行在受限完整性级别，%TEMP%/asr/logs 的 ACL 不允许它落盘。o.outRoot 由调用方
-   * 显式给（重识别时输入在 %TEMP%，但输出仍应回项目目录）。 */
   const outRoot = o.outRoot || path.dirname(wav);
   fs.mkdirSync(outRoot, { recursive: true });
-  const outDir = fs.mkdtempSync(path.join(outRoot, '.fw-out-'));
-  const base = path.basename(wav, path.extname(wav));
-  const outPath = path.join(outDir, base + '.json');
-  /* 不给 initial_prompt：实测把专名表当 prompt 会让 large-v2 从 1740 词掉到 1528 词、
-   * WER 17.34%（复读/提前收尾）。专名交给识别后的术语表拼写修复（glossary-repair.js）。 */
-  const prompt = (o.prompt != null) ? String(o.prompt) : '';
-  const args = fasterWhisper.buildArgs({
-    audio: wav, modelDir: parent, outputDir: outDir, helpText: help,
-    language: o.language || 'en',
-    prompt, vocalExtract: o.vocalExtract !== false,
-    vad: o.vad === true, vadThreshold: o.vadThreshold || 0.05,
-    vadMethod: o.vadMethod || 'pyannote_v3', wordTimestamps: o.wordTimestamps !== false,
-  });
-  const exe = fasterWhisperCli();
-  return new Promise((resolve, reject) => {
-    const p = spawn(exe, args, { windowsHide: true, cwd: FASTER_WHISPER_RUNTIME.dir });
-    if (o.register) { try { o.register(p); } catch {} }
-    const started = Date.now();
-    let tail = '';
-    let killedByTimeout = false;
-    const timer = setTimeout(() => {
-      killedByTimeout = true;
-      try { p.kill(); } catch {}
-    }, 120 * 60 * 1000);
-    const sink = (d) => {
-      const s = String(d);
-      tail = (tail + s).slice(-8000);
-      for (const line of s.split(/[\r\n]+/)) {
-        const pct = fasterWhisper.parseProgress(line);
-        if (pct != null && onProgress) onProgress(pct);
+  try {
+    if (path.basename(modelDir).toLowerCase() !== 'faster-whisper-large-v2') {
+      linkRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-fw-model-'));
+      fs.symlinkSync(modelDir, path.join(linkRoot, 'faster-whisper-large-v2'), 'junction');
+      parent = linkRoot;
+    }
+    return await fasterWhisper.retryMdx(help, async mdxOptions => {
+      const outDir = fs.mkdtempSync(path.join(outRoot, '.fw-out-'));
+      const outPath = path.join(outDir, path.basename(wav, path.extname(wav)) + '.json');
+      const args = fasterWhisper.buildArgs({
+        audio: wav, modelDir: parent, outputDir: outDir, helpText: help,
+        language: o.language || 'en', prompt: o.prompt, vocalExtract: o.vocalExtract !== false,
+        vad: o.vad === true, vadThreshold: o.vadThreshold || 0.05,
+        vadMethod: o.vadMethod || 'pyannote_v3', wordTimestamps: o.wordTimestamps !== false,
+      }).concat(mdxOptions);
+      try {
+        return await new Promise((resolve, reject) => {
+          const p = spawn(fasterWhisperCli(), args, { windowsHide: true, cwd: FASTER_WHISPER_RUNTIME.dir });
+          o.register?.(p);
+          const mdx = fasterWhisper.monitorMdx();
+          let tail = '';
+          let timedOut = false;
+          const started = Date.now();
+          let stopping = false;
+          const abort = () => { if (!stopping) { stopping = true; killProc(p); } };
+          const timer = setTimeout(() => { timedOut = true; abort(); }, 120 * 60 * 1000);
+          const beat = setInterval(() => onProgress?.(-1, Math.round((Date.now() - started) / 1000)), 20000);
+          const sink = d => {
+            const text = String(d);
+            tail = (tail + text).slice(-8000);
+            if (o.vocalExtract !== false) mdx.add(text);
+            if (mdx.error) return abort();
+            for (const line of text.split(/[\r\n]+/)) {
+              const pct = fasterWhisper.parseProgress(line);
+              if (pct != null) onProgress?.(pct);
+            }
+          };
+          const stopWatching = () => {
+            clearTimeout(timer);
+            clearInterval(beat);
+            o.signal?.removeEventListener('abort', abort);
+          };
+          p.stdout.on('data', sink);
+          p.stderr.on('data', sink);
+          p.once('error', error => {
+            stopWatching();
+            reject(new Error('无法启动 faster-whisper-xxl: ' + error.message));
+          });
+          p.once('close', code => {
+            stopWatching();
+            if (o.signal?.aborted) return reject(o.signal.reason);
+            if (timedOut) return reject(new Error('Faster-Whisper 识别超时（2 小时）'));
+            if (mdx.error) return reject(mdx.error);
+            let raw = null;
+            try { raw = fs.readFileSync(outPath, 'utf8'); } catch {}
+            if (code !== 0 || !raw) {
+              const lines = tail.split(/[\r\n]+/).map(x => x.trim()).filter(x => x && !/^\d+%/.test(x));
+              const diagnostic = lines.findLast(x => /out of memory|CUDA_ERROR|CUBLAS_STATUS|CUDNN_STATUS/i.test(x));
+              const detail = diagnostic || lines.slice(-6).join(' | ');
+              return reject(new Error('Faster-Whisper 识别失败（退出码 ' + code + '）'
+                + (detail ? '：' + detail.slice(-350) : '')));
+            }
+            if (process.env.SUBFABRIC_FW_KEEP_RAW === '1') {
+              try { fs.copyFileSync(outPath, path.join(outRoot, 'fw-raw.json')); } catch {}
+            }
+            try {
+              /* 要了词级时间却拿不到词表 = XXL 的 --word_timestamps 没生效；toSegments 会把
+               * 每段按词数均分（等长、首尾相接），逐词高亮和句首都会失真。这里必须明说，
+               * 否则用户只会看到「逐词时间戳不准」，无法判断是引擎参数没传下去。 */
+              if (o.wordTimestamps === true && !/"words"\s*:\s*\[\s*\{/.test(raw)) {
+                o.onLog?.('[警告] 引擎未返回词级时间戳，本次逐词时间按句内均分'
+                  + '（检查模型参数「逐词时间戳」与本次任务的逐词开关）');
+              }
+              const parsed = fasterWhisper.toSegments(raw);
+              if (!parsed.segments.length) return reject(new Error('未识别到语音内容（Faster-Whisper 输出为空）'));
+              resolve(parsed);
+            } catch (error) { reject(new Error('Faster-Whisper 输出解析失败：' + error.message)); }
+          });
+          o.signal?.addEventListener('abort', abort, { once: true });
+          if (o.signal?.aborted) abort();
+        });
+      } finally {
+        try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
       }
-    };
-    p.stdout.on('data', sink);
-    p.stderr.on('data', sink);
-    const beat = setInterval(() => {
-      if (onProgress) onProgress(-1, Math.round((Date.now() - started) / 1000));
-    }, 20000);
-    const cleanup = () => {
-      clearTimeout(timer); clearInterval(beat);
-      try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
-      if (linkRoot) { try { fs.rmSync(linkRoot, { recursive: true, force: true }); } catch {} }
-    };
-    p.on('error', e => { cleanup(); reject(new Error('无法启动 faster-whisper-xxl: ' + e.message)); });
-    p.on('close', (code) => {
-      // 先读结果再 cleanup：cleanup 会删掉整个 outDir（第一版顺序写反了，
-      // 每次都是「退出码 0 但结果读不出来」）。
-      let raw = null;
-      try { raw = fs.readFileSync(outPath, 'utf8'); } catch {}
-      if (process.env.SUBFABRIC_FW_KEEP_RAW === '1' && raw) {
-        try { fs.copyFileSync(outPath, path.join(outRoot, 'fw-raw.json')); } catch {}
-      }
-      cleanup();
-      if (killedByTimeout) return reject(new Error('Faster-Whisper 识别超时（2 小时）'));
-      if (code !== 0 || !raw) {
-        const lines = tail.split(/[\r\n]+/).map(x => x.trim()).filter(Boolean);
-        const meaningful = lines.filter(x => !/^\s*\d+%/.test(x)).slice(-6).join(' | ');
-        return reject(new Error('Faster-Whisper 识别失败（退出码 ' + code + '）'
-          + (meaningful ? '：' + meaningful.slice(-300) : '')));
-      }
-      let parsed;
-      try { parsed = fasterWhisper.toSegments(raw); }
-      catch (e) { return reject(new Error('Faster-Whisper 输出解析失败：' + ((e && e.message) || e))); }
-      if (!parsed.segments.length) return reject(new Error('未识别到语音内容（Faster-Whisper 输出为空）'));
-      resolve(parsed);
-    });
-  });
+    }, o);
+  } finally {
+    if (linkRoot) { try { fs.rmSync(linkRoot, { recursive: true, force: true }); } catch {} }
+  }
 }
 
-/* WhisperX 与 Faster-Whisper-XXL 必须吃同一份人声输入。
- * XXL 的 MDX 实现只提供在 exe 内部；用 --ff_dump 让它把 16kHz 预处理音频落到隔离临时目录，
- * 发现 dump 文件后立即停止 XXL 的后续 ASR，只把这份音频交给 WhisperX。输入用硬链接复用，
- * 不复制用户的大 WAV；如果系统不允许硬链接才退回复制。 */
-async function prepareWhisperxMdxAudio(wav, whisperModelDir, onProgress, register) {
+/* Only the final dump is accepted. XXL also writes a 44.1 kHz intermediate WAV,
+ * which may still be incomplete when it first appears. */
+function completedWhisperMdxDump(input) {
+  for (const file of [input + '_dump.wav', input.replace(/\.wav$/i, '_dump.wav')]) {
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      const header = Buffer.alloc(12);
+      if (fs.readSync(fd, header, 0, header.length, 0) !== header.length) continue;
+      const bytes = header.readUInt32LE(4) + 8;
+      if (header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WAVE'
+          && bytes > 44 && bytes === fs.fstatSync(fd).size) return file;
+    } catch {} finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  return '';
+}
+
+async function prepareWhisperxMdxAudio(wav, whisperModelDir, onProgress, opts = {}) {
   if (!fasterWhisperRuntimeOk()) throw new Error('WhisperX 需要已安装 Faster-Whisper-XXL 运行时来做人声分离');
   if (!whisperModelDir) throw new Error('缺少 WhisperX 模型目录');
-  const root = fs.mkdtempSync(path.join(path.dirname(wav), '.whisperx-mdx-'));
-  const input = path.join(root, 'input.wav');
-  let linkRoot = '';
-  let child = null;
-  let timer = null;
-  let poll = null;
-  let settled = false;
-  try { fs.linkSync(wav, input); } catch { fs.copyFileSync(wav, input); }
-
-  // 优先复用已下载的 Faster-Whisper 模型；只有 WhisperX 目录时建临时 junction，避免复制 3GB 权重。
-  const fwModel = modelDirFor('faster-whisper-large-v2');
-  const fwReady = dirHasModelFile(fwModel, modelById('faster-whisper-large-v2'));
-  const sourceModel = fwReady ? fwModel : whisperModelDir;
-  let modelParent = path.dirname(sourceModel);
-  if (path.basename(sourceModel).toLowerCase() !== 'faster-whisper-large-v2') {
-    linkRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'whisperx-mdx-model-'));
-    fs.symlinkSync(sourceModel, path.join(linkRoot, 'faster-whisper-large-v2'), 'junction');
-    modelParent = linkRoot;
-  }
+  const { signal, register } = opts;
   const help = await fasterWhisperHelp();
-  const mdx = fasterWhisper.mdxArgs(help);
-  const args = [input, '--model', 'large-v2', '--model_dir', modelParent,
-    '--output_dir', root, '--output_format', 'json', '--language', 'en',
-    '--word_timestamps', 'False', '--vad_filter', 'False', '--beep_off',
-    '--ff_dump', ...mdx];
-  const findDump = () => {
-    let files = [];
-    try { files = fs.readdirSync(root).filter(name => /\.wav$/i.test(name) && name !== 'input.wav'); } catch {}
-    const candidates = files.map(name => {
-      const file = path.join(root, name);
-      try { return { file, name: name.toLowerCase(), size: fs.statSync(file).size }; } catch { return null; }
-    }).filter(x => x && x.size > 44);
-    if (!candidates.length) return '';
-    candidates.sort((a, b) => ((/mdx|vocal|dump/.test(b.name) ? 2 : 0) - (/mdx|vocal|dump/.test(a.name) ? 2 : 0)) || b.size - a.size);
-    return candidates[0].file;
-  };
-  const cleanup = () => {
-    if (timer) clearTimeout(timer);
-    if (poll) clearInterval(poll);
-    try { if (child && child.exitCode == null) child.kill(); } catch {}
-    try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
-    if (linkRoot) { try { fs.rmSync(linkRoot, { recursive: true, force: true }); } catch {} }
-  };
-  return await new Promise((resolve, reject) => {
-    const fail = error => { if (settled) return; settled = true; cleanup(); reject(error); };
-    const found = file => {
-      if (settled || !file) return;
-      settled = true;
-      if (poll) clearInterval(poll);
-      try { if (child && child.exitCode == null) child.kill(); } catch {}
-      // r245.4 的 MDX stem 可能保留 44.1kHz；WhisperX worker 合约是 16kHz WAV。
-      // 统一重采样，避免不同 XXL 构建的 dump 命名/采样率差异泄漏到 worker。
-      const normalized = path.join(root, 'mdx-16k.wav');
-      const convert = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', '-i', file,
-        '-ac', '1', '-ar', '16000', normalized], { windowsHide: true });
-      let errorText = '';
-      convert.stderr.on('data', d => { errorText = (errorText + String(d)).slice(-400); });
-      convert.on('error', e => { cleanup(); reject(new Error('MDX 人声文件重采样失败：' + e.message)); });
-      convert.on('close', code => {
-        if (code !== 0) { cleanup(); return reject(new Error('MDX 人声文件重采样失败（退出码 ' + code + '）' + (errorText ? '：' + errorText : ''))); }
-        // The caller owns root/linkRoot through this cleanup closure until Python exits.
-        resolve({ audio: normalized, cleanup });
-      });
-    };
-    child = spawn(fasterWhisperCli(), args, { windowsHide: true, cwd: FASTER_WHISPER_RUNTIME.dir });
-    if (register) { try { register(child); } catch {} }
-    let last = -1;
-    const sink = chunk => {
-      const text = String(chunk);
-      for (const line of text.split(/[\r\n]+/)) {
-        const pct = fasterWhisper.parseProgress(line);
-        if (pct != null && pct !== last) { last = pct; if (onProgress) onProgress(pct); }
+  signal?.throwIfAborted();
+  // Reuse the local model for the helper's transient XXL invocation, without copying weights.
+  const fwModel = modelDirFor('faster-whisper-large-v2');
+  const sourceModel = dirHasModelFile(fwModel, modelById('faster-whisper-large-v2')) ? fwModel : whisperModelDir;
+  let parent = path.dirname(sourceModel);
+  let linkRoot = '';
+  try {
+    if (path.basename(sourceModel).toLowerCase() !== 'faster-whisper-large-v2') {
+      linkRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'whisperx-mdx-model-'));
+      fs.symlinkSync(sourceModel, path.join(linkRoot, 'faster-whisper-large-v2'), 'junction');
+      parent = linkRoot;
+    }
+    return await fasterWhisper.retryMdx(help, async mdxOptions => {
+      const root = fs.mkdtempSync(path.join(path.dirname(wav), '.whisperx-mdx-'));
+      const cleanup = () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} };
+      const input = path.join(root, 'input.wav');
+      try {
+        try { fs.linkSync(wav, input); } catch { fs.copyFileSync(wav, input); }
+        const args = fasterWhisper.buildArgs({ audio: input, modelDir: parent, outputDir: root, helpText: help,
+          wordTimestamps: false }).concat('--ff_dump', mdxOptions);
+        const audio = await new Promise((resolve, reject) => {
+          const child = spawn(fasterWhisperCli(), args, { windowsHide: true, cwd: FASTER_WHISPER_RUNTIME.dir });
+          register?.(child);
+          const mdx = fasterWhisper.monitorMdx();
+          let file = '';
+          let terminated = false;
+          let timedOut = false;
+          const stop = () => { if (!terminated) { terminated = true; killProc(child); } };
+          const timer = setTimeout(() => { timedOut = true; stop(); }, 120 * 60 * 1000);
+          const poll = setInterval(() => {
+            if (mdx.error) return stop();
+            if (terminated || !mdx.dumped) return;
+            file = completedWhisperMdxDump(input);
+            if (file) stop();
+          }, 250);
+          const sink = chunk => {
+            const text = String(chunk);
+            mdx.add(text);
+            if (terminated) return;
+            for (const line of text.split(/[\r\n]+/)) {
+              const pct = fasterWhisper.parseProgress(line);
+              if (pct != null) onProgress?.(pct);
+            }
+          };
+          const stopWatching = () => {
+            clearTimeout(timer);
+            clearInterval(poll);
+            signal?.removeEventListener('abort', stop);
+          };
+          child.stdout.on('data', sink);
+          child.stderr.on('data', sink);
+          child.once('error', error => {
+            stopWatching();
+            reject(new Error('无法启动 MDX 人声分离: ' + error.message));
+          });
+          child.once('close', code => {
+            stopWatching();
+            if (signal?.aborted) return reject(signal.reason);
+            if (timedOut) return reject(new Error('MDX 人声分离超时（2 小时）'));
+            if (mdx.error) return reject(mdx.error);
+            const dump = file || (code === 0 && completedWhisperMdxDump(input));
+            if (dump) return resolve(dump);
+            reject(new Error('MDX 人声分离失败（退出码 ' + code + '）'));
+          });
+          signal?.addEventListener('abort', stop, { once: true });
+          if (signal?.aborted) stop();
+        });
+        // The final XXL dump is the 16 kHz input used for its own ASR.
+        return { audio, cleanup };
+      } catch (error) {
+        cleanup();
+        throw error;
       }
-    };
-    child.stdout.on('data', sink); child.stderr.on('data', sink);
-    child.on('error', e => fail(new Error('无法启动 MDX 人声分离: ' + e.message)));
-    child.on('close', code => {
-      const file = findDump();
-      if (file) return found(file);
-      fail(new Error('MDX 人声分离失败（退出码 ' + code + '）'));
-    });
-    poll = setInterval(() => found(findDump()), 250);
-    timer = setTimeout(() => fail(new Error('MDX 人声分离超时（2 小时）')), 2 * 60 * 60 * 1000);
-  });
+    }, opts);
+  } finally {
+    if (linkRoot) { try { fs.rmSync(linkRoot, { recursive: true, force: true }); } catch {} }
+  }
 }
 
 /* ── 全模型速度测试 ───────────────────────────────────────────────
  * 用同一段音频把用户勾选的已安装模型各跑一次，倍率 = 音频秒数 / 墙钟秒数。
  * 串行执行避免多模型同时抢 GPU；结果包含模型加载时间，反映真实“点下去等多久”。 */
-const BENCH_ENGINES = new Set(['openvino', 'faster-whisper', 'whisperx', 'crispasr', 'crispasr-whisper', 'crispasr-qwen', 'qwen']);
+const BENCH_ENGINES = new Set(['openvino', 'faster-whisper', 'whisperx', 'whisper-npu', 'crispasr', 'crispasr-whisper', 'crispasr-qwen', 'qwen']);
 
 function benchSupported(model) {
   return !!model && !model.cloud && !isRetiredEngine(model.engine)
@@ -4507,17 +4859,16 @@ function benchClip(audio, seconds) {
   }
 }
 
-function benchSpawn(cmd, args, timeoutMs) {
+function benchSpawn(cmd, args, timeoutMs, register) {
   return new Promise((resolve, reject) => {
     let p;
     try { p = spawn(cmd, args, { windowsHide: true, cwd: ROOT, env: pySpawnEnv() }); }
     catch (e) { return reject(e); }
-    benchProc = p;
+    register(p);
     let err = '', settled = false;
     const finish = (fn, value) => {
       if (settled) return; settled = true;
       clearTimeout(timer);
-      if (benchProc === p) benchProc = null;
       fn(value);
     };
     const timer = setTimeout(() => {
@@ -4528,7 +4879,6 @@ function benchSpawn(cmd, args, timeoutMs) {
     p.stderr.on('data', d => { err = (err + String(d)).slice(-4000); });
     p.on('error', e => finish(reject, e));
     p.on('close', code => {
-      if (benchCancel) return finish(reject, new Error('已取消测试'));
       if (code !== 0) {
         const tail = err.split(/[\r\n]+/).map(s => s.trim()).filter(Boolean).slice(-3).join(' | ');
         return finish(reject, new Error('退出码 ' + code + (tail ? '：' + tail.slice(-300) : '')));
@@ -4671,6 +5021,24 @@ function benchConfidenceSummary(segments) {
 }
 
 async function benchRunModel(model, wav, tempDir, seconds, cond) {
+  try {
+    return await runLocalClip(model, wav, tempDir, seconds, cond, p => { benchProc = p; });
+  } catch (error) {
+    if (benchCancel) throw new Error('已取消测试');
+    throw error;
+  } finally { benchProc = null; }
+}
+
+async function runLocalClip(model, wav, tempDir, seconds, cond, register, signal) {
+  let child;
+  let timedOut = false;
+  const stop = () => killProc(child);
+  const onSpawn = p => {
+    child = p;
+    register(p);
+    if (signal?.aborted) stop();
+  };
+  signal?.throwIfAborted();
   const mdir = modelDirFor(model.id);
   if (!mdir) throw new Error('找不到模型目录');
   const mp = modelParamsFor(model);
@@ -4684,32 +5052,34 @@ async function benchRunModel(model, wav, tempDir, seconds, cond) {
   if (model.engine === 'whisper.cpp') {
     // whisper-cli 固定 -ml 1 -sow，词级输出不可关；这个开关对它是只读条件。
     task = runWhisperCpp(path.join(mdir, model.files[0]), wav, () => {},
-      Object.assign({}, mp, { register: p => { benchProc = p; } }));
+      Object.assign({}, mp, { register: onSpawn }));
   } else if (model.engine === 'faster-whisper') {
     task = runFasterWhisper(wav, mdir, () => {},
       Object.assign({}, mp, {
         wordTimestamps: word && mp.wordTimestamps !== false,
-        outRoot: tempDir, register: p => { benchProc = p; },
+        outRoot: tempDir, register: onSpawn, signal, cancelled: () => timedOut,
       }));
   } else if (isCrispEngine(model.engine)) {
     const bin = path.join(mdir, model.crispModelFile || model.files[0]);
-    task = runCrispAsr(bin, wav, () => {}, crispOptionsFor(model, mdir, { register: p => { benchProc = p; } }));
+    task = runCrispAsr(bin, wav, () => {}, crispOptionsFor(model, mdir, { register: onSpawn }));
   } else if (BENCH_ENGINES.has(model.engine)) {
     const ea = asrEngineArgs(model);
-    outPath = path.join(tempDir, 'bench-' + model.id.replace(/[^\w.-]+/g, '_') + '.json');
+    outPath = path.join(tempDir, 'clip-' + model.id.replace(/[^\w.-]+/g, '_') + '.json');
     /* ⚠ VibeVoice 有自己的独立 Python（asr/runtime-vibevoice，装 torch 4bit/bitsandbytes）；
      * 共享的 ASR_PY 里没有这些包。旧速度测试统一用 ASR_PY 跑 vibevoice.py，于是即使探针
      * 显示运行时 OK，bench 仍报「No module named 'bitsandbytes'」——实测就是这条。 */
     const python = ea.python || (model.engine === 'vibevoice' ? vibevoicePython()
       : (model.engine === 'qwen' ? qwenPython() : ASR_PY));
-    task = benchSpawn(python, [ea.script, ...asrArgsFor(ea, mdir, wav, outPath, confMode)], timeoutMs);
+    task = benchSpawn(python, [ea.script, ...asrArgsFor(ea, mdir, wav, outPath, confMode)], timeoutMs, onSpawn);
   } else {
     throw new Error('该模型不支持速度测试');
   }
+  signal?.addEventListener('abort', stop, { once: true });
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      try { benchProc?.kill(); } catch {}
+      timedOut = true;
+      stop();
       reject(new Error('模型测试超时（' + Math.round(timeoutMs / 1000) + 's）'));
     }, timeoutMs + 2000);
   });
@@ -4728,7 +5098,7 @@ async function benchRunModel(model, wav, tempDir, seconds, cond) {
       segments: (data && Array.isArray(data.segments)) ? data.segments : [] };
   } finally {
     clearTimeout(timer);
-    benchProc = null;
+    signal?.removeEventListener('abort', stop);
   }
 }
 
@@ -4918,6 +5288,7 @@ const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
           action: String((entry && entry.action) || '').slice(0, 60),
           target: String((entry && entry.target) || '').slice(0, 120),
           detail: String((entry && entry.detail) || '').slice(0, 400),
+          text: String((entry && entry.text) || '').slice(0, 1000),
           why: String((entry && entry.why) || '').slice(0, 400),
         });
         if (eid) ids.add(eid);
@@ -5000,45 +5371,82 @@ const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
   }
   function touchMeta(meta) { meta.modifiedAt = new Date().toISOString(); writeMeta(meta); }
 
-  /* 本地视频没有在线来源封面时，后台抽取一帧缓存到项目目录。 */
-  function ensureProjectCover(meta) {
-    if (!meta || !validId(meta.id) || meta.source?.thumbnail) return;
-    const videoPath = meta.video && meta.video.path;
-    if (!videoPath) return;
-    let st;
-    try { st = fs.statSync(videoPath); } catch { return; }
-    if (!st.isFile() || !VIDEO_EXTS.includes(path.extname(videoPath).toLowerCase())) return;
-    const existing = meta.cover && meta.cover.file ? safeProjectFile(meta.id, meta.cover.file) : null;
-    if (existing && fs.existsSync(existing)) return;
-    if (coverJobs.has(meta.id)) return;
-    coverJobs.add(meta.id);
-    const tmp = path.join(projDir(meta.id), 'cover.jpg.tmp-' + process.pid + '-' + Date.now());
-    const out = path.join(projDir(meta.id), 'cover.jpg');
-    let settled = false;
-    const finish = () => { if (settled) return; settled = true; coverJobs.delete(meta.id); };
-    let proc;
+  function coverSource(meta) {
+    const thumbnail = projectThumbnailUrl(meta.source?.thumbnail);
+    const video = meta.video?.path || '';
+    return { thumbnail, video, key: thumbnail || video };
+  }
+
+  function projectCoverFile(meta, source = coverSource(meta)) {
+    const cover = meta.cover;
+    if (!cover || !['cover.png', 'cover.jpg'].includes(cover.file)) return null;
+    if ((cover.thumbnail || '') !== source.thumbnail || (cover.video && cover.video !== source.video)) return null;
+    const file = safeProjectFile(meta.id, cover.file);
+    try { return file && fs.lstatSync(file).isFile() ? file : null; }
+    catch { return null; }
+  }
+
+  function canMakeProjectCover(meta, source = coverSource(meta)) {
+    if (source.thumbnail || projectCoverFile(meta, source)) return true;
     try {
-      proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-ss', '0', '-i', videoPath,
-        '-frames:v', '1', '-vf', 'scale=640:-2', '-q:v', '4', '-y', tmp], { windowsHide: true });
-    } catch { finish(); return; }
-    // 封面同样握着视频/项目目录句柄；删除项目或完全退出时必须能收掉它。
-    trackProjProc(meta.id, proc);
-    const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 45000);
-    proc.on('error', () => { clearTimeout(timer); try { fs.unlinkSync(tmp); } catch {} finish(); });
-    proc.on('close', code => {
-      clearTimeout(timer);
-      if (code === 0) {
-        try {
-          fs.renameSync(tmp, out);
-          const latest = readMeta(meta.id);
-          if (latest && !latest.source?.thumbnail) {
-            latest.cover = { file: 'cover.jpg', generatedAt: new Date().toISOString() };
-            touchMeta(latest);
-          }
-        } catch { try { fs.unlinkSync(tmp); } catch {} }
-      } else { try { fs.unlinkSync(tmp); } catch {} }
-      finish();
-    });
+      return VIDEO_EXTS.includes(path.extname(source.video).toLowerCase()) && fs.statSync(source.video).isFile();
+    } catch { return false; }
+  }
+
+  /* 同一稿件的预览与导出共享一次转换，只有有效结果才更新封面元数据。 */
+  async function ensureProjectCover(meta) {
+    const { id } = meta;
+    const source = coverSource(meta);
+    const cached = projectCoverFile(meta, source);
+    if (cached && path.extname(cached) === '.png') return cached;
+    if (!canMakeProjectCover(meta, source)) return null;
+    const active = coverJobs.get(id);
+    if (active) {
+      if (active.key === source.key) return active.task;
+      await active.task.catch(() => {});
+      const latest = readMeta(id);
+      return latest ? ensureProjectCover(latest) : null;
+    }
+    const task = (async () => {
+      const tmp = path.join(projDir(id), 'cover-' + crypto.randomUUID() + '.tmp');
+      const out = path.join(projDir(id), 'cover.png');
+      const remote = source.thumbnail ? await fetchProjectThumbnail(source.thumbnail) : null;
+      checkAsrOwner(id);
+      const fromVideo = !remote && !cached;
+      const input = remote ? ['-f', remote.format, '-i', 'pipe:0'] :
+        fromVideo ? ['-ss', '0', '-i', source.video] : ['-f', 'jpeg_pipe', '-i', cached];
+      try {
+        await new Promise((resolve, reject) => {
+          const proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe',
+            '-max_pixels', '20000000', '-threads', '1', ...input, '-map', '0:v:0',
+            ...(fromVideo ? ['-filter_threads', '1', '-vf', 'scale=640:-2'] : []),
+            '-frames:v', '1', '-threads', '1', '-c:v', 'png', '-f', 'image2', '-update', '1', '-y', tmp],
+          { windowsHide: true, stdio: [remote ? 'pipe' : 'ignore', 'ignore', 'ignore'] });
+          trackProjProc(id, proc);
+          const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 30000);
+          proc.once('error', () => { clearTimeout(timer); reject(new Error('无法启动 FFmpeg 生成封面')); });
+          proc.once('close', code => {
+            clearTimeout(timer);
+            if (code === 0 && fs.existsSync(tmp)) resolve();
+            else reject(new Error('生成 PNG 封面失败'));
+          });
+          if (remote) { proc.stdin.on('error', () => {}); proc.stdin.end(remote.bytes); }
+        });
+        checkAsrOwner(id);
+        const latest = readMeta(id);
+        if (!latest || coverSource(latest).key !== source.key) return null;
+        fs.renameSync(tmp, out);
+        updateMeta(id, current => {
+          current.cover = { file: 'cover.png', generatedAt: new Date().toISOString(),
+            ...(source.thumbnail ? { thumbnail: source.thumbnail } : { video: source.video }) };
+        });
+        return out;
+      } finally {
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+    })().finally(() => coverJobs.delete(id));
+    coverJobs.set(id, { key: source.key, task });
+    return task;
   }
 
   /** 峰值包络是否覆盖了整段音频。
@@ -5073,9 +5481,10 @@ const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
   /** 对外视图: 元数据 + 派生状态(视频是否还在/资产是否就绪/中断修正) */
   function metaView(meta) {
     const v = Object.assign({}, meta);
+    v.playbackSource = onlinePlaybackSource(meta.playbackSource);
     v.videoExists = !!(meta.video && meta.video.path && fs.existsSync(meta.video.path));
   // 正在下载的项目: 视频文件还不存在, 但卡片不该显示"找不到视频"
-  v.fetching = !!(meta.draft && meta.draft.status === 'running' && meta.draft.fetch && !v.videoExists);
+  v.fetching = !!(meta.draft && meta.draft.status === 'running' && meta.draft.fetch && !meta.draft.sourceFetched && !v.videoExists);
     // hasPeaks 必须**校验格式版本**: PEAK_VER 升级后老项目的 peaks.bin 是旧格式
     // (单通道 abs 峰值 + 固定增益削顶), 直接拿来画还是一坨实心带。
     // 判为 false → 走 prepare 兜底补跑重算(见 POST /api/projects/:id/prepare)。
@@ -5085,9 +5494,11 @@ const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
       && peaksCoversAudio(meta, pkPath));
     const auPath = (meta.audio && meta.audio.file) ? safeProjectFile(meta.id, meta.audio.file) : null;
     v.hasAudio = !!(auPath && fs.existsSync(auPath));
-    ensureProjectCover(meta);
-    const coverPath = (meta.cover && meta.cover.file) ? safeProjectFile(meta.id, meta.cover.file) : null;
-    v.cover = coverPath && fs.existsSync(coverPath)
+    const coverSrc = coverSource(meta);
+    const coverPath = projectCoverFile(meta, coverSrc);
+    v.coverAvailable = canMakeProjectCover(meta, coverSrc);
+    if (!coverSrc.thumbnail && !coverPath && v.coverAvailable && coverJobs.size < 2) ensureProjectCover(meta).catch(() => {});
+    v.cover = coverPath
       ? `/api/projects/${encodeURIComponent(meta.id)}/cover?v=${encodeURIComponent(String(meta.cover.generatedAt || ''))}` : '';
     if (v.prepare && v.prepare.status === 'running' && !prepareJobs.has(meta.id)) {
       v.prepare.status = 'error';
@@ -5184,6 +5595,7 @@ function patchFetchSettings(patch) {
   const s = readAsrSettings();
   s.fetch = Object.assign({}, s.fetch || {}, patch || {});
   writeAsrSettings(s);
+  onlinePlaybackCache.clear();
   return s.fetch;
 }
 /** 对外视图: 只给"有没有 cookie"和键名, 值一律不回传 */
@@ -5354,6 +5766,48 @@ function cleanProjectSource(raw) {
   if (!source.title && !source.uploader && !source.description && !source.thumbnail) return null;
   return source;
 }
+
+/** 只下载受支持平台的图片 CDN，阻止项目资料里的任意地址访问本机或内网。 */
+function projectThumbnailUrl(raw) {
+  try {
+    const url = new URL(raw);
+    if (!['http:', 'https:'].includes(url.protocol) || url.port || url.username || url.password) return '';
+    if (!/^(?:i[0-9]?\.ytimg\.com|img\.youtube\.com|i[0-9]\.hdslb\.com)$/.test(url.hostname)) return '';
+    url.protocol = 'https:';
+    return url.href;
+  } catch { return ''; }
+}
+
+async function fetchProjectThumbnail(url) {
+  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(12000) })
+    .catch(() => { throw new Error('无法读取在线封面'); });
+  const limit = 12 * 1024 * 1024;
+  if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel();
+    throw new Error('无法读取在线封面');
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > limit) throw new Error('在线封面文件过大');
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  const bytes = Buffer.concat(chunks, size);
+  let format;
+  if (bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') format = 'png_pipe';
+  else if (bytes.subarray(0, 3).toString('hex') === 'ffd8ff') format = 'jpeg_pipe';
+  else if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') format = 'webp_pipe';
+  else throw new Error('在线封面的图像格式不受支持');
+  return { bytes, format };
+}
 /** bilibili Cookie 文本规范化: 用户常常**只复制到值**（DevTools / 扩展里点一下就复制了值本身，
  *  形如 `ac87ca47%2C1806119310%2C…`），这种文本里没有任何 name=value →
  *  下载内核解析出来是空 cookie（等于未登录，画质掉回免登录档）。这里补上 SESSDATA=。
@@ -5413,7 +5867,7 @@ function fetchReady() {
 }
 
 /** 跑一次 fetch_cli：逐行读 JSON。返回 {error, done} */
-function runFetchCli(id, args, onEvent) {
+function runFetchCli(id, args, onEvent, { playback = false, proxy = '' } = {}) {
   // 注: 下面这个 async IIFE 不能写成 `new Promise(async (resolve) => ...)`。
   // async executor 里抛出的异常不会被Promise 捕获 —— 会既不 reject 也不 resolve,
   // 调用方(await 此Promise)就永久挂起, 表现为"点下载后一直转圈没反应"。
@@ -5427,7 +5881,8 @@ function runFetchCli(id, args, onEvent) {
       return new Promise((resolve) => {
         let proc;
         try {
-          proc = spawn(py.exe, py.pre.concat([FETCH_SCRIPT], args), Object.assign({ windowsHide: true }, pySpawnEnv()));
+          const env = { ...pySpawnEnv(), SUBFABRIC_FETCH_PROXY: String(proxy || '') };
+          proc = spawn(py.exe, py.pre.concat([FETCH_SCRIPT], args), { windowsHide: true, env });
         } catch (e) {
           return resolve({ error: '启动下载进程失败: ' + e.message, done: null });
         }
@@ -5439,8 +5894,19 @@ function runFetchCli(id, args, onEvent) {
         /* 看门狗: 下载内核卡死时既不报错也不退出 —— 没有它 Promise 永不 settle,
          * 调用方的 await 永久挂起, 项目永远停在「下载中」(还占着 draftJobs 防重入位)。
          * 10 分钟没有任何输出(进度行 / stderr 都算)才判卡死, 正常下载会不断重置计时。 */
-        let wd = null, settled = false;
-        const settle = (v) => { if (settled) return; settled = true; if (wd) clearTimeout(wd); resolve(v); };
+        let wd = null, deadline = null, settled = false;
+        const settle = (v) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(wd);
+          clearTimeout(deadline);
+          resolve(v);
+        };
+        if (playback) deadline = setTimeout(() => {
+          killProc(proc);
+          settle({ error: '在线播放源解析超时', done: null });
+        }, 45000);
+        const log = (s) => { if (!playback) pushDraftLog(id, '[下载] ' + s); };
         const armWd = () => {
           if (settled) return;
           if (wd) clearTimeout(wd);
@@ -5459,10 +5925,10 @@ function runFetchCli(id, args, onEvent) {
             buf = buf.slice(i + 1);
             if (!line) continue;
             let o = null;
-            try { o = JSON.parse(line); } catch { pushDraftLog(id, '[下载] ' + line.slice(0, 200)); continue; }
+            try { o = JSON.parse(line); } catch { log(line.slice(0, 200)); continue; }
             if (o.type === 'progress') onEvent({ progress: Number(o.pct) || 0, msg: String(o.msg || '') });
-            else if (o.type === 'log') pushDraftLog(id, '[下载] ' + String(o.msg || ''));
-            else if (o.type === 'error') { result.error = String(o.msg || '下载失败'); pushDraftLog(id, '[下载] ✗ ' + result.error); }
+            else if (o.type === 'log') log(String(o.msg || ''));
+            else if (o.type === 'error') { result.error = String(o.msg || '下载失败'); log('✗ ' + result.error); }
             else if (o.type === 'done') result.done = o;
           }
         };
@@ -5470,7 +5936,7 @@ function runFetchCli(id, args, onEvent) {
         proc.stderr.on('data', (c) => {
           armWd();
           const s = c.toString('utf8').trim();
-          if (s) pushDraftLog(id, '[下载] ' + s.slice(0, 200));
+          if (s) log(s.slice(0, 200));
         });
         proc.on('error', (e) => settle({ error: '下载进程出错: ' + e.message, done: null }));
         proc.on('close', () => settle(result));
@@ -5479,21 +5945,224 @@ function runFetchCli(id, args, onEvent) {
     .catch((e) => ({ error: '下载进程启动失败: ' + ((e && e.message) || e), done: null }));
 }
 
+const onlinePlaybackCache = new Map();
+
+function onlinePlaybackSource(raw) {
+  const url = normalizeFetchUrl(raw?.url || '');
+  const site = fetchSiteOf(url);
+  if (!site || url.length > 2048) return null;
+  const u = new URL(url);
+  if (u.port || u.username || u.password) return null;
+  const short = /^(?:b23\.tv|youtu\.be)$/i.test(u.hostname);
+  const validPath = short ? /^\/[A-Za-z0-9_-]+\/?$/.test(u.pathname)
+    : site === 'bilibili' ? /^\/(?:video\/(?:BV[0-9A-Za-z]+|av\d+)|bangumi\/play\/(?:ep|ss)\d+)\/?$/i.test(u.pathname)
+    : (u.pathname === '/watch' && /^[A-Za-z0-9_-]+$/.test(u.searchParams.get('v') || ''))
+      || /^\/(?:shorts|embed|live)\/[A-Za-z0-9_-]+\/?$/.test(u.pathname);
+  if (!validPath) return null;
+  u.protocol = 'https:';
+  u.hash = '';
+  const part = site === 'bilibili' ? normalizePart(u.searchParams.get('p') || raw.part) : 1;
+  const videoId = site === 'youtube' && u.pathname === '/watch' ? u.searchParams.get('v') : '';
+  u.search = '';
+  if (videoId) u.searchParams.set('v', videoId);
+  if (part > 1) u.searchParams.set('p', String(part));
+  return { url: u.href, site, part, title: String(raw.title || '').slice(0, 300) };
+}
+
+function playbackCdnUrl(raw, site) {
+  try {
+    const url = new URL(raw);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    const suffix = site === 'youtube' ? /(?:^|\.)googlevideo\.com$/
+      : /(?:^|\.)(?:bilivideo\.(?:com|cn|net)|edge\.mountaintoys\.cn)$/;
+    if (!suffix.test(url.hostname)) return null;
+    if (url.port && !(site === 'bilibili' && ['4483', '8082'].includes(url.port)
+      && /\.(?:mcdn\.bilivideo\.cn|edge\.mountaintoys\.cn)$/.test(url.hostname))) return null;
+    return url;
+  } catch { return null; }
+}
+
+function playbackTracks(candidate, source) {
+  const tracks = {};
+  for (const track of candidate.tracks || []) {
+    const url = playbackCdnUrl(track.url, source.site);
+    const { kind, ext } = track;
+    if (!url || !((kind === 'video' && ['mp4', 'webm'].includes(ext))
+      || (kind === 'audio' && ['m4a', 'webm'].includes(ext)))) continue;
+    const headers = {};
+    for (const [key, val] of Object.entries(track.headers || {})) {
+      if (['user-agent', 'referer', 'origin'].includes(key.toLowerCase())
+        && typeof val === 'string' && !/[^\x20-\x7e]/.test(val) && val.length < 1024) headers[key] = val;
+    }
+    if (source.site === 'bilibili' && !Object.keys(headers).some(key => key.toLowerCase() === 'referer')) {
+      headers.Referer = 'https://www.bilibili.com/';
+    }
+    tracks[kind] = { url, headers, type: ext === 'm4a' ? 'audio/mp4' : kind + '/' + ext };
+  }
+  return tracks;
+}
+
+function resolveOnlinePlayback(id, source) {
+  const cached = onlinePlaybackCache.get(id);
+  if (cached?.url === source.url && cached.expires > Date.now()) return cached.result;
+  const entry = { url: source.url, expires: Date.now() + 4 * 60000 };
+  entry.result = (async () => {
+    const f = fetchSettings();
+    const auth = prepareFetchCookies(source.url, f, os.tmpdir());
+    let r;
+    try {
+      const args = ['--url', source.url, '--out', os.tmpdir(), '--playback', '--timeout', '12', ...auth.args];
+      r = await runFetchCli(id, args, () => {}, { playback: true, proxy: f.proxy });
+    } finally {
+      if (auth.dir) fs.rmSync(auth.dir, { recursive: true, force: true });
+    }
+    // CDN 有时公布了高画质却拒绝读取。只探测一个 Range，立即关闭响应，失败继续比较候选。
+    const deadline = AbortSignal.timeout(12_000);
+    const rejected = new Set();
+    for (const candidate of r.done?.candidates || []) {
+      if (deadline.aborted) break;
+      const tracks = playbackTracks(candidate, source);
+      const required = Object.values(tracks);
+      if (!tracks.video || required.length !== candidate.tracks.length
+        || required.some(track => rejected.has(track.url.href))) continue;
+      const signal = AbortSignal.any([deadline, AbortSignal.timeout(2600)]);
+      const results = await Promise.all(required.map(async track => {
+        try {
+          const response = await openPlaybackTrack(track, source.site, f.proxy, 'GET', 'bytes=0-0', signal);
+          response.destroy();
+          if (response.statusCode === 206) return true;
+        } catch {}
+        rejected.add(track.url.href);
+        return false;
+      }));
+      if (results.every(Boolean)) {
+        return { tracks, title: String(r.done.meta?.title || '').slice(0, 300),
+          height: candidate.height, fps: candidate.fps, proxy: f.proxy };
+      }
+    }
+    throw new Error(r.error === '在线播放源解析超时' ? r.error : '无法解析在线播放源，请检查链接、登录态和下载代理');
+  })();
+  onlinePlaybackCache.delete(id);
+  onlinePlaybackCache.set(id, entry);
+  if (onlinePlaybackCache.size > 32) onlinePlaybackCache.delete(onlinePlaybackCache.keys().next().value);
+  entry.result.catch(() => {
+    if (onlinePlaybackCache.get(id) === entry) onlinePlaybackCache.delete(id);
+  });
+  return entry.result;
+}
+
+/** 只读取已验证 CDN 的字节范围。代理只接受全局下载设置里的 HTTP(S) CONNECT。 */
+function requestPlaybackTrack(url, options, proxy, onResponse) {
+  const transport = url.protocol === 'https:' ? https : http;
+  if (!proxy) return transport.request(url, options, onResponse).end();
+  const p = new URL(String(proxy).includes('://') ? proxy : 'http://' + proxy);
+  if (!['http:', 'https:'].includes(p.protocol)) throw new Error('在线播放需要 HTTP(S) 下载代理');
+  const headers = { Host: url.hostname + ':' + (url.port || (transport === https ? '443' : '80')) };
+  if (p.username || p.password) {
+    headers['Proxy-Authorization'] = 'Basic ' + Buffer.from(decodeURIComponent(p.username) + ':' + decodeURIComponent(p.password)).toString('base64');
+  }
+  return new Promise((resolve, reject) => {
+    const connect = (p.protocol === 'https:' ? https : http).request(p, {
+      method: 'CONNECT', path: headers.Host, headers, signal: options.signal,
+    });
+    connect.once('error', reject);
+    connect.setTimeout(15000, () => connect.destroy(new Error('下载代理连接超时')));
+    connect.once('connect', (response, socket, head) => {
+      if (options.signal?.aborted) {
+        socket.destroy();
+        reject(options.signal.reason);
+        return;
+      }
+      if (response.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error('下载代理拒绝连接'));
+        return;
+      }
+      if (head.length) socket.unshift(head);
+      const agent = new transport.Agent({ keepAlive: false });
+      agent.createConnection = () => transport === https ? tls.connect({ socket, servername: url.hostname }) : socket;
+      resolve(transport.request(url, { ...options, agent }, onResponse).end());
+    });
+    connect.end();
+  });
+}
+
+async function openPlaybackTrack(track, site, proxy, method, range, signal) {
+  let url = track.url;
+  const headers = { ...track.headers, 'Accept-Encoding': 'identity', ...(range ? { Range: range } : {}) };
+  for (let redirects = 0; ; redirects++) {
+    signal.throwIfAborted();
+    const upstream = await new Promise((resolve, reject) => {
+      Promise.resolve(requestPlaybackTrack(url, { method, headers, signal }, proxy, resolve)).then(request => {
+        request.once('error', reject);
+        request.setTimeout(20000, () => request.destroy(new Error('在线媒体响应超时')));
+      }, reject);
+    });
+    if (upstream.statusCode < 300 || upstream.statusCode >= 400 || !upstream.headers.location) return upstream;
+    upstream.destroy();
+    const next = playbackCdnUrl(new URL(upstream.headers.location, url).href, site);
+    if (!next || redirects >= 3) throw new Error('在线媒体返回无效的跳转');
+    url = next;
+  }
+}
+
+async function relayOnlinePlayback(req, res, id, source, kind, signal) {
+  const range = req.headers.range;
+  if (range && !/^bytes=(?:\d{1,16}-\d{0,16}|-\d{1,16})$/.test(range)) {
+    return sendJson(res, 416, { error: '无效的播放范围' });
+  }
+  let attempt = 0;
+  while (!signal.aborted) {
+    const playback = await resolveOnlinePlayback(id, source);
+    if (signal.aborted) return;
+    const entry = onlinePlaybackCache.get(id);
+    const track = playback.tracks[kind];
+    if (!track) return sendJson(res, 404, { error: '播放轨不存在' });
+    const upstream = await openPlaybackTrack(track, source.site, playback.proxy, req.method, range, signal);
+    const status = upstream.statusCode;
+    if ([401, 403, 410].includes(status) && attempt++ === 0) {
+      upstream.destroy();
+      if (onlinePlaybackCache.get(id) === entry) onlinePlaybackCache.delete(id);
+      continue;
+    }
+    if (![200, 206, 416].includes(status)) {
+      upstream.destroy();
+      throw new Error('在线媒体响应失败');
+    }
+    const out = { 'Content-Type': track.type, 'Cache-Control': 'no-store' };
+    for (const key of ['content-length', 'content-range', 'accept-ranges']) {
+      if (upstream.headers[key]) out[key] = upstream.headers[key];
+    }
+    res.writeHead(status, out);
+    if (req.method === 'HEAD') { upstream.resume(); return res.end(); }
+    return pipeline(upstream, res);
+  }
+}
+
+function projectAudioInput(meta) {
+  const file = meta?.sourceAudio?.file;
+  if (typeof file !== 'string' || !/^online-audio\/[^/\\]+\.(?:m4a|mp4|webm|opus|aac|ogg|mp3|wav|flac)$/i.test(file)) return null;
+  const input = safeProjectFile(meta.id, file);
+  try { return input && fs.lstatSync(path.dirname(input)).isDirectory() && fs.lstatSync(input).isFile() ? input : null; }
+  catch { return null; }
+}
+
 /** 下载 → 落 meta.video / meta.source → 交棒给 prepare（现有流水线） */
 async function startFetchJob(id, opts) {
   const meta0 = readMeta(id);
   if (!meta0) return;
   // 必须登记进 draftJobs: metaView 把"running 但没登记"的初稿当成服务重启后的残留
   draftJobs.add(id);
-  const dir = path.join(projDir(id), 'video');
+  const audioOnly = opts.audioOnly === true;
+  const dir = path.join(projDir(id), audioOnly ? 'online-audio' : 'video');
   fs.mkdirSync(dir, { recursive: true });
   const f = fetchSettings();
-  const quality = String(opts.quality || f.quality || 'best');
+  const quality = audioOnly ? 'audio' : String(opts.quality || f.quality || 'best');
   const part = normalizePart(opts.part);
   const srcPath = path.join(projDir(id), 'source.json');
   const args = ['--url', opts.url, '--out', dir, '--quality', quality, '--meta-out', srcPath];
+  if (audioOnly) args.push('--audio-only');
   if (part > 1) args.push('--part', String(part));           // 分P: 链接里自带 ?p=N 时由内核以链接为准
-  if (f.proxy) args.push('--proxy', String(f.proxy));
   // Cookie: 明文**不放命令行**（进程列表里谁都能看到），落成项目目录里的 Netscape 文件传过去。
   // 这份文件提前写成、传给下载内核；下载结束即删（见本函数下面的 unlink），明文不长期留盘。
   const auth = prepareFetchCookies(opts.url, f, projDir(id));
@@ -5507,7 +6176,7 @@ async function startFetchJob(id, opts) {
     r = await runFetchCli(id, args, (ev) => {
       const p = Math.max(0, Math.min(100, ev.progress));
       setDraft(id, { stage: FETCH_STAGE, progress: 2 + Math.round(p * 0.24), message: ev.msg || '下载中 …' });
-    });
+    }, { proxy: f.proxy });
   } finally {
     if (auth.dir) { try { fs.rmSync(auth.dir, { recursive: true, force: true }); } catch {} }
   }
@@ -5515,13 +6184,22 @@ async function startFetchJob(id, opts) {
   if (r.error || !r.done || !r.done.file) {
     return finishDraft(id, new Error(r.error || '下载没有产出文件（检查链接、登录态或画质档位）'), { failedStage: FETCH_STAGE });
   }
-  const file = String(r.done.file);
-  if (!fs.existsSync(file)) return finishDraft(id, new Error('下载完成但文件不见了: ' + file), { failedStage: FETCH_STAGE });
+  const file = path.resolve(String(r.done.file));
+  if (path.dirname(file) !== dir || !fs.existsSync(file)) {
+    return finishDraft(id, new Error('下载完成但文件不见了'), { failedStage: FETCH_STAGE });
+  }
 
   const meta = readMeta(id);
   if (!meta) return;
   const sm = r.done.meta || {};
-  meta.video = { path: file, name: path.basename(file) };
+  if (audioOnly) {
+    meta.sourceAudio = { file: 'online-audio/' + path.basename(file) };
+    if (meta.playbackSource?.url === opts.url) {
+      meta.playbackSource = onlinePlaybackSource({ ...meta.playbackSource, title: sm.title });
+    }
+  } else {
+    meta.video = { path: file, name: path.basename(file) };
+  }
   meta.source = {
     url: sm.url || opts.url, site: sm.source || fetchSiteOf(opts.url), id: sm.id || '',
     title: sm.title || '', description: sm.description || '', uploader: sm.uploader || '',
@@ -5539,7 +6217,7 @@ async function startFetchJob(id, opts) {
     + '（' + (Number(sm.fileSize || 0) / 1048576).toFixed(1) + ' MB）');
   setDraft(id, { stage: STAGE.extract, progress: 26, message: '下载完成，开始提取音频与波形…' });
   pendingAsr.set(id, { wordLevel: !!opts.wordLevel, align: !!opts.align });
-  startPrepare(id, file);
+  startPrepare(id, file, audioOnly ? 'raw' : undefined);
   draftJobs.delete(id);        // 交棒完成: 之后由 pendingAsr(→识别) / draftJobs(识别中) 接手
 }
 
@@ -5779,6 +6457,7 @@ function startPrepare(id, videoPath, mode) {
   }
 
   function setDraft(id, patch) {
+    if (deletedProjects.has(id)) return;
     const meta = readMeta(id);
     if (!meta) return;
     meta.draft = Object.assign(
@@ -5791,12 +6470,18 @@ function startPrepare(id, videoPath, mode) {
    *  用途: 删除项目 / 重新开始初稿时, 防止旧进程变孤儿继续烧 CPU 半小时。
    *  云端识别没有子进程, 它是靠 AbortSignal 收手的 —— 这里一并 abort。 */
   function killDraftProc(id) {
+    draftChunkPosts.get(id)?.controller.abort();
+    draftChunkPosts.delete(id);
     const a = draftAborts.get(id);
     if (a) { try { a.abort(); } catch {} draftAborts.delete(id); }
     const p = draftProcs.get(id);
     if (p) {
-      try { if (p.pid) process.kill(-p.pid); } catch {}
-      try { p.kill('SIGKILL'); } catch {}
+      if (process.platform === 'win32') {
+        if (p.exitCode == null && p.signalCode == null) killProc(p);
+      } else {
+        try { if (p.pid) process.kill(-p.pid); } catch {}
+        try { p.kill('SIGKILL'); } catch {}
+      }
       draftProcs.delete(id);
     }
   }
@@ -5846,6 +6531,8 @@ function startPrepare(id, videoPath, mode) {
     draftJobs.delete(id);
     pendingAsr.delete(id);
     killDraftProc(id);
+    releaseDraftAsrSlot(id);
+    if (deletedProjects.has(id)) return;
     const meta = readMeta(id);
     if (!meta) return;
     const d = Object.assign({ words: 0, lines: 0 }, meta.draft || {}, extra || {});
@@ -6075,6 +6762,11 @@ function startPrepare(id, videoPath, mode) {
     if (!segs.length) throw new Error('识别结果为空');
     return segs;
   }
+  const hasAlignedWords = segment => Array.isArray(segment.words) && segment.words.length > 0;
+  function asrHasAlignedSegments(id) {
+    try { return readSegments(id).every(hasAlignedWords); }
+    catch { return false; }
+  }
   /** 已有译文(行数对得上才算数, 否则视为无译文) */
   function readTranslations(id, n, sourceKey) {
     try {
@@ -6151,7 +6843,7 @@ function startPrepare(id, videoPath, mode) {
     throw new Error('这个稿件的字幕里没有可校对的文本');
   }
   async function reviewGlossary(id) {
-    const cfg = translateCfg();
+    const cfg = translateCfgFor(id);
     if (!llmReady(cfg)) {
       throw new Error('术语表校对要用「字幕翻译」的模型：先到「设置 → 大模型方案」把接口地址、模型和 API Key 配好');
     }
@@ -6292,6 +6984,7 @@ function startPrepare(id, videoPath, mode) {
         if (subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
           throw new Error('字幕在应用期间被改动过，请重新打开稿件再试');
         }
+        assertProjectWritable(id);
         fs.writeFileSync(source.file, raw.join(source.eol));
       }
     } else {
@@ -6605,6 +7298,7 @@ function startPrepare(id, videoPath, mode) {
   /** 组装初稿字幕: 英文段 segs + 可选中文译文 trans(长度必须等于 segs)。
    *  有译文时 ASS 会多写一轨「中文字幕」行 —— 那才是本编辑器的双语结构 */
   function writeSubtitle(id, wordLevel, segs, trans, opts) {
+    assertProjectWritable(id);
     /* 末词尾巴（秒）：只给**初稿识别**用（本地 Whisper v2 的末词终点常比真实收音早）。
      * SRT→ASS 转换等路径必须保持"不越出原片区间"，所以默认 0。 */
     const tailSec = opts && Number.isFinite(Number(opts.tail)) ? Number(opts.tail) : 0;
@@ -6620,7 +7314,7 @@ function startPrepare(id, videoPath, mode) {
       return m ? m.name : '';
     })();
     // 部分翻译时 lines 里会有空洞 —— 空洞不写中文行, 免得出现空字幕
-    // 用户要求: 翻译写入时把中文的逗号/顿号/句号替换成空格(! ? 保留不动)
+    // 译文写入时统一标点形成的断行空格。
     // 口径统一在 llmText.normalizeZhPunctuation(浏览器侧同款见 karaoke.js) ——
     // 以前这条规则散在两处、右键「重新翻译」漏了, 那一路径的中文会带回 ，。 (上游 2.1.13 修复)
     const zhText = (i) => (hasTrans && String(trans[i] || '').trim())
@@ -6946,27 +7640,107 @@ function startPrepare(id, videoPath, mode) {
   }
 
 
+  /** 音乐/无语音分块判定：OpenAI(gpt-transcribe) 对该分块的所有尝试都返回空文本，
+   *  说明这块本来就没有语音。若本地回退仍"听"出文字、而对齐器对不出词，那是幻觉，
+   *  不应让整稿对齐永久卡死。返回这些分块的时间区间 [start,end]。 */
+  function noSpeechChunkRanges(id) {
+    try {
+      const rec = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr-chunks.json'), 'utf8'));
+      const out = [];
+      for (const c of (rec.chunks || [])) {
+        const oa = (c.attempts || []).filter(a => a.model === 'gpt-transcribe');
+        if (oa.length && oa.every(a => !a.textChars)) out.push([c.start, c.end]);
+      }
+      return out;
+    } catch { return []; }
+  }
+
   /** 初稿勾了「对齐」但不是 Qwen 引擎：ASR 可能已给原生词，也可能没给。
    *  统一用对齐器按 ASR 的句级文本重算，再写回 asr.json（只改词时间，不动文本）。 */
-  async function alignDraftAsrJson(id) {
-    const p = path.join(projDir(id), 'asr.json');
-    const d = JSON.parse(fs.readFileSync(p, 'utf8'));
-    const segs = (d.segments || []).filter(s => String(s.text || '').trim());
+  async function alignAsrSegments(id, segments, requireAll = false, onProgress = () => {}) {
+    const segs = segments.filter(s => String(s.text || '').trim());
     if (!segs.length) throw new Error('没有可对齐的字幕段');
     const prep = await realignPrep(id, {});
-    const r = await realignAlignBatch(prep, segs, () => {});
+    const r = await realignAlignBatch(prep, segs, onProgress);
+    checkAsrOwner(id);
     let changed = 0;
     for (let i = 0; i < segs.length; i++) {
       const item = r.items[i];
       if (item && item.ok && item.words && item.words.length) {
         segs[i].words = item.words.map(w => ({ word: w.w, start: w.s, end: w.e }));
+        if (requireAll) {
+          segs[i].start = segs[i].words[0].start;
+          segs[i].end = segs[i].words.at(-1).end;
+        }
         changed++;
       }
     }
-    if (!changed) throw new Error('对齐器没有给出有效的逐词时间');
-    fs.writeFileSync(p + '.tmp', JSON.stringify(d));
-    fs.renameSync(p + '.tmp', p);
-    pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [对齐] 已用 Qwen3 对齐器补齐 ${changed}/${segs.length} 段逐词时间`);
+    if (requireAll && changed !== segs.length) {
+      const noSpeech = noSpeechChunkRanges(id);
+      const failed = [];
+      let dropped = 0;
+      for (const [i, chunk] of segs.entries()) {
+        const item = r.items[i];
+        if (item?.ok && item.words?.length) continue;
+        const range = openAiChunkRange(chunk);
+        // OpenAI 全程听空 + 对齐器也对不出词 ⇒ 本地回退在音乐/静音上的幻觉，跳过而非卡死整稿。
+        if (noSpeech.some(([s, e]) => chunk.start < e && (chunk.end || chunk.start) > s)) {
+          chunk.__dropNoSpeech = true;
+          dropped++;
+          pushDraftLog(id, 'OpenAI 跳过无语音分块（音乐/静音幻觉） ' + range);
+          continue;
+        }
+        failed.push(range);
+        pushDraftLog(id, 'OpenAI 分块对齐失败 ' + range + (item?.note ? ' ' + item.note : ''));
+      }
+      if (changed + dropped !== segs.length) {
+        const ranges = failed.slice(0, 4).join(' ');
+        const more = failed.length > 4 ? ' 等 ' + failed.length + ' 块' : '';
+        throw new Error('OpenAI 转录有分块对齐失败，请重试对齐 ' + ranges + more);
+      }
+    }
+    if (!changed && !segs.some(s => s.__dropNoSpeech)) throw new Error('对齐器没有给出有效的逐词时间');
+    return { changed, total: segs.length };
+  }
+
+  async function alignDraftAsrJson(id, requireAll = false) {
+    const p = path.join(projDir(id), 'asr.json');
+    const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+    const segments = d.segments || [];
+    let pending = segments;
+    if (requireAll) {
+      const meta = readMeta(id);
+      const wav = safeProjectFile(id, meta?.audio?.file || 'audio.wav');
+      const muted = wav ? await detectMutedAudio(wav, meta?.duration) : [];
+      checkAsrOwner(id);
+      d.segments = segments.filter(segment => {
+        if (hasAlignedWords(segment) || !isMutedRange(segment, muted)) return true;
+        pushDraftLog(id, 'OpenAI 跳过静音分块 ' + openAiChunkRange(segment));
+        return false;
+      });
+      pending = d.segments.filter(segment => !hasAlignedWords(segment));
+    }
+    let result;
+    try {
+      if (requireAll && !d.segments.length) throw new Error('OpenAI 没有识别到语音');
+      if (pending.length || !requireAll) result = await alignAsrSegments(id, pending, requireAll);
+    } finally {
+      // 音乐/静音幻觉块（OpenAI 听空 + 对齐器对不出）直接从稿子里剔除，避免永久卡对齐。
+      const kept = d.segments.filter(s => !s.__dropNoSpeech);
+      if (kept.length !== d.segments.length) {
+        pushDraftLog(id, `[对齐] 剔除 ${d.segments.length - kept.length} 个无语音分块（音乐/静音幻觉，不阻塞对齐）`);
+        d.segments = kept;
+      }
+      // Keep measured results when other blocks fail. A retry only aligns the remaining blocks.
+      if (result || (requireAll && (d.segments.length !== segments.length || pending.some(hasAlignedWords)))) {
+        checkAsrOwner(id);
+        fs.writeFileSync(p + '.tmp', JSON.stringify(d));
+        fs.renameSync(p + '.tmp', p);
+      }
+    }
+    const changed = result?.changed || 0;
+    const total = result?.total || 0;
+    if (changed) pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [对齐] 已用 Qwen3 对齐器补齐 ${changed}/${total} 段逐词时间`);
     return changed;
   }
 
@@ -7151,6 +7925,7 @@ function startPrepare(id, videoPath, mode) {
    *     自己再拼一遍必然与初稿不一致（实测差异会体现在"中英双行时间对不上"）。
    *   · 改动只是把 asr.json 里对应句子的 words 换掉，再整体重写。 */
   async function applyRealignToProject(id, items) {
+    assertProjectWritable(id);
     const meta = readMeta(id);
     const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
     if (!file) throw new Error('项目或字幕不存在');
@@ -7322,6 +8097,7 @@ function startPrepare(id, videoPath, mode) {
    *  勾选且对齐成功的行用对齐器时间，其余行在句内平均分配；中文行原样进译文轨。
    *  写入复用 writeSubtitle（初稿同一个生成器），再把 meta.subtitle 指向新的 ASS。 */
   function applySrtRealignToProject(id, job, pickedKeys) {
+    assertProjectWritable(id);
     const meta = readMeta(id);
     const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
     if (!file || !/\.srt$/i.test(file)) throw new Error('当前字幕已不是 SRT，无法按 SRT 方式转换');
@@ -7610,7 +8386,8 @@ function startPrepare(id, videoPath, mode) {
     try {
       segs = readSegments(id);
       /* 0.15s 末词尾巴：只给初稿识别加（Whisper v2 词尾偏早）。 */
-      info = writeSubtitle(id, wordLevel, segs, null, { tail: 0.15 });
+      const lines = segs.map(s => s.zh || '');
+      info = writeSubtitle(id, wordLevel, segs, lines, { tail: 0.15 });
     } catch (e) { return finishDraft(id, e); }
 
     const metaQ = readMeta(id);
@@ -7618,7 +8395,16 @@ function startPrepare(id, videoPath, mode) {
       metaQ.draft.translateQueued = false;
       writeMeta(metaQ);
     }
-    if (!llmReady(translateCfg())) {
+    if (segs.every(s => String(s.zh || '').trim())) {
+      try {
+        const source = subtitleSource(id);
+        if (source.segs.length === segs.length) saveTranslations(id, translateCfgFor(id).model, segs.map(s => s.zh), source.sourceKey);
+      } catch (error) { return finishDraft(id, error); }
+      return finishDraft(id, null, { translated: true, needTranslate: false, pendingTranslate: 0,
+        lines: segs.length, words: info.totalWords,
+        message: `初稿已生成：${segs.length} 行（含中文译文）` });
+    }
+    if (!llmReady(translateCfgFor(id))) {
       return finishDraft(id, null, { status: 'paused', stage: STAGE.translate, progress: 86,
         translated: false, needTranslate: true, lines: segs.length, words: info.totalWords,
         message: '语音识别完成。请在「设置 → 大模型方案」配置翻译模型后继续。' });
@@ -7686,6 +8472,7 @@ function startPrepare(id, videoPath, mode) {
     return { segs: rows, rows, sourceKey, revision, file, text, raw, eol, format, doc };
   }
   function patchSubtitleTranslations(id, source, lines) {
+    assertProjectWritable(id);
     if (!source.file) return writeSubtitle(id, !!((readMeta(id) || {}).draft || {}).wordLevel, source.segs, lines, { tail: 0.15 });
     if (subtitleRevision(fs.readFileSync(source.file)) !== source.revision) throw new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译');
     const raw = source.raw.slice(), inserts = new Map();
@@ -7782,10 +8569,11 @@ function startPrepare(id, videoPath, mode) {
     const r = await llmChat(cfg, [
       { role: 'system', content: sys },
       { role: 'user', content: llmText.buildTranslateUserMessage(texts, o.refs, texts.length > 1) },
-    ], { maxTokens: o.maxTokens, debugFile: o.debugFile, kind: 'translate' });
+    ], { maxTokens: o.maxTokens, debugFile: o.debugFile, kind: 'translate', signal: o.signal });
     const arr = parseTranslationReply(r.content, texts);
     if (!arr) {
       const head = String(r.content).slice(0, 300);
+      noteLlmRejected('translate', r.usage);
       console.error(`[llm] 译文回复不合规（${texts.length} 行, finish_reason=${r.finishReason || '?'}）：${head}`);
       throw new LlmError('译文未通过逐行对应校验（序号、原文或行数不匹配）：' + String(r.content).slice(0, 300), 'format', { rawHead: head });
     }
@@ -7799,24 +8587,30 @@ function startPrepare(id, videoPath, mode) {
    *  · `empty`（模型只吐思考过程）：换严格提示词再试一次，仍为空就带着明确原因失败
    *  成功返回与 texts 等长的译文数组；最终失败抛错（调用方决定怎么兜底）。 */
   async function translateLines(cfg, texts, depth = 0, debugFile = null, refs = null, context = null) {
+    const signal = context?.signal;
+    signal?.throwIfAborted();
     if (context) refs = llmText.translationRefs(context.items, context.idxs[0], cfg.contextRows, context.lines);
     // 思考模型的思维链与译文共用 max_tokens，留出思考余量，否则译文被挤空。
     const maxTokens = Math.min(131072, Math.max(1024, texts.length * 220 + 512) + 32768);
     let lastErr = null;
     for (const strict of [false, true]) {
       for (let attempt = 0; attempt < 2; attempt++) {
-        try { return await translateOnce(cfg, texts, strict, { maxTokens, debugFile, refs }); }
+        signal?.throwIfAborted();
+        try { return await translateOnce(cfg, texts, strict, { maxTokens, debugFile, refs, signal }); }
         catch (e) {
+          signal?.throwIfAborted();
           lastErr = e;
           const kind = e && e.kind;
-          if (kind === 'content_filter') throw e;
+          /* 确定性失败：Key 错、模型名错、地址错、内容审核 —— 再发多少次都是同一个结果。
+           * 以前这些也走重试+递归拆批，实测 100 行能打出 48 次注定失败的请求。 */
+          if (kind === 'content_filter' || kind === 'http') throw e;
           if (kind === 'truncated') break;                       // 截断: 不原地重试
           if (kind === 'net' || kind === 'rate' || kind === 'timeout') {
             const wait = Math.min(10000, (e.retryAfter ? e.retryAfter * 1000 : 900 * Math.pow(3, attempt)));
             await new Promise(r => setTimeout(r, wait));
-          } else {
-            await new Promise(r => setTimeout(r, 500));
+            continue;
           }
+          break;                                                 // 格式/空回复: 换严格提示词，不重复同一份
         }
       }
       if (lastErr && lastErr.kind === 'truncated') break;
@@ -7824,10 +8618,13 @@ function startPrepare(id, videoPath, mode) {
     // 单行仍然被截断 → 把 max_tokens 放大一倍再试（不能再拆了）
     if (texts.length === 1 && lastErr && lastErr.kind === 'truncated' && depth < 6) {
       try {
-        return await translateOnce(cfg, texts, 'strict', { maxTokens: Math.min(131072, maxTokens * 2), debugFile, refs });
+        return await translateOnce(cfg, texts, 'strict', { maxTokens: Math.min(131072, maxTokens * 2), debugFile, refs, signal });
       } catch (e) { lastErr = e; }
     }
-    if (texts.length > 1 && depth < 5) {
+    /* 拆批只服务"这批太大/模型没按格式回"，且只拆两层。
+     * 限流与网络故障拆批只会把请求数翻倍；递归到单行更是灾难（实测 112 次请求）。 */
+    const splittable = ['format', 'empty', 'truncated'].includes(lastErr && lastErr.kind);
+    if (texts.length > 1 && depth < 2 && splittable) {
       /* 降批走阶梯（一次砍到 1/3 左右），而不是死板折半：
          每档失败都要付一次完整请求（100 行约 90 秒），少一层无效请求就是省时间。 */
       const mid = Math.min(llmText.nextBatchSize(texts.length), texts.length - 1);
@@ -7847,12 +8644,12 @@ function startPrepare(id, videoPath, mode) {
     throw new Error(String((lastErr && lastErr.message) || lastErr || '翻译失败'));
   }
 
-  async function translateBatch(cfg, segs, idxs, depth, debugFile, refs, lines = null) {
-    const context = lines && { items: segs, idxs, lines };
+  async function translateBatch(cfg, segs, idxs, depth, debugFile, refs, lines = null, signal) {
+    const context = lines && { items: segs, idxs, lines, signal };
     try { return { texts: await translateLines(cfg, idxs.map(i => segs[i].text), depth, debugFile, refs, context) }; }
     catch (e) {
       const range = e?.kind === 'content_filter' ? `（本批字幕范围：第 ${idxs[0] + 1}–${idxs.at(-1) + 1} 行）` : '';
-      return { texts: null, err: String(e?.message || e) + range };
+      return { texts: null, err: String(e?.message || e) + range, kind: e?.kind || '' };
     }
   }
 
@@ -7885,6 +8682,120 @@ function startPrepare(id, videoPath, mode) {
     });
   }
 
+  /* ── 穷人模式（手动导出提示词 / 粘贴回填）─────────────────────────────
+   * 付费 LLM 全部不可用（余额耗尽/限流）时的出路：把**下一待处理批**的提示词原样
+   * 导出给用户复制，用户拿任意外部工作流跑出结果再粘贴回来。复用既有解析/校验/落盘，
+   * 全程不调用任何 API。翻译回填 translation.json，分句回填 reseg.json 断点。 */
+  function manualTranslateState(id) {
+    const cfg = translateCfgFor(id);
+    const source = subtitleSource(id);
+    const segs = source.segs;
+    const n = segs.length;
+    const cached = readTranslations(id, n, source.sourceKey) || new Array(n).fill('');
+    const lines = segs.map((s, i) => s.zh || cached[i] || '');
+    const todo = [];
+    for (let i = 0; i < n; i++) if (!lines[i]) todo.push(i);
+    const jobs = llmText.planJobs(segs, transBatchSize(cfg), cfg.contextRows, todo);
+    return { cfg, source, segs, lines, todo, jobs, n };
+  }
+  function manualResegState(id) {
+    const meta = readMeta(id);
+    const extreme = !!(meta && meta.draft && meta.draft.extremeReseg);
+    const data = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr.json'), 'utf8'));
+    const words = resegMod.flattenWords(resegMod.repairFusedEnglishNumbers(data.segments || []), extreme);
+    const batches = resegMod.planBatches(words);
+    const sig = resegMod.wordsSig(words) + '|strict-v1' + (extreme ? '|extreme' : '');
+    let ck = null;
+    try { ck = JSON.parse(fs.readFileSync(path.join(projDir(id), 'reseg.json'), 'utf8')); } catch {}
+    const done = (ck && ck.words === words.length && ck.sig === sig && ck.batches) ? ck.batches : {};
+    const marks = extreme ? resegMod.EXTREME_PUNCT : resegMod.SENT_PUNCT;
+    const usable = batches.map(([lo, hi], i) => Array.isArray(done[i]) && done[i].length > 0
+      && done[i].every(p => Array.isArray(p) && Number.isInteger(p[0]) && p[0] >= lo && p[0] < hi && marks.has(p[1])));
+    const cfg = translateCfgFor(id);
+    const prompt = (cfg.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT)
+      + (extreme ? ' Semicolons, colons and dashes may mark natural boundaries as well.' : '');
+    return { extreme, words, batches, sig, ck, done, usable, marks, prompt, cfg };
+  }
+  /** 导出下一待处理批的提示词（只读，不调用 API）。stage='translate'|'reseg'。 */
+  function manualExport(id, stage) {
+    if (draftJobs.has(id)) throw new Error('该稿件有任务正在运行，等它结束（或失败）后再用穷人模式');
+    if (stage === 'reseg') {
+      const st = manualResegState(id);
+      if (st.words.length < 8) return { done: true, stage, reason: '词数太少，无需语义分句' };
+      const b = st.usable.findIndex(u => !u);
+      if (b < 0) return { done: true, stage, batchTotal: st.batches.length, remainingBatches: 0 };
+      const [lo, hi] = st.batches[b];
+      const user = st.words.slice(lo, hi).map((w, k) => (lo + k) + ' ' + w.word).join('\n');
+      return {
+        done: false, stage, batchIndex: b, batchTotal: st.batches.length,
+        remainingBatches: st.usable.filter(u => !u).length, count: hi - lo, fromWord: lo, toWord: hi - 1,
+        system: st.prompt, user, sig: st.sig, extreme: st.extreme,
+      };
+    }
+    const st = manualTranslateState(id);
+    if (!st.todo.length) return { done: true, stage, totalLines: st.n, remainingLines: 0 };
+    const job = st.jobs[0];
+    const idxs = job.idxs;
+    const texts = idxs.map(i => st.segs[i].text);
+    const refs = llmText.translationRefs(st.segs, idxs[0], st.cfg.contextRows, st.lines);
+    const multi = texts.length > 1;
+    return {
+      done: false, stage, batchIndex: 0, batchTotal: st.jobs.length,
+      remainingBatches: st.jobs.length, remainingLines: st.todo.length, totalLines: st.n,
+      count: texts.length, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1,
+      system: systemPromptWithGlossary(st.cfg, false, multi),
+      user: llmText.buildTranslateUserMessage(texts, refs, multi),
+      sourceKey: st.source.sourceKey,
+    };
+  }
+  /** 粘贴回填：复用既有解析/校验，落盘到对应缓存。返回剩余与是否完成。 */
+  function manualImport(id, stage, content) {
+    assertProjectWritable(id);
+    if (draftJobs.has(id)) throw new Error('该稿件有任务正在运行，等它结束（或失败）后再用穷人模式');
+    const text = String(content == null ? '' : content);
+    if (!text.trim()) throw new Error('粘贴内容为空');
+    if (stage === 'reseg') {
+      const st = manualResegState(id);
+      const b = st.usable.findIndex(u => !u);
+      if (b < 0) return { ok: true, done: true, stage, batchTotal: st.batches.length, remainingBatches: 0 };
+      const [lo, hi] = st.batches[b];
+      const pairs = resegMod.parsePunctTextReply(text, st.words, lo, hi, st.marks)
+        || (resegMod.parsePunctReply(text, st.words.length, st.marks) || []).filter(([i]) => i >= lo && i < hi);
+      if (!pairs || !pairs.length) throw new Error('未解析到本批可用的标点：请按原词顺序复述并在词尾加标点（不要 JSON/编号/解释）');
+      const clean = pairs.filter(p => p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
+      if (!clean.length) throw new Error('解析到的标点都不在本批范围内');
+      const ck = (st.ck && st.ck.sig === st.sig && st.ck.words === st.words.length) ? st.ck : { batches: {} };
+      ck.words = st.words.length; ck.sig = st.sig; ck.batches = ck.batches || {};
+      ck.batches[String(b)] = clean; ck.total = st.batches.length; ck.updatedAt = new Date().toISOString();
+      ck.model = ck.model || 'manual';
+      const p = path.join(projDir(id), 'reseg.json');
+      fs.writeFileSync(p + '.tmp', JSON.stringify(ck)); fs.renameSync(p + '.tmp', p);
+      const remainingBatches = st.usable.filter((u, i) => i !== b && !u).length;
+      pushDraftLog(id, `[穷人模式] 语义分句第 ${b + 1}/${st.batches.length} 批已回填（${clean.length} 个标点）`);
+      return { ok: true, stage, done: remainingBatches === 0, batchIndex: b, batchTotal: st.batches.length, remainingBatches, filled: clean.length };
+    }
+    const st = manualTranslateState(id);
+    if (!st.todo.length) return { ok: true, done: true, stage, totalLines: st.n, remainingLines: 0 };
+    const idxs = st.jobs[0].idxs;
+    const texts = idxs.map(i => st.segs[i].text);
+    const arr = parseTranslationReply(text, texts);
+    if (!arr) throw new Error('译文未通过逐行对应校验（序号、原文或行数不匹配）：请输出与输入等长、按序号对应的译文');
+    idxs.forEach((gi, k) => { st.lines[gi] = String(arr[k] == null ? '' : arr[k]); });
+    saveTranslations(id, st.cfg.model, st.lines, st.source.sourceKey);
+    const remainingLines = st.lines.filter(x => !x).length;
+    pushDraftLog(id, `[穷人模式] 翻译第 ${idxs[0] + 1}–${idxs.at(-1) + 1} 行已回填（${idxs.length} 行）`);
+    if (remainingLines === 0) {
+      finishTranslate(id, st.segs, st.lines, st.source);
+      return { ok: true, stage, done: true, totalLines: st.n, remainingLines: 0, filled: idxs.length };
+    }
+    setDraft(id, {
+      status: 'paused', stage: STAGE.translate, progress: 86, translated: false, needTranslate: true,
+      pendingTranslate: remainingLines, retryable: true, lines: st.n,
+      message: `翻译完成 ${st.n - remainingLines}/${st.n} 行，还有 ${remainingLines} 行没翻。可继续穷人模式或点「重试」`,
+    });
+    return { ok: true, stage, done: false, batchTotal: st.jobs.length, totalLines: st.n, remainingLines, filled: idxs.length };
+  }
+
   /** 把流水线步骤包一层：任何未捕获异常都记成该项目失败，**绝不能带崩整个服务** ——
    *  这些函数都在子进程/回调里被调用，一抛就是进程级崩溃（实测 buildDraftSubtitle
    *  里引用一个未定义变量就把 server 打挂了）。
@@ -7902,7 +8813,7 @@ function startPrepare(id, videoPath, mode) {
 
   /** 重试：按现有产物决定从哪一步续跑 —— 有识别结果就只补翻译（已有译文不重翻），
    *  识别结果都没有才重跑识别。不会重头再来，所以已有进度不会丢。 */
-  function retryDraft(id) {
+  function retryDraft(id, modelId) {
     const meta = readMeta(id);
     if (!meta) return { error: '项目不存在' };
     if (!meta.draft) return { error: '该项目不是「创建初稿」项目，无法重试' };
@@ -7910,16 +8821,25 @@ function startPrepare(id, videoPath, mode) {
     if (draftJobs.has(id) || pendingAsr.has(id)) {
       return { error: '这一步正在跑（进度见「详细信息」里的日志），别重复点；它跑完自己会往下走' };
     }
+    // 用户在详情页显式换了识别模型：落到本稿 modelId，续跑就用新模型（不静默换，只认显式选择）
+    if (modelId) {
+      const m = modelById(modelId);
+      if (!m) return { error: '未知模型' };
+      if (!draftAllowedOf(m)) return { error: '「' + m.name + '」只能用于重新识别，不能创建初稿' };
+      if (meta.draft.modelId !== m.id) { meta.draft.modelId = m.id; touchMeta(meta); }
+    }
     const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
     const wordLevel = !!meta.draft.wordLevel;
     const wavOk = fs.existsSync(path.join(projDir(id), 'audio.wav'));
-    if (hasAsr && modelById(meta.draft.modelId)?.engine === 'vibevoice' && !meta.subtitle) {
+    const draftModel = modelById(meta.draft.modelId);
+    if (hasAsr && draftModel?.engine === 'vibevoice' && !meta.subtitle) {
       draftJobs.add(id);
       safeDraftStep(id, () => continueDraftAfterAsr(id, false));
       return { ok: true, from: 'subtitle' };
     }
     // 先做校验再计数：配置不全、点了也不会真正跑的情况，不该消耗重试次数
-    if (hasAsr && !llmReady(translateCfg())) {
+    const needsReseg = !meta.draft.resegDone;
+    if (hasAsr && !llmReady(translateCfgFor(id))) {
       return { error: '还没配置 LLM（语义分句和翻译都要用）：在右上角「设置」里填接口地址、API Key 和模型名' };
     }
     draftJobs.delete(id);
@@ -7929,16 +8849,24 @@ function startPrepare(id, videoPath, mode) {
     writeMeta(meta);
 
     if (hasAsr) {
-      // 语义分句还欠着（LLM 可用 + 没做完/没跳过）→ 先补这一步再往下走。
-      // 不再按引擎区分: 所有引擎的初稿都要过语义分句（老项目 resegDone 为空, 重试时正好补上）。
-      if (!meta.draft.resegDone && llmReady(translateCfg())) {
+      // 语义分句还欠着时，从已保存的识别结果继续。
+      if (needsReseg) {
         // ★ 必须登记到 draftJobs：metaView 靠它区分"真在跑"和"服务重启被中断"。
         //   漏登记时每批都在正常跑，界面却显示 ✕「服务已重启，处理被中断」→ 用户以为点不动（实测踩过）。
         draftJobs.add(id);
         setDraft(id, { status: 'running', stage: STAGE.reseg, progress: 76, message: '重试语义分句…', error: null, failedStage: '' });
-        Promise.resolve(runDraftReseg(id))
-          .then(() => continueDraftAfterAsr(id, wordLevel))
-          .catch(e => { draftJobs.delete(id); finishDraft(id, e); });
+        safeDraftStep(id, async () => {
+          if (draftModel?.requiresAlignment) {
+            setDraft(id, { align: true, wordLevel: true });
+            if (!asrHasAlignedSegments(id)) {
+              setDraft(id, { stage: STAGE.asr, message: '正在对齐逐词时间…' });
+              if (!(await draftAlignerReady(draftModel))) throw new Error(draftAlignerMissingHint(draftModel));
+              await alignDraftAsrJson(id, true);
+            }
+          }
+          await runDraftReseg(id);
+          return continueDraftAfterAsr(id, wordLevel || !!draftModel?.requiresAlignment);
+        });
         return { ok: true, from: 'reseg' };
       }
       setDraft(id, { status: 'running', stage: STAGE.translate, progress: 86, message: '准备重试翻译…', error: null });
@@ -7951,9 +8879,17 @@ function startPrepare(id, videoPath, mode) {
       safeDraftStep(id, () => startDraftAsr(id, wordLevel, !!(meta.draft && meta.draft.align)));
       return { ok: true, from: 'asr' };
     }
+    const input = projectAudioInput(meta) || (meta.video?.path && fs.existsSync(meta.video.path) ? meta.video.path : '');
+    if (!input && meta.draft.fetch?.audioOnly) {
+      draftJobs.add(id);
+      setDraft(id, { status: 'running', stage: FETCH_STAGE, progress: 1, message: '准备重新下载音频…', error: null, failedStage: '' });
+      safeDraftStep(id, () => startFetchJob(id, { ...meta.draft.fetch, wordLevel, align: meta.draft.align }));
+      return { ok: true, from: 'fetch' };
+    }
+    if (!input) return { error: '找不到用于识别的本地音频或视频' };
     pendingAsr.set(id, { wordLevel, align: !!(meta.draft && meta.draft.align) });
     setDraft(id, { status: 'running', stage: STAGE.extract, progress: 3, message: '重新提取音频与波形…', error: null, failedStage: '' });
-    startPrepare(id, meta.video && meta.video.path, (meta.audio && meta.audio.mode) || 'raw');
+    startPrepare(id, input, (meta.audio && meta.audio.mode) || 'raw');
     return { ok: true, from: 'extract' };
   }
 
@@ -8000,7 +8936,18 @@ function startPrepare(id, videoPath, mode) {
       // 收尾函数提到 try 外面: catch 分支也要能清理临时文件 —— 识别失败时 25 分钟长
       // 的 wav 切片(~45MB)不该留在 %TEMP%（此前 catch 不调 cleanup，每次失败泄漏一份）。
       let cleanup = () => {};
+      let releaseAsr;
       try {
+        releaseAsr = await acquireAsrSlot(model, id, () => {
+          setRr({ stage: STAGE.asrQueued, message: ASR_WAITING_MESSAGE });
+        });
+        checkAsrOwner(id);
+        if (job.status === 'error') return;
+        if (model.requiresAlignment && !(await draftAlignerReady(model))) {
+          throw new Error(draftAlignerMissingHint(model));
+        }
+        checkAsrOwner(id);
+        setRr({ stage: '切音频', message: '正在切出音频片段…' });
         const wav = path.join(projDir(id), 'audio.wav');
         const mdir = model.cloud ? '' : modelDirFor(model.id);
         const mp = modelParamsFor(model);
@@ -8008,7 +8955,7 @@ function startPrepare(id, videoPath, mode) {
         // GPU 硬校验: ASR 必须跑在 GPU 上, 不做 CPU 兜底
         const gpuGate = asrGpuGateError(model);
         if (gpuGate) throw new Error(gpuGate);
-        const segWav = path.join(os.tmpdir(), `kass-rr-${process.pid}-${Date.now().toString(36)}.wav`);
+        const segWav = path.join(os.tmpdir(), `kass-rr-${process.pid}-${crypto.randomUUID()}.wav`);
         const outJson = segWav + '.json';
         cleanup = () => { for (const f of [segWav, outJson]) { try { fs.unlinkSync(f); } catch {} } };
 
@@ -8025,6 +8972,7 @@ function startPrepare(id, videoPath, mode) {
           ff.on('close', c => { clearTimeout(t); c === 0 ? resolve() : reject(new Error('切音频失败: ' + e2.slice(-200))); });
         });
 
+        checkAsrOwner(id);
         // 2) 识别（按引擎分流: whisper.cpp → whisper-cli；sherpa-onnx → asr.py）
         setRr({ stage: '识别中', progress: 10, message: '识别中（' + model.name + '）…' });
         let data;
@@ -8111,6 +9059,10 @@ function startPrepare(id, videoPath, mode) {
               resolve(out);
             });
           });
+        } else if (model.engine === 'openai-asr') {
+          data = await transcribeOpenAiAudio(id, segWav, end - start, null, (pct, msg) => {
+            setRr({ progress: 10 + Math.round(pct * 0.62), message: msg });
+          });
         } else if (model.cloud) {
           // 云端引擎: 选区音频同样转 mp3 上传识别(本地无模型、无子进程); 同样享受"两个引擎互为备份"
           const mp3 = await toCloudAudio(segWav);
@@ -8193,6 +9145,8 @@ function startPrepare(id, videoPath, mode) {
           });
         }
         cleanup();
+        releaseAsr();
+        checkAsrOwner(id);
 
         // 3) 时间戳加回区间偏移
         let segs = data.segments
@@ -8224,29 +9178,29 @@ function startPrepare(id, videoPath, mode) {
           return;
         }
 
-        // 3.5) 语义分句(所有引擎都做, 与初稿同一条规则) —— LLM 补标点 → 按逗号/句号切句。
-        //      语义分句是必经步骤: 没配 LLM 就直接报错, 不许静默降级成引擎自带的断句;
-        //      LLM 真跑失败时才是"小区域不致命", 回退到原断句继续走(见下面 catch)。
-        if (model.engine !== 'vibevoice') {
-        if (!llmReady(translateCfg())) {
-          throw new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再重新识别这一段');
+        // 3.5) OpenAI 的块级转录先取得实际时间，再进入语义分句。
+        if (model.requiresAlignment) {
+          setRr({ message: '正在对齐逐词时间…' });
+          await alignAsrSegments(id, segs, true, (_pct, message) => setRr({ message }));
         }
-        setRr({ stage: '语义分句中', progress: 72, message: '语义分句中 …' });
-        try {
-          const cfgR = translateCfg();
+        if (model.engine !== 'vibevoice') {
+          setRr({ stage: STAGE.reseg, progress: 72, message: '语义分句中 …' });
+          const cfgR = translateCfgFor(id);
+          if (!llmReady(cfgR)) {
+            throw new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再重新识别这一段');
+          }
           const before = segs.length;
           segs = await resegMod.resegWithLLM(
             (messages, o) => llmChat(cfgR, messages, o).then(r => r.content), segs,
-            (frac, msg) => setRr({ stage: '语义分句中', progress: 72 + Math.round((frac || 0) * 3), message: msg || '语义分句中 …' }),
-            { splitOnComma: resegSplitOnComma(), onLog: (m) => setRr({ message: '语义分句中 … ' + m }) });
+            (frac, msg) => setRr({ progress: 72 + Math.round((frac || 0) * 3), message: msg || '语义分句中 …' }),
+            { extreme: readMeta(id)?.draft?.extremeReseg === true, splitOnComma: resegSplitOnComma(),
+              prompt: cfgR.resegPrompt,
+              onLog: (m) => setRr({ message: '语义分句中 … ' + m }) });
           setRr({ message: `语义分句完成：${before} 行 → ${segs.length} 行` });
-        } catch (e) {
-          setRr({ message: '语义分句失败，按标点/停顿兜底：' + String((e && e.message) || e).slice(0, 80) });
-        }
         }
 
         // 4) 用设置里的 LLM 翻译（没配 Key 的情况在上面 3.5 就被拦下了, 这里只兜"跑到一半配置被清掉"）
-        const cfg = translateCfg();
+        const cfg = translateCfgFor(id);
         let warning = null;
         if (llmReady(cfg)) {
           setRr({ stage: '翻译中', progress: 76, message: '翻译中 …' });
@@ -8295,7 +9249,7 @@ function startPrepare(id, videoPath, mode) {
          *   注意 5340 行那条路（识别器**不抛异常**、只是返回空片段）早就按"跳过"处理了；
          *   这里补的是**同一个语义、另一条实现路径**（抛异常的那条）—— 两者必须一致，
          *   否则同一件事会因为"模型这次是抛还是返回空"而表现完全不同。 */
-        if (o.batch && /未识别到语音|模型输出为空|no speech|empty/i.test(msg)) {
+        if (o.batch && job.stage !== STAGE.reseg && /未识别到语音|模型输出为空|no speech|empty/i.test(msg)) {
           job.regionDone = (job.regionDone || 0) + 1;
           job.warnings = (job.warnings || []).concat(['该区间没有识别到语音']);
           job.message = '该区间没有识别到语音，已跳过';
@@ -8303,6 +9257,8 @@ function startPrepare(id, videoPath, mode) {
           return;
         }
         setRr({ status: 'error', error: msg, message: msg });
+      } finally {
+        releaseAsr?.();
       }
     })();
     return job;
@@ -8328,6 +9284,7 @@ function startPrepare(id, videoPath, mode) {
   const JOB_STALE_MS = 15 * 60 * 1000;
   function jobStillRunning(job) {
     if (!job || job.status !== 'running') return false;
+    if (job.stage === STAGE.asrQueued) return true;
     const beat = job.updatedAt ? Date.parse(job.updatedAt) : NaN;
     if (Number.isFinite(beat) && Date.now() - beat > JOB_STALE_MS) return false;   // 心跳停了 → 当作死任务
     return true;
@@ -8336,10 +9293,14 @@ function startPrepare(id, videoPath, mode) {
   /** 等一个后台作业跑完（自动后处理必须串行：下一步要读上一步的结果）。
    *  与前端轮询同一套判定（jobStillRunning 看状态+心跳），所以"死任务"不会把自动流程挂住。 */
   async function waitJob(job, timeoutMs) {
-    const t0 = Date.now();
     const limit = Number.isFinite(timeoutMs) ? timeoutMs : 30 * 60 * 1000;
+    let activeMs = 0;
+    let lastCheck = Date.now();
     while (jobStillRunning(job)) {
-      if (Date.now() - t0 > limit) throw new Error('等待后台任务超时');
+      const now = Date.now();
+      if (job.stage !== STAGE.asrQueued) activeMs += now - lastCheck;
+      if (activeMs > limit) throw new Error('等待后台任务超时');
+      lastCheck = now;
       await new Promise(r => setTimeout(r, 1000));
     }
     if (job && job.status === 'error') throw new Error(job.error || '后台任务失败');
@@ -8366,6 +9327,7 @@ function startPrepare(id, videoPath, mode) {
            *   而"上一段失败"里混着"该段没有语音"这种正常结果 —— 那会让整个第①步归零
            *   （实测：26 段里 6 段是空档，全批被判失败）。现在单区间的空结果已被归为"跳过"
            *   （见 startRerecognize 的 catch），能走到这里的 error 才是真问题。 */
+          checkAsrOwner(id);
           if (job.status === 'error') return;              // 中途失败：不再往下跑
           const r = regions[i];
           job.regionIndex = i;
@@ -8378,9 +9340,10 @@ function startPrepare(id, videoPath, mode) {
           const n0 = (job.segments || []).length;
           const done0 = job.regionDone || 0;
           // 轮询等待：简单可靠，且不会与单区间流程的内部 await 链打架
-          const t0 = Date.now();
+          let t0 = Date.now();
           // eslint-disable-next-line no-await-in-loop
           while (job.regionDone === done0 && job.status !== 'error' && Date.now() - t0 < 30 * 60 * 1000) {
+            if (job.stage === STAGE.asrQueued) t0 = Date.now();
             job.touch();                       // 心跳：本段还在跑，别被当成死任务
             // eslint-disable-next-line no-await-in-loop
             await new Promise(res => setTimeout(res, 250));
@@ -8460,7 +9423,8 @@ function startPrepare(id, videoPath, mode) {
   const jobRerecog = rerecogJobs;
 
   async function startTranslate(id, opts = {}) {
-    const cfg = translateCfg();
+    assertProjectWritable(id);
+    const cfg = translateCfgFor(id);
     if (!llmReady(cfg)) return finishDraft(id, new Error('还没配置翻译：在主界面右上角「设置」里填接口地址、API Key 和模型名'));
     if (draftJobs.has(id)) return;
 
@@ -8471,6 +9435,7 @@ function startPrepare(id, videoPath, mode) {
     setDraft(id, { status: 'running', stage: STAGE.translate, progress: 86, message: '准备翻译…' });
     pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 开始翻译（模型 ${cfg.model}）`);
 
+    const usageBefore = llmUsageSnapshot();
     const n = segs.length;
     const cached = readTranslations(id, n, source.sourceKey) || new Array(n).fill('');
     const lines = opts.redo ? new Array(n).fill('') : segs.map((s, i) => s.zh || cached[i] || '');
@@ -8504,6 +9469,12 @@ function startPrepare(id, videoPath, mode) {
       } else {
         failedBatches++;
         pushDraftLog(id, `[错误] 第 ${bi + 1}/${jobs.length} 批失败（${idxs.length} 行）：${r.err}`);
+        /* 接口级错误（Key/模型名/地址）对每一批都一样，继续跑只是把同一个错误撞 N 遍。
+         * 内容审核不在此列：那是这一批的台词问题，别的批照常能翻。 */
+        if (r.kind === 'http') {
+          pushDraftLog(id, `[错误] 接口配置有问题，已停下整轮翻译，改好方案后再重试（已译的行不会丢）`);
+          break;
+        }
       }
       saveTranslations(id, cfg.model, lines, source.sourceKey);
       setDraft(id, {
@@ -8512,20 +9483,67 @@ function startPrepare(id, videoPath, mode) {
       });
     }
     if (failedBatches) pushDraftLog(id, `本轮流式结束：${failedBatches}/${jobs.length} 批未成功`);
+    pushDraftLog(id, '[用量] ' + llmUsageSince(usageBefore));
     return finishTranslate(id, segs, lines, source);
   }
 
-  /** 语义分句(初稿, 所有引擎共用): 读 asr.json → LLM 补标点 → 按逗号/句号切句 → 写回。
-   *  成功后 meta.draft.resegDone = true（重试/跳过逻辑靠它判断这一步还欠不欠着）。 */
+  /** 在识别后续分片时顺序处理已完成分片，识别结果仍由 ASR 主链负责写盘。 */
+  function startChunkPost(id, draft, cfg, confMode) {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const terms = asrTerms().terms;
+    const splitOnComma = resegSplitOnComma();
+    const debugFile = path.join(projDir(id), 'llm-debug.jsonl');
+    const phase = { reseg: '语义分句', translate: '翻译', done: '翻译批次结束' };
+    const log = message => pushDraftLog(id, message);
+    const queue = asrChunks.createDraftChunkPipeline({
+      signal,
+      onPhase(index, step) {
+        log(`[分片并行] 第 ${index + 1} 片 · ${phase[step]}`);
+      },
+      async reseg(input, _index, keepTail) {
+        if (terms.length) glossaryRepair.repairSegments(input, terms);
+        if (confMode === 'off') stripConfidence(input);
+        let carry = [];
+        const onCarry = keepTail ? tail => { carry = tail; } : undefined;
+        const segments = await resegMod.resegWithLLM(
+          (messages, options) => llmChat(cfg, messages, { ...options, debugFile, signal }).then(r => r.content),
+          input, null, { extreme: draft.extremeReseg === true, splitOnComma, signal, onLog: log, onCarry, prompt: cfg.resegPrompt });
+        if (confMode !== 'off') carryConfidence(input, segments.concat(carry));
+        return { segments, carry };
+      },
+      async translate(prefix, rows) {
+        if (!cfg.autoTranslate && !readMeta(id)?.draft?.translateQueued) return;
+        const all = prefix.concat(rows);
+        const lines = all.map(s => s.zh || '');
+        const first = prefix.length;
+        const batchSize = transBatchSize(cfg);
+        for (let start = 0; start < rows.length; start += batchSize) {
+          signal.throwIfAborted();
+          const idxs = rows.slice(start, start + batchSize).map((_, i) => first + start + i);
+          const result = await translateBatch(cfg, all, idxs, 0, debugFile, null, lines, signal);
+          if (result.texts) idxs.forEach((idx, i) => { lines[idx] = all[idx].zh = result.texts[i]; });
+          else log('[分片并行] 翻译批次失败：' + result.err);
+        }
+      },
+    });
+    const job = { ...queue, controller };
+    draftChunkPosts.set(id, job);
+    return job;
+  }
+
+  /** 初稿语义分句：读入识别结果，补标点和切句，写回并标记 resegDone。 */
   async function runDraftReseg(id) {
-    const cfg = translateCfg();
+    const usageBefore = llmUsageSnapshot();
+    const cfg = translateCfgFor(id);
     // 进度条与服务端流水线的顺序一致(识别 → 语义分句 → 说话人分离 → 翻译), 而且不许倒退:
     // 语义分句占 76~82, 说话人分离接在 82 之后; 从当前值接着走, 绝不硬跳回 76。
     const curDraft = (readMeta(id) || {}).draft || {};
+    const extreme = curDraft.extremeReseg === true;
     const base = Math.max(76, Math.min(Number(curDraft.progress) || 0, 80));
     const span = Math.max(1, 82 - base);
     setDraft(id, { status: 'running', stage: STAGE.reseg, progress: base, message: '语义分句中 …', error: null, failedStage: '' });
-    pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 开始语义分句（LLM 补标点 → 按逗号/句号切句）`);
+    pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 开始语义分句（${extreme ? '极端断句' : '按句末标点切句'}）`);
     const p = path.join(projDir(id), 'asr.json');
     const data = JSON.parse(fs.readFileSync(p, 'utf8'));
     const before = (data.segments || []).length;
@@ -8558,7 +9576,8 @@ function startPrepare(id, videoPath, mode) {
       data.segments || [],
       (frac, msg) => setDraft(id, { stage: STAGE.reseg, progress: base + Math.round((frac || 0) * span), message: msg || '语义分句中 …' }),
       {
-        splitOnComma: resegSplitOnComma(),
+        extreme, splitOnComma: resegSplitOnComma(),
+        prompt: cfg.resegPrompt,
         model: cfg.model,
         stats, loadCheckpoint, saveCheckpoint,
         onLog: (m) => pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [分句] ${m}`),
@@ -8573,14 +9592,13 @@ function startPrepare(id, videoPath, mode) {
     const tmp = p + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(data));
     fs.renameSync(tmp, p);
-    // 统计：抢救 / 放弃 / 续跑各几批 —— 出问题时用户一眼能看出是哪一类
+    // 成功的分句批次才会写回识别结果。
     const stamp1 = '[' + new Date().toLocaleTimeString() + '] ';
     if (stats.salvaged && stats.salvaged.length) pushDraftLog(id, stamp1 + `[分句] ${stats.salvaged.length} 批标点密度异常，已只保留句末标点`);
-    if (stats.skipped && stats.skipped.length) pushDraftLog(id, stamp1 + `[分句] ${stats.skipped.length} 批没做出标点，这些词按停顿兜底（其余批次正常）`);
     const meta = readMeta(id);
     if (meta && meta.draft) { meta.draft.resegDone = true; writeMeta(meta); }
-    pushDraftLog(id, stamp1 + `语义分句完成：${before} 行 → ${segs2.length} 行`
-      + (stats.skipped && stats.skipped.length ? `（${stats.skipped.length} 批按停顿兜底）` : ''));
+    pushDraftLog(id, stamp1 + `语义分句完成：${before} 行 → ${segs2.length} 行`);
+    pushDraftLog(id, '[用量] ' + llmUsageSince(usageBefore));
   }
 
   /** 识别之后的两步收尾（模块级, retryDraft 也走这里）:
@@ -8599,7 +9617,7 @@ function startPrepare(id, videoPath, mode) {
     const wantSpk = !!d0.speakers && diarizeReady() && !d0.diarizeSkipped;
 
     const stamp = () => '[' + new Date().toLocaleTimeString() + '] ';
-    const cfgLLM = castEnabled() ? translateCfg() : null;
+    const cfgLLM = castEnabled() ? translateCfgFor(id) : null;
     const castUsable = () => llmReady(cfgLLM);
     // 注意: llmChat 返回的是 { content, finishReason, ... } —— 必须取 .content（分句那边也是这么用的）
     const llmCall = (msgs) => llmChat(cfgLLM, msgs, { jsonMode: true, maxTokens: 1200 }).then((r) => r.content);
@@ -8691,6 +9709,11 @@ function startPrepare(id, videoPath, mode) {
      tools/chunk_probe.mjs 能跑**同一份实现**做离线验证，而不是在探针里另抄一遍。 */
   /* durationSec: 音频总时长 —— 交给 parseSilences 收尾"末尾未闭合的静音"(不传时按 open+0.5 兜底) */
   const detectSilences = (wav, durationSec) => audioSlice.detectSilences(FFMPEG, wav, undefined, durationSec);
+  // Detect only near-digital silence before skipping full blocks. The regular silence
+  // scan also includes quiet audio and is used for cut points.
+  const detectMutedAudio = (wav, durationSec) => audioSlice.detectSilences(
+    FFMPEG, wav, undefined, durationSec, { nearDigital: true });
+  const isMutedRange = ({ start, end }, muted) => muted.some(s => s.start <= start && s.end >= end);
   const sliceAudio = (wav, start, end, out, asMp3) => audioSlice.sliceAudio(FFMPEG, wav, start, end, out, asMp3);
   /** 分片数据落盘（用户要的「返回分片数据」）：projects/<id>/asr-chunks.json + 草稿摘要 */
   function writeChunkReport(id, info) {
@@ -8699,7 +9722,7 @@ function startPrepare(id, videoPath, mode) {
         createdAt: new Date().toISOString(),
         engine: info.engine || '',
         duration: info.duration,
-        chunkSec: asrChunks.CHUNK_SEC,
+        chunkSec: info.chunkSec ?? asrChunks.CHUNK_SEC,
         source: info.source || 'nominal',            // silence = 按静音切 / nominal = 名义切点
         silenceCount: info.silenceCount || 0,
         chunks: (info.plan || []).map((c, i) => Object.assign({}, c, (info.perChunk && info.perChunk[i]) || {})),
@@ -8726,6 +9749,7 @@ function startPrepare(id, videoPath, mode) {
     return asrChunks.runChunks({
       chunks: o.plan, signal: o.ctl.signal, log: cloudLog,
       waitBetweenMs: () => asrChunks.randomWaitMs(),          // 云端: 片间 10~15 秒随机
+      onPart: draftChunkPosts.get(id)?.enqueue,
       onProgress: (done, total) => setDraft(id, {
         stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45), message: '第 ' + done + '/' + total + ' 片识别中 …',
       }),
@@ -8764,13 +9788,16 @@ function startPrepare(id, videoPath, mode) {
       + '）；本地识别片间不等候');
     return asrChunks.runChunks({
       chunks: o.plan, log: lg, waitBetweenMs: null,            // 本地: 片间不等候
+      onPart: draftChunkPosts.get(id)?.enqueue,
       onProgress: (done, total) => setDraft(id, {
         stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45), message: '第 ' + done + '/' + total + ' 片识别中 …',
       }),
       runOne: async (c) => {
+        checkAsrOwner(id);
         const slice = path.join(os.tmpdir(), 'ss-slice-' + process.pid + '-' + c.index + '-' + Date.now().toString(36) + '.wav');
         tmp.push(slice);
         await sliceAudio(o.wav, c.start, c.end, slice, false);
+        checkAsrOwner(id);
         return await o.runOne(slice, c);
       },
     }).then((r) => {
@@ -8810,6 +9837,240 @@ function startPrepare(id, videoPath, mode) {
     { engine: 'bcut', modelId: 'bcut-asr', name: '必剪 ASR', where: 'bilibili 服务器', client: bcutAsr },
     { engine: 'capcut', modelId: 'capcut-asr', name: '剪映 ASR', where: '字节跳动服务器', client: capcutAsr },
   ];
+
+  async function requestOpenAiClip(key, bytes, signal) {
+    const form = new FormData();
+    form.set('model', 'gpt-transcribe');
+    form.append('languages[]', 'en');
+    form.set('file', new Blob([bytes], { type: 'audio/mpeg' }), 'audio.mp3');
+    const timeout = AbortSignal.timeout(120000);
+    const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: form, redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    const result = await response.json().catch(() => null);
+    const header = response.headers.get('x-request-id') || '';
+    const requestId = /^req_[a-zA-Z0-9_-]{1,124}$/.test(header) ? header : null;
+    const failure = (message, fatal = false) => Object.assign(new Error(message), {
+      fatal, httpStatus: response.status, requestId,
+    });
+    if (response.status === 401 || response.status === 403) throw failure('OpenAI API Key 无效或项目没有转录权限', true);
+    if (response.status === 429 && ['insufficient_quota', 'credit_balance_exhausted'].includes(result?.error?.code)) {
+      throw failure('OpenAI API 余额不足，请检查绑定项目的额度', true);
+    }
+    if (response.status === 429) {
+      const raw = response.headers.get('retry-after');
+      const seconds = raw && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : (Date.parse(raw) - Date.now()) / 1000;
+      const retryAfterMs = Number.isFinite(seconds) ? Math.max(0, Math.min(seconds * 1000, 60000)) : 1000;
+      throw Object.assign(failure('OpenAI API 请求过于频繁，请稍后重试'), { retryAfterMs });
+    }
+    if (!response.ok) throw failure(`OpenAI 转录请求失败（HTTP ${response.status}）`);
+    if (typeof result?.text !== 'string') throw failure('OpenAI 转录结果格式无效');
+    return {
+      text: result.text.trim(),
+      requestId,
+      usageSeconds: Number.isFinite(result.usage?.seconds) ? result.usage.seconds : null,
+    };
+  }
+
+  async function recoverOpenAiChunk({ id, wav, start, end, signal, onMessage, attempts, models }) {
+    const range = openAiChunkRange({ start, end });
+    const check = () => { checkAsrOwner(id); signal?.throwIfAborted(); };
+    const log = m => { pushDraftLog(id, m); onMessage(m); };
+    const dir = await fs.promises.mkdtemp(path.join(projDir(id), '.asr-recovery-'));
+    const pcm = path.join(dir, 'audio.wav');
+    try {
+      check();
+      if (models.length) await sliceAudio(wav, start, end, pcm, false);
+      for (const model of models) {
+        check();
+        log(range + ' 尝试 ' + model.name);
+        const release = await acquireAsrSlot(model, id, () => onMessage(ASR_WAITING_MESSAGE));
+        try {
+          check();
+          const r = await runLocalClip(model, pcm, dir, end - start, { word: false }, p => trackProjProc(id, p), signal);
+          const text = (r.segments || []).map(s => typeof s?.text === 'string' ? s.text.trim() : '').filter(Boolean).join(' ');
+          attempts.push({ model: model.id, textChars: text.length });
+          if (text) return { text, model: model.id };
+        } catch (e) {
+          check();
+          attempts.push({ model: model.id, failed: true });
+          log(range + ' ' + model.name + ' 识别失败');
+        } finally { release(); }
+      }
+      return null;
+    } finally {
+      await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+    }
+  }
+
+  function openAiChunkRange({ start, end }) {
+    return '[' + asrChunks.fmtT(start) + '–' + asrChunks.fmtT(end) + ']';
+  }
+
+  const OPENAI_UPLOAD_CONCURRENCY = 6;
+  const OPENAI_MAX_ATTEMPTS = 3;
+
+  async function transcribeOpenAiAudio(id, wav, duration, signal, onProgress, isDraft = false) {
+    const settings = readAsrSettings();
+    const key = openAiAsrKey(settings);
+    if (!key) throw new Error(OPENAI_ASR_KEY_MISSING);
+    const fallback = openAiFallbackConfig(settings.openAiAsrFallback);
+    if (!(duration > 0 && Number.isFinite(duration))) {
+      duration = await new Promise(resolve => probeDuration(wav, resolve));
+    }
+    if (!(duration > 0 && Number.isFinite(duration))) throw new Error('无法确定音频时长');
+    checkAsrOwner(id);
+    signal?.throwIfAborted();
+    const { OPENAI_CHUNK_SEC, OPENAI_MIN_CHUNK_SEC } = asrChunks;
+    const [silences, muted] = await Promise.all([
+      duration >= OPENAI_CHUNK_SEC + OPENAI_MIN_CHUNK_SEC ? detectSilences(wav, duration) : [],
+      detectMutedAudio(wav, duration),
+    ]);
+    const plan = asrChunks.planOpenAiChunks(duration, silences);
+    const perChunk = [];
+    const report = { engine: 'openai-asr', duration, chunkSec: OPENAI_CHUNK_SEC, plan, perChunk,
+      source: plan.some(c => c.cut === 'silence') ? 'silence' : 'nominal', silenceCount: silences.length };
+    const cacheFile = path.join(projDir(id), 'openai-partial.json');
+    const stat = await fs.promises.stat(wav);
+    const signature = JSON.stringify([stat.size, stat.mtimeMs, plan]);
+    let saved = [];
+    if (isDraft) {
+      try {
+        const cache = JSON.parse(await fs.promises.readFile(cacheFile, 'utf8'));
+        if (cache.signature === signature && Array.isArray(cache.blocks)) saved = cache.blocks;
+      } catch {}
+    }
+    const check = () => { checkAsrOwner(id); signal?.throwIfAborted(); };
+    const pending = () => plan.filter(c => !perChunk[c.index].silence && !saved[c.index]?.text);
+    const checkpoint = () => {
+      if (!isDraft || signal?.aborted || shuttingDown || deletedProjects.has(id)) return;
+      writeChunkReport(id, report);
+      fs.writeFileSync(cacheFile + '.tmp', JSON.stringify({ signature, blocks: saved }));
+      fs.renameSync(cacheFile + '.tmp', cacheFile);
+    };
+    for (const { index, start, end } of plan) {
+      const block = saved[index];
+      if (isMutedRange({ start, end }, muted)) {
+        saved[index] = null;
+        perChunk[index] = { seconds: +(end - start).toFixed(3), attempts: [], segments: 0, textChars: 0, silence: true };
+        pushDraftLog(id, 'OpenAI 跳过静音分块 ' + openAiChunkRange({ start, end }));
+      } else if (block?.text && block.detail?.model) {
+        perChunk[index] = block.detail;
+      } else {
+        saved[index] = null;
+        perChunk[index] = { seconds: +(end - start).toFixed(3), attempts: [], segments: 0, textChars: 0 };
+      }
+    }
+    const saveResult = ({ index }, { text, model }) => {
+      const detail = perChunk[index];
+      Object.assign(detail, { model, segments: 1, textChars: text.length });
+      saved[index] = { text, detail };
+    };
+    const log = m => pushDraftLog(id, m);
+    const clips = await fs.promises.mkdtemp(path.join(projDir(id), '.asr-openai-'));
+    try {
+      for (let round = 1; round <= OPENAI_MAX_ATTEMPTS; round++) {
+        const roundChunks = pending();
+        if (!roundChunks.length) break;
+        check();
+        let cursor = 0, done = 0, stop = null, retryAt = 0;
+        const progress = () => onProgress(
+          ((round - 1) + done / roundChunks.length) / OPENAI_MAX_ATTEMPTS * 80,
+          `OpenAI 并行识别第 ${round}/${OPENAI_MAX_ATTEMPTS} 轮 · ${done}/${roundChunks.length} 块`);
+        progress();
+        const worker = async () => {
+          while (!stop && cursor < roundChunks.length) {
+            const chunk = roundChunks[cursor++];
+            const { index, start, end } = chunk;
+            const detail = perChunk[index], range = openAiChunkRange(chunk);
+            const mp3 = path.join(clips, index + '.mp3');
+            try {
+              check();
+              if (!fs.existsSync(mp3)) await sliceAudio(wav, start, end, mp3, true);
+              check();
+              const bytes = await fs.promises.readFile(mp3);
+              if (bytes.length > 25_000_000) throw new Error('OpenAI 单个音频文件不能超过 25 MB');
+              const { text, requestId, usageSeconds } = await requestOpenAiClip(key, bytes, signal);
+              check();
+              detail.attempts.push({ model: 'gpt-transcribe', textChars: text.length, requestId, usageSeconds });
+              Object.assign(detail, { requestId, usageSeconds });
+              if (text) {
+                saveResult(chunk, { text, model: 'gpt-transcribe' });
+                try { fs.unlinkSync(mp3); } catch {}
+              } else {
+                log('OpenAI 未返回转录文本 ' + range + '（' + round + '/' + OPENAI_MAX_ATTEMPTS + '）' + (requestId ? ' ' + requestId : ''));
+              }
+            } catch (error) {
+              try { check(); } catch (cancelled) { stop ||= cancelled; return; }
+              // Persist only the HTTP code, request ID and a safe error label.
+              const reason = error.httpStatus ? error.message : (error.name === 'TimeoutError' ? 'OpenAI 请求超时' : 'OpenAI 音频分块处理或网络请求失败');
+              detail.attempts.push({ model: 'gpt-transcribe', failed: true, reason,
+                httpStatus: error.httpStatus ?? null, requestId: error.requestId ?? null });
+              Object.assign(detail, { requestId: error.requestId ?? null, usageSeconds: null });
+              log('OpenAI 转录失败 ' + range + '（' + round + '/' + OPENAI_MAX_ATTEMPTS + '） ' + reason);
+              // The slice may have failed after writing a partial MP3.
+              if (!error.httpStatus) { try { fs.unlinkSync(mp3); } catch {} }
+              if (error.retryAfterMs) retryAt = Math.max(retryAt, Date.now() + error.retryAfterMs);
+              if (error.fatal) { detail.failed = true; stop ||= error; }
+            }
+            done++;
+            if (!stop) progress();
+          }
+        };
+        const settled = await Promise.allSettled(Array.from(
+          { length: Math.min(OPENAI_UPLOAD_CONCURRENCY, roundChunks.length) }, worker));
+        check();
+        checkpoint();
+        if (stop) throw stop;
+        for (const outcome of settled) if (outcome.status === 'rejected') throw outcome.reason;
+        if (round < OPENAI_MAX_ATTEMPTS && retryAt > Date.now()) {
+          await require('node:timers/promises').setTimeout(Math.max(0, retryAt - Date.now()), undefined, { signal });
+        }
+      }
+      const remaining = pending();
+      const models = fallback.enabled && remaining.length
+        ? fallback.order.map(modelById).filter(model =>
+          modelAllowedForUser(model) && modelReady(model.id) && !asrGpuGateError(model))
+        : [];
+      for (const [i, chunk] of (models.length ? remaining : []).entries()) {
+        check();
+        const { index, start, end } = chunk;
+        const pct = 80 + i / remaining.length * 20;
+        const say = msg => onProgress(pct, `本地补识别 ${i + 1}/${remaining.length} 块 · ${msg}`);
+        const detail = perChunk[index];
+        try {
+          const result = await recoverOpenAiChunk({ id, wav, start, end, signal, onMessage: say, attempts: detail.attempts, models });
+          if (result) {
+            saveResult(chunk, result);
+            log('分块补识别成功：' + result.model + ' ' + openAiChunkRange(chunk));
+          } else detail.failed = true;
+        } catch (error) {
+          check();
+          detail.failed = true;
+          log(openAiChunkRange(chunk) + ' 本地补识别失败');
+        }
+      }
+      const failed = pending();
+      for (const { index } of failed) perChunk[index].failed = true;
+      checkpoint();
+      if (failed.length) {
+        const ranges = failed.slice(0, 4).map(openAiChunkRange).join(' ');
+        const more = failed.length > 4 ? ' 等 ' + failed.length + ' 块' : '';
+        const message = fallback.enabled ? '所有可用模型均未返回转录文本，请重试识别'
+          : 'OpenAI 未返回转录文本，本地回退已关闭，请重试识别';
+        throw new Error(ranges + more + ' ' + message);
+      }
+      return {
+        segments: plan.filter(c => !perChunk[c.index].silence)
+          .map(({ index, start, end }) => ({ start, end, text: saved[index].text, words: [] })),
+        chunkReport: report,
+      };
+    } finally {
+      await fs.promises.rm(clips, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+    }
+  }
+
   async function transcribeCloud({ engine, audioPath, log, onProgress, signal }) {
     const primary = CLOUD_ASR.find(x => x.engine === engine) || CLOUD_ASR[0];
     const order = [primary, ...CLOUD_ASR.filter(x => x !== primary)];
@@ -8837,6 +10098,7 @@ function startPrepare(id, videoPath, mode) {
    *  与「新建项目」不同：视频/音频通常已经在项目里，能直接进 ASR；没有音频才补 prepare。
    *  只允许无字幕项目 —— 批量功能不应覆盖已有稿件。 */
   async function startDraftForExisting(id, options) {
+    assertProjectWritable(id);
     const o = options || {};
     const meta = readMeta(id);
     if (!meta) throw new Error('项目不存在');
@@ -8855,6 +10117,7 @@ function startPrepare(id, videoPath, mode) {
       status: 'running', stage: STAGE.extract, progress: 3, message: '准备创建初稿…',
       wordLevel: plan.wordLevel, align: plan.align, lines: 0, words: 0,
       translated: false, needTranslate: false,
+      extremeReseg: o.extremeReseg === true,
       ...draftKaraokeOptions(o, plan.wordLevel),
       modelId: model.id, engine: model.engine || '',
       speakers: wantSpeakers, speakerCount: wantSpeakers ? speakerCount : 0,
@@ -8937,6 +10200,7 @@ function startPrepare(id, videoPath, mode) {
     const meta0 = readMeta(id) || {};
     const wantId = meta0.draft && meta0.draft.modelId;
     const want = wantId ? modelById(wantId) : null;
+    if (want?.engine === 'openai-asr' && !openAiAsrKey()) return finishDraft(id, new Error(OPENAI_ASR_KEY_MISSING));
     // 停用：VibeVoice 不再预检；旧稿件里的 vibevoice modelId 会走 resolveDraftModel 的可用模型回退。
     // if (want?.engine === 'vibevoice') {
     //   draftJobs.add(id);
@@ -8949,6 +10213,15 @@ function startPrepare(id, videoPath, mode) {
     }
     const model = resolveDraftModel(meta0);
     if (!model) return finishDraft(id, new Error('语音识别模型不可用，先到设置里下载，或换一个已经装好的模型'));
+    draftJobs.add(id);
+    if (model.requiresAlignment) {
+      if (!(await draftAlignerReady(model))) return finishDraft(id, new Error(draftAlignerMissingHint(model)));
+      checkAsrOwner(id);
+      align = true;
+      wordLevel = true;
+      Object.assign(meta0.draft, { align, wordLevel });
+      setDraft(id, { align, wordLevel });
+    }
     // GPU 硬校验: ASR 必须跑在 GPU 上, 不做 CPU 兜底
     const gpuGate = asrGpuGateError(model);
     if (gpuGate) {
@@ -8959,21 +10232,39 @@ function startPrepare(id, videoPath, mode) {
     const mp = modelParamsFor(model);
     // 逐句置信度：项目级设置优先，没表态就跟随全局。算一次，三处 spawn 与常驻服务共用。
     const confMode = asrConfidenceFor(meta0);   // off | fast | full
-    draftJobs.add(id);
+    const releaseAsr = await acquireAsrSlot(model, id, () => {
+      setDraft(id, { status: 'running', stage: STAGE.asrQueued, progress: 28, message: ASR_WAITING_MESSAGE });
+    });
+    draftAsrSlots.set(id, releaseAsr);
+    checkAsrOwner(id);
     const wav = path.join(projDir(id), 'audio.wav');
     const outJson = path.join(projDir(id), 'asr.json');
     try { fs.unlinkSync(draftLogFile(id)); } catch {}
     try { fs.unlinkSync(outJson); } catch {}
     // 换任务/重试时, 精确清掉本项目遗留的识别进程(实测重复启动会双跑抢资源)
     killDraftProc(id);
+    const whisperControl = ['faster-whisper', 'whisperx'].includes(model.engine) ? new AbortController() : null;
+    if (whisperControl) draftAborts.set(id, whisperControl);
+    const whisperOptions = {
+      signal: whisperControl?.signal,
+      register: p => draftProcs.set(id, p),
+      onLog: message => pushDraftLog(id, message),
+      mdxState: {},
+    };
+    /* 任务级「逐词」优先：勾了逐词就必须让引擎输出词级时间，不能被模型参数里残留的
+     * wordTimestamps=false 压制。否则 XXL 只给句级时间，toSegments 会按词数把整段均分
+     * （每词等长、首尾相接），逐词高亮和句首都变成假值 —— 2026-11-30 定位。 */
+    const effectiveWordTimestamps = wordLevel || mp.wordTimestamps !== false;
     setDraft(id, { status: 'running', stage: STAGE.asr, progress: 30, message: '启动识别引擎…' });
     // 长音频 → 先规划分片（静音优先）。短视频不走这里：不做静音检测、不切片，行为与以前完全一致。
     const durSec = Number(meta0.duration) || Number(meta0.prepare && meta0.prepare.duration) || 0;
     let chunkPlan = null, chunkSilences = [];
-    if (durSec > CHUNK_MIN_SEC) {
+    if (durSec > CHUNK_MIN_SEC && model.engine !== 'openai-asr') {
       setDraft(id, { stage: STAGE.asr, progress: 30, message: '分析静音，准备分片 …' });
       pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [分片] 音频较长（' + Math.round(durSec / 60) + ' 分钟），先找静音切点 …');
       chunkSilences = await detectSilences(wav, durSec);
+      if (whisperOptions.signal?.aborted) return;
+      checkAsrOwner(id);
       const plan1 = asrChunks.planAudioChunks({ duration: durSec, silences: chunkSilences });
       chunkPlan = plan1.length > 1 ? plan1 : null;
       pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [分片] 找到 ' + chunkSilences.length + ' 段静音 → '
@@ -8985,6 +10276,12 @@ function startPrepare(id, videoPath, mode) {
       pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [提示] VibeVoice 保留整段音频上下文，不使用通用分片');
       chunkPlan = null;
     }
+    // Engines with a separate whole-file aligner need its word times before semantic work.
+    const needsWholeAlignment = align && !['qwen', 'whisperx'].includes(model.engine);
+    const canStream = chunkPlan && !needsWholeAlignment && (!mp.language || ['en', 'auto'].includes(mp.language));
+    const streamCfg = canStream ? translateCfgFor(id) : null;
+    const chunkPost = streamCfg?.provider !== 'nllb-local' && llmReady(streamCfg)
+      ? startChunkPost(id, meta0.draft || {}, streamCfg, confMode) : null;
     pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 开始语音识别（模型：${model.name}，逐词：${wordLevel ? '开' : '关'}）`);
     if (model.engine === 'whisper.cpp') {
       // GPU 校验已在上面的 asrGpuGateError 通过: 走到这里必然有 Vulkan 运行库
@@ -9001,7 +10298,7 @@ function startPrepare(id, videoPath, mode) {
     if (model.engine === 'faster-whisper') {
       pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [提示] Faster-Whisper-XXL · CUDA · MDX 人声分离 ${mp.vocalExtract ? '开' : '关'}`
         + ` · VAD ${mp.vad ? '开（' + mp.vadMethod + ' / 阈值 ' + mp.vadThreshold + '）' : '关'}`
-        + ` · 逐词时间戳 ${mp.wordTimestamps ? '开' : '关'}`);
+        + ` · 逐词时间戳 ${effectiveWordTimestamps ? '开' : '关'}`);
     }
 
     // 识别完成后的收尾三段式: reseg(语义分句) → diarize(区分说话人) → 生成字幕 ——
@@ -9009,10 +10306,33 @@ function startPrepare(id, videoPath, mode) {
     // 三步都与识别引擎无关: 分离跑在音频上, 任何引擎都能配;
     // 语义分句**所有引擎都做**, 没配 LLM 就直接失败停在这里, 不会跳过它往下走。
     const finishAsr = async () => {
+      if (chunkPost) {
+        if (deletedProjects.has(id) || shuttingDown) return;
+        releaseDraftAsrSlot(id);
+        const signal = chunkPost.controller.signal;
+        setDraft(id, { stage: STAGE.reseg, progress: 76, message: '等待分片分句和翻译…' });
+        try {
+          const segments = await chunkPost.finish();
+          signal.throwIfAborted();
+          if (!segments.length) throw new Error('识别结果为空');
+          fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments }));
+          fs.renameSync(outJson + '.tmp', outJson);
+          setDraft(id, { resegDone: true });
+          draftChunkPosts.delete(id);
+          return continueDraftAfterAsr(id, wordLevel);
+        } catch (error) {
+          if (!signal.aborted) return finishDraft(id, error);
+          return;
+        }
+      }
+
+      if (deletedProjects.has(id) || shuttingDown) return finishDraft(id, new Error('语音识别任务已取消'));
       if (meta0.draft && meta0.draft.align && !['qwen', 'whisperx'].includes(model.engine)) {
-        try { await alignDraftAsrJson(id); }
+        try { await alignDraftAsrJson(id, !!model.requiresAlignment); }
         catch (e) { draftJobs.delete(id); return finishDraft(id, new Error('对齐失败：' + ((e && e.message) || e))); }
       }
+      releaseDraftAsrSlot(id);
+      if (deletedProjects.has(id) || shuttingDown) return finishDraft(id, new Error('语音识别任务已取消'));
       if (model.engine === 'vibevoice') {
         pushDraftLog(id, '[VibeVoice] 保留原生句级时间戳与说话人；该模型不提供逐词时间戳');
         return continueDraftAfterAsr(id, false);
@@ -9054,9 +10374,8 @@ function startPrepare(id, videoPath, mode) {
           pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [置信度] 丢弃失败（不影响识别）：${(e && e.message) || e}`);
         }
       }
-      // 语义分句是**必经步骤**: 没配 LLM 就在这里失败, 绝不静默降级成引擎自带的断句往下走。
-      // retryDraft 对「没配 LLM」也是直接拒绝(连重试次数都不涨), 所以出路只有一条: 把 Key 填上。
-      if (!llmReady(translateCfg())) {
+      // 逐词语义分句需要 LLM 配置。
+      if (!llmReady(translateCfgFor(id))) {
         setDraft(id, { stage: STAGE.reseg, message: '语义分句需要 LLM …', error: null, failedStage: '' });
         pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [错误] 没配置 LLM，语义分句走不了，流水线停在这一步`);
         return finishDraft(id, new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再点「重试」'));
@@ -9118,8 +10437,9 @@ function startPrepare(id, videoPath, mode) {
               progress: 30 + Math.round(((c.index + p / 100) / chunkPlan.length) * 45),
               message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：Whisper large-v2·CUDA·人声分离 … ' + p + '% ' + t,
             });
-          }, Object.assign({}, mp, { register: p => draftProcs.set(id, p), outRoot: projDir(id) })),
+          }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id) }),
         }).then((r) => {
+          if (whisperOptions.signal.aborted) return;
           try {
             fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
             fs.renameSync(outJson + '.tmp', outJson);
@@ -9127,20 +10447,21 @@ function startPrepare(id, videoPath, mode) {
           pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] 识别完成 ' + r.segments.length
             + ' 行（' + chunkPlan.length + ' 片合并）');
           finishAsr();
-        }).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
+        }).catch((e) => { if (!whisperOptions.signal.aborted) finishDraft(id, e); });
         return;
       }
       runFasterWhisper(wav, mdir, (pct, secs) => {
         const { p, t } = fwMsg(pct, secs);
         setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(p * 0.45), message: `识别中（Whisper large-v2·CUDA·人声分离）… ${p}% ${t}` });
-      }, Object.assign({}, mp, { register: p => draftProcs.set(id, p), outRoot: projDir(id) })).then(r => {
+      }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id) }).then(r => {
+        if (whisperOptions.signal.aborted) return;
         try {
           fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
           fs.renameSync(outJson + '.tmp', outJson);
         } catch (e) { return finishDraft(id, e); }
         pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 识别完成 ${r.segments.length} 行`);
         finishAsr();
-      }).catch(e => { draftJobs.delete(id); finishDraft(id, e); });
+      }).catch(e => { if (!whisperOptions.signal.aborted) finishDraft(id, e); });
       return;
     }
 
@@ -9276,6 +10597,22 @@ function startPrepare(id, videoPath, mode) {
 
     // ── 云端引擎(必剪 / 剪映): 没有本地模型、没有子进程, 走"转 mp3 → 上传 → 提交 → 轮询" ──
     // 取消靠 AbortController(见 killDraftProc); 两个引擎互为备份(转 mp3 只做一次, 失败换引擎直接复用)。
+    if (model.engine === 'openai-asr') {
+      const ctl = new AbortController();
+      draftAborts.set(id, ctl);
+      pushDraftLog(id, 'OpenAI GPT-Transcribe：音频分块上传至 OpenAI，按量计费');
+      const result = await transcribeOpenAiAudio(id, wav, durSec, ctl.signal, (pct, msg) => {
+        setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(pct * 0.45), message: msg });
+      }, true);
+      checkAsrOwner(id);
+      writeChunkReport(id, result.chunkReport);
+      if (!result.segments.length) throw new Error('OpenAI 没有识别到语音');
+      fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: result.segments }));
+      fs.renameSync(outJson + '.tmp', outJson);
+      try { fs.unlinkSync(path.join(projDir(id), 'openai-partial.json')); } catch {}
+      draftAborts.delete(id);
+      return finishAsr();
+    }
     if (model.cloud && chunkPlan) {
       const ctl = new AbortController();
       draftAborts.set(id, ctl);
@@ -9349,10 +10686,14 @@ function startPrepare(id, videoPath, mode) {
 
     // ── sherpa-onnx / Qwen3 引擎: 通用 Python worker ──
     // 预检通过才 spawn: 给远程用户可操作的修复指引, 而不是一句「异常退出(9009)」
-    const precheck = model.engine === 'qwen' || model.engine === 'whisperx'
+    const precheck = model.engine === 'whisper-npu'
+      ? Promise.resolve({ ok: true, msg: 'OpenVINO GenAI · Intel NPU' })
+      : model.engine === 'qwen' || model.engine === 'whisperx'
       ? Promise.resolve({ ok: true, msg: model.name + ' CUDA 运行时（已通过设置页标记校验）' })
       : probePython(model.engine);
     precheck.then(pre => {
+      if (whisperOptions.signal?.aborted) return;
+      checkAsrOwner(id);
       const ts = () => new Date().toLocaleTimeString();
       const pyExe = asrEngineArgs(model).python || ASR_PY;
       if (!pre.ok) {
@@ -9364,7 +10705,7 @@ function startPrepare(id, videoPath, mode) {
         return finishDraft(id, new Error('语音识别需要 Python 环境。到「设置 → 识别模型 → Python 环境」点「安装」（详见日志：' + pre.msg + '）'));
       }
       pushDraftLog(id, `[${ts()}] Python: ${pyExe}${pre.msg ? '（' + pre.msg + '）' : ''}`);
-      pushDraftLog(id, `[${ts()}] [提示] ${model.name} · GPU·CUDA（已通过 GPU 校验）`);
+      pushDraftLog(id, `[${ts()}] [提示] ${model.name} · ${model.engine === 'whisper-npu' ? 'Intel NPU' : 'GPU·CUDA（已通过 GPU 校验）'}`);
 
       if (chunkPlan) {
         // 本地 sherpa: 逐片切片 → 逐片跑 asr.py → 合并。片间不等候（本地没有限流问题）。
@@ -9375,14 +10716,17 @@ function startPrepare(id, videoPath, mode) {
           let prepared = null;
           let pr = null;
           const launch = async () => {
+            whisperOptions.signal?.throwIfAborted();
             if (model.engine === 'whisperx' && mp.vocalExtract !== false) {
               pushDraftLog(id, `[${ts()}] [MDX] 第 ${c.index + 1}/${chunkPlan.length} 片先做人声分离…`);
               prepared = await prepareWhisperxMdxAudio(slice, mdir, pct => {
                 setDraft(id, { stage: STAGE.asr,
                   progress: 30 + Math.round(((c.index + Math.min(100, Number(pct) || 0) / 100) / chunkPlan.length) * 45),
                   message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：MDX 人声分离…', });
-              }, p => draftProcs.set(id, p));
+              }, whisperOptions);
             }
+            whisperOptions.signal?.throwIfAborted();
+            checkAsrOwner(id);
             const asrArgs = [ea.script,
                              ...asrArgsFor(ea, mdir, prepared ? prepared.audio : slice, outP, confMode)];
             pr = spawn(pyExe, asrArgs,
@@ -9439,12 +10783,13 @@ function startPrepare(id, videoPath, mode) {
           silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
           runOne: runOneSlice,
         }).then((r) => {
+          if (whisperOptions.signal?.aborted) return;
           try {
             fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
             fs.renameSync(outJson + '.tmp', outJson);
           } catch (e) { return finishDraft(id, e); }
           finishAsr();
-        }).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
+        }).catch((e) => { if (!whisperOptions.signal?.aborted) finishDraft(id, e); });
         return;
       }
       let lastErr = '', buf = '';
@@ -9452,12 +10797,15 @@ function startPrepare(id, videoPath, mode) {
       let prepared = null;
       let proc = null;
       const launch = async () => {
+        whisperOptions.signal?.throwIfAborted();
         if (model.engine === 'whisperx' && mp.vocalExtract !== false) {
           pushDraftLog(id, `[${ts()}] [MDX] 先做人声分离，再启动 WhisperX…`);
           prepared = await prepareWhisperxMdxAudio(wav, mdir, pct => {
             setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round((Number(pct) || 0) * 0.2), message: 'MDX 人声分离…' });
-          }, p => draftProcs.set(id, p));
+          }, whisperOptions);
         }
+        whisperOptions.signal?.throwIfAborted();
+        checkAsrOwner(id);
         const asrArgs = [ea.script,
                          ...asrArgsFor(ea, mdir, prepared ? prepared.audio : wav, outJson, confMode)];
         proc = spawn(pyExe, asrArgs,
@@ -9490,21 +10838,22 @@ function startPrepare(id, videoPath, mode) {
       launch().then(() => {
         proc.stderr.on('data', sink);
         proc.stdout.on('data', sink);
-        proc.on('error', e => {
-          if (prepared) prepared.cleanup();
-          finishDraft(id, new Error('无法启动识别进程（Python: ' + pyExe + '）: ' + e.message));
-        });
+        let spawnError;
+        proc.on('error', e => { spawnError = e; });
         proc.on('close', (code) => {
           if (prepared) prepared.cleanup();
+          if (whisperOptions.signal?.aborted) return;
+          if (spawnError) return finishDraft(id, new Error('无法启动识别进程（Python: ' + pyExe + '）: ' + spawnError.message));
           if (code !== 0) { draftJobs.delete(id); return finishDraft(id, new Error(lastErr || ('识别进程异常退出（' + asrExitHint(code) + '）'))); }
           finishAsr();
         });
       }).catch(e => {
         if (prepared) prepared.cleanup();
+        if (whisperOptions.signal?.aborted) return;
         draftJobs.delete(id);
         finishDraft(id, e);
       });
-    });
+    }).catch(e => finishDraft(id, e));
   }
 
   /** 逐文件深删目录: 项目删除已由 UI 二次确认, 逐个 unlink 以兼容
@@ -9886,13 +11235,12 @@ function handleFetchRoutes(req, res, u) {
         const part = normalizePart(d.part);
         const args = ['--url', url, '--out', os.tmpdir(), '--simulate'];
         if (part > 1) args.push('--part', String(part));
-        if (f.proxy) args.push('--proxy', String(f.proxy));
         const auth = prepareFetchCookies(url, f, os.tmpdir());
         args.push(...auth.args);
         let r;
         try {
           // id 用 '__probe__'(不存在的项目): pushDraftLog 写不进去会被静默吞掉, 不会污染真项目
-          r = await runFetchCli('__probe__', args, () => {});
+          r = await runFetchCli('__probe__', args, () => {}, { proxy: f.proxy });
         } finally {
           if (auth.dir) { try { fs.rmSync(auth.dir, { recursive: true, force: true }); } catch {} }
         }
@@ -9963,6 +11311,46 @@ function handleFetchRoutes(req, res, u) {
 /* 路由段: 语音识别模型管理 + 语义/热词分析(asr/analyze) —— 前缀命中即全权处理, 段内保持原 handleRequest 的 if 链与书写顺序。 */
 function handleAsrRoutes(req, res, u) {
   const pathname = u.pathname;
+  if (pathname === '/api/asr/openai-fallback') {
+    if (req.method === 'GET') {
+      const config = openAiFallbackConfig(readAsrSettings().openAiAsrFallback);
+      const models = openAiFallbackModels().map(({ id, name }) => ({ id, name }));
+      return sendJson(res, 200, { ...config, models });
+    }
+    if (req.method === 'POST') {
+      return readBody(req, res, 16 * 1024, (_err, body) => {
+        let input;
+        try { input = JSON.parse(body.toString('utf8')); } catch {}
+        if (typeof input?.enabled !== 'boolean' || !Array.isArray(input.order)) {
+          return sendJson(res, 400, { error: 'OpenAI 回退设置无效' });
+        }
+        const config = openAiFallbackConfig(input);
+        const settings = readAsrSettings();
+        settings.openAiAsrFallback = config;
+        writeAsrSettings(settings);
+        return sendJson(res, 200, config);
+      });
+    }
+  }
+  if (pathname === '/api/asr/openai-key' && req.method === 'POST') {
+    return readBody(req, res, 16 * 1024, (_err, body) => {
+      let input;
+      try { input = JSON.parse(body.toString('utf8')); } catch {}
+      const key = typeof input?.apiKey === 'string' ? input.apiKey.trim() : '';
+      const clear = input?.clear === true;
+      if (clear ? !!key : !/^[!-~]{1,8192}$/.test(key)) {
+        return sendJson(res, 400, { error: '请填写有效的 OpenAI API Key' });
+      }
+      const settings = readAsrSettings();
+      if (clear) delete settings.openAiAsrKeyEnc;
+      else {
+        try { settings.openAiAsrKeyEnc = secretStore.encrypt(key); }
+        catch { return sendJson(res, 500, { error: 'OpenAI API Key 加密失败' }); }
+      }
+      writeAsrSettings(settings);
+      return sendJson(res, 200, { hasKey: !clear });
+    });
+  }
   // 停用：双引擎与「双引擎分工」性能测试。模型条目已注释，接口也直接封死，
   // 防止旧前端/旧脚本继续启动 asr_dual.py / asr_perf.py。
   if (pathname === '/api/asr/dual' || pathname.startsWith('/api/asr/perf/')) {
@@ -10045,7 +11433,9 @@ function handleAsrRoutes(req, res, u) {
         ? ((pyProbeCache && pyProbeCache.openvino) || { ok: false, msg: 'OpenVINO 预检中…' }) : null;
       // 引擎级运行时: whisper.cpp→'runtime'、crispasr→'runtime:crispasr'（key 也是前端的下载/轮询键）。
       // 注意两个键的差异是刻意的: 'runtime' 是 whisper 的老键, 动它会打断前端既有轮询逻辑。
-      const rt = m.engine === 'whisper.cpp'
+      const rt = m.engine === 'whisper-npu'
+        ? { key: WHISPER_NPU_RUNTIME.key, name: 'Whisper NPU OpenVINO GenAI', sizeMB: WHISPER_NPU_RUNTIME.sizeMB, ok: whisperNpuRuntimeOk() }
+        : m.engine === 'whisper.cpp'
         ? { key: 'runtime', name: 'whisper.cpp', sizeMB: WHISPER_RUNTIME.sizeMB, ok: whisperRuntimeOk() }
         : (isCrispEngine(m.engine)
           ? { key: 'runtime:crispasr', name: 'CrispASR', sizeMB: CRISPASR_RUNTIME.sizeMB, ok: crispasrRuntimeOk() }
@@ -10058,7 +11448,7 @@ function handleAsrRoutes(req, res, u) {
               : (m.engine === 'vibevoice'
                 ? { key: 'vibevoice', name: VIBEVOICE_RUNTIME.name, sizeMB: VIBEVOICE_RUNTIME.sizeMB, ok: vibevoiceRuntimeOk() }
                 : null)))));
-      const ready = filesOk && (!rt || rt.ok) && (!npuPython || npuPython.ok);
+      const ready = m.engine === 'openai-asr' ? !!openAiAsrKey() : filesOk && (!rt || rt.ok) && (!npuPython || npuPython.ok);
       const backendAllowed = modelAllowedByBackends(m) && modelAllowedByHardware(m, hw);
       // usable: 文件齐 + 该引擎的运行时都就位 + 当前加速后端允许(NeMo 模型还要 torch/NeMo + CUDA)
       const usable = ready && backendAllowed
@@ -10070,6 +11460,7 @@ function handleAsrRoutes(req, res, u) {
         dir, missing, filesOk, partial, ready, usable, cloud: !!m.cloud,
         backend: modelBackendOf(m), backendAllowed,
         nativeWordLevel: m.nativeWordLevel !== false,
+        requiresAlignment: !!m.requiresAlignment,
         npuAvailable: hw ? !!hw.npu?.available : null,
         draftAllowed: draftAllowedOf(m),
         needRuntime: !!rt && !rt.ok,
@@ -10163,6 +11554,10 @@ function handleAsrRoutes(req, res, u) {
       // 结果同时扁平暴露，新旧前端都能正确显示。
       pythonProbeFlat: (() => {
         const sel = modelById(selectedModelId()) || resolveAsrModel();
+        if (sel?.engine === 'whisper-npu') {
+          const ok = whisperNpuRuntimeOk();
+          return { ok, msg: ok ? 'OpenVINO GenAI · Intel NPU' : 'Whisper NPU 运行时未安装', engine: 'whisper-npu', at: Date.now() };
+        }
         if (sel && sel.engine === 'qwen') {
           const ok = qwenRuntimeOk();
           return { ok, msg: ok ? 'Qwen3 CUDA 运行时（Transformers 5.20）' : 'Qwen3 CUDA 运行时未安装', engine: 'qwen', at: Date.now() };
@@ -10422,6 +11817,14 @@ function handleAsrRoutes(req, res, u) {
         if (dlState('runtime:crispasr').running) return sendJson(res, 200, { started: true, kind: 'runtime:crispasr', already: true });
         startCrispasrRuntimeDownload();
         return sendJson(res, 200, { started: true, kind: 'runtime:crispasr' });
+      }
+      if (kind === WHISPER_NPU_RUNTIME.key) {
+        if (whisperNpuRuntimeOk()) return sendJson(res, 200, { started: false, ready: true });
+        if (dlState(kind).running) return sendJson(res, 200, { started: true, kind, already: true });
+        const hw = await probeHardware().catch(() => null);
+        if (!hw?.npu?.available) return sendJson(res, 400, { error: '未检测到 Intel NPU，请检查 Intel AI Boost 驱动' });
+        startWhisperNpuRuntimeInstall();
+        return sendJson(res, 202, { started: true, kind });
       }
       if (kind === 'runtime:whisperx') {
         if (whisperxRuntimeOk()) return sendJson(res, 200, { started: false, ready: true });
@@ -10834,6 +12237,7 @@ function handleAsrRoutes(req, res, u) {
   if (pathname === '/api/asr/bench/cancel' && req.method === 'POST') {
     if (!benchState.running) return sendJson(res, 200, { ok: true, running: false });
     benchCancel = true;
+    cancelAsrWaiters(benchState);
     benchState.cancelled = true;
     benchState.msg = '正在取消…';
     try { benchProc?.kill(); } catch {}
@@ -10884,9 +12288,12 @@ function handleAsrRoutes(req, res, u) {
             if (benchCancel) break;
             const m = models[i];
             benchState.current = m.id;
-            benchState.msg = '正在测试 ' + (i + 1) + '/' + total + '：' + m.name;
             benchState.pct = Math.round((i / total) * 100);
+            let releaseAsr;
             try {
+              releaseAsr = await acquireAsrSlot(m, benchState, () => { benchState.msg = ASR_WAITING_MESSAGE; });
+              if (benchCancel || shuttingDown) break;
+              benchState.msg = '正在测试 ' + (i + 1) + '/' + total + '：' + m.name;
               const r = await benchRunModel(m, clip.wav, clip.dir, clip.duration, conditions);
               if (!postSegments && Array.isArray(r.segments) && r.segments.length) postSegments = r.segments;
               const segments = Array.isArray(r.segments) ? r.segments : [];
@@ -10903,6 +12310,8 @@ function handleAsrRoutes(req, res, u) {
                 id: m.id, name: m.name, engine: m.engine, backend: modelBackendOf(m),
                 audioSec: +clip.duration.toFixed(3), error: String((e && e.message) || e).slice(0, 400),
               });
+            } finally {
+              releaseAsr?.();
             }
             benchState.done = i + 1;
             benchState.pct = Math.round(((i + 1) / total) * 100);
@@ -10947,10 +12356,15 @@ function handleLlmRoutes(req, res, u) {
   const pathname = u.pathname;
   if (pathname.startsWith('/api/translate/schemes')) return handleSchemeRoutes(req, res, pathname);
   /* ═══════════ 翻译(LLM) 配置 ═══════════ */
+  /* LLM 用量账本：调用次数、输入/输出/思考 token，以及失败请求白花的部分。 */
+  if (pathname === '/api/translate/usage' && req.method === 'GET') {
+    return sendJson(res, 200, { ...llmUsage, since: '服务本次启动以来' });
+  }
+
   if (pathname === '/api/translate/config' && req.method === 'GET') {
     const c = translateCfg();
     return sendJson(res, 200, {
-      presets: LLM_PRESETS, cfg: translateCfgPublic(c), ready: llmReady(c), defaultPrompt: DEFAULT_TRANSLATE_PROMPT, ...schemesPublic(),
+      presets: LLM_PRESETS, cfg: translateCfgPublic(c), ready: llmReady(c), defaultPrompt: DEFAULT_TRANSLATE_PROMPT, defaultResegPrompt: resegMod.DEFAULT_RESEG_PROMPT, ...schemesPublic(),
     });
   }
 
@@ -11028,7 +12442,7 @@ function handleLlmRoutes(req, res, u) {
       try { text = String((JSON.parse(body.toString('utf8')) || {}).text || '').trim(); } catch {}
       if (!text) return sendJson(res, 400, { error: '缺少 text' });
       translateLines(c, [text], 0)
-        // 与写初稿同一口径: 中文里的 ，、。 → 空格(! ? 保留)。在这里归一,
+        // 与写初稿使用相同的中文译文断行规则。
         // 所有调用方(右键「重新翻译」等)拿到的就是干净文本, 不会再漏。
         .then(arr => sendJson(res, 200, { zh: llmText.normalizeZhPunctuation((arr && arr[0]) || '') }))
         .catch(e => sendJson(res, 500, { error: String((e && e.message) || e) }));
@@ -11120,6 +12534,7 @@ function createStorageSession() {
   const protectedRuntimes = new Set(['ytdlp']);   // 链接下载依赖它，删了会让"从链接新建"失败
   if (runtimeForEngine) protectedRuntimes.add(runtimeForEngine);
   if ([settings.selectedModel, settings.rerecogModel].some(id => modelById(id)?.engine === 'whisperx')) protectedRuntimes.add('runtime-whisperx');
+  if ([settings.selectedModel, settings.rerecogModel].some(id => modelById(id)?.engine === 'whisper-npu')) protectedRuntimes.add('runtime-whisper-npu');
   const asrBusy = draftJobs.size > 0 || pendingAsr.size > 0;
   return new StorageService({
     root: ROOT,
@@ -11359,9 +12774,11 @@ function handleProjectsRoutes(req, res, u) {
       if (!meta) continue;
       const v = metaView(meta);
       items.push({ id, name: meta.name, modifiedAt: meta.modifiedAt, createdAt: meta.createdAt,
-        video: meta.video, videoExists: v.videoExists, source: meta.source || null, cover: v.cover,
+        video: meta.video, videoExists: v.videoExists, playbackSource: v.playbackSource, hasAudio: v.hasAudio,
+        source: meta.source || null, cover: v.cover,
         fetching: !!v.fetching, format: meta.subtitle && meta.subtitle.format,
-        subName: meta.subtitle && meta.subtitle.name, prepare: meta.prepare, draft: v.draft });
+        subName: meta.subtitle && meta.subtitle.name, prepare: meta.prepare, draft: v.draft,
+        translateSchemeId: meta.translateSchemeId || '' });
     }
     items.sort((a, b) => String(b.modifiedAt || '').localeCompare(String(a.modifiedAt || '')));
     return sendJson(res, 200, { projects: items });
@@ -11383,10 +12800,13 @@ function handleProjectsRoutes(req, res, u) {
       // 再规整一次: 客户端送来的路径若带杂物, 这里同样能从"存在的最长前缀"里救回来
 /* 创建接口里的"链接模式"分支: data.fetch.url 非空时不要求本地视频文件,
  * 先建项目(卡片立刻出现, 阶段=下载中)再后台下载, 下完接现有 prepare/ASR 流水线。 */
-      const fetchUrl = normalizeFetchUrl((data.fetch && data.fetch.url) || '');
+      const audioOnly = !!data.draft;
+      const onlineSource = audioOnly && onlinePlaybackSource(data.fetch);
+      const fetchUrl = onlineSource?.url || normalizeFetchUrl(data.fetch?.url || '');
       if (fetchUrl) {
         const site = fetchSiteOf(fetchUrl);
         if (!site) return sendJson(res, 400, { error: '只支持 bilibili 与 YouTube 链接（其他站点暂不支持）' });
+        if (audioOnly && !onlineSource) return sendJson(res, 400, { error: '请输入有效的 Bilibili 或 YouTube 视频链接' });
         if (!fetchReady()) return sendJson(res, 400, { error: '下载内核不可用：需要一个 Python 3.8 或更高版本。到设置里安装内置 Python' });
         const mF = (String(data.modelId || '').trim() && modelById(String(data.modelId).trim())) || resolveAsrModel();
         if (!mF) return sendJson(res, 400, { error: '还没有语音识别模型，先到设置里下载（Parakeet 或 Whisper large-v3-turbo 都行）' });
@@ -11404,16 +12824,19 @@ function handleProjectsRoutes(req, res, u) {
         const spkCountF = Math.max(1, Math.min(12, parseInt(data.speakerCount, 10) || 6));
         const metaF = {
           id: idF, name: nameF, nameCustomized: !!String(data.name || '').trim(), createdAt: nowF, modifiedAt: nowF,
+          ...(projectSchemeId(data.translateSchemeId) ? { translateSchemeId: projectSchemeId(data.translateSchemeId) } : {}),
           video: { path: '', name: '' },
+          ...(onlineSource ? { playbackSource: onlineSource } : {}),
           prepare: { status: 'none' },
           draft: {
             status: 'running', stage: FETCH_STAGE, progress: 1, message: '准备下载…', error: null,
             wordLevel: wordLevelF, align: planF.align, lines: 0, words: 0, translated: false, needTranslate: false,
+            extremeReseg: data.extremeReseg === true,
             ...draftKaraokeOptions(data, wordLevelF),
             modelId: mF.id, engine: mF.engine || '',
             speakers: wantSpkF, speakerCount: wantSpkF ? spkCountF : 0,
-            fetch: { url: fetchUrl, site: site, quality: String((data.fetch && data.fetch.quality) || ''),
-                     part: normalizePart(data.fetch && data.fetch.part) },
+            fetch: { url: fetchUrl, site, audioOnly, quality: String(data.fetch?.quality || ''),
+                     part: onlineSource?.part || normalizePart(data.fetch?.part) },
             startedAt: nowF,
           },
         };
@@ -11422,9 +12845,7 @@ function handleProjectsRoutes(req, res, u) {
         pushDraftLog(idF, '[' + new Date().toLocaleTimeString() + '] 新建项目（下载初稿）: ' + fetchUrl);
         Promise.resolve()
           .then(() => startFetchJob(idF, {
-            url: fetchUrl,
-            quality: String((data.fetch && data.fetch.quality) || ''),
-            part: normalizePart(data.fetch && data.fetch.part),
+            ...metaF.draft.fetch,
             wordLevel: wordLevelF, align: planF.align,
           }))
           .catch((e) => finishDraft(idF, e, { failedStage: FETCH_STAGE }));
@@ -11483,7 +12904,8 @@ function handleProjectsRoutes(req, res, u) {
         nameCustomized: !!String(data.name || '').trim(),
         createdAt: now, modifiedAt: now,
         video: { path: vp, name: path.basename(vp) },
-        prepare: { status: 'none' }
+        prepare: { status: 'none' },
+        ...(projectSchemeId(data.translateSchemeId) ? { translateSchemeId: projectSchemeId(data.translateSchemeId) } : {})
       };
       if (file) meta.subtitle = { format, file, name: subName };
       /* 本地视频 + 手动解析的在线链接：只存元数据（标题/作者/封面），不下载链接视频。 */
@@ -11512,6 +12934,7 @@ function handleProjectsRoutes(req, res, u) {
           status: 'running', stage: STAGE.extract, progress: 3,
           message: '提取音频与波形…', wordLevel: draftPlan ? draftPlan.wordLevel : false, align: draftPlan ? draftPlan.align : false, lines: 0, words: 0,
           translated: false, needTranslate: false,
+          extremeReseg: data.extremeReseg === true,
           ...karaoke,
           modelId: draftModel ? draftModel.id : null,
           engine: draftModel ? (draftModel.engine || '') : '',
@@ -11767,20 +13190,27 @@ function handleProjectsRoutes(req, res, u) {
           /* 字幕来源的优先级：
            *   ① 前端传来的字幕正文（已把微光/淡入等后处理特效烘进去 —— 那份配置存在浏览器
            *      localStorage 里，服务端根本读不到，只有这条路径能保证"压制效果 == 编辑器预览"）
-           *   ② 项目目录里磁盘上的字幕文件（没开项目时直连接口、或前端没带正文时的回退）
-           * 两条都不改写用户的稿件文件：① 落到临时目录，② 只读取。 */
+           *   ② 项目目录里的字幕文件（直连接口或前端没带正文时的回退），ASS/SSA 按句整理重叠区域。
+           * 临时字幕写入任务目录，稿件本身只读。 */
           let subSourcePath = subPath;
           const inlineText = typeof d.subtitleText === 'string' ? d.subtitleText : '';
           let inlineNote = '';
-          if ((kinds.includes('bilingual') || kinds.includes('subtitle')) && inlineText.trim()) {
-            const subExt = (path.extname(subFile).toLowerCase() || '.ass');
-            const inlinePath = path.join(workDir, 'inline' + subExt);
-            fs.writeFileSync(inlinePath, inlineText, 'utf8');
-            subSourcePath = inlinePath;
-            inlineNote = '字幕取自编辑器当前内容（含你在设置里启用的特效）';
-          }
           const outputs = [];
           try {
+            if (kinds.includes('bilingual') || kinds.includes('subtitle')) {
+              const subExt = path.extname(subFile).toLowerCase() || '.ass';
+              let text = inlineText.trim() ? inlineText : null;
+              if (text === null && (subExt === '.ass' || subExt === '.ssa')) {
+                const raw = fs.readFileSync(subPath, 'utf8');
+                const ordered = karaokeMod.orderOverlappingBilingualCues(raw);
+                if (ordered !== raw) text = ordered;
+              }
+              if (text !== null) {
+                subSourcePath = path.join(workDir, 'inline' + subExt);
+                fs.writeFileSync(subSourcePath, text, 'utf8');
+              }
+              if (text === inlineText) inlineNote = '字幕取自编辑器当前内容（含你在设置里启用的特效）';
+            }
             /* 生肉：直接复制原片。链接下载的视频就落在项目目录 video/ 里，
              * 复制一份到目标目录即可；本地引用的原片同理（不移动、不改名原文件）。 */
             if (kinds.includes('raw')) {
@@ -12054,8 +13484,26 @@ function handleProjectsRoutes(req, res, u) {
     if (!meta) return sendJson(res, 404, { error: '项目不存在' });
 
     if (action === 'cover' && ['GET', 'HEAD'].includes(req.method)) {
-      const file = meta.cover && meta.cover.file ? safeProjectFile(id, meta.cover.file) : null;
-      if (!file || !fs.existsSync(file)) return send(res, 404, { 'Content-Type': 'text/plain; charset=utf-8' }, 'cover not ready');
+      const download = u.searchParams.get('download') === '1';
+      if (req.method === 'GET' && (download || u.searchParams.get('png') === '1')) {
+        return (async () => {
+          try {
+            const file = await ensureProjectCover(meta);
+            if (!file) return sendJson(res, 404, { error: '没有可导出的封面' });
+            if (!download) return serveFile(req, res, file);
+            const name = String(readMeta(id)?.name || id).replace(/[\\/:*?"<>|]/g, '_').trim();
+            const safeName = Array.from(name).slice(0, 60).join('').toWellFormed() || id;
+            const encoded = encodeURIComponent(safeName + ' - 封面.png').replace(/['()*]/g, ch => '%' + ch.charCodeAt(0).toString(16));
+            const bytes = fs.readFileSync(file);
+            return send(res, 200, { 'Content-Type': 'image/png', 'Content-Length': bytes.length,
+              'Content-Disposition': `attachment; filename="cover.png"; filename*=UTF-8''${encoded}`, 'Cache-Control': 'no-cache' }, bytes);
+          } catch (e) {
+            return sendJson(res, 500, { error: String(e.message || e) });
+          }
+        })();
+      }
+      const file = projectCoverFile(meta);
+      if (!file) return send(res, 404, { 'Content-Type': 'text/plain; charset=utf-8' }, 'cover not ready');
       return serveFile(req, res, file);
     }
 
@@ -12118,7 +13566,7 @@ function handleProjectsRoutes(req, res, u) {
           start: Number(r && r.start) || 0, end: Number(r && r.end) || 0,
         })).filter(r => r.zh && r.en);
         if (!rows.length) return sendJson(res, 400, { error: '没有可重分句的字幕行（需要中英都有文本）' });
-        const cfg = translateCfg();
+        const cfg = translateCfgFor(id);
         if (!llmReady(cfg)) {
           return sendJson(res, 400, { error: '重分句要用「字幕翻译」的模型：先到「设置 → 大模型方案」把接口地址、模型和 API Key 配好' });
         }
@@ -12590,20 +14038,59 @@ function handleProjectsRoutes(req, res, u) {
         }
         touchMeta(current);
         return sendJson(res, 200, { ok: true, name: current.name, modifiedAt: current.modifiedAt,
-          source: current.source || null });
+          source: current.source || null, coverAvailable: canMakeProjectCover(current) });
       });
     }
 
     // 重试：按现有产物决定从哪一步续跑（有识别结果就只补翻译，不重头来）
     if (action === 'retry' && req.method === 'POST') {
-      const r = retryDraft(id);
-      if (r.error) return sendJson(res, 400, { error: r.error });
-      return sendJson(res, 200, { started: true, from: r.from, draft: (metaView(readMeta(id)) || {}).draft || null });
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data = {}; try { data = JSON.parse(body.toString('utf8') || '{}') || {}; } catch {}
+        const r = retryDraft(id, String(data.modelId || ''));
+        if (r.error) return sendJson(res, 400, { error: r.error });
+        return sendJson(res, 200, { started: true, from: r.from, draft: (metaView(readMeta(id)) || {}).draft || null });
+      });
+    }
+
+    // 本稿件的识别模型：只写 meta.draft.modelId，不动全局 selectedModel（别的稿件不受影响）
+    if (action === 'asr-config' && req.method === 'POST') {
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data = {}; try { data = JSON.parse(body.toString('utf8') || '{}') || {}; } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        const meta = readMeta(id);
+        if (!meta || !meta.draft) return sendJson(res, 404, { error: '项目不存在或不是初稿项目' });
+        const m = modelById(String(data.modelId || ''));
+        if (!m) return sendJson(res, 400, { error: '未知模型' });
+        if (!draftAllowedOf(m)) return sendJson(res, 400, { error: '「' + m.name + '」只能用于重新识别，不能创建初稿' });
+        meta.draft.modelId = m.id;
+        touchMeta(meta);
+        return sendJson(res, 200, { ok: true, modelId: m.id });
+      });
+    }
+
+    // 穷人模式：导出下一待处理批的提示词（只读，不调用 API）/ 粘贴回填（复用既有校验落盘）。
+    if (action === 'manual-export' && req.method === 'POST') {
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        const stage = data.stage === 'reseg' ? 'reseg' : 'translate';
+        try { return sendJson(res, 200, manualExport(id, stage)); }
+        catch (e) { return sendJson(res, 400, { error: String((e && e.message) || e) }); }
+      });
+    }
+    if (action === 'manual-import' && req.method === 'POST') {
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8')); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        const stage = data.stage === 'reseg' ? 'reseg' : 'translate';
+        try { return sendJson(res, 200, manualImport(id, stage, data.content)); }
+        catch (e) { return sendJson(res, 400, { error: String((e && e.message) || e) }); }
+      });
     }
 
     // 跳过此步：重试满 SKIP_AFTER_RETRIES 次仍不成功后的出路。
-    // 按失败所在阶段分流: 语义分句/说话人分离跳过后继续流水线, 翻译跳过则保留纯英文初稿。
-    // 语音识别不可跳过。
+    // 说话人分离跳过后继续流水线，翻译跳过则保留纯英文初稿。
     if (action === 'skip' && req.method === 'POST') {
       const d = (metaView(meta) || {}).draft || {};
       if (d.status === 'running') return sendJson(res, 400, { error: '该步骤正在运行，等它结束（或失败）后再跳过' });
@@ -12611,16 +14098,15 @@ function handleProjectsRoutes(req, res, u) {
         return sendJson(res, 400, { error: `重试满 ${SKIP_AFTER_RETRIES} 次后才能跳过此步（当前已重试 ${d.retries || 0} 次）` });
       }
       const failedStage = d.failedStage || '';
+      if (modelById(d.modelId)?.requiresAlignment && !d.resegDone && !asrHasAlignedSegments(id)) {
+        return sendJson(res, 400, { error: 'OpenAI 初稿需要完成对齐才能继续' });
+      }
+      if (failedStage === STAGE.reseg) {
+        return sendJson(res, 400, { error: '语义分句失败，请重试此步骤' });
+      }
       const wordLevel = !!meta.draft.wordLevel;
       draftJobs.delete(id);
       pendingAsr.delete(id);
-      if (failedStage === STAGE.reseg && !meta.draft.resegDone) {
-        meta.draft.resegDone = true; meta.draft.resegSkipped = true; writeMeta(meta);
-        pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 已跳过语义分句（按标点/停顿兜底切句）`);
-        setDraft(id, { status: 'running', message: '继续处理（已跳过语义分句）…', error: null, failedStage: '' });
-        Promise.resolve().then(() => continueDraftAfterAsr(id, wordLevel)).catch(e => finishDraft(id, e));
-        return sendJson(res, 200, { skipped: true, draft: (metaView(readMeta(id)) || {}).draft || null });
-      }
       if (failedStage === STAGE.diarize && !meta.draft.diarizeSkipped) {
         meta.draft.diarizeSkipped = true; writeMeta(meta);
         pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 已跳过说话人分离（不写角色标注）`);
@@ -12685,7 +14171,7 @@ function handleProjectsRoutes(req, res, u) {
       // 卡死自愈: running 但 20 分钟没有任何进展(updatedAt 由 setRr 每次刷新) → 判失败。
       // 没有它: 任务一旦 hang 住(如云端识别请求挂起), 上面「已有一个重新识别任务在运行」
       // 会把按钮永久挡死, 刷新页面也救不回来。
-      if (job && job.status === 'running') {
+      if (job && job.status === 'running' && job.stage !== STAGE.asrQueued) {
         const beat = Date.parse(job.updatedAt || job.startedAt || '') || 0;
         if (beat && Date.now() - beat > 20 * 60 * 1000) {
           Object.assign(job, {
@@ -12698,9 +14184,39 @@ function handleProjectsRoutes(req, res, u) {
       return sendJson(res, 200, { job });
     }
 
+    /* 本稿件的翻译方案与参数覆盖。只写稿件 meta，绝不动全局 translateSchemeId ——
+     * 以前详情页选方案走的是全局 activate，会把同时在跑的别的稿件一起换掉。 */
+    if (action === 'translate-config' && req.method === 'POST') {
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: '请求体过大或读取失败' });
+        let p;
+        try { p = JSON.parse(body.toString('utf8') || '{}') || {}; } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        const current = readMeta(id);
+        if (!current) return sendJson(res, 404, { error: '项目不存在' });
+        if (Object.prototype.hasOwnProperty.call(p, 'schemeId')) {
+          const sid = projectSchemeId(p.schemeId);
+          if (String(p.schemeId || '').trim() && !sid) return sendJson(res, 404, { error: '方案不存在' });
+          if (sid) current.translateSchemeId = sid; else delete current.translateSchemeId;
+          delete current.translateOverride;      // 换方案就丢掉旧的手改参数
+        }
+        const ov = { ...(current.translateOverride || {}) };
+        for (const field of ['provider', 'model', 'prompt']) {
+          if (!Object.prototype.hasOwnProperty.call(p, field)) continue;
+          const value = String(p[field] == null ? '' : p[field]);
+          if (value) ov[field] = value; else delete ov[field];
+        }
+        if (Object.keys(ov).length) current.translateOverride = ov; else delete current.translateOverride;
+        touchMeta(current);
+        const cfg = translateCfgFor(id);
+        return sendJson(res, 200, { ok: true, translateSchemeId: current.translateSchemeId || '',
+          translateOverride: current.translateOverride || null,
+          config: { provider: cfg.provider, model: cfg.model, prompt: cfg.prompt, hasKey: cfg.hasKey } });
+      });
+    }
+
     // 手动触发翻译，例如保存方案后继续暂挂的初稿。
     if (action === 'translate' && req.method === 'POST') {
-      const cfg = translateCfg();
+      const cfg = translateCfgFor(id);
       if (!llmReady(cfg)) return sendJson(res, 400, { error: '还没配置翻译：在主界面右上角「设置」里填接口地址、API Key 和模型名' });
       // 识别/提取还在跑时字幕文件还不存在 —— 此时允许**排队**，而不是报"没有字幕"
       const inFlight = draftJobs.has(id) || pendingAsr.has(id);
@@ -12731,6 +14247,7 @@ function handleProjectsRoutes(req, res, u) {
     }
     if (!action && req.method === 'DELETE') {
       deletedProjects.add(id);
+      cancelAsrWaiters(id);
       subtitleCommits.delete(id);
       // 先停掉该项目还在跑的所有任务, 再删文件 —— 顺序不能反:
       //   ① 识别进程(draftProcs/draftAborts, 精确跟踪, 不误伤别的 python);
@@ -12784,6 +14301,7 @@ function handleProjectsRoutes(req, res, u) {
       out.on('error', () => finish(500, { error: '写入失败(磁盘/权限?)' }));
       out.on('finish', () => {
         if (done) return;
+        if (collabOwns(id)) return finish(409, { error: COLLAB_BUSY });
         try {
           // 同一事件循环内完成比较和提交（无 await），项目间上传不互相等待。
           const current = subtitleRevision(fs.readFileSync(subPath));
@@ -12821,6 +14339,62 @@ function handleProjectsRoutes(req, res, u) {
         return send(res, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': bytes.length, 'Cache-Control': 'no-store' }, bytes);
       } catch (e) { return sendJson(res, e.code === 'ENOENT' ? 404 : 500, { error: '字幕读取失败' }); }
     }
+    if (action === 'playback-source' && req.method === 'POST') {
+      return readBody(req, res, 8 * 1024, async (err, body) => {
+        let data;
+        try { data = JSON.parse(body.toString('utf8')); } catch {}
+        if (typeof data?.url !== 'string') return sendJson(res, 400, { error: '请输入有效的 Bilibili 或 YouTube 视频链接' });
+        const url = data.url.trim();
+        const source = onlinePlaybackSource({ url });
+        if (url && !source) return sendJson(res, 400, { error: '请输入有效的 Bilibili 或 YouTube 视频链接' });
+        const expected = onlinePlaybackSource(readMeta(id)?.playbackSource)?.url || '';
+        if (source) {
+          try {
+            const playback = await resolveOnlinePlayback(id, source);
+            source.title = playback.title;
+          } catch (e) {
+            return sendJson(res, 422, { error: e.message });
+          }
+        }
+        const latest = readMeta(id);
+        if (req.aborted || res.destroyed) return;
+        if (!latest) return sendJson(res, 404, { error: '项目不存在' });
+        if ((onlinePlaybackSource(latest.playbackSource)?.url || '') !== expected) {
+          return sendJson(res, 409, { error: '播放源已更新，请重新打开稿件后再试' });
+        }
+        if (source) latest.playbackSource = source;
+        else {
+          delete latest.playbackSource;
+          onlinePlaybackCache.delete(id);
+        }
+        touchMeta(latest);
+        return sendJson(res, 200, metaView(latest));
+      });
+    }
+    if (['playback', 'playback-video', 'playback-audio'].includes(action)
+      && (req.method === 'GET' || req.method === 'HEAD')) {
+      const source = onlinePlaybackSource(meta.playbackSource);
+      if (!source) return sendJson(res, 404, { error: '稿件还没有绑定在线播放源' });
+      const base = '/api/projects/' + encodeURIComponent(id) + '/playback';
+      const sourceKey = crypto.createHash('sha256').update(source.url).digest('hex').slice(0, 20);
+      if (action === 'playback') {
+        res.setHeader('Cache-Control', 'no-store');
+        return resolveOnlinePlayback(id, source).then(({ tracks, title, height, fps }) => sendJson(res, 200, {
+          title: title || source.title,
+          height, fps,
+          video: base + '-video?v=' + sourceKey,
+          audio: tracks.audio ? base + '-audio?v=' + sourceKey : '',
+        }), e => sendJson(res, 502, { error: e.message }));
+      }
+      if (u.searchParams.get('v') !== sourceKey) return sendJson(res, 404, { error: '播放源已更新，请重新打开稿件后再试' });
+      const controller = new AbortController();
+      res.once('close', () => controller.abort());
+      return relayOnlinePlayback(req, res, id, source, action.slice('playback-'.length), controller.signal).catch(() => {
+        if (res.destroyed) return;
+        if (res.headersSent) res.destroy();
+        else sendJson(res, 502, { error: '在线媒体读取失败，请检查网络和下载代理' });
+      });
+    }
     if (action === 'relink' && req.method === 'POST') {
       return readBody(req, res, 64 * 1024, (err2, body) => {
         if (err2) return sendJson(res, 400, { error: String(err2.message) });
@@ -12836,10 +14410,10 @@ function handleProjectsRoutes(req, res, u) {
       });
     }
     if (action === 'prepare' && req.method === 'POST') {
-      if (!(meta.video && meta.video.path)) return sendJson(res, 400, { error: '项目还没有视频' });
       const v = metaView(meta);
-      if (!v.videoExists && v.fetching) return sendJson(res, 400, { error: '视频还在下载，等下载完成再看' });
-    if (!v.videoExists) return sendJson(res, 400, { error: '视频文件找不到了，重新选一个' });
+      const input = v.videoExists ? meta.video.path : projectAudioInput(meta);
+      if (!input && v.fetching) return sendJson(res, 400, { error: '媒体还在下载，请稍后再试' });
+      if (!input) return sendJson(res, 400, { error: '没有可提取的本地音频或视频' });
       if (prepareJobs.has(id)) return sendJson(res, 409, { error: '音频正在提取中，请等它完成' });
       // body 可选: {mode:'raw'|'denoise', force:true}
       //   force=true → 编辑器「重新生成音频」: 按指定模式重抽 audio.wav 与波形(字幕不动)
@@ -12850,7 +14424,7 @@ function handleProjectsRoutes(req, res, u) {
         const curMode = (meta.audio && meta.audio.mode) || 'raw';
         const mode = opts.mode === 'raw' || opts.mode === 'denoise' ? opts.mode : curMode;
         if (!opts.force && v.hasPeaks) return sendJson(res, 200, metaView(readMeta(id)));
-        startPrepare(id, meta.video.path, mode);
+        startPrepare(id, input, mode);
         return sendJson(res, 200, metaView(readMeta(id)));
       });
     }
@@ -12873,9 +14447,8 @@ function handleProjectsRoutes(req, res, u) {
   sendJson(res, 404, { error: 'not found' });
 }
 
-/* ═══════════ YouTube 主播最近更新（MY 主页小组件）═══════════
- * 只用 YouTube 公开 RSS / 频道页，不依赖 API Key；缓存落盘，断网时继续显示上一次数据。
- * 四位主播用 handle 先解析 channelId，避免把频道 ID 写死后改名失效。 */
+/* ═══════════ YouTube 主播最近更新 ═══════════
+ * 读取用户关注的公开频道；优先用已知 channelId 获取 RSS，断网时保留上一次数据。 */
 const YOUTUBE_CHANNELS = Object.freeze([
   { id: 'wemmbu', name: 'Wemmbu', handle: '@wemmbumc', channelIds: ['UCkzzNLnuM-VsATWC53ehwOQ'] },
   { id: 'parrot', name: 'Parrot', handle: '@parrotx2', channelIds: ['UCPLMPHT-d8GZOqL_AHJFdQQ'] },
@@ -12885,7 +14458,57 @@ const YOUTUBE_CHANNELS = Object.freeze([
 const YOUTUBE_CACHE_FILE = path.join(ROOT, 'cache', 'youtube-updates.json');
 const YOUTUBE_TTL = 5 * 60 * 1000;
 let youtubeMemory = null;
-let youtubeInflight = null;
+const youtubeInflight = new Map();
+const YOUTUBE_CHANNEL_ID = /^UC[A-Za-z0-9_-]{22}$/;
+const YOUTUBE_HANDLE = /^@[\p{L}\p{M}\p{N}_.·-]{1,30}$/u;
+
+function youtubeChannelInput(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  let parts = [text];
+  if (!text.startsWith('@')) {
+    try {
+      const url = new URL(/^https?:\/\//i.test(text) ? text : 'https://' + text);
+      if (!['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(url.hostname)
+          || url.username || url.password || url.port) return null;
+      parts = url.pathname.replace(/\/+$/, '').slice(1).split('/').map(decodeURIComponent);
+    } catch { return null; }
+  }
+  const [type, slug] = parts;
+  const handle = YOUTUBE_HANDLE.test(type);
+  const pathLength = handle ? 1 : 2;
+  if (parts.length > pathLength && (parts.length !== pathLength + 1
+      || !/^(?:featured|videos|shorts|streams|playlists|community|posts|about|live)$/.test(parts[pathLength]))) return null;
+  if (handle) return type;
+  if (!(type === 'channel' ? YOUTUBE_CHANNEL_ID.test(slug || '')
+      : ['c', 'user'].includes(type) && /^[\p{L}\p{M}\p{N}_.·-]{1,100}$/u.test(slug || '')
+        && slug !== '.' && slug !== '..')) return null;
+  return 'https://www.youtube.com/' + type + '/' + slug;
+}
+
+function youtubeConfiguredChannels(inputs = readAsrSettings().youtubeChannels) {
+  if (!Array.isArray(inputs)) return YOUTUBE_CHANNELS.map(channel => ({ ...channel, input: channel.handle }));
+  const channels = new Map();
+  for (const value of inputs) {
+    const input = youtubeChannelInput(value);
+    if (!input) continue;
+    const handle = input.startsWith('@') ? input : '';
+    const path = handle ? encodeURIComponent(handle).replace(/^%40/, '@')
+      : new URL(input).pathname.slice(1);
+    const channelId = path.startsWith('channel/') ? path.slice(8) : '';
+    const known = YOUTUBE_CHANNELS.find(channel => channel.handle === handle.toLowerCase()
+      || (channelId && channel.channelIds.includes(channelId)));
+    const id = known?.id || (channelId || input.toLowerCase());
+    if (!channels.has(id)) channels.set(id, known ? { ...known, input: known.handle }
+      : { id, input, handle, name: handle || decodeURIComponent(path.split('/').at(-1)),
+          path, channelIds: channelId ? [channelId] : [] });
+  }
+  return [...channels.values()];
+}
+
+function youtubeConfigKey(channels) {
+  return JSON.stringify(channels.map(channel => channel.id));
+}
 
 function youtubeReadCache() {
   if (youtubeMemory) return youtubeMemory;
@@ -12918,72 +14541,87 @@ function xmlText(raw) {
     return Number.isFinite(n) ? String.fromCodePoint(n) : all;
   });
 }
-function youtubePowerShellFetch(url) {
+function youtubePowerShellFetch(url, signal) {
   if (process.platform !== 'win32') throw Error('没有可用的系统代理回退');
-  /* Node fetch 不读 Windows 系统代理（浏览器/Invoke-WebRequest 会读）。
-     本机开了代理、浏览器能上 YouTube 但 Node 直连超时时，用系统 PowerShell 兜底。 */
-  const safeUrl = String(url).replace(/"/g, '%22');
-  const script = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -Uri "${safeUrl}" -UseBasicParsing -TimeoutSec 25).Content`;
-  return childProcess.execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    encoding: 'utf8', timeout: 32000, maxBuffer: 32 * 1024 * 1024, windowsHide: true,
+  /* URL 已由本站固定域名和编码后的频道/视频 ID 生成。Node 直连失败时读系统代理。 */
+  const script = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -Uri "'
+    + url + '" -UseBasicParsing -TimeoutSec 25).Content';
+  return new Promise((resolve, reject) => {
+    const worker = childProcess.execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8', timeout: 32000, maxBuffer: 32 * 1024 * 1024, windowsHide: true, signal,
+    }, (err, output) => { if (err) reject(err); else resolve(output); });
+    CHILDREN.add(worker);
+    worker.once('close', () => CHILDREN.delete(worker));
   });
 }
-async function youtubeFetch(url, timeout = 5000) {
+async function youtubeFetch(url, signal) {
   try {
     const response = await fetch(url, {
       headers: { 'user-agent': 'Mozilla/5.0 SubFabric/1.0', 'accept-language': 'en-US,en;q=0.8' },
-      signal: AbortSignal.timeout(timeout),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
     });
     if (!response.ok) throw Error('HTTP ' + response.status);
     return await response.text();
   } catch (error) {
-    try { return youtubePowerShellFetch(url); }
-    catch { throw error; }
+    if (!signal.aborted) {
+      try { return await youtubePowerShellFetch(url, signal); } catch { /* 保留直连错误 */ }
+    }
+    throw error;
   }
 }
 function youtubeVideoId(xml) {
   const m = /<yt:videoId>([^<]+)<\/yt:videoId>/.exec(xml);
   return m ? xmlText(m[1]) : '';
 }
-async function youtubeDuration(videoId) {
+async function youtubeDuration(videoId, signal) {
   try {
-    const html = await youtubeFetch('https://www.youtube.com/watch?v=' + encodeURIComponent(videoId));
+    const html = await youtubeFetch('https://www.youtube.com/watch?v=' + encodeURIComponent(videoId), signal);
     const m = /"lengthSeconds":"(\d+)"/.exec(html) || /"approxDurationMs":"(\d+)"/.exec(html);
     if (!m) return 0;
     return /lengthSeconds/.test(m[0]) ? Number(m[1]) : Math.round(Number(m[1]) / 1000);
   } catch { return 0; }
 }
-async function youtubeChannelVideo(channel, previous) {
+async function youtubeChannelVideo(channel, previous, signal) {
   const ids = [];
   if (previous && previous.channelId) ids.push(previous.channelId);
   for (const id of channel.channelIds || []) if (!ids.includes(id)) ids.push(id);
   /* 先用已知 channelId 直连 RSS，避免频道页的同意页/验证页解析不到 ID；
      全部失败再打开频道页解析一次（频道迁移时兜底）。 */
   const tryId = async (channelId) => {
-    const xml = await youtubeFetch('https://www.youtube.com/feeds/videos.xml?channel_id=' + encodeURIComponent(channelId));
+    const xml = await youtubeFetch('https://www.youtube.com/feeds/videos.xml?channel_id=' + encodeURIComponent(channelId), signal);
+    const author = /<author>\s*<name>([\s\S]*?)<\/name>/.exec(xml);
+    const name = author ? xmlText(author[1]) : '';
     const entry = /<entry>([\s\S]*?)<\/entry>/.exec(xml);
-    if (!entry) throw Error('频道还没有视频');
+    if (!entry) {
+      const rssId = /<yt:channelId>([^<]+)<\/yt:channelId>/.exec(xml)?.[1];
+      if (rssId === channelId || rssId === channelId.slice(2)) return { channelId, name };
+      throw Error('频道 RSS 不可用');
+    }
     const block = entry[1];
     const id = youtubeVideoId(block);
     const titleM = /<title>([\s\S]*?)<\/title>/.exec(block);
     const publishedM = /<published>([^<]+)<\/published>/.exec(block);
-    const thumbM = /<media:thumbnail\s+url="([^"]+)"/.exec(block);
-    if (!id || !titleM) throw Error('RSS 内容不完整');
-    return { channelId, id, titleM, publishedM, thumbM };
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id) || !titleM) throw Error('RSS 内容不完整');
+    return { channelId, id, titleM, publishedM, name };
   };
   let hit = null, lastError = null;
   for (const channelId of ids) {
     try { hit = await tryId(channelId); break; } catch (e) { lastError = e; }
   }
   if (!hit) {
-    const html = await youtubeFetch('https://www.youtube.com/' + channel.handle + '/videos');
+    const page = channel.path || channel.handle;
+    if (!page || page.startsWith('channel/')) throw lastError || Error('无法读取频道');
+    const html = await youtubeFetch('https://www.youtube.com/' + page + '/videos', signal);
     const m = /"externalId":"(UC[0-9A-Za-z_-]{20,})"/.exec(html)
+      || /"key":"browse_id","value":"(UC[0-9A-Za-z_-]{22})"/.exec(html)
       || /"channelId":"(UC[0-9A-Za-z_-]{20,})"/.exec(html)
       || /channel_id=(UC[0-9A-Za-z_-]{20,})/.exec(html);
     if (!m) throw lastError || Error('无法解析频道 ID');
     hit = await tryId(m[1]);
   }
+  const entry = { channelId: hit.channelId, name: hit.name || channel.name, video: null, checkedAt: new Date().toISOString() };
   const id = hit.id;
+  if (!id) return entry;
   const video = {
     id,
     title: xmlText(hit.titleM[1]),
@@ -12992,58 +14630,96 @@ async function youtubeChannelVideo(channel, previous) {
     duration: previous && previous.video && previous.video.id === id ? Number(previous.video.duration) || 0 : 0,
     url: 'https://www.youtube.com/watch?v=' + encodeURIComponent(id),
   };
-  if (!video.duration) video.duration = await youtubeDuration(id);
-  return { channelId: hit.channelId, video, checkedAt: new Date().toISOString() };
+  if (!video.duration) video.duration = await youtubeDuration(id, signal);
+  return { ...entry, video };
 }
 async function youtubeUpdates(force) {
+  const configured = youtubeConfiguredChannels();
   const cache = youtubeReadCache();
-  const fresh = cache.at && (Date.now() - Number(cache.at) < YOUTUBE_TTL);
-  if (!force && cache.channels && Object.keys(cache.channels).length) {
-    /* 启动先返回本地缓存，过期也先显示；后台再刷新，避免每次重启空白等待。 */
-    if (!fresh) setTimeout(() => { youtubeUpdates(true).catch(() => {}); }, 0);
-    return { ...youtubeResult(cache), stale: !fresh };
-  }
-  if (youtubeInflight) return youtubeInflight;
-  youtubeInflight = (async () => {
-    const channels = { ...(cache.channels || {}) };
-    let anyFresh = false;
+  const key = youtubeConfigKey(configured);
+  if (!configured.length) return { ...youtubeResult(cache, configured), stale: false };
+  const fresh = cache.key === key && Date.now() - Number(cache.at) < YOUTUBE_TTL;
+  if (!force && fresh) return { ...youtubeResult(cache, configured), stale: false };
+  const job = youtubeInflight.get(key);
+  if (job) return job;
+  const work = (async () => {
+    const signal = AbortSignal.timeout(40000);
+    const channels = { ...cache.channels };
     const errors = [];
-    /* 四个频道并发抓取：断网时最多等一轮超时，而不是串行等 4 次。 */
-    const fetched = await Promise.all(YOUTUBE_CHANNELS.map(async channel => {
-      try {
-        return [channel.id, await youtubeChannelVideo(channel, channels[channel.id]), null];
-      } catch (e) {
-        // 断网/频道请求失败：保留此前的频道视频，不把组件清空。
-        return [channel.id, null, `${channel.name}: ${String((e && e.message) || e)}`];
-      }
-    }));
-    for (const [id, entry, error] of fetched) {
-      if (entry) { channels[id] = entry; anyFresh = true; }
-      else if (error) errors.push(error);
+    let anyFresh = false;
+    // 限制单次刷新并发，失败的频道继续显示缓存。网络访问最多占用一个刷新周期的时限。
+    for (let i = 0; i < configured.length && !signal.aborted; i += 4) {
+      await Promise.all(configured.slice(i, i + 4).map(async channel => {
+        try {
+          channels[channel.id] = await youtubeChannelVideo(channel, channels[channel.id], signal);
+          anyFresh = true;
+        } catch (e) {
+          errors.push(channel.name + ': ' + String(e?.message || e));
+        }
+      }));
     }
-    const next = { at: anyFresh ? Date.now() : (cache.at || 0), channels };
-    if (anyFresh) youtubeWriteCache(next);
-    return { ...youtubeResult(next), stale: !anyFresh, errors };
-  })().finally(() => { youtubeInflight = null; });
-  return youtubeInflight;
+    if (signal.aborted) errors.push('刷新主播更新超时');
+    const next = { key, at: anyFresh ? Date.now() : (cache.at || 0), channels };
+    if (anyFresh && youtubeConfigKey(youtubeConfiguredChannels()) === key) youtubeWriteCache(next);
+    return { ...youtubeResult(next, configured), stale: errors.length > 0, errors };
+  })().finally(() => youtubeInflight.delete(key));
+  youtubeInflight.set(key, work);
+  return work;
 }
-function youtubeResult(cache) {
+
+function youtubeResult(cache, configured) {
+  const seen = new Set();
+  const channels = [];
+  for (const channel of configured) {
+    const entry = cache.channels?.[channel.id];
+    const id = entry?.channelId || channel.channelIds[0] || channel.id;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    channels.push({
+      id: channel.id, name: entry?.name || channel.name, handle: channel.handle, video: entry?.video || null,
+    });
+  }
   return {
-    updatedAt: cache.at ? new Date(Number(cache.at)).toISOString() : '',
-    channels: YOUTUBE_CHANNELS.map(channel => ({
-      id: channel.id, name: channel.name, handle: channel.handle,
-      video: (cache.channels && cache.channels[channel.id] && cache.channels[channel.id].video) || null,
-    })),
+    updatedAt: channels.some(channel => channel.video) && cache.at ? new Date(Number(cache.at)).toISOString() : '',
+    channels,
   };
 }
 function handleYoutubeRoutes(req, res, u) {
-  if (u.pathname !== '/api/youtube/updates' || req.method !== 'GET') {
-    return sendJson(res, 404, { error: 'not found' });
+  if (u.pathname === '/api/youtube/channels') {
+    if (req.method === 'GET') {
+      return sendJson(res, 200, { inputs: youtubeConfiguredChannels().map(channel => channel.input) });
+    }
+    if (req.method === 'PUT') return readBody(req, res, 64 * 1024, (err, body) => {
+      if (err) return sendJson(res, 400, { error: '主播名单无效' });
+      let inputs;
+      try { inputs = JSON.parse(body).inputs; } catch { /* 无效请求 */ }
+      if (!Array.isArray(inputs)) return sendJson(res, 400, { error: '主播名单无效' });
+      const invalid = inputs.findIndex(input => !youtubeChannelInput(input));
+      if (invalid >= 0) return sendJson(res, 400, { error: '请输入 YouTube 频道主页链接或 @账号', invalid });
+      const configured = youtubeConfiguredChannels(inputs);
+      const normalized = configured.map(channel => channel.input);
+      try {
+        const settings = readAsrSettings();
+        writeAsrSettings({ ...settings, youtubeChannels: normalized });
+      } catch { return sendJson(res, 500, { error: '无法保存主播名单' }); }
+      return sendJson(res, 200, { inputs: normalized, ...youtubeResult(youtubeReadCache(), configured) });
+    });
   }
-  const force = u.searchParams.get('refresh') === '1';
-  youtubeUpdates(force)
-    .then(data => sendJson(res, 200, data))
-    .catch(e => sendJson(res, 200, { ...youtubeResult(youtubeReadCache()), stale: true, errors: [String((e && e.message) || e)] }));
+  if (u.pathname === '/api/youtube/updates' && req.method === 'GET') {
+    const force = u.searchParams.get('refresh') === '1';
+    const configured = youtubeConfiguredChannels();
+    const cached = youtubeReadCache();
+    if (!force && u.searchParams.get('wait') !== '1') {
+      const stale = configured.length > 0
+        && (cached.key !== youtubeConfigKey(configured) || !(Date.now() - Number(cached.at) < YOUTUBE_TTL));
+      if (stale) youtubeUpdates(false).catch(() => {});
+      return sendJson(res, 200, { ...youtubeResult(cached, configured), stale });
+    }
+    return youtubeUpdates(force)
+      .then(data => sendJson(res, 200, data))
+      .catch(e => sendJson(res, 200, { ...youtubeResult(cached, configured), stale: true, errors: [String(e?.message || e)] }));
+  }
+  sendJson(res, 404, { error: 'not found' });
 }
 
 let desktopUpdateState;
@@ -13063,6 +14739,7 @@ function handleDesktopUpdateRoutes(req, res, u) {
 /* 路由段表: 前缀互不相交, 顺序即原 handleRequest 的书写顺序。
  * 命中前缀即由该段全权处理(未匹配的 method/路径组合由段内兜底回 404)。 */
 const API_SECTIONS = [
+  [/^\/api\/collab\b/, handleCollabRoutes],
   [/^\/api\/(waveform|peaks|upload-video|image)\b/, handleWaveRoutes],
   [/^\/api\/(pick|fetch)\b/, handleFetchRoutes],
   [/^\/api\/(asr|analyze)\b/, handleAsrRoutes],
@@ -13076,6 +14753,190 @@ const API_SECTIONS = [
   [/^\/api\/projects\b/, handleProjectsRoutes],
 ];
 
+function guardProjectWrites(req, res, pathname) {
+  const id = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})(?:\/|$)/.exec(pathname)?.[1];
+  if (!id) return true;
+  if (collabOwns(id) && (UNSAFE_METHODS.has(req.method) || pathname.endsWith('/export-pack'))) {
+    sendJson(res, 409, { error: COLLAB_BUSY });
+    return false;
+  }
+  if (!UNSAFE_METHODS.has(req.method)) return true;
+  const key = projectWriteKey(id);
+  projectWrites.set(key, (projectWrites.get(key) || 0) + 1);
+  const settle = () => {
+    res.off('finish', settle);
+    res.off('close', settle);
+    const count = projectWrites.get(key);
+    if (count === 1) projectWrites.delete(key);
+    else projectWrites.set(key, count - 1);
+  };
+  res.once('finish', settle);
+  res.once('close', settle);
+  return true;
+}
+
+let collabSearch = null;
+
+function collabLocalVideo(meta) {
+  const input = meta.video?.path;
+  if (typeof input !== 'string' || !path.isAbsolute(input) || !VIDEO_EXTS.includes(path.extname(input).toLowerCase())) return null;
+  try {
+    const file = fs.realpathSync(input);
+    const ext = path.extname(file).toLowerCase();
+    if (!VIDEO_EXTS.includes(ext)) return null;
+    const identity = fs.statSync(file, { bigint: true });
+    if (!identity.isFile() || identity.size === 0n || identity.size > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return {
+      resolve: () => ({ title: path.basename(file), source: 'local' }),
+      stream: (req, res, kind, signal) => serveCollabLocalVideo(req, res, kind, signal, file, identity, MIME[ext])
+    };
+  } catch { return null; }
+}
+
+async function serveCollabLocalVideo(req, res, kind, signal, file, identity, type) {
+  if (kind !== 'video') return sendJson(res, 404, { reason: 'no_playback' });
+  const total = Number(identity.size);
+  const range = req.headers.range;
+  const validRange = /^bytes=(?:\d{1,16}-\d{0,16}|-\d{1,16})$/;
+  const bytes = range && validRange.test(range) ? fileByteRange(range, total) : null;
+  const headers = { 'Content-Type': type || 'application/octet-stream', 'Cache-Control': 'no-store', 'Accept-Ranges': 'bytes' };
+  if (range && (!bytes || bytes.start > bytes.end)) {
+    res.writeHead(416, { ...headers, 'Content-Range': 'bytes */' + total });
+    return res.end();
+  }
+  let handle;
+  try {
+    handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const current = await handle.stat({ bigint: true });
+    if (signal.aborted) return;
+    if (!current.isFile() || ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].some(key => current[key] !== identity[key])) {
+      return sendJson(res, 410, { reason: 'local_video_changed' });
+    }
+    headers['Content-Length'] = bytes ? bytes.end - bytes.start + 1 : total;
+    if (bytes) headers['Content-Range'] = `bytes ${bytes.start}-${bytes.end}/${total}`;
+    res.writeHead(bytes ? 206 : 200, headers);
+    if (req.method === 'HEAD') return res.end();
+    const stream = handle.createReadStream({ ...bytes, highWaterMark: 512 * 1024 });
+    return await pipeline(stream, res, { signal });
+  } catch {
+    if (res.destroyed) return;
+    if (res.headersSent) res.destroy();
+    else sendJson(res, 410, { reason: 'local_video_changed' });
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+function handleCollabRoutes(req, res, u) {
+  if (req.method === 'GET' && u.pathname === '/api/collab/options') {
+    const room = collabRoom?.listener;
+    return sendJson(res, 200, { adapters: collabDiscovery.adapters().map(({name, address}) => ({name, address})),
+      active: room ? { hostUrl: room.hostUrl, inviteUrl: room.inviteUrl, roomName: room.roomName,
+        lan: room.lan, discoverable: room.discoverable } : null });
+  }
+  if (req.method === 'GET' && u.pathname === '/api/collab/discover') {
+    collabSearch ||= collabDiscovery.discoverRooms().finally(() => { collabSearch = null; });
+    return collabSearch.then(rooms => sendJson(res, 200, { rooms }));
+  }
+  if (req.method !== 'POST' || u.pathname !== '/api/collab/open') return sendJson(res, 404, { error: 'not found' });
+  return readBody(req, res, 2048, async (_error, body) => {
+    let data;
+    try { data = JSON.parse(body.toString('utf8')); } catch {}
+    const id = data?.projectId;
+    if (typeof id !== 'string' || !validId(id)) {
+      return sendJson(res, 400, { error: '稿件版本无效，请重新打开项目' });
+    }
+    if (shuttingDown) return sendJson(res, 409, { error: '服务正在退出' });
+    if (collabRoom) {
+      if (collabOwns(id) && collabRoom.listener) {
+        const { hostUrl, inviteUrl } = collabRoom.listener;
+        return sendJson(res, 200, { hostUrl, inviteUrl });
+      }
+      return sendJson(res, 409, { error: '已有协作房间，请先结束该房间' });
+    }
+    if (data.existingOnly === true) return sendJson(res, 404, { reason: 'no_room' });
+    if (typeof data.revision !== 'string' || !/^[a-f0-9]{64}$/.test(data.revision)) {
+      return sendJson(res, 400, { error: '稿件版本无效，请重新打开项目' });
+    }
+    const meta = readMeta(id);
+    if (!meta) return sendJson(res, 404, { error: '项目不存在' });
+    if (projectWrites.get(projectWriteKey(id)) || prepareJobs.has(id) || draftJobs.has(id) || pendingAsr.has(id) ||
+        draftProcs.has(id) || projProcs.has(id) || meta.draft?.autoPost?.status === 'running' ||
+        [realignJobs, diarizeJobs, rerecogJobs].some(jobs => jobs.get(id)?.status === 'running')) {
+      return sendJson(res, 409, { error: '稿件有正在进行的保存或后台任务，请稍后重试' });
+    }
+    const file = meta.subtitle?.file;
+    const format = /\.srt$/i.test(file) ? 'srt' : 'ass';
+    const source = safeProjectFile(id, file);
+    let bytes, text;
+    try {
+      if (!source || !/\.(?:ass|ssa|srt)$/i.test(file) || path.dirname(source) !== projDir(id) ||
+          fs.lstatSync(projDir(id)).isSymbolicLink() || !fs.lstatSync(source).isFile()) throw new Error();
+      if (fs.statSync(source).size > 4 * 1024 * 1024) return sendJson(res, 413, { error: '协作支持最大 4 MiB 的字幕稿件' });
+      bytes = fs.readFileSync(source);
+      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch { return sendJson(res, 400, { error: '无法读取该稿件的 UTF-8 字幕' }); }
+    if (subtitleRevision(bytes) !== data.revision) return sendJson(res, 409, { error: '稿件已更新，请重新打开项目' });
+
+    const lan = typeof data.adapter === 'string' && data.adapter !== '';
+    const adapter = lan ? collabDiscovery.adapters().find(item => item.address === data.adapter) : null;
+    if (lan && !adapter) return sendJson(res, 400, { error: '当前网卡地址不可用，请重新选择' });
+    const roomName = typeof data.roomName === 'string' ? data.roomName.trim() : '';
+    if (roomName.length > 48 || /[\u0000-\u001f\u007f]/.test(roomName)) {
+      return sendJson(res, 400, { error: '房间名称最多 48 字，且不能包含控制字符' });
+    }
+    const playbackSource = onlinePlaybackSource(meta.playbackSource);
+    const localVideo = data.shareLocalVideo === true ? collabLocalVideo(meta) : null;
+    if (data.shareLocalVideo === true && !localVideo) {
+      return sendJson(res, 400, { error: '稿件的本地视频不可用，请重新关联视频后再开房' });
+    }
+    const room = { projectId: id, listener: null };
+    let session;
+    try {
+      session = createCollabSession({ format, text, persist({ expected, text: next }) {
+        if (collabRoom !== room || readMeta(id)?.subtitle?.file !== file ||
+            !fs.readFileSync(source).equals(Buffer.from(expected))) throw new Error('stale subtitle');
+        if (next === expected) return;
+        const tmp = source + '.' + crypto.randomUUID() + '.tmp';
+        try {
+          fs.writeFileSync(tmp, next, { flag: 'wx' });
+          fs.renameSync(tmp, source);
+        } finally {
+          try { fs.unlinkSync(tmp); } catch {}
+        }
+        try { updateMeta(id, m => { m.modifiedAt = new Date().toISOString(); }); }
+        catch (err) { console.warn('[collab] project timestamp:', err.message); }
+      }});
+    } catch { return sendJson(res, 422, { error: '该字幕结构暂时无法安全用于协作' }); }
+    collabRoom = room;
+    for (const key of subtitleCommits.keys()) {
+      if (projectWriteKey(key) === projectWriteKey(id)) subtitleCommits.delete(key);
+    }
+    try {
+      room.listener = await startCollabLoopback({
+        session, adapter, roomName: roomName || 'SubFabric',
+        media: localVideo || (playbackSource && {
+          async resolve() {
+            const { tracks, title, height, fps } = await resolveOnlinePlayback(id, playbackSource);
+            return { title: title || playbackSource.title, height, fps, hasAudio: !!tracks.audio };
+          },
+          stream: (request, response, kind, signal) => relayOnlinePlayback(request, response, id, playbackSource, kind, signal)
+        }),
+        readAsset: name => fs.readFileSync(path.join(__dirname, '..', name)),
+        onClose() {
+          if (collabRoom === room) collabRoom = null;
+        }
+      });
+      if (shuttingDown) room.listener.close();
+      const { hostUrl, inviteUrl } = room.listener;
+      return sendJson(res, 200, { hostUrl, inviteUrl });
+    } catch {
+      if (collabRoom === room) collabRoom = null;
+      return sendJson(res, 500, { error: '无法启动协作房间' });
+    }
+  });
+}
+
 function handleRequest(req, res) {
   if (!LOOPBACK_HOST_RE.test(String(req.headers.host || '').trim())) {
     return send(res, 403, { 'Content-Type': 'text/plain; charset=utf-8' }, 'forbidden: host');
@@ -13088,6 +14949,7 @@ function handleRequest(req, res) {
   }
   const u = new URL(req.url, `http://${req.headers.host || HOST}`);
   const pathname = u.pathname;
+  if (!guardProjectWrites(req, res, pathname)) return;
 
   /* 本 fork 专属：tests/*.html 的验证页必须从 http:// 打开才能 fetch /api/*（file:// 是跨源，
    * 拿不到数据）。上游 2.3.0 没有这条（serveTestPage 在上游出现 0 次），合并时补回来的。 */
@@ -13171,6 +15033,9 @@ let shuttingDown = false;
 function shutdown(reason) {
   if (shuttingDown) return;
   shuttingDown = true;
+  for (const job of draftChunkPosts.values()) job.controller.abort();
+  collabRoom?.listener?.close();
+  cancelAsrWaiters();
   console.log('[shutdown] 完全退出：' + (reason || '未注明来源'));
   broadcastLife('shutdown', { reason: String(reason || ''), pid: process.pid });
 

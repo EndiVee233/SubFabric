@@ -23,6 +23,10 @@ const MIN_HEAD_SEC = 30;            // 一片最短 30 秒（避免切出碎渣�
 const CLOUD_WAIT_MIN_MS = 10000;    // 云端片间等待下限
 const CLOUD_WAIT_MAX_MS = 15000;    // 云端片间等待上限
 
+const OPENAI_CHUNK_SEC = 60;
+const OPENAI_MIN_CHUNK_SEC = 30;
+const OPENAI_MAX_CHUNK_SEC = 120;
+
 /** ffmpeg silencedetect 输出 → [{start,end}]（末尾未闭合的静音按 duration 收尾） */
 function parseSilences(text, duration) {
   const out = [];
@@ -47,23 +51,22 @@ function parseSilences(text, duration) {
   return out;
 }
 
-/** 在名义切点附近挑一个静音中点当地真切点；挑不到就返回名义切点。
+/** 在允许的范围内选离名义切点最近的静音中点。
  *  minChunk / searchSec 都由片长推导（见 planAudioChunks）：25 分钟片长时是 30 秒 / 90 秒，
  *  片长调小时会按比例收紧 —— 否则 12 秒的片长也会被吸到 30 秒外的静音上（离线探针抓到过）。 */
-function snapCut(nominal, silences, { start, duration, searchSec, minTailSec, minChunk }) {
+function snapCut(nominal, silences, { earliest, latest, searchSec }) {
   let best = null, bestD = Infinity;
   for (const s of silences || []) {
     if (!(s.end > s.start)) continue;
     const mid = (s.start + s.end) / 2;
-    if (mid < start + minChunk) continue;                      // 太靠前 → 会切出碎渣
-    if (mid > duration - minTailSec) continue;                 // 太靠后 → 尾巴会太小
+    if (mid < earliest || mid > latest) continue;
     const d = Math.abs(mid - nominal);
     // 优先离名义切点最近的静音；距离相同则挑更长的那段静音（切得更"空"）
     if (d < searchSec && (d < bestD - 1e-6 || (Math.abs(d - bestD) <= 1e-6 && best && (s.end - s.start) > (best.end - best.start)))) {
       best = s; bestD = d;
     }
   }
-  return best ? (best.start + best.end) / 2 : nominal;
+  return best ? (best.start + best.end) / 2 : null;
 }
 
 /**
@@ -81,7 +84,9 @@ function planAudioChunks({ duration, silences = [], chunkSec = CHUNK_SEC, minTai
   let guard = 0;
   while (dur - start > chunkSec + minTailSec && guard++ < 1000) {
     const nominal = Math.min(start + chunkSec, dur - minTailSec);
-    let cut = snapCut(nominal, silences, { start, duration: dur, searchSec: search, minTailSec, minChunk });
+    let cut = snapCut(nominal, silences, {
+      earliest: start + minChunk, latest: dur - minTailSec, searchSec: search,
+    }) ?? nominal;
     if (!(cut > start + minChunk)) cut = nominal;               // 兜底：切点必须真的往后走
     if (!(cut > start + minChunk)) break;
     out.push({ index: out.length, start: +start.toFixed(3), end: +cut.toFixed(3) });
@@ -89,6 +94,27 @@ function planAudioChunks({ duration, silences = [], chunkSec = CHUNK_SEC, minTai
   }
   out.push({ index: out.length, start: +start.toFixed(3), end: +dur.toFixed(3) });
   return out;
+}
+
+/** OpenAI 音频首尾连续，优先选合法区间内最靠近 60 秒的静音中点。 */
+function planOpenAiChunks(duration, silences = []) {
+  if (!Number.isFinite(duration) || duration <= 0) return [];
+  const chunks = [];
+  let start = 0;
+  // 给后续至少留 30 秒，避免把不足 30 秒的尾音单独上传。
+  while (duration - start >= OPENAI_CHUNK_SEC + OPENAI_MIN_CHUNK_SEC) {
+    const nominal = start + OPENAI_CHUNK_SEC;
+    const silenceCut = snapCut(nominal, silences, {
+      earliest: start + OPENAI_MIN_CHUNK_SEC,
+      latest: Math.min(start + OPENAI_MAX_CHUNK_SEC, duration - OPENAI_MIN_CHUNK_SEC),
+      searchSec: Infinity,
+    });
+    const end = silenceCut ?? nominal;
+    chunks.push({ index: chunks.length, start, end, cut: silenceCut === null ? 'nominal' : 'silence' });
+    start = end;
+  }
+  chunks.push({ index: chunks.length, start, end: duration });
+  return chunks;
 }
 
 /** 把各片的识别结果按偏移合并成一条时间轴（句子与逐词都加 offset）*/
@@ -145,6 +171,7 @@ const fmtT = (t) => {
  * @param {Array} o.chunks                 planAudioChunks 的结果
  * @param {function} o.runOne              async (chunk, i, n) → { segments, engine? }；切片的生成与识别都在里面
  * @param {function|null} o.waitBetweenMs  返回片间等待毫秒；null/0 表示不等候（本地识别）
+ * @param {function} [o.onPart]            (part, index, total) after one complete ASR chunk
  * @param {function} [o.onProgress]        (done, total, chunk) → 进度
  * @param {function} [o.log]               文本日志
  * @param {AbortSignal} [o.signal]
@@ -165,6 +192,7 @@ async function runChunks(o) {
     const r = (await runOne(c, i, chunks.length)) || {};
     const segs = Array.isArray(r.segments) ? r.segments : [];
     parts.push({ offset: c.start, segments: segs });
+    o.onPart?.(parts.at(-1), i, chunks.length);
     perChunk.push({ index: i, start: c.start, end: c.end, seconds: +(c.end - c.start).toFixed(3), segments: segs.length, engine: r.engine || '' });
     log(`第 ${i + 1}/${chunks.length} 片识别完成：${segs.length} 句`);
     onProgress(i + 1, chunks.length, c);
@@ -179,7 +207,51 @@ async function runChunks(o) {
   return { parts, perChunk };
 }
 
+/** The producer keeps decoding while one consumer drains semantic work in audio order. */
+function createDraftChunkPipeline({ reseg, translate, signal, onPhase }) {
+  let tail = Promise.resolve();
+  let failure;
+  let carry = [];
+  let previous = null;
+  let closed = false;
+  const segments = [];
+
+  function enqueue(part, index, total) {
+    if (closed) throw new Error('Draft chunk queue is closed');
+    tail = tail.then(async () => {
+      if (failure || signal?.aborted) return;
+      const raw = mergeChunkSegments([...(previous ? [{ segments: [previous] }] : []), part]);
+      const fresh = raw.slice(previous ? 1 : 0);
+      if (raw.length) previous = raw.at(-1);
+      if (!fresh.length && index + 1 < total) return;
+      const input = carry.concat(fresh);
+      if (!input.length) return;
+      onPhase?.(index, 'reseg');
+      const { segments: grouped, carry: nextCarry } = await reseg(input, index, index + 1 < total);
+      signal?.throwIfAborted();
+      carry = nextCarry;
+      if (grouped.length) {
+        onPhase?.(index, 'translate');
+        await translate(segments, grouped, index);
+        signal?.throwIfAborted();
+        segments.push(...grouped);
+      }
+      onPhase?.(index, 'done');
+    }).catch(error => { failure = error; });
+  }
+
+  async function finish() {
+    closed = true;
+    await tail;
+    signal?.throwIfAborted();
+    if (failure) throw failure;
+    return segments;
+  }
+  return { enqueue, finish };
+}
+
 module.exports = {
   CHUNK_SEC, MIN_TAIL_SEC, SILENCE_SEARCH_SEC, CLOUD_WAIT_MIN_MS, CLOUD_WAIT_MAX_MS,
-  parseSilences, planAudioChunks, mergeChunkSegments, randomWaitMs, runChunks, fmtT,
+  OPENAI_CHUNK_SEC, OPENAI_MIN_CHUNK_SEC, OPENAI_MAX_CHUNK_SEC,
+  parseSilences, planAudioChunks, planOpenAiChunks, mergeChunkSegments, randomWaitMs, runChunks, fmtT, createDraftChunkPipeline,
 };

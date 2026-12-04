@@ -19,10 +19,13 @@ if (pkg.build?.win?.artifactName !== expectedArtifact) throw Error(`win.artifact
 if (pkg.build.buildVersion !== fileVersion || pkg.build.buildNumber !== fileVersion.split('.').at(-1)) throw Error('Windows PE buildVersion/buildNumber must match APP_FILE_VERSION');
 const tracked = execFileSync('git', ['-C', root, 'ls-files', '-z', 'editor', 'asr'], { encoding: 'utf8' }).split('\0').filter(Boolean);
 const paths = tracked.filter(p => !p.startsWith('editor/scripts/') || p === 'editor/scripts/7z.exe' || p === 'editor/scripts/7z-README.txt');
-// This workspace preserves its pre-existing index; explicitly include the new worker until Git tracks it.
+// This workspace preserves its pre-existing index; explicitly include modules added after
+// the index snapshot until Git tracks them (collab family, poor-mode, subtitle-scheme modules).
 if (!paths.includes('asr/whisperx_asr.py')) paths.push('asr/whisperx_asr.py');
 if (!paths.includes('asr/whisper_npu.py')) paths.push('asr/whisper_npu.py');
-for (const file of ['editor/js/style-preset.js', 'editor/js/log-import.js', 'editor/js/workload.js', 'editor/js/workload-panel.js']) {
+for (const file of ['editor/js/style-preset.js', 'editor/js/log-import.js', 'editor/js/workload.js', 'editor/js/workload-panel.js',
+  'editor/collab-session.js', 'editor/collab-loopback.js', 'editor/collab-discovery.js', 'editor/collab.html', 'editor/css/collab.css',
+  'editor/js/collab-portal.js', 'editor/js/collab-room.js', 'editor/js/poor-mode.js', 'editor/js/effect-schemes.js', 'editor/js/subtitle-scheme-preview.js']) {
   if (!paths.includes(file)) paths.push(file);
 }
 const vendor = ['editor/vendor/subtitles-octopus.js', 'editor/vendor/subtitles-octopus-worker.js', 'editor/vendor/subtitles-octopus-worker.wasm', 'editor/vendor/fonts/NotoSansCJKsc-Regular.otf'];
