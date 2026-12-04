@@ -5483,8 +5483,18 @@ const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
     const v = Object.assign({}, meta);
     v.playbackSource = onlinePlaybackSource(meta.playbackSource);
     v.videoExists = !!(meta.video && meta.video.path && fs.existsSync(meta.video.path));
+    const mediaJob = videoDownloadJobs.get(meta.id);
+    if (meta.mediaFetch) v.mediaFetch = Object.assign({}, meta.mediaFetch, mediaJob ? {
+      progress: mediaJob.progress, message: mediaJob.message,
+    } : {});
+    if (v.mediaFetch && v.mediaFetch.status === 'running' && !mediaJob) {
+      v.mediaFetch = Object.assign({}, v.mediaFetch, {
+        status: 'error', error: '服务已重启，媒体下载被中断', message: '下载已中断，可重试',
+      });
+    }
   // 正在下载的项目: 视频文件还不存在, 但卡片不该显示"找不到视频"
-  v.fetching = !!(meta.draft && meta.draft.status === 'running' && meta.draft.fetch && !meta.draft.sourceFetched && !v.videoExists);
+  v.fetching = !!(meta.draft && meta.draft.status === 'running' && meta.draft.fetch && !meta.draft.sourceFetched && !v.videoExists)
+    || !!(v.mediaFetch && v.mediaFetch.status === 'running');
     // hasPeaks 必须**校验格式版本**: PEAK_VER 升级后老项目的 peaks.bin 是旧格式
     // (单通道 abs 峰值 + 固定增益削顶), 直接拿来画还是一坨实心带。
     // 判为 false → 走 prepare 兜底补跑重算(见 POST /api/projects/:id/prepare)。
@@ -5550,6 +5560,7 @@ const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
  * Cookie/代理 存在 asr/settings.json 的 fetch 段; **对外只回"有没有", 绝不回传值**。 */
 const FETCH_SCRIPT = path.join(ASR_DIR, 'fetch', 'fetch_cli.py');
 const FETCH_STAGE = '下载中';
+const videoDownloadJobs = new Map();
 let desktopBiliLoginState;
 /* 敏感值统一走 secret-store(require 在文件头部): bilibili Cookie / LLM API Key 都走密文, 不明文进 settings.json */
 /* (这里曾有 fetchJobs 下载登记表: 全项目只有写 / 删两个动作, 从无人读取 —— 纯死状态, 已删。
@@ -5943,6 +5954,106 @@ function runFetchCli(id, args, onEvent, { playback = false, proxy = '' } = {}) {
       });
     })
     .catch((e) => ({ error: '下载进程启动失败: ' + ((e && e.message) || e), done: null }));
+}
+
+function startMediaDownload(id, opts) {
+  if (videoDownloadJobs.has(id)) return videoDownloadJobs.get(id);
+  const initial = readMeta(id);
+  if (!initial) throw new Error('项目不存在');
+  if (!opts.audioOnly && initial.video?.path && fs.existsSync(initial.video.path)) {
+    return { status: 'done', progress: 100, message: '本地视频已存在' };
+  }
+  const source = onlinePlaybackSource({ url: opts.url, part: opts.part });
+  if (!source) throw new Error('请输入有效的 Bilibili 或 YouTube 视频链接');
+  if (!fetchReady()) throw new Error('下载内核不可用：需要一个 Python 3.8 或更高版本。到设置里安装内置 Python');
+  const audioOnly = opts.audioOnly === true;
+  const dir = path.join(projDir(id), audioOnly ? 'online-audio' : 'video');
+  fs.mkdirSync(dir, { recursive: true });
+  const f = fetchSettings();
+  const quality = audioOnly ? 'audio' : String(opts.quality || f.quality || 'best');
+  const part = normalizePart(opts.part || source.part);
+  const srcPath = path.join(projDir(id), 'source.json');
+  const args = ['--url', source.url, '--out', dir, '--quality', quality, '--meta-out', srcPath];
+  if (audioOnly) args.push('--audio-only');
+  if (part > 1) args.push('--part', String(part));
+  const auth = prepareFetchCookies(source.url, f, projDir(id));
+  args.push(...auth.args);
+  if (FFMPEG && FFMPEG !== 'ffmpeg') args.push('--ffmpeg', FFMPEG);
+  const job = { status: 'running', progress: 0, message: '准备下载…', error: '', audioOnly, url: source.url };
+  videoDownloadJobs.set(id, job);
+  try {
+    updateMeta(id, (meta) => {
+      meta.mediaFetch = { status: 'running', progress: 0, message: job.message, error: null,
+        audioOnly, url: source.url, quality, startedAt: new Date().toISOString() };
+    });
+  } catch (e) {
+    videoDownloadJobs.delete(id);
+    if (auth.dir) { try { fs.rmSync(auth.dir, { recursive: true, force: true }); } catch {} }
+    throw e;
+  }
+  pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [下载] '
+    + (audioOnly ? '在线获取音频' : '补下载视频') + ' · 档位 ' + quality + ' · ' + source.url);
+  (async () => {
+  try {
+    const r = await runFetchCli(id, args, (ev) => {
+      if (deletedProjects.has(id)) return;
+      job.progress = Math.max(0, Math.min(100, Number(ev.progress) || 0));
+      job.message = ev.msg || '下载中…';
+      try {
+        updateMeta(id, (meta) => {
+          if (!meta.mediaFetch || meta.mediaFetch.status !== 'running') return;
+          meta.mediaFetch.progress = job.progress;
+          meta.mediaFetch.message = job.message;
+        });
+      } catch {}
+    }, { proxy: f.proxy });
+    if (r.error || !r.done || !r.done.file) throw new Error(r.error || '下载没有产出文件（检查链接、登录态或画质档位）');
+    const file = path.resolve(String(r.done.file));
+    if (path.dirname(file) !== dir || !fs.existsSync(file)) throw new Error('下载完成但文件不见了');
+    const sm = r.done.meta || {};
+    updateMeta(id, (meta) => {
+      if (audioOnly) {
+        meta.sourceAudio = { file: 'online-audio/' + path.basename(file) };
+        if (meta.playbackSource?.url === source.url) {
+          meta.playbackSource = onlinePlaybackSource({ ...meta.playbackSource, title: sm.title });
+        }
+      } else {
+        meta.video = { path: file, name: path.basename(file) };
+      }
+      meta.source = {
+        url: sm.url || source.url, site: sm.source || source.site, id: sm.id || '',
+        title: sm.title || '', description: sm.description || '', uploader: sm.uploader || '',
+        duration: sm.duration || 0, uploadDate: sm.uploadDate || '', tags: sm.tags || [],
+        viewCount: sm.viewCount || 0, thumbnail: sm.thumbnail || '', height: sm.height || 0,
+        qualityPreset: sm.qualityPreset || quality, fileSize: sm.fileSize || 0,
+        fetchedAt: sm.fetchedAt || new Date().toISOString(),
+      };
+      const nm = String(meta.name || '').trim();
+      if (!meta.nameCustomized && sm.title && (!nm || /^BV[0-9A-Za-z]+$/.test(nm) || nm === '下载的视频')) {
+        meta.name = String(sm.title).slice(0, 60);
+      }
+      meta.mediaFetch = { status: 'done', progress: 100, message: audioOnly ? '音频已下载' : '视频已下载',
+        error: null, audioOnly, url: source.url, quality, finishedAt: new Date().toISOString() };
+    });
+    job.status = 'done'; job.progress = 100; job.message = audioOnly ? '音频已下载' : '视频已下载';
+    pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [下载] 完成: ' + path.basename(file));
+    if (opts.prepare && !deletedProjects.has(id)) startPrepare(id, file, audioOnly ? 'raw' : undefined);
+  } catch (e) {
+    if (deletedProjects.has(id)) return;
+    const error = String((e && e.message) || e);
+    job.status = 'error'; job.error = error; job.message = '下载失败';
+    try {
+      updateMeta(id, (meta) => {
+        if (!meta.mediaFetch || meta.mediaFetch.status !== 'running') return;
+        meta.mediaFetch.status = 'error'; meta.mediaFetch.error = error; meta.mediaFetch.message = '下载失败';
+      });
+    } catch {}
+  } finally {
+    if (auth.dir) { try { fs.rmSync(auth.dir, { recursive: true, force: true }); } catch {} }
+    videoDownloadJobs.delete(id);
+  }
+  })();
+  return job;
 }
 
 const onlinePlaybackCache = new Map();
@@ -12788,7 +12899,7 @@ function handleProjectsRoutes(req, res, u) {
     return readBody(req, res, 256 * 1024 * 1024, async (err, body) => {
       if (err) return sendJson(res, 400, { error: String(err.message) });
       let data; try { data = JSON.parse(body.toString('utf8')); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
-      if (data?.draft || data?.fetch?.url) {
+      if (data?.draft && data?.fetch?.url) {
         const selected = String(data.modelId || '') || selectedModelId();
         await prepareVibeVoiceSelection(null, selected);
         const model = modelById(selected);
@@ -12800,10 +12911,10 @@ function handleProjectsRoutes(req, res, u) {
       // 再规整一次: 客户端送来的路径若带杂物, 这里同样能从"存在的最长前缀"里救回来
 /* 创建接口里的"链接模式"分支: data.fetch.url 非空时不要求本地视频文件,
  * 先建项目(卡片立刻出现, 阶段=下载中)再后台下载, 下完接现有 prepare/ASR 流水线。 */
-      const audioOnly = !!data.draft;
+      const audioOnly = data.onlineOnly === true;
       const onlineSource = audioOnly && onlinePlaybackSource(data.fetch);
       const fetchUrl = onlineSource?.url || normalizeFetchUrl(data.fetch?.url || '');
-      if (fetchUrl) {
+      if (fetchUrl && data.draft) {
         const site = fetchSiteOf(fetchUrl);
         if (!site) return sendJson(res, 400, { error: '只支持 bilibili 与 YouTube 链接（其他站点暂不支持）' });
         if (audioOnly && !onlineSource) return sendJson(res, 400, { error: '请输入有效的 Bilibili 或 YouTube 视频链接' });
@@ -12852,11 +12963,18 @@ function handleProjectsRoutes(req, res, u) {
         return sendJson(res, 200, metaView(readMeta(idF)));
       }
 
+      const importFetch = data.fetch && typeof data.fetch === 'object' ? data.fetch : null;
+      const importSource = importFetch ? onlinePlaybackSource(importFetch) : null;
+      const importFetchUrl = importSource?.url || normalizeFetchUrl(importFetch?.url || '');
+      if (importFetchUrl) {
+        if (!importSource) return sendJson(res, 400, { error: '请输入有效的 Bilibili 或 YouTube 视频链接' });
+        if (!fetchReady()) return sendJson(res, 400, { error: '下载内核不可用：需要一个 Python 3.8 或更高版本。到设置里安装内置 Python' });
+      }
       const vpRaw = String((data.video && data.video.path) || '');
       const vp = normalizePickedPath(vpRaw, false) || vpRaw;
       let ok = false;
       try { ok = fs.statSync(vp).isFile() && VIDEO_EXTS.includes(path.extname(vp).toLowerCase()); } catch {}
-      if (!ok) return sendJson(res, 400, { error: '视频文件不存在或格式不支持: ' + vp });
+      if (!ok && !importFetchUrl) return sendJson(res, 400, { error: '视频文件不存在或格式不支持: ' + vp });
       // 初稿模式: 不要求字幕文件, 由服务端识别后生成
       const draftOn = !!data.draft;
       const draftModelId = String((data.modelId || '')).trim();
@@ -12900,11 +13018,12 @@ function handleProjectsRoutes(req, res, u) {
       if (file) fs.writeFileSync(path.join(projDir(id), file), subText, 'utf8');
       const now = new Date().toISOString();
       const meta = {
-        id, name: String(data.name || '').trim() || path.basename(vp, path.extname(vp)),
+        id, name: String(data.name || '').trim() || path.basename(vp, path.extname(vp)) || importSource?.title || '在线视频',
         nameCustomized: !!String(data.name || '').trim(),
         createdAt: now, modifiedAt: now,
-        video: { path: vp, name: path.basename(vp) },
+        video: { path: ok ? vp : '', name: ok ? path.basename(vp) : '' },
         prepare: { status: 'none' },
+        ...(importFetchUrl && data.onlineOnly === true ? { playbackSource: importSource } : {}),
         ...(projectSchemeId(data.translateSchemeId) ? { translateSchemeId: projectSchemeId(data.translateSchemeId) } : {})
       };
       if (file) meta.subtitle = { format, file, name: subName };
@@ -12951,8 +13070,22 @@ function handleProjectsRoutes(req, res, u) {
        * 降噪版上 WER 11.02%，原声版 8.70%；Parakeet 也是原声略好（11.02% vs 11.19%）。
        * 降噪是给"播放/降噪模式"用的，对 ASR 反而是二次失真；需要时可在项目里
        * 「重新生成音频」显式换回降噪版。 */
-      startPrepare(id, vp, 'raw');       // 后台提取音频 + 波形
-      return sendJson(res, 200, metaView(readMeta(id)));   // 重读: startPrepare 已把 prepare 置为 running
+      if (importFetchUrl && !ok) {
+        try {
+          startMediaDownload(id, {
+            url: importFetchUrl, part: importSource.part, audioOnly: data.onlineOnly === true,
+            quality: String(importFetch.quality || ''), prepare: true,
+          });
+        } catch (e) {
+          updateMeta(id, (meta) => {
+            meta.mediaFetch = { status: 'error', error: e.message, message: '下载失败' };
+          });
+          pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [下载] 失败: ' + e.message);
+        }
+      } else {
+        startPrepare(id, vp, 'raw');       // 后台提取音频 + 波形
+      }
+      return sendJson(res, 200, metaView(readMeta(id)));   // 重读: 后台任务已把状态置为 running
     });
   }
   /* ═══ 批量创建初稿（已有视频、还没有字幕的项目）═══ */
@@ -14258,6 +14391,7 @@ function handleProjectsRoutes(req, res, u) {
       pendingAsr.delete(id);
       killDraftProc(id);
       killProjProcs(id);
+      videoDownloadJobs.delete(id);
       // 注意: 逐文件删除而不是 rmSync 递归 —— 部分 fs 代理环境会对"批量递归删除"
       // (条目数超阈值)强制要求确认, 把整目录 rmSync 拦下来导致「删除失败」。
       // 项目删除在 UI 上已经过用户二次确认, 这里逐个 unlink 即可正常工作。
@@ -14338,6 +14472,34 @@ function handleProjectsRoutes(req, res, u) {
         res.setHeader('ETag', '"' + subtitleRevision(bytes) + '"');
         return send(res, 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': bytes.length, 'Cache-Control': 'no-store' }, bytes);
       } catch (e) { return sendJson(res, e.code === 'ENOENT' ? 404 : 500, { error: '字幕读取失败' }); }
+    }
+    if (action === 'video-download' && (req.method === 'GET' || req.method === 'POST')) {
+      const raw = readMeta(id);
+      if (!raw) return sendJson(res, 404, { error: '项目不存在' });
+      const current = metaView(raw);
+      if (req.method === 'GET') {
+        return sendJson(res, 200, { mediaFetch: current.mediaFetch || null, videoExists: current.videoExists });
+      }
+      return readBody(req, res, 4 * 1024, async (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data = {};
+        try { data = JSON.parse(body.toString('utf8') || '{}') || {}; } catch {}
+        const source = onlinePlaybackSource(current.playbackSource);
+        if (!source) return sendJson(res, 400, { error: '请先绑定在线播放源' });
+        const quality = String(data.quality || '');
+        if (quality && !['best', '2160', '1080', '720', '480', '360', 'worst'].includes(quality)) {
+          return sendJson(res, 400, { error: '不支持的画质' });
+        }
+        if (!fetchReady()) return sendJson(res, 400, { error: '下载内核不可用：需要一个 Python 3.8 或更高版本。到设置里安装内置 Python' });
+        try {
+          const running = startMediaDownload(id, { url: source.url, part: source.part, quality, audioOnly: false });
+          return sendJson(res, running.status === 'done' ? 200 : 202, {
+            started: running.status !== 'done', mediaFetch: (metaView(readMeta(id)) || {}).mediaFetch || null,
+          });
+        } catch (e) {
+          return sendJson(res, 400, { error: String((e && e.message) || e) });
+        }
+      });
     }
     if (action === 'playback-source' && req.method === 'POST') {
       return readBody(req, res, 8 * 1024, async (err, body) => {

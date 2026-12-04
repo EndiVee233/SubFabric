@@ -952,6 +952,7 @@ export function initProjects(ctx) {
       pendingPlayback = { id: pid, time: startAt ?? readPlayback(pid) };
       syncPlaybackSourceField(m);
       void loadProjectMedia(state.project);
+      watchVideoDownload(state.project);
       // 3) 波形/音频: 就绪直接读, 没就绪轮询
       handlePrepare(m);
       /* 时间轴的逐块浮现要等波形画上去再开始；这里告诉它"这个稿件有没有波形可等"，
@@ -989,13 +990,14 @@ export function initProjects(ctx) {
       } else if (m.hasAudio) {
         media.audioOnly = true;
         loadVideoUrl(base + '/audio', m.name);
-      } else if (!m.playbackSource) {
+        if (!m.playbackSource) promptRelink(m);
+      } else {
+        video.removeAttribute('src'); video.load();
         promptRelink(m);
       }
       syncAudioModeUI(m);
     };
-    if (!m.playbackSource) {
-      if (!m.videoExists && !m.hasAudio) { video.removeAttribute('src'); video.load(); }
+    if (m.videoExists || !m.playbackSource) {
       fallback();
       return;
     }
@@ -1035,6 +1037,7 @@ export function initProjects(ctx) {
     if (!playbackSourceInput) return;
     playbackSourceInput.value = m?.playbackSource?.url || '';
     unbindPlaybackButton.hidden = !m?.playbackSource;
+    syncVideoDownloadUI(m);
   }
   async function savePlaybackSource(clear = false) {
     const project = state.project;
@@ -1059,6 +1062,7 @@ export function initProjects(ctx) {
       syncPlaybackSourceField(meta);
       toast(clear ? '已解除播放源绑定' : '已绑定在线播放源', 3000);
       void loadProjectMedia(project);
+      watchVideoDownload(project);
     } catch {
       if (state.project === project) toast('保存播放源失败', 4200);
     } finally {
@@ -1072,10 +1076,78 @@ export function initProjects(ctx) {
     if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); void savePlaybackSource(); }
   });
 
+  const videoDownloadButton = $('#btn-download-video');
+  const videoDownloadRow = $('#set-video-download-row');
+  const videoDownloadStatus = $('#set-video-download-status');
+  const videoQuality = $('#set-video-quality');
+  let videoDownloadTimer = 0;
+  function syncVideoDownloadUI(m) {
+    if (!videoDownloadRow || !videoDownloadButton) return;
+    const fetching = m?.mediaFetch?.status === 'running';
+    const available = !!m?.playbackSource && !m?.videoExists;
+    videoDownloadRow.hidden = !available;
+    videoDownloadButton.disabled = fetching;
+    videoQuality.disabled = fetching;
+    videoDownloadButton.textContent = fetching ? '下载中…' : (m?.mediaFetch?.status === 'error' ? '重试下载' : '下载视频');
+    if (videoDownloadStatus) {
+      videoDownloadStatus.textContent = fetching
+        ? `${m.mediaFetch.progress || 0}% · ${m.mediaFetch.message || '正在下载'}`
+        : (m?.mediaFetch?.status === 'error' ? (m.mediaFetch.error || '下载失败') : '下次进入稿件自动使用本地视频');
+    }
+  }
+  function stopVideoDownloadPolling() {
+    clearInterval(videoDownloadTimer);
+    videoDownloadTimer = 0;
+  }
+  async function pollVideoDownload(project) {
+    if (!project || state.project !== project || project.meta?.videoExists) {
+      if (project && project.meta?.videoExists) stopVideoDownloadPolling();
+      return;
+    }
+    try {
+      const r = await fetch('/api/projects/' + encodeURIComponent(project.id) + '/video-download');
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || state.project !== project) return;
+      const wasRunning = project.meta?.mediaFetch?.status === 'running';
+      project.meta.mediaFetch = data.mediaFetch || null;
+      project.meta.videoExists = !!data.videoExists;
+      syncVideoDownloadUI(project.meta);
+      if (wasRunning && data.mediaFetch?.status === 'done') toast('视频已下载，下次进入稿件将自动使用本地播放', 4200);
+      if (data.mediaFetch?.status === 'done' || data.mediaFetch?.status === 'error') stopVideoDownloadPolling();
+    } catch {}
+  }
+  function watchVideoDownload(project) {
+    stopVideoDownloadPolling();
+    syncVideoDownloadUI(project.meta);
+    if (project.meta?.mediaFetch?.status !== 'running') return;
+    videoDownloadTimer = setInterval(() => void pollVideoDownload(project), 2000);
+  }
+  videoDownloadButton?.addEventListener('click', async () => {
+    const project = state.project;
+    if (!project || videoDownloadButton.disabled) return;
+    videoDownloadButton.disabled = true;
+    videoDownloadButton.textContent = '正在启动…';
+    try {
+      const r = await fetch('/api/projects/' + encodeURIComponent(project.id) + '/video-download', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quality: videoQuality ? videoQuality.value : 'best' }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { toast(data.error || '启动下载失败', 4200); syncVideoDownloadUI(project.meta); return; }
+      project.meta.mediaFetch = data.mediaFetch || { status: 'running', progress: 0, message: '准备下载…' };
+      syncVideoDownloadUI(project.meta);
+      watchVideoDownload(project);
+      toast('已开始后台下载视频，可以继续编辑', 3200);
+    } catch {
+      toast('启动下载失败', 4200);
+      syncVideoDownloadUI(project.meta);
+    }
+  });
+
   function promptRelink(m) {
-    panel.showConfirm('找不到视频文件',
-      `项目「${m.name}」的视频不在原来的位置了：\n${(m.video && m.video.path) || ''}\n\n重新选一次视频就能继续，字幕和波形不受影响。`,
-      '重新选择视频', '暂不', () => pickVideoForProject());
+    panel.showConfirm('没有可用的视频播放源',
+      `项目「${m.name}」没有本地视频，也没有可用的在线播放源。\n请导入视频，或在右侧「设置 → 导入与音频 → 在线播放源」中输入链接。\n\n字幕和波形不受影响。`,
+      '导入视频', '暂不', () => pickVideoForProject());
   }
   async function pickVideoForProject() {
     const project = state.project;
@@ -1140,13 +1212,15 @@ export function initProjects(ctx) {
   function cardSig(p) {
     const dr = p.draft || null;
     return [p.name, p.format, p.videoExists ? 1 : 0, p.fetching ? 1 : 0, p.playbackSource?.url, p.hasAudio,
-      (p.prepare && p.prepare.status) || '', p.video && p.video.name, p.subName || '',
+      p.mediaFetch?.status || '', (p.prepare && p.prepare.status) || '', p.video && p.video.name, p.subName || '',
       dr ? [dr.status, dr.stage, dr.pendingTranslate, dr.lines, dr.usedModelId, dr.modelId, dr.engine,
         dr.translated ? 1 : 0, dr.skippedTranslate ? 1 : 0].join('|') : '',
     ].join('\u0001');
   }
   function cardMeta(p) {
-    const media = p.fetching ? '正在下载…' : p.playbackSource ? '在线播放' : p.video?.name || (p.hasAudio ? '本地音频' : '无视频');
+    const media = p.fetching ? '正在下载…'
+      : p.videoExists ? (p.video?.name || '本地视频')
+      : p.playbackSource ? '在线播放' : (p.hasAudio ? '本地音频' : '无视频');
     return `${media} · ${p.subName || (p.draft ? '初稿处理中…' : '还没字幕')} · 修改于 ${fmtDate(p.modifiedAt)}`;
   }
   /** 下载、提取、识别等真实活动置顶；失败/暂停的无字幕稿件不能一直占据活动区。 */
@@ -5461,8 +5535,9 @@ async function renderAsrModels(providedStatus = null) {
     add('#np-row-pack', draft);
     // 区域裁剪两种模式都可能有意义：导入模式裁字幕/包；初稿模式暂时用不上（识别本来就全片）
     add('#np-row-region', draft);
-    add('#np-row-url', !draft);
-    add('#np-row-part', !draft);
+    add('#np-row-url', false);
+    add('#np-row-part', false);
+    add('#np-row-online', false);
     add('#np-row-word', !draft);
     add('#np-row-align', !draft || !!(word && word.checked));
     add('#np-row-conf', !draft);
@@ -5671,6 +5746,7 @@ async function renderAsrModels(providedStatus = null) {
     $('#np-word').checked = true;
     $('#np-remove-linebreaks').checked = true;
     $('#np-extreme-reseg').checked = false;
+    $('#np-online-fetch').checked = false;
     $('#np-word-desc').textContent = '开启 → 生成 ASS 逐词字幕';
     if ($('#np-align')) { $('#np-align').checked = false; delete $('#np-align').dataset.touched; }
     delete $('#np-word').dataset.touched;
@@ -5717,7 +5793,14 @@ async function renderAsrModels(providedStatus = null) {
     return '识别模型还没就绪';
   }
   function npDefaultHint() {
-    if (npMode === 'draft' && !npVideo.path && $('#np-url')?.value.trim()) return '只下载音频生成初稿，稿件里可以在线播放视频';
+    if (npVideo.path) return npMode === 'draft'
+      ? '使用所选本地视频识别，播放也使用本地文件'
+      : '音频和波形会自动存进项目，下次打开就不用重新生成；字幕边改边存';
+    if ($('#np-url')?.value.trim()) {
+      return $('#np-online-fetch')?.checked
+        ? '在线获取：只下载音频，画面使用在线播放源；之后可在编辑器里补下载视频'
+        : '在线获取已关闭：将下载完整视频，并用本地文件播放';
+    }
     return npMode === 'draft'
       ? '创建后在左侧「处理进度」里显示下载与识别进度'
       : '音频和波形会自动存进项目，下次打开就不用重新生成；字幕边改边存';
@@ -5726,7 +5809,12 @@ async function renderAsrModels(providedStatus = null) {
     /* 初稿已经在跑：按钮是「打开项目 / 查看详情」，不要被表单变化改回禁用/改文案。 */
     if (npDraftId) { npSetDraftButton(); return; }
     const npUrlNow = (($('#np-url') || {}).value || '').trim();
-    const hasSource = !!npVideo.path || (npMode === 'draft' && !!npUrlNow);
+    const hasSource = !!npVideo.path || (!!npUrlNow && !npPack.file);
+    const onlineFetch = $('#np-online-fetch');
+    if (onlineFetch) {
+      onlineFetch.disabled = !!npVideo.path || !!npPack.file;
+      onlineFetch.title = npVideo.path ? '已选择本地视频，直接使用本地文件' : '关闭：下载完整视频；开启：只下载音频并使用在线播放源';
+    }
     // 初稿模式不需要字幕文件, 但必须有可用的识别模型
     const hasModel = npMode !== 'draft' || !!($('#np-model-sel') && $('#np-model-sel').value);
     // 导入模式：字幕文件**或**项目包，二选一即可
@@ -6198,6 +6286,7 @@ async function renderAsrModels(providedStatus = null) {
       if (m) npPartEl.value = String(Math.max(1, parseInt(m[1], 10) || 1));
     });
   }
+  $('#np-online-fetch')?.addEventListener('change', npMaybeEnable);
   /** 只粘 BV 号 / av 号也认（参考图里的「BV 号」入口）→ 补成完整链接再交给下载内核 */
   function normalizeVideoUrl(v) {
     const s = String(v || '').trim();
@@ -6284,6 +6373,7 @@ async function renderAsrModels(providedStatus = null) {
           speakers: !!($('#np-speakers') && $('#np-speakers').checked),
           speakerCount: parseInt($('#np-spk-count') ? $('#np-spk-count').value : '', 10) || 6,
           confidence: ($('#np-confidence') || {}).value || 'full',
+          onlineOnly: !!$('#np-online-fetch')?.checked,
           fetch: { url: npUrl, part: Math.max(1, parseInt((npPartEl || {}).value, 10) || 1) },
         };
         if (npPendingScheme) payload0.translateSchemeId = npPendingScheme;
@@ -6294,7 +6384,7 @@ async function renderAsrModels(providedStatus = null) {
         if (!r0.ok) { toast(m0.error || '创建失败', 4200); return; }
         /* 不跳走：留在新建页，把下载/识别/分句/翻译的细进度直接铺在「处理进度」卡里。 */
         if (m0.id) startNpDraftProgress(m0.id);
-        toast('已开始下载音频，进度在左侧「处理进度」', 5600);
+        toast(payload0.onlineOnly ? '已开始下载音频，画面将在线播放' : '已开始下载完整视频，完成后用本地文件播放', 5600);
       } catch (e) {
         toast('创建失败: ' + e.message, 3600);
       } finally {
@@ -6371,6 +6461,10 @@ async function renderAsrModels(providedStatus = null) {
         }
       }
       const payload = { name: $('#np-name').value.trim(), video: { path: npVideo.path, name: npVideo.name } };
+      if (npUrl && !npVideo.path) {
+        payload.onlineOnly = !!$('#np-online-fetch')?.checked;
+        payload.fetch = { url: npUrl, part: npPart };
+      }
       /* 本地视频也能先「解析」在线链接：只把标题/作者/封面等元数据随项目存下，不下载链接视频。 */
       if (npUrlSource) payload.source = npUrlSource;
       if (isDraft) {
@@ -6414,7 +6508,9 @@ async function renderAsrModels(providedStatus = null) {
       } else {
         lastSavedText = payload.subtitle.text;
         location.hash = '#/project/' + m.id;
-        toast('项目已创建，正在后台提取音频与波形…', 4000);
+        toast(payload.fetch
+          ? (payload.onlineOnly ? '项目已创建，正在后台下载音频；画面使用在线源' : '项目已创建，正在后台下载完整视频')
+          : '项目已创建，正在后台提取音频与波形…', 4200);
       }
     } catch (e) {
       toast('创建失败: ' + e.message, 3600);
@@ -6469,7 +6565,10 @@ async function renderAsrModels(providedStatus = null) {
       h = '#/dashboard';
       history.replaceState(null, '', h);
     }
-    if (h !== previousRoute && (previousRoute === '#/editor' || previousRoute.startsWith('#/project/'))) onEditorLeave();
+    if (h !== previousRoute && (previousRoute === '#/editor' || previousRoute.startsWith('#/project/'))) {
+      stopVideoDownloadPolling();
+      onEditorLeave();
+    }
     const requestedSeek = workloadSeek;
     workloadSeek = null;
     $('#app').inert = h === '#/collaboration' || h === '#/dashboard' || h === '#/home' || h === '#/new' || h === '#/batch' || h === '#/settings' || androidPages.includes(h) || !!detailsMatch;

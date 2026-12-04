@@ -637,16 +637,21 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
   `loadPeaks()` 合并并发请求（video 与 prepare 两条路径同时要 peaks 时只下 1 次）。
   `setAss()` 末尾不再同步 `assPlayer.load(serialize())`，改由 `scheduleAssRender()` 在
   **首帧绘制后**再序列化并初始化 libass（期间换稿由代次作废），编辑器/字幕列表先出现。
-- **在线初稿媒体**：桌面初稿从 Bilibili / YouTube 链接启动时，`fetch_cli.py --audio-only` 只选独立
-  音轨。源音频留在项目的 `online-audio/`，供音频与波形重建，初稿沿用 `audio.wav` / `peaks.bin` 流水线。
-  `project.json` 的 `playbackSource` 只保存原链接、平台、分 P 与标题。`POST /api/projects/:id/playback-source` 写绑定，
-  空链接解除绑定，保留原有项目媒体及字幕。项目播放器经 `/playback` 拿同源轨道地址，由本机服务按 Range
-  转发来自该平台允许的媒体 CDN 的数据。画质上限为 1080p60，按分辨率、帧率降级，在同一排序中比较合并流与分轨，
-  能读取 Range 的轨道才用于播放。视频直链只驻留在有上限的短期缓存，失效后重新解析。在线播放
-  沿用下载设置的登录态和 HTTP(S) 代理。硬字幕和视频导出仍使用本地视频文件。
-  已完成且已验证在线媒体链路。两站公开样本均只下载独立音轨并生成波形，浏览器验证出画、时间轴跳转、
-  分离音轨同步、换绑和本地音频回退。YouTube 另经 HTTP CONNECT 代理验证 Range 转发。
-  在线初稿接入既有识别流水线，真实识别与 Windows 安装版未重跑。
+- **在线获取与播放源**：创建初稿和导入字幕共用「在线获取」开关，默认关闭。关闭时从 Bilibili /
+  YouTube 链接下载完整视频到项目 `video/`，识别与播放都使用本地文件；开启时 `fetch_cli.py --audio-only`
+  只选独立音轨到 `online-audio/`，供音频与波形重建，画面使用 `playbackSource` 在线播放。导入字幕允许不选
+  本地视频、只提供链接；两种模式都可继续既有 prepare/初稿流水线。`project.json` 的 `playbackSource`
+  只保存原链接、平台、分 P 与标题。`POST /api/projects/:id/playback-source` 写绑定，空链接解除绑定，
+  保留原有项目媒体及字幕。播放器始终优先使用仍存在的本地视频，其次在线源，再退回项目音频；都没有时
+  提示导入视频或绑定在线源。项目播放器经 `/playback` 拿同源轨道地址，由本机服务按 Range 转发来自该平台
+  允许的媒体 CDN 的数据。画质上限为 1080p60，按分辨率、帧率降级，在同一排序中比较合并流与分轨，
+  能读取 Range 的轨道才用于播放。视频直链只驻留在有上限的短期缓存，失效后重新解析。在线播放沿用下载
+  设置的登录态和 HTTP(S) 代理。硬字幕和视频导出仍使用本地视频文件。
+- **后台补下载视频**：编辑器设置仅在「有在线源且本地视频不存在」时显示下载行。`POST /api/projects/:id/video-download`
+  接收画质并启动独立媒体任务，`GET` 返回 `mediaFetch` 与 `videoExists`；任务不推进 ASR，完成后写 `meta.video`，
+  下次进入稿件自动切本地播放并隐藏下载行。运行态放模块作用域 `videoDownloadJobs`，删除项目会同时清理登记；
+  服务重启后残留 running 状态在视图中标记为中断，可重试。隔离接口测试 `tests/online-fetch-test.mjs` 使用假下载
+  内核覆盖默认关闭、仅音频、完整视频、状态查询与错误参数；真实网络下载和浏览器交互另行验收。
 - **协作共享播放**：开房时读取稿件绑定的在线源，也可由主机勾选使用稿件已关联的本地视频。房间快照公布是否有播放源，
   获准成员以房间身份读取清单。播放器用与房间身份分开的临时凭证请求同源媒体 Range，离房或关房时撤销访问。
   在线源共用主机的解析缓存及下载设置。本地视频按开房时记录的文件身份读取，换文件或改写后拒绝新的范围请求。

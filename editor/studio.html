@@ -719,10 +719,23 @@
             <button class="btn btn-mini" id="btn-open-video" data-ico="folder">打开视频</button>
           </div>
           <div class="setting-row" id="set-playback-source-row" hidden>
-            <label class="setting-name" for="set-playback-source">绑定播放源</label>
+            <label class="setting-name" for="set-playback-source">在线播放源</label>
             <input class="np-input" id="set-playback-source" type="text" spellcheck="false" placeholder="Bilibili / YouTube 视频链接">
             <button type="button" class="btn btn-mini" id="btn-bind-playback">绑定</button>
             <button type="button" class="btn btn-mini" id="btn-unbind-playback" hidden>解除绑定</button>
+          </div>
+          <div class="setting-row" id="set-video-download-row" hidden>
+            <span class="setting-name">下载视频到本地</span>
+            <select class="btn btn-mini" id="set-video-quality" title="补下载视频的画质">
+              <option value="best">最高画质</option>
+              <option value="1080">1080P</option>
+              <option value="720">720P</option>
+              <option value="480">480P</option>
+              <option value="360">360P</option>
+              <option value="worst">最省空间</option>
+            </select>
+            <button type="button" class="btn btn-mini btn-accent" id="btn-download-video">下载视频</button>
+            <span class="setting-val" id="set-video-download-status"></span>
           </div>
           <div class="setting-row">
             <span class="setting-name" title="打开 SRT / ASS 字幕文件">字幕文件</span>
@@ -1759,12 +1772,18 @@
         <div class="ws-group-title">视频来源</div>
         <div class="np-file-row" id="np-row-url">
           <label class="np-lbl" for="np-url">在线获取视频源</label>
-          <input type="text" id="np-url" class="np-input" spellcheck="false" placeholder="Bilibili / YouTube 视频链接或 BV 号" title="从链接创建初稿时只下载音频，画面在线播放。选了本地视频时，链接仅用于稿件资料。">
+          <input type="text" id="np-url" class="np-input" spellcheck="false" placeholder="Bilibili / YouTube 视频链接或 BV 号" title="按下方「在线获取」开关决定下载完整视频还是仅下载音频；选择本地视频时，链接仅用于稿件资料。">
           <button type="button" class="btn btn-mini" id="np-probe" title="只读取标题/作者/简介，不下载视频">解析</button>
         </div>
         <div class="np-file-row" id="np-row-part">
           <span class="np-lbl np-part-lbl">分P</span>
           <input type="number" id="np-part" class="np-input np-part" min="1" max="9999" step="1" value="1" title="Bilibili 多 P 视频的分 P 编号，链接里的分 P 优先">
+        </div>
+        <div class="np-file-row" id="np-row-online">
+          <label class="np-switch" title="关闭：从链接下载完整视频并用本地文件播放；开启：只下载音频，画面使用在线播放源">
+            <input type="checkbox" id="np-online-fetch">
+            <span>在线获取（仅下载音频）</span>
+          </label>
         </div>
         <div class="np-file-row">
           <span class="np-lbl">视频</span>
