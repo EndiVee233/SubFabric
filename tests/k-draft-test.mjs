@@ -22,9 +22,9 @@ assert.equal(draftKaraokeOptions({ karaokeStyle: 'invalid', karaokeBase: 'bad' }
 // Execute the actual link-create branch: no download or model worker is started.
 {
   let saved, response, fetchOptions;
-  const a = source.indexOf('      const audioOnly = !!data.draft;'), b = source.indexOf('      const vpRaw =', a);
+  const a = source.indexOf('      const audioOnly = data.onlineOnly === true;'), b = source.indexOf('      const vpRaw =', a);
   assert.ok(a > 0 && b > a);
-  const ctx = { data: { draft: true, fetch: { url: 'https://www.youtube.com/watch?v=fixture' }, ...options },
+  const ctx = { data: { draft: true, onlineOnly: true, fetch: { url: 'https://www.youtube.com/watch?v=fixture' }, ...options },
     normalizeFetchUrl: x => x, onlinePlaybackSource: x => ({ url: x.url, site: 'youtube', part: 1 }),
     fetchSiteOf: () => 'youtube', fetchReady: () => true,
     modelById: () => ({ id: 'fixture', engine: 'test' }), resolveAsrModel: () => ({ id: 'fixture' }), draftAllowedOf: () => true,
