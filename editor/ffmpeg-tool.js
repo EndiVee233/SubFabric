@@ -38,6 +38,8 @@ const TOOL_DIR = path.resolve(__dirname, '..', 'tools', 'ffmpeg');
 const GITHUB_REPO = 'GyanD/codexffmpeg';
 const FALLBACK_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
 const ASSET_RE = /ffmpeg-[\d.]+-essentials_build\.zip$/i;
+const GH_MIRRORS = ['https://gh-proxy.com/', 'https://gh.con.sh/'];
+const withGhMirrors = url => [url, ...GH_MIRRORS.map(m => m + url)];
 
 const DOWNLOAD = {
   win32: {
@@ -169,13 +171,17 @@ async function fetchJson(url, timeoutMs = 15000) {
  */
 async function downloadSources() {
   const out = [];
-  try {
-    const j = await fetchJson(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`);
-    const asset = (j.assets || []).find(a => ASSET_RE.test(a.name || ''));
-    if (asset && asset.browser_download_url) {
-      out.push({ url: asset.browser_download_url, name: asset.name });
-    }
-  } catch { /* 拿不到就用兜底地址 */ }
+  const api = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+  for (const u of withGhMirrors(api)) {
+    try {
+      const j = await fetchJson(u);
+      const asset = (j.assets || []).find(a => ASSET_RE.test(a.name || ''));
+      if (asset && asset.browser_download_url) {
+        for (const url of withGhMirrors(asset.browser_download_url)) out.push({ url, name: asset.name });
+        break;
+      }
+    } catch { /* 换下一个 API 源 */ }
+  }
   out.push({ url: FALLBACK_URL, name: 'ffmpeg-release-essentials.zip' });
   return out;
 }

@@ -16,14 +16,20 @@ const path = require('path');
 
 const VENDOR = path.resolve(__dirname, '..', 'vendor');
 const FONTS = path.join(VENDOR, 'fonts');
-const BASE = 'https://cdn.jsdelivr.net/npm/libass-wasm@4.1.0/dist/js';
-const FONT_URL = 'https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf';
+const FONT_PATH = 'gh/notofonts/noto-cjk@main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf';
+const JSDELIVR_HOSTS = ['https://cdn.jsdelivr.net', 'https://fastly.jsdelivr.net', 'https://gcore.jsdelivr.net'];
+const npmUrls = file => JSDELIVR_HOSTS.map(h => `${h}/npm/libass-wasm@4.1.0/dist/js/${file}`);
+const fontUrls = [
+  ...JSDELIVR_HOSTS.map(h => `${h}/${FONT_PATH}`),
+  'https://gh-proxy.com/https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf',
+  'https://gh.con.sh/https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf',
+];
 
 const FILES = [
-  { url: `${BASE}/subtitles-octopus.js`, dest: path.join(VENDOR, 'subtitles-octopus.js'), min: 50000 },
-  { url: `${BASE}/subtitles-octopus-worker.js`, dest: path.join(VENDOR, 'subtitles-octopus-worker.js'), min: 300000 },
-  { url: `${BASE}/subtitles-octopus-worker.wasm`, dest: path.join(VENDOR, 'subtitles-octopus-worker.wasm'), min: 2000000 },
-  { url: FONT_URL, dest: path.join(FONTS, 'NotoSansCJKsc-Regular.otf'), min: 10000000 }
+  { urls: npmUrls('subtitles-octopus.js'), dest: path.join(VENDOR, 'subtitles-octopus.js'), min: 50000 },
+  { urls: npmUrls('subtitles-octopus-worker.js'), dest: path.join(VENDOR, 'subtitles-octopus-worker.js'), min: 300000 },
+  { urls: npmUrls('subtitles-octopus-worker.wasm'), dest: path.join(VENDOR, 'subtitles-octopus-worker.wasm'), min: 2000000 },
+  { urls: fontUrls, dest: path.join(FONTS, 'NotoSansCJKsc-Regular.otf'), min: 10000000 }
 ];
 
 function sizeOf(p) {
@@ -91,20 +97,21 @@ async function download(f) {
     return true;
   }
   process.stdout.write(`↓ 下载 ${path.basename(f.dest)} … `);
-  const resp = await fetch(f.url);
-  if (!resp.ok) {
-    console.log(`失败 (HTTP ${resp.status})`);
-    return false;
+  let lastErr = '';
+  for (const url of f.urls) {
+    try {
+      const resp = await fetch(url, { signal: AbortSignal.timeout(60000) });
+      if (!resp.ok) { lastErr = `HTTP ${resp.status}`; continue; }
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length < f.min) { lastErr = `体积异常: ${buf.length} 字节`; continue; }
+      fs.mkdirSync(path.dirname(f.dest), { recursive: true });
+      fs.writeFileSync(f.dest, buf);
+      console.log(`完成 (${(buf.length / 1048576).toFixed(1)}MB)`);
+      return true;
+    } catch (e) { lastErr = String((e && e.message) || e); }
   }
-  const buf = Buffer.from(await resp.arrayBuffer());
-  if (buf.length < f.min) {
-    console.log(`失败 (体积异常: ${buf.length} 字节)`);
-    return false;
-  }
-  fs.mkdirSync(path.dirname(f.dest), { recursive: true });
-  fs.writeFileSync(f.dest, buf);
-  console.log(`完成 (${(buf.length / 1048576).toFixed(1)}MB)`);
-  return true;
+  console.log(`失败 (${lastErr})`);
+  return false;
 }
 
 (async () => {
@@ -113,7 +120,7 @@ async function download(f) {
   for (const f of FILES) ok = (await download(f)) && ok;
   if (!ok) {
     console.error('\n部分依赖下载失败, 可手动下载后放入对应目录:');
-    for (const f of FILES) console.error(`  ${f.url}  →  ${f.dest}`);
+    for (const f of FILES) console.error(`  ${f.urls[0]}  →  ${f.dest}`);
     process.exit(1);
   }
   // 补丁必须在下载之后无条件执行(已存在的大文件会被跳过, 但补丁不能跟着跳)

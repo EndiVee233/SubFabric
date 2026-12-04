@@ -629,6 +629,13 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
 - **安全基线**：Host 必须回环；有 Origin 的读写请求校验明确集合，无 Origin 的写请求须带
   `X-SubFabric-Token`；`/__test/` 仅 `SUBFABRIC_TEST_MODE=1` 启用；`safeJoin` 解码后归一化并补路径
   分隔符边界，拒绝编码穿越。
+- **依赖下载国内回退**：模型、说话人分离、运行时、ffmpeg、Python/get-pip、PyTorch CUDA 轮子与渲染依赖
+  都按「官方源优先、国内镜像兜底」串行尝试。GitHub / raw.githubusercontent / api.github.com 统一经
+  `gh-proxy.com`、`gh.con.sh` 前缀代理；HuggingFace 默认 `hf-mirror.com`，失败回退官方源；内置 Python
+  已有华为云镜像，get-pip 增加阿里云镜像；PyTorch CUDA 安装追加阿里云 `pytorch-wheels` find-links；
+  ffmpeg 的 release API 与资产 URL 同样走 GitHub 镜像，最后保留 gyan.dev；`fetch-vendor.js` 的 libass
+  与 Noto 字体增加 fastly/gcore jsDelivr 及 GitHub raw 代理。镜像只做透明前缀，不改变文件内容校验。
+  `tests/download-mirrors-test.mjs` 覆盖候选源生成与各入口接线；真实弱网/被重置环境未复现验收。
 - **打开稿件的加载路径（2026-10-26 优化）**：`openProject` 先 `flushSave()`，再**并行**取
   项目元信息与 `subtitle`；ASS 只做轻量的 `Dialogue:` 行校验（旧实现 `new AssDoc(text).events`
   把 3~4MB 稿件完整解析两遍）。随后**先装项目身份/保存基线**，同步启动视频、peaks、音频源，
@@ -3302,7 +3309,8 @@ ffmpeg 是波形、抽音频与视频压制的前提。定位顺序（`editor/ff
 不是启动时固定的 `const`）。
 
 - 下载源 **GitHub 优先**（`GyanD/codexffmpeg` 的 essentials 构建，实测约 800KB/s），
-  gyan.dev 兜底（同一台机器实测只有约 64KB/s，109MB 要 29 分钟）。
+  release API 与资产 URL 失败时经 `gh-proxy.com` / `gh.con.sh` 镜像重试，最后 gyan.dev 兜底
+  （同一台机器实测只有约 64KB/s，109MB 要 29 分钟）。
 - 每条源先试 Node `fetch`，失败再试 PowerShell `Invoke-WebRequest`：有些机器缺中间证书，
   Node 会报 `UNABLE_TO_VERIFY_LEAF_SIGNATURE`，而 Windows 证书库是好的。
 - 解包用系统自带 `tar`（Windows 10 1803+ 的 bsdtar 能直接解 zip），不额外依赖 7zip。

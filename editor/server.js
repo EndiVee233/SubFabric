@@ -783,6 +783,7 @@ const modelsRoot = () => {
 const ASR_SCRIPT = path.join(ASR_DIR, 'asr.py');
 const ASR_SETTINGS = path.join(ASR_DIR, 'settings.json');
 const HF_ENDPOINT = (process.env.HF_ENDPOINT || 'https://hf-mirror.com').replace(/\/+$/, '');
+const TORCH_CN_MIRROR = 'https://mirrors.aliyun.com/pytorch-wheels/';
 
 /* 可选识别模型。engine 决定推理方式:
  *   sherpa-onnx  → asr.py(sherpa-onnx, CUDA GPU)
@@ -1367,14 +1368,15 @@ function startWhisperxRuntimeInstall() {
       try { await capture(['-m', 'pip', '--version'], 30000); }
       catch {
         const getpip = path.join(dir, 'get-pip.py');
-        await downloadAny([EMBEDDED_PY.getPipUrl], getpip, () => {});
+        await downloadAny(EMBEDDED_PY.getPipUrls, getpip, () => {});
         await capture([getpip, '--no-warn-script-location', '--isolated', '--cache-dir', env.PIP_CACHE_DIR, '-i', EMBEDDED_PY.pipIndex], 300000);
         fs.unlinkSync(getpip);
       }
       prog(12, '安装 WhisperX CUDA PyTorch 2.8（首次下载较大）…');
       await pipInstallRetry(py, ['-m', 'pip', '--isolated', '--cache-dir', env.PIP_CACHE_DIR,
         'install', 'torch==2.8.0', 'torchaudio==2.8.0', 'torchvision==0.23.0',
-        '--index-url', 'https://download.pytorch.org/whl/cu128'], 3600000, () => prog(28, '安装 WhisperX CUDA PyTorch…'), 3, env);
+        '--index-url', 'https://download.pytorch.org/whl/cu128',
+        '--find-links', TORCH_CN_MIRROR + 'cu128/'], 3600000, () => prog(28, '安装 WhisperX CUDA PyTorch…'), 3, env);
       prog(45, '安装 WhisperX 3.8.6 与独立依赖…');
       await pipInstallRetry(py, ['-m', 'pip', '--isolated', '--cache-dir', env.PIP_CACHE_DIR,
         'install', 'whisperx==' + WHISPERX_RUNTIME.version, 'transformers<5', 'soundfile',
@@ -1387,7 +1389,7 @@ function startWhisperxRuntimeInstall() {
       if (!punktFiles.every(file => fs.existsSync(path.join(tokenizers, 'punkt_tab', 'english', file)))) {
         fs.mkdirSync(tokenizers, { recursive: true });
         const zip = path.join(cache, 'punkt_tab.zip');
-        await downloadAny(['https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/tokenizers/punkt_tab.zip'], zip, () => {});
+        await downloadAny(candidateUrls('https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/tokenizers/punkt_tab.zip'), zip, () => {});
         const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
         await runCapture(tar, ['-xf', zip, '-C', tokenizers], 300000, undefined, env);
         fs.unlinkSync(zip);
@@ -1450,7 +1452,7 @@ function startWhisperNpuRuntimeInstall() {
         try { await capture(['-m', 'pip', '--version'], 30000); }
         catch {
           const getPip = path.join(dir, 'get-pip.py');
-          await downloadAny([EMBEDDED_PY.getPipUrl], getPip, () => {});
+          await downloadAny(EMBEDDED_PY.getPipUrls, getPip, () => {});
           await capture([getPip, '--isolated', '--no-warn-script-location', '--cache-dir', env.PIP_CACHE_DIR,
             '-i', EMBEDDED_PY.pipIndex], 300000);
           fs.unlinkSync(getPip);
@@ -1513,7 +1515,8 @@ function startQwenRuntimeInstall() {
       if (!(await cudaProbe())) {
         prog(6, '安装 CUDA PyTorch（约 2GB，首次较慢）…');
         await pipInstallRetry(py, ['-m', 'pip', 'install', '--upgrade', 'torch', 'torchaudio',
-          '--index-url', QWEN_TORCH_INDEX], 3600000,
+          '--index-url', QWEN_TORCH_INDEX,
+          '--find-links', TORCH_CN_MIRROR + ((QWEN_TORCH_INDEX.match(/cu\d+/) || ['cu126'])[0]) + '/'], 3600000,
           line => prog(8 + Math.min(24, String(line).length / 30), '安装 CUDA PyTorch…'));
       }
       if (!(await cudaProbe())) {
@@ -2769,7 +2772,10 @@ const EMBEDDED_PY = {
     'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip',
     'https://mirrors.huaweicloud.com/python/3.12.10/python-3.12.10-embed-amd64.zip',
   ],
-  getPipUrl: 'https://bootstrap.pypa.io/get-pip.py',
+  getPipUrls: [
+    'https://bootstrap.pypa.io/get-pip.py',
+    'https://mirrors.aliyun.com/pypi/get-pip.py',
+  ],
   pipIndex: 'https://pypi.tuna.tsinghua.edu.cn/simple',
 };
 const embeddedPyExe = () => path.join(EMBEDDED_PY.dir, 'python.exe');
@@ -3619,11 +3625,12 @@ async function downloadFile(url, dest, onProgress, attempts = 3) {
 
 /** GitHub 直连在国内网络经常不可达/被重置(实测本机也 502): 失败时自动换镜像网关。
  *  镜像只是加前缀的透明代理, 文件内容一致; 顺序 = 直连优先, 镜像兜底。 */
-const GH_MIRRORS = ['https://gh-proxy.com/', 'https://ghfast.top/'];
+const GH_MIRRORS = ['https://gh-proxy.com/', 'https://gh.con.sh/'];
 function candidateUrls(url) {
   const u = String(url);
-  const gh = u.match(/^https?:\/\/github\.com\/(.+)$/i);
-  if (gh) return [u, ...GH_MIRRORS.map(m => m + 'https://github.com/' + gh[1])];
+  if (/^https?:\/\/(github\.com|raw\.githubusercontent\.com|api\.github\.com)\//i.test(u)) {
+    return [u, ...GH_MIRRORS.map(m => m + u)];
+  }
   // HuggingFace: 镜像(hf-mirror)失效时退回官方源, 反之亦然
   if (u.startsWith(HF_ENDPOINT + '/')) {
     const alt = HF_ENDPOINT === 'https://hf-mirror.com' ? 'https://huggingface.co' : 'https://hf-mirror.com';
@@ -3834,7 +3841,7 @@ function startVibeVoiceInstall() {
       try { await runCapture(py, ['-m', 'pip', '--version'], 30000); }
       catch {
         const getpip = path.join(VIBEVOICE_RUNTIME.dir, 'get-pip.py');
-        await downloadAny([EMBEDDED_PY.getPipUrl], getpip, () => {});
+        await downloadAny(EMBEDDED_PY.getPipUrls, getpip, () => {});
         await runCapture(py, [getpip, '--no-warn-script-location', '-i', NEMO_PIP_INDEX], 300000);
         fs.unlinkSync(getpip);
       }
@@ -3849,7 +3856,8 @@ function startVibeVoiceInstall() {
         // with the CUDA wheel selected for this runtime, then probe again.
         prog(12, '安装 CUDA PyTorch（不安装 CPU 版）…');
         await pipInstallRetry(py,
-          ['-m', 'pip', 'install', '--upgrade', 'torch', '--index-url', VIBEVOICE_RUNTIME.torchIndex],
+          ['-m', 'pip', 'install', '--upgrade', 'torch', '--index-url', VIBEVOICE_RUNTIME.torchIndex,
+            '--find-links', TORCH_CN_MIRROR + ((VIBEVOICE_RUNTIME.torchIndex.match(/cu\d+/) || ['cu126'])[0]) + '/'],
           3600000, line => prog(12 + Math.min(10, String(line).length / 4), '安装 CUDA PyTorch…'));
         const torchProbe = await runCapture(py, ['-c', 'import torch; assert torch.cuda.is_available(); print(torch.__version__)'], 120000);
         if (!torchProbe.stdout.trim()) throw new Error('CUDA PyTorch 安装后仍不可用；不会改用 CPU');
@@ -4216,7 +4224,7 @@ function startPyEnvSetup() {
           `python3${majMin}.zip\n.\nLib/site-packages\nimport site\n`, 'utf8');
         prog(54, '安装 pip…');
         const getpip = path.join(os.tmpdir(), `get-pip-${Date.now().toString(36)}.py`);
-        await downloadAny([EMBEDDED_PY.getPipUrl], getpip, () => {});
+        await downloadAny(EMBEDDED_PY.getPipUrls, getpip, () => {});
         await runCapture(embeddedPyExe(), [getpip, '--no-warn-script-location', '-i', EMBEDDED_PY.pipIndex], 300000);
         try { fs.unlinkSync(getpip); } catch {}
         prog(66, '安装语音识别依赖（sherpa-onnx / numpy，走清华源）…');

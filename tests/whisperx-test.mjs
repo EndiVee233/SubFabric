@@ -34,7 +34,9 @@ try{
   const qwen=path.join(temp,'qwen.txt');fs.writeFileSync(qwen,'keep existing runtime');
   const downloads=new Map(),commands=[],assets=[];let badProbe=false;
   const runtime=vm.createContext({fs,path,process:{env:{SUBFABRIC_WHISPERX_PYTHON:python},platform:'win32'},
-    WHISPERX_RUNTIME:{key:'runtime:whisperx',version:'3.8.6',dir:temp},ASR_DIR:'fixture-asr',EMBEDDED_PY:{pipIndex:'fixture-index'},
+    WHISPERX_RUNTIME:{key:'runtime:whisperx',version:'3.8.6',dir:temp},ASR_DIR:'fixture-asr',EMBEDDED_PY:{pipIndex:'fixture-index',getPipUrls:['fixture-get-pip']},
+    TORCH_CN_MIRROR:'https://mirrors.aliyun.com/pytorch-wheels/',
+    candidateUrls:u=>[u,'https://gh-proxy.com/'+u,'https://gh.con.sh/'+u],
     whisperxPython:()=>python,
     async downloadAny(urls,file){assets.push(Array.from(urls));fs.writeFileSync(file,'fixture archive');},
     dlState(key,value){if(value)downloads.set(key,value);return downloads.get(key)||{};},
@@ -46,7 +48,8 @@ try{
   assert.equal(downloads.get('runtime:whisperx').pct,100,JSON.stringify(downloads.get('runtime:whisperx')));assert.equal(runtime.ready(),true);
   assert.ok(commands.every(c=>c[0]===python||c[0]===path.join('C:\\Windows','System32','tar.exe')));assert.ok(commands.some(c=>c[1].includes('whisperx==3.8.6')));
   assert.ok(commands.some(c=>c[1].includes('whisperx==3.8.6')&&c[1].includes('soundfile')),'install the audio reader used by the real worker; WhisperX does not depend on it');
-  assert.deepEqual(assets,[['https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/tokenizers/punkt_tab.zip']]);
+  const nltk='https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/tokenizers/punkt_tab.zip';
+  assert.deepEqual(assets,[[nltk,'https://gh-proxy.com/'+nltk,'https://gh.con.sh/'+nltk]]);
   assert.ok(commands.some(c=>c[1][0]==='-xf'&&c[1].includes(path.join(temp,'cache','nltk','tokenizers'))),'prepare local NLTK data before the runtime probe');
   assert.ok(commands.every(c=>c[2].TMP.startsWith(temp)&&c[2].PIP_CACHE_DIR.startsWith(temp)),'installer caches/temp stay in its own runtime');
   assert.equal(fs.readFileSync(qwen,'utf8'),'keep existing runtime');
