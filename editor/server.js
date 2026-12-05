@@ -2848,6 +2848,34 @@ async function detectNvidia() {
 }
 let nvidiaCache = { at: 0, name: null };
 let nvidiaDevices = [];
+
+/* ── yt-dlp 外置组件状态 ──────────────────────────────────────────
+ * yt-dlp 不随程序打包，独立放在 <ROOT>/asr/ytdlp/，由 fetch/ytdlp.py 从 PyPI
+ * 下载 wheel 解压安装（见该文件的说明）。以前「前置」页看不到它，版本过期了
+ * 也不会知道 —— 这里把版本和可用性暴露给 status 接口，并提供强制更新入口。
+ * 读版本直接扫 dist-info（不 spawn Python）：status 是高频轮询，且 Python 模块
+ * 一旦 import 过就会缓存旧版本，读文件才反映磁盘上的真实版本。 */
+const YTDLP_DIR = path.join(ASR_DIR, 'ytdlp');
+let ytdlpUpdate = { running: false, at: 0, message: '' };
+function ytdlpState() {
+  let version = '';
+  try {
+    for (const name of fs.readdirSync(YTDLP_DIR)) {
+      if (!/^yt_dlp-.*\.dist-info$/.test(name)) continue;
+      const meta = path.join(YTDLP_DIR, name, 'METADATA');
+      if (!fs.existsSync(meta)) continue;
+      const m = /^Version:\s*(\S+)/m.exec(fs.readFileSync(meta, 'utf8'));
+      if (m) { version = m[1]; break; }
+    }
+  } catch {}
+  const mainFile = path.join(YTDLP_DIR, 'yt_dlp', '__init__.py');
+  return {
+    version,
+    ok: !!(version && fs.existsSync(mainFile)),
+    dir: YTDLP_DIR,
+    update: { ...ytdlpUpdate },
+  };
+}
 let nvidiaInflight = null;
 async function nvidiaGpu(force = false) {
   if (nvidiaInflight) return nvidiaInflight;
@@ -11653,6 +11681,9 @@ function handleAsrRoutes(req, res, u) {
       vibevoice: null,
       vibevoiceRuntime: null,
       diarize: { ready: diarizeReady(), models: DIARIZE_MODELS },
+      /* yt-dlp：外置组件（asr/ytdlp/），不随程序打包。直接读 dist-info 拿版本，
+       * 不用 Python 子进程 —— status 是高频轮询接口，避免每次 spawn 和模块缓存读到旧版本。 */
+      ytdlp: ytdlpState(),
       /* ffmpeg / ffprobe：波形、抽音频、压制都靠它。前端在「前置」里显示状态，
        * 缺失时可以点一下让服务端自动下载一份到 tools/ffmpeg/（不污染系统 PATH）。 */
       ffmpeg: (() => {
@@ -11786,6 +11817,32 @@ function handleAsrRoutes(req, res, u) {
       });
       return sendJson(res, 200, { started: true });
     })();
+  }
+
+  /* yt-dlp 强制更新：从 PyPI 拉最新版 wheel 解压到 asr/ytdlp/。
+   * 后台跑，立即返回；前端轮询 /api/asr/status 看 ytdlp.version 和 update.running。
+   * 用独立 Python 进程（不是常驻解释器），避免 import 缓存导致版本号读成旧的。 */
+  if (pathname === '/api/asr/ytdlp/update' && req.method === 'POST') {
+    if (ytdlpUpdate.running) return sendJson(res, 200, { started: false, already: true });
+    ytdlpUpdate = { running: true, at: Date.now(), message: '正在从 PyPI 下载 yt-dlp…' };
+    const code = 'import sys; sys.path.insert(0, r"' + ASR_DIR.replace(/\\/g, '\\\\') + '");'
+      + 'from fetch import ytdlp; ok, why = ytdlp.install(force=True);'
+      + 'print("OK " + ytdlp.installed_version() if ok else "FAIL " + why)';
+    const child = spawn(ASR_PY, ['-c', code], { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
+    let out = '', err = '';
+    child.stdout.on('data', c => { out += c; });
+    child.stderr.on('data', c => { err += c; });
+    const finish = (msg) => { ytdlpUpdate = { running: false, at: Date.now(), message: msg }; };
+    const timer = setTimeout(() => { try { child.kill(); } catch {} finish('更新超时'); }, 180000);
+    child.on('error', e => { clearTimeout(timer); finish('无法启动 Python：' + e.message); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const line = (out.trim().split('\n').pop() || '').trim();
+      if (code === 0 && line.startsWith('OK ')) finish('已更新到 ' + line.slice(3));
+      else finish('更新失败：' + (line.startsWith('FAIL ') ? line.slice(5) : (err.trim().split('\n').pop() || code)).slice(0, 160));
+      console.log('[yt-dlp] ' + ytdlpUpdate.message);
+    });
+    return sendJson(res, 200, { started: true });
   }
 
   if (pathname === '/api/asr/install-nemo' && req.method === 'POST') {
