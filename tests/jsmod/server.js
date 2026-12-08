@@ -175,8 +175,15 @@ function fmtLogArg(a) {
   if (typeof a === 'string') return a;
   try { return JSON.stringify(a); } catch { return String(a); }
 }
+/** 日志时间戳：MM-DD HH:mm:ss。以前只有时分秒 —— 一份 4 小时的稿子隔天还在重试时，
+ *  日志里根本分不清“第 35 批失败”是今天还是昨天。 */
+function logTime(d = new Date()) {
+  const p = n => String(n).padStart(2, '0');
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' '
+    + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
 function pushLog(level, args) {
-  const line = { t: new Date().toLocaleTimeString('zh-CN', { hour12: false }), level,
+  const line = { t: logTime(), level,
                  msg: args.map(fmtLogArg).join(' ') };
   logBuf.push(line);
   if (logBuf.length > LOG_MAX) logBuf.splice(0, logBuf.length - LOG_MAX);
@@ -6027,7 +6034,7 @@ function startMediaDownload(id, opts) {
     if (auth.dir) { try { fs.rmSync(auth.dir, { recursive: true, force: true }); } catch {} }
     throw e;
   }
-  pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [下载] '
+  pushDraftLog(id, '[' + logTime() + '] [下载] '
     + (audioOnly ? '在线获取音频' : '补下载视频') + ' · 档位 ' + quality + ' · ' + source.url);
   (async () => {
   try {
@@ -6072,7 +6079,7 @@ function startMediaDownload(id, opts) {
         error: null, audioOnly, url: source.url, quality, finishedAt: new Date().toISOString() };
     });
     job.status = 'done'; job.progress = 100; job.message = audioOnly ? '音频已下载' : '视频已下载';
-    pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [下载] 完成: ' + path.basename(file));
+    pushDraftLog(id, '[' + logTime() + '] [下载] 完成: ' + path.basename(file));
     if (opts.prepare && !deletedProjects.has(id)) startPrepare(id, file, audioOnly ? 'raw' : undefined);
   } catch (e) {
     if (deletedProjects.has(id)) return;
@@ -6315,7 +6322,7 @@ async function startFetchJob(id, opts) {
   const auth = prepareFetchCookies(opts.url, f, projDir(id));
   args.push(...auth.args);
   if (FFMPEG && FFMPEG !== 'ffmpeg') args.push('--ffmpeg', FFMPEG);
-  pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [下载] ' + fetchSiteOf(opts.url)
+  pushDraftLog(id, '[' + logTime() + '] [下载] ' + fetchSiteOf(opts.url)
     + ' · 档位 ' + quality + (part > 1 ? ' · 分P ' + part : '') + ' · ' + opts.url);
 
   let r;
@@ -6360,7 +6367,7 @@ async function startFetchJob(id, opts) {
   if (!meta.nameCustomized && sm.title && (!nm || /^BV[0-9A-Za-z]+$/.test(nm) || nm === '下载的视频')) meta.name = String(sm.title).slice(0, 60);
   meta.draft = Object.assign({}, meta.draft || {}, { sourceFetched: true });
   writeMeta(meta);
-  pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [下载] 完成: ' + path.basename(file)
+  pushDraftLog(id, '[' + logTime() + '] [下载] 完成: ' + path.basename(file)
     + '（' + (Number(sm.fileSize || 0) / 1048576).toFixed(1) + ' MB）');
   setDraft(id, { stage: STAGE.extract, progress: 26, message: '下载完成，开始提取音频与波形…' });
   pendingAsr.set(id, { wordLevel: !!opts.wordLevel, align: !!opts.align });
@@ -7887,7 +7894,7 @@ function startPrepare(id, videoPath, mode) {
     }
     const changed = result?.changed || 0;
     const total = result?.total || 0;
-    if (changed) pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [对齐] 已用 Qwen3 对齐器补齐 ${changed}/${total} 段逐词时间`);
+    if (changed) pushDraftLog(id, `[${logTime()}] [对齐] 已用 Qwen3 对齐器补齐 ${changed}/${total} 段逐词时间`);
     return changed;
   }
 
@@ -7939,7 +7946,7 @@ function startPrepare(id, videoPath, mode) {
    *   它是某个函数内部的 `const`（`const stamp = () => ...`），
    *   本段不在它的作用域里，引用会 ReferenceError（实测：
    *   `[autopost] 失败：stamp is not defined`，而且整个自动流程因此中断）。*/
-  const apStamp = () => '[' + new Date().toLocaleTimeString() + '] ';
+  const apStamp = () => '[' + logTime() + '] ';
 
   /** 自动后处理的主流程。失败只记录、不抛（不能让建稿因此判失败）。 */
   async function runAutoPost(id) {
@@ -8256,7 +8263,7 @@ function startPrepare(id, videoPath, mode) {
     const built = srtAssMod.buildSrtSegments(src.rows, targets, job.items || [], pickedKeys);
     if (!built.segs.length) throw new Error('这份 SRT 没有可写入的字幕行');
     const info = writeSubtitle(id, true, built.segs, built.trans);
-    pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [逐词] 已把 ${built.total} 行 SRT 转成逐词 ASS`
+    pushDraftLog(id, `[${logTime()}] [逐词] 已把 ${built.total} 行 SRT 转成逐词 ASS`
       + `（${built.aligned} 行由 Qwen3 对齐，其余按句内时长分配）`);
     return Object.assign({ applied: built.aligned, total: built.total }, info);
   }
@@ -8291,7 +8298,7 @@ function startPrepare(id, videoPath, mode) {
       ctl, startedAt: Date.now(), estSec: 0,
     };
     diarizeJobs.set(id, job);
-    const stamp = () => '[' + new Date().toLocaleTimeString() + '] ';
+    const stamp = () => '[' + logTime() + '] ';
     const log = (m) => pushDraftLog(id, stamp() + '[说话人分离] ' + m);
     const fmtMin = (sec) => Math.max(1, Math.round(Number(sec) / 60)) + ' 分钟';
     (async () => {
@@ -9583,7 +9590,7 @@ function startPrepare(id, videoPath, mode) {
 
     draftJobs.add(id);
     setDraft(id, { status: 'running', stage: STAGE.translate, progress: 86, message: '准备翻译…' });
-    pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 开始翻译（模型 ${cfg.model}）`);
+    pushDraftLog(id, `[${logTime()}] 开始翻译（模型 ${cfg.model}）`);
 
     const usageBefore = llmUsageSnapshot();
     const n = segs.length;
@@ -9719,7 +9726,7 @@ function startPrepare(id, videoPath, mode) {
     const base = Math.max(76, Math.min(Number(curDraft.progress) || 0, 80));
     const span = Math.max(1, 82 - base);
     setDraft(id, { status: 'running', stage: STAGE.reseg, progress: base, message: '语义分句中 …', error: null, failedStage: '' });
-    pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 开始语义分句（${extreme ? '极端断句' : '按句末标点切句'}）`);
+    pushDraftLog(id, `[${logTime()}] 开始语义分句（${extreme ? '极端断句' : '按句末标点切句'}）`);
     const p = path.join(projDir(id), 'asr.json');
     const data = JSON.parse(fs.readFileSync(p, 'utf8'));
     const before = (data.segments || []).length;
@@ -9756,7 +9763,7 @@ function startPrepare(id, videoPath, mode) {
         prompt: cfg.resegPrompt,
         model: cfg.model,
         stats, loadCheckpoint, saveCheckpoint,
-        onLog: (m) => pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [分句] ${m}`),
+        onLog: (m) => pushDraftLog(id, `[${logTime()}] [分句] ${m}`),
       });
     // 分句会重建句子（丢掉 confidence），这里把原句的置信度按时间重叠搬过去 ——
     // 否则 asr.json 分句后没有逐句置信度，ASS 注释写不出来，界面也看不到。
@@ -9769,7 +9776,7 @@ function startPrepare(id, videoPath, mode) {
     fs.writeFileSync(tmp, JSON.stringify(data));
     fs.renameSync(tmp, p);
     // 成功的分句批次才会写回识别结果。
-    const stamp1 = '[' + new Date().toLocaleTimeString() + '] ';
+    const stamp1 = '[' + logTime() + '] ';
     if (stats.salvaged && stats.salvaged.length) pushDraftLog(id, stamp1 + `[分句] ${stats.salvaged.length} 批标点密度异常，已只保留句末标点`);
     const meta = readMeta(id);
     if (meta && meta.draft) { meta.draft.resegDone = true; writeMeta(meta); }
@@ -9792,7 +9799,7 @@ function startPrepare(id, videoPath, mode) {
     }
     const wantSpk = !!d0.speakers && diarizeReady() && !d0.diarizeSkipped;
 
-    const stamp = () => '[' + new Date().toLocaleTimeString() + '] ';
+    const stamp = () => '[' + logTime() + '] ';
     const cfgLLM = castEnabled() ? translateCfgFor(id) : null;
     const castUsable = () => llmReady(cfgLLM);
     // 注意: llmChat 返回的是 { content, finishReason, ... } —— 必须取 .content（分句那边也是这么用的）
@@ -9916,7 +9923,7 @@ function startPrepare(id, videoPath, mode) {
   /** 云端分片：逐片转 mp3 → 逐片走云端（每片各自享受必剪↔剪映回退）→ 片间随机等 10~15 秒 → 合并 */
   function transcribeCloudChunked(o) {
     const id = o.id;
-    const cloudLog = (m) => pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] ' + m);
+    const cloudLog = (m) => pushDraftLog(id, '[' + logTime() + '] ' + m);
     const tmp = [];
     let used = null;
     cloudLog('[分片] 音频 ' + Math.round(o.duration / 60) + ' 分钟 → 切 ' + o.plan.length + ' 片（每片约 '
@@ -9964,7 +9971,7 @@ function startPrepare(id, videoPath, mode) {
   /** 本地分片：逐片切片 → 逐片识别（片间不等候）→ 合并。runOne(slicePath, chunk) 返回该片的 {segments} */
   function transcribeLocalChunked(o) {
     const id = o.id;
-    const lg = (m) => pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] ' + m);
+    const lg = (m) => pushDraftLog(id, '[' + logTime() + '] ' + m);
     const tmp = [];
     lg('[分片] 音频 ' + Math.round(o.duration / 60) + ' 分钟 → 切 ' + o.plan.length + ' 片（每片约 '
       + Math.round(asrChunks.CHUNK_SEC / 60) + ' 分钟，' + (o.source === 'silence' ? '按静音切' : '按固定时长切')
@@ -10316,7 +10323,7 @@ function startPrepare(id, videoPath, mode) {
     };
     if (o.autoPost) meta.autoPost = true;
     writeMeta(meta);
-    pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] 批量创建初稿：' + (meta.name || id));
+    pushDraftLog(id, '[' + logTime() + '] 批量创建初稿：' + (meta.name || id));
     const prepared = meta.prepare && meta.prepare.status === 'done'
       && fs.existsSync(path.join(projDir(id), 'audio.wav'));
     pendingAsr.set(id, { wordLevel: plan.wordLevel, align: plan.align });
@@ -10415,7 +10422,7 @@ function startPrepare(id, videoPath, mode) {
     // GPU 硬校验: ASR 必须跑在 GPU 上, 不做 CPU 兜底
     const gpuGate = asrGpuGateError(model);
     if (gpuGate) {
-      pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [GPU 校验失败] ${gpuGate}`);
+      pushDraftLog(id, `[${logTime()}] [GPU 校验失败] ${gpuGate}`);
       return finishDraft(id, new Error(gpuGate));
     }
     const mdir = modelDirFor(model.id);
@@ -10451,19 +10458,19 @@ function startPrepare(id, videoPath, mode) {
     let chunkPlan = null, chunkSilences = [];
     if (durSec > CHUNK_MIN_SEC && model.engine !== 'openai-asr') {
       setDraft(id, { stage: STAGE.asr, progress: 30, message: '分析静音，准备分片 …' });
-      pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [分片] 音频较长（' + Math.round(durSec / 60) + ' 分钟），先找静音切点 …');
+      pushDraftLog(id, '[' + logTime() + '] [分片] 音频较长（' + Math.round(durSec / 60) + ' 分钟），先找静音切点 …');
       chunkSilences = await detectSilences(wav, durSec);
       if (whisperOptions.signal?.aborted) return;
       checkAsrOwner(id);
       const plan1 = asrChunks.planAudioChunks({ duration: durSec, silences: chunkSilences });
       chunkPlan = plan1.length > 1 ? plan1 : null;
-      pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [分片] 找到 ' + chunkSilences.length + ' 段静音 → '
+      pushDraftLog(id, '[' + logTime() + '] [分片] 找到 ' + chunkSilences.length + ' 段静音 → '
         + (chunkPlan ? chunkPlan.length + ' 片' : '不需要分片'));
     }
     if (model.engine === 'vibevoice' && chunkPlan) {
       // VibeVoice 官方路径支持长音频；在显存允许的前提下保留整段上下文，
       // 避免通用分片破坏其说话人和时间轴解析。
-      pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [提示] VibeVoice 保留整段音频上下文，不使用通用分片');
+      pushDraftLog(id, '[' + logTime() + '] [提示] VibeVoice 保留整段音频上下文，不使用通用分片');
       chunkPlan = null;
     }
     // Engines with a separate whole-file aligner need its word times before semantic work.
@@ -10472,21 +10479,21 @@ function startPrepare(id, videoPath, mode) {
     const streamCfg = canStream ? translateCfgFor(id) : null;
     const chunkPost = streamCfg?.provider !== 'nllb-local' && llmReady(streamCfg)
       ? startChunkPost(id, meta0.draft || {}, streamCfg, confMode) : null;
-    pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 开始语音识别（模型：${model.name}，逐词：${wordLevel ? '开' : '关'}）`);
+    pushDraftLog(id, `[${logTime()}] 开始语音识别（模型：${model.name}，逐词：${wordLevel ? '开' : '关'}）`);
     if (model.engine === 'whisper.cpp') {
       // GPU 校验已在上面的 asrGpuGateError 通过: 走到这里必然有 Vulkan 运行库
-      pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [提示] whisper.cpp GPU·Vulkan 推理`);
+      pushDraftLog(id, `[${logTime()}] [提示] whisper.cpp GPU·Vulkan 推理`);
     }
     if (isCrispEngine(model.engine)) {
       // 这条不硬要求 GPU: 有 Vulkan 就走 GPU, 起不来 runCrispAsr 会自动退 CPU（见那里的注释）
       const tip = model.crispBackend === 'qwen3' ? 'Qwen3·Vulkan' : (model.crispBackend === 'whisper' ? 'Whisper·Vulkan' : 'Parakeet');
-      pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [提示] CrispASR/${tip} 推理：${crispasrVulkanOk() ? '检测到 Vulkan，走 GPU' : '未检测到 Vulkan，将走 CPU（较慢）'}`);
+      pushDraftLog(id, `[${logTime()}] [提示] CrispASR/${tip} 推理：${crispasrVulkanOk() ? '检测到 Vulkan，走 GPU' : '未检测到 Vulkan，将走 CPU（较慢）'}`);
     }
     if (model.engine === 'vibevoice') {
-      pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [提示] VibeVoice NF4 4bit · CUDA 推理（CPU/NPU/offload 已禁用）`);
+      pushDraftLog(id, `[${logTime()}] [提示] VibeVoice NF4 4bit · CUDA 推理（CPU/NPU/offload 已禁用）`);
     }
     if (model.engine === 'faster-whisper') {
-      pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [提示] Faster-Whisper-XXL · CUDA · MDX 人声分离 ${mp.vocalExtract ? '开' : '关'}`
+      pushDraftLog(id, `[${logTime()}] [提示] Faster-Whisper-XXL · CUDA · MDX 人声分离 ${mp.vocalExtract ? '开' : '关'}`
         + ` · VAD ${mp.vad ? '开（' + mp.vadMethod + ' / 阈值 ' + mp.vadThreshold + '）' : '关'}`
         + ` · 逐词时间戳 ${effectiveWordTimestamps ? '开' : '关'}`);
     }
@@ -10522,7 +10529,7 @@ function startPrepare(id, videoPath, mode) {
               const terms = asrTerms().terms;
               if (terms.length) {
                 const n0 = glossaryRepair.repairSegments(raw, terms);
-                if (n0) pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [术语] 按术语表修正 ${n0} 个词`);
+                if (n0) pushDraftLog(id, `[${logTime()}] [术语] 按术语表修正 ${n0} 个词`);
               }
               if (confMode === 'off') stripConfidence(raw);
               fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: raw }));
@@ -10563,11 +10570,11 @@ function startPrepare(id, videoPath, mode) {
           if (n0) {
             fs.writeFileSync(p0 + '.tmp', JSON.stringify(d0));
             fs.renameSync(p0 + '.tmp', p0);
-            pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [术语] 按术语表修正 ${n0} 个词`);
+            pushDraftLog(id, `[${logTime()}] [术语] 按术语表修正 ${n0} 个词`);
           }
         }
       } catch (e) {
-        pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [术语] 修复失败（不影响识别）：${(e && e.message) || e}`);
+        pushDraftLog(id, `[${logTime()}] [术语] 修复失败（不影响识别）：${(e && e.message) || e}`);
       }
       // off 档：在往下走之前把逐句置信度摘掉。
       // 这里是所有识别路径的汇合点（本地/分片/整段/whisper.cpp/云端），
@@ -10582,16 +10589,16 @@ function startPrepare(id, videoPath, mode) {
           const n = stripConfidence(d.segments);
           fs.writeFileSync(p + '.tmp', JSON.stringify(d));
           fs.renameSync(p + '.tmp', p);
-          pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [置信度] 已关闭：不生成逐句置信度（省掉稳定性重跑，识别更快）`);
-          if (n) pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [置信度] 已丢弃 ${n} 行的置信度数据`);
+          pushDraftLog(id, `[${logTime()}] [置信度] 已关闭：不生成逐句置信度（省掉稳定性重跑，识别更快）`);
+          if (n) pushDraftLog(id, `[${logTime()}] [置信度] 已丢弃 ${n} 行的置信度数据`);
         } catch (e) {
-          pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [置信度] 丢弃失败（不影响识别）：${(e && e.message) || e}`);
+          pushDraftLog(id, `[${logTime()}] [置信度] 丢弃失败（不影响识别）：${(e && e.message) || e}`);
         }
       }
       // 逐词语义分句需要 LLM 配置。
       if (!llmReady(translateCfgFor(id))) {
         setDraft(id, { stage: STAGE.reseg, message: '语义分句需要 LLM …', error: null, failedStage: '' });
-        pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [错误] 没配置 LLM，语义分句走不了，流水线停在这一步`);
+        pushDraftLog(id, `[${logTime()}] [错误] 没配置 LLM，语义分句走不了，流水线停在这一步`);
         return finishDraft(id, new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再点「重试」'));
       }
       runDraftReseg(id)
@@ -10615,7 +10622,7 @@ function startPrepare(id, videoPath, mode) {
           if (!line.startsWith('{')) { if (line) pushDraftLog(id, '[vibevoice] ' + line.slice(0, 300)); continue; }
           let event; try { event = JSON.parse(line); } catch { continue; }
           if (event.type === 'progress') setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(Number(event.pct || 0) * 0.45), message: event.msg || 'VibeVoice CUDA 识别中…' });
-          else if (event.type === 'log') pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] ' + event.msg);
+          else if (event.type === 'log') pushDraftLog(id, '[' + logTime() + '] ' + event.msg);
           else if (event.type === 'error') { pyErr = event.msg || ''; pushDraftLog(id, '[错误] ' + pyErr); }
         }
       };
@@ -10658,7 +10665,7 @@ function startPrepare(id, videoPath, mode) {
             fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
             fs.renameSync(outJson + '.tmp', outJson);
           } catch (e) { return finishDraft(id, e); }
-          pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] 识别完成 ' + r.segments.length
+          pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
             + ' 行（' + chunkPlan.length + ' 片合并）');
           finishAsr();
         }).catch((e) => { if (!whisperOptions.signal.aborted) finishDraft(id, e); });
@@ -10673,7 +10680,7 @@ function startPrepare(id, videoPath, mode) {
           fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
           fs.renameSync(outJson + '.tmp', outJson);
         } catch (e) { return finishDraft(id, e); }
-        pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 识别完成 ${r.segments.length} 行`);
+        pushDraftLog(id, `[${logTime()}] 识别完成 ${r.segments.length} 行`);
         finishAsr();
       }).catch(e => { if (!whisperOptions.signal.aborted) finishDraft(id, e); });
       return;
@@ -10746,7 +10753,7 @@ function startPrepare(id, videoPath, mode) {
             fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
             fs.renameSync(outJson + '.tmp', outJson);
           } catch (e) { return finishDraft(id, e); }
-          pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] 识别完成 ' + r.segments.length
+          pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
             + ' 行（' + chunkPlan.length + ' 片合并）');
           finishAsr();
         }).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
@@ -10760,7 +10767,7 @@ function startPrepare(id, videoPath, mode) {
           fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
           fs.renameSync(outJson + '.tmp', outJson);
         } catch (e) { return finishDraft(id, e); }
-        pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 识别完成 ${r.segments.length} 行`);
+        pushDraftLog(id, `[${logTime()}] 识别完成 ${r.segments.length} 行`);
         finishAsr();
       }).catch(e => { draftJobs.delete(id); finishDraft(id, e); });
       return;
@@ -10770,7 +10777,7 @@ function startPrepare(id, videoPath, mode) {
     if (isCrispEngine(model.engine)) {
       const bin = path.join(mdir, model.crispModelFile || model.files[0]);
       const label = model.crispBackend === 'qwen3' ? 'Qwen3·Vulkan' : (model.crispBackend === 'whisper' ? 'Whisper·Vulkan' : 'Parakeet·Vulkan');
-      const onLog = (m) => pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [提示] ' + m);
+      const onLog = (m) => pushDraftLog(id, '[' + logTime() + '] [提示] ' + m);
       if (chunkPlan) {
         transcribeLocalChunked({
           id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
@@ -10788,7 +10795,7 @@ function startPrepare(id, videoPath, mode) {
             fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
             fs.renameSync(outJson + '.tmp', outJson);
           } catch (e) { return finishDraft(id, e); }
-          pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] 识别完成 ' + r.segments.length
+          pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
             + ' 行（' + chunkPlan.length + ' 片合并）');
           finishAsr();
         }).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
@@ -10798,12 +10805,12 @@ function startPrepare(id, videoPath, mode) {
         const t = (secs != null) ? `（已运行 ${Math.floor(secs / 60)} 分 ${secs % 60} 秒）` : '';
         setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(pct * 0.45), message: `识别中（${label}）… ${pct}% ${t}` });
       }, crispOptionsFor(model, mdir, { register: p => draftProcs.set(id, p), onLog })).then(r => {
-        if (r.cpuFallback) pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [提示] 已改用 CPU 模式完成识别（未启用 GPU 加速）`);
+        if (r.cpuFallback) pushDraftLog(id, `[${logTime()}] [提示] 已改用 CPU 模式完成识别（未启用 GPU 加速）`);
         try {
           fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
           fs.renameSync(outJson + '.tmp', outJson);
         } catch (e) { return finishDraft(id, e); }
-        pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 识别完成 ${r.segments.length} 行`);
+        pushDraftLog(id, `[${logTime()}] 识别完成 ${r.segments.length} 行`);
         finishAsr();
       }).catch(e => { draftJobs.delete(id); finishDraft(id, e); });
       return;
@@ -10858,7 +10865,7 @@ function startPrepare(id, videoPath, mode) {
     if (model.cloud) {
       const ctl = new AbortController();
       draftAborts.set(id, ctl);
-      const cloudLog = (m) => pushDraftLog(id, `[${new Date().toLocaleTimeString()}] ${m}`);
+      const cloudLog = (m) => pushDraftLog(id, `[${logTime()}] ${m}`);
       // 云端客户端报的是它自己的绝对刻度(最后到 86); 这里映射进本流水线的 ASR 段(30~75) ——
       // 后面还排着语义分句(76~82)与说话人分离(82~86), ASR 不能提前跑到 86。
       const cloudProg = (pct, msg) => setDraft(id, {
@@ -10908,7 +10915,7 @@ function startPrepare(id, videoPath, mode) {
     precheck.then(pre => {
       if (whisperOptions.signal?.aborted) return;
       checkAsrOwner(id);
-      const ts = () => new Date().toLocaleTimeString();
+      const ts = () => logTime();
       const pyExe = asrEngineArgs(model).python || ASR_PY;
       if (!pre.ok) {
         pushDraftLog(id, `[${ts()}] [预检失败] ${pre.msg}`);
@@ -10964,7 +10971,7 @@ function startPrepare(id, videoPath, mode) {
                   message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：' + (o.msg || ''),
                 });
               } else if (o.type === 'log') {
-                pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] ' + o.msg);
+                pushDraftLog(id, '[' + logTime() + '] ' + o.msg);
               } else if (o.type === 'error') {
                 sliceErr = o.msg;
                 pushDraftLog(id, '[错误] ' + o.msg);
@@ -11042,7 +11049,7 @@ function startPrepare(id, videoPath, mode) {
           if (o.type === 'progress') {
             setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(o.pct * 0.55), message: o.msg });
           } else if (o.type === 'log') {
-            pushDraftLog(id, `[${new Date().toLocaleTimeString()}] ${o.msg}`);
+            pushDraftLog(id, `[${logTime()}] ${o.msg}`);
           } else if (o.type === 'error') {
             lastErr = o.msg;
             pushDraftLog(id, `[错误] ${o.msg}`);
@@ -13085,7 +13092,7 @@ function handleProjectsRoutes(req, res, u) {
         };
         writeMeta(metaF);
         if (data.autoPost) { const mF2 = readMeta(idF); if (mF2) { mF2.autoPost = true; writeMeta(mF2); } }
-        pushDraftLog(idF, '[' + new Date().toLocaleTimeString() + '] 新建项目（下载初稿）: ' + fetchUrl);
+        pushDraftLog(idF, '[' + logTime() + '] 新建项目（下载初稿）: ' + fetchUrl);
         Promise.resolve()
           .then(() => startFetchJob(idF, {
             ...metaF.draft.fetch,
@@ -13212,7 +13219,7 @@ function handleProjectsRoutes(req, res, u) {
           updateMeta(id, (meta) => {
             meta.mediaFetch = { status: 'error', error: e.message, message: '下载失败' };
           });
-          pushDraftLog(id, '[' + new Date().toLocaleTimeString() + '] [下载] 失败: ' + e.message);
+          pushDraftLog(id, '[' + logTime() + '] [下载] 失败: ' + e.message);
         }
       } else {
         startPrepare(id, vp, 'raw');       // 后台提取音频 + 波形
@@ -13719,7 +13726,7 @@ function handleProjectsRoutes(req, res, u) {
           if (ctl.signal.aborted) throw new Error('导入已取消');
           completed = true;
           if (fs.existsSync(path.join(projDir(newId), 'draft.log'))) {
-            pushDraftLog(newId, '[' + new Date().toLocaleTimeString() + '] 从项目包导入'
+            pushDraftLog(newId, '[' + logTime() + '] 从项目包导入'
               + (meta && meta.name ? '：' + meta.name : ''));
           }
           console.log(`[pack] 导入 → ${newId}：${copied.length} 个文件`
@@ -14374,7 +14381,7 @@ function handleProjectsRoutes(req, res, u) {
       pendingAsr.delete(id);
       if (failedStage === STAGE.diarize && !meta.draft.diarizeSkipped) {
         meta.draft.diarizeSkipped = true; writeMeta(meta);
-        pushDraftLog(id, `[${new Date().toLocaleTimeString()}] 已跳过说话人分离（不写角色标注）`);
+        pushDraftLog(id, `[${logTime()}] 已跳过说话人分离（不写角色标注）`);
         setDraft(id, { status: 'running', message: '继续处理（已跳过说话人分离）…', error: null, failedStage: '' });
         Promise.resolve().then(() => buildDraftSubtitle(id, wordLevel)).catch(e => finishDraft(id, e));
         return sendJson(res, 200, { skipped: true, draft: (metaView(readMeta(id)) || {}).draft || null });
