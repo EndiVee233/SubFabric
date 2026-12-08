@@ -9646,19 +9646,43 @@ function startPrepare(id, videoPath, mode) {
     const debugFile = path.join(projDir(id), 'llm-debug.jsonl');
     const phase = { reseg: '语义分句', translate: '翻译', done: '翻译批次结束' };
     const log = message => pushDraftLog(id, message);
+    /* 分片断点（reseg-chunks.json）：按「片号 → 该片的批」存。
+     * 为什么需要：分片 reseg 以前没有任何检查点，一旦某片失败（或服务重启）
+     * 这一片的十几批全部作废，重跑要再来一遍；而整篇 reseg 是有检查点的，
+     * 两套口径不一致。结构照搬 reseg.json（words/sig/batches），外面多一层片号。
+     * 单独一个文件，避免和整篇的 reseg.json 互相覆盖（两者的词表不同）。 */
+    const ckPath = path.join(projDir(id), 'reseg-chunks.json');
+    const readChunkCk = () => { try { return JSON.parse(fs.readFileSync(ckPath, 'utf8')) || {}; } catch { return {}; } };
     const queue = asrChunks.createDraftChunkPipeline({
       signal,
       onPhase(index, step) {
         log(`[分片并行] 第 ${index + 1} 片 · ${phase[step]}`);
       },
-      async reseg(input, _index, keepTail) {
+      async reseg(input, index, keepTail) {
         if (terms.length) glossaryRepair.repairSegments(input, terms);
         if (confMode === 'off') stripConfidence(input);
         let carry = [];
         const onCarry = keepTail ? tail => { carry = tail; } : undefined;
+        const key = String(index);
+        const loadCheckpoint = () => readChunkCk()[key] || null;
+        const saveCheckpoint = (idx, pairs, meta) => {
+          try {
+            const all = readChunkCk();
+            const ck = all[key] || {};
+            if (ck.words !== meta.words || ck.sig !== meta.sig) { ck.words = meta.words; ck.sig = meta.sig; ck.batches = {}; }
+            ck.batches = ck.batches || {};
+            ck.batches[String(idx)] = pairs;
+            ck.total = meta.total; ck.model = cfg.model; ck.updatedAt = new Date().toISOString();
+            all[key] = ck;
+            fs.writeFileSync(ckPath + '.tmp', JSON.stringify(all));
+            fs.renameSync(ckPath + '.tmp', ckPath);
+          } catch {}
+        };
         const segments = await resegMod.resegWithLLM(
           (messages, options) => llmChat(cfg, messages, { ...options, debugFile, signal }).then(r => r.content),
-          input, null, { extreme: draft.extremeReseg === true, splitOnComma, signal, onLog: log, onCarry, prompt: cfg.resegPrompt });
+          input, null,
+          { extreme: draft.extremeReseg === true, splitOnComma, signal, onLog: log, onCarry, prompt: cfg.resegPrompt,
+            model: cfg.model, loadCheckpoint, saveCheckpoint });
         if (confMode !== 'off') carryConfidence(input, segments.concat(carry));
         return { segments, carry };
       },
@@ -9677,7 +9701,9 @@ function startPrepare(id, videoPath, mode) {
         }
       },
     });
-    const job = { ...queue, controller };
+    /* rawParts 收的是**每片识别原样**（不经过分句/翻译）。分片里的分句失败时，
+     * 靠它把这份识别结果落盘并降级成整篇分句 —— 否则 1 小时的识别白跑。 */
+    const job = { ...queue, controller, rawParts: [] };
     draftChunkPosts.set(id, job);
     return job;
   }
@@ -9899,7 +9925,14 @@ function startPrepare(id, videoPath, mode) {
     return asrChunks.runChunks({
       chunks: o.plan, signal: o.ctl.signal, log: cloudLog,
       waitBetweenMs: () => asrChunks.randomWaitMs(),          // 云端: 片间 10~15 秒随机
-      onPart: draftChunkPosts.get(id)?.enqueue,
+      /* 同时留一份识别原样：分片里的分句失败时要能降级成整篇分句，
+       * 不能把这一小时的识别结果一起丢掉（见 finishAsr 的 catch）。 */
+      onPart: part => {
+        const post = draftChunkPosts.get(id);
+        if (!post) return;
+        post.rawParts.push(part);
+        post.enqueue(part);
+      },
       onProgress: (done, total) => setDraft(id, {
         stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45), message: '第 ' + done + '/' + total + ' 片识别中 …',
       }),
@@ -9938,7 +9971,14 @@ function startPrepare(id, videoPath, mode) {
       + '）；本地识别片间不等候');
     return asrChunks.runChunks({
       chunks: o.plan, log: lg, waitBetweenMs: null,            // 本地: 片间不等候
-      onPart: draftChunkPosts.get(id)?.enqueue,
+      /* 同时留一份识别原样：分片里的分句失败时要能降级成整篇分句，
+       * 不能把这一小时的识别结果一起丢掉（见 finishAsr 的 catch）。 */
+      onPart: part => {
+        const post = draftChunkPosts.get(id);
+        if (!post) return;
+        post.rawParts.push(part);
+        post.enqueue(part);
+      },
       onProgress: (done, total) => setDraft(id, {
         stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45), message: '第 ' + done + '/' + total + ' 片识别中 …',
       }),
@@ -10471,8 +10511,32 @@ function startPrepare(id, videoPath, mode) {
           draftChunkPosts.delete(id);
           return continueDraftAfterAsr(id, wordLevel);
         } catch (error) {
-          if (!signal.aborted) return finishDraft(id, error);
-          return;
+          if (signal.aborted) return;
+          /* 分片里的分句/翻译失败，不该把这一小时的识别结果一起丢掉：
+           * 先把**识别原样**落盘，再降级成整篇语义分句（那条路有检查点、可续跑）。
+           * 以前这里直接 finishDraft(error)，asr.json 没写 → 用户点重试又得从头识别。 */
+          const raw = asrChunks.mergeChunkSegments(chunkPost.rawParts || []);
+          if (raw.length) {
+            try {
+              // 与整段路径同口径：术语表拼写修复 + 关置信度档的摘除
+              const terms = asrTerms().terms;
+              if (terms.length) {
+                const n0 = glossaryRepair.repairSegments(raw, terms);
+                if (n0) pushDraftLog(id, `[${new Date().toLocaleTimeString()}] [术语] 按术语表修正 ${n0} 个词`);
+              }
+              if (confMode === 'off') stripConfidence(raw);
+              fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: raw }));
+              fs.renameSync(outJson + '.tmp', outJson);
+              draftChunkPosts.delete(id);
+              pushDraftLog(id, `[分片] ${(error && error.message) || error} —— 已保留识别原样，改走整篇语义分句`);
+              setDraft(id, { resegDone: false });
+              await runDraftReseg(id);
+              return continueDraftAfterAsr(id, wordLevel);
+            } catch (fallbackError) {
+              return finishDraft(id, fallbackError);
+            }
+          }
+          return finishDraft(id, error);
         }
       }
 
