@@ -253,7 +253,7 @@ globalThis.fetch = async (url, options = {}) => {
     return json({ revision, savedAt: '2026-10-13T00:00:00Z' });
   }
   if (url === '/api/asr/select-rerecog') return json({ok:true});
-  if (url === '/api/asr/status') return json({ pythonProbe: pythonProbeReady ? {ok:false,msg:'Missing fixture Python'} : null, nemo: {ok:false,msg:'Missing fixture NeMo'}, vibevoice: {ok:false,cuda:true,vramMB:8188,msg:'Missing fixture bitsandbytes'}, diarize:{ready:false}, ffmpeg:{ok:true,ffmpeg:{source:'common',path:'C:/fixture/ffmpeg.exe'}}, ready: true,
+  if (url === '/api/asr/status') return json({ ytdlp: { ok: false, version: '', dir: 'asr/ytdlp', update: { running: false, message: '' } }, pythonProbe: pythonProbeReady ? {ok:false,msg:'Missing fixture Python'} : null, nemo: {ok:false,msg:'Missing fixture NeMo'}, vibevoice: {ok:false,cuda:true,vramMB:8188,msg:'Missing fixture bitsandbytes'}, diarize:{ready:false}, ffmpeg:{ok:true,ffmpeg:{source:'common',path:'C:/fixture/ffmpeg.exe'}}, ready: true,
     // 返回用户：加速方式已配置，且硬件探测已在 status 里，避免 renderAsrModels 再打 /api/asr/hardware
     hardware: { cuda: { available: true, device: 'Fixture RTX' }, vulkan: { available: true, devices: ['Fixture RTX'] }, npu: { available: true, devices: ['Fixture NPU'] } },
     backends: { cuda: true, vulkan: true },
@@ -923,7 +923,8 @@ assert.ok(!$('st-models').textContent.includes('检测中'),
 assert.equal($('st-model-dir').closest('.st-card').hidden,false);
 assert.equal($('st-runtime-env').closest('.st-card').hidden,true,'duplicate environment card stays hidden');
 assert.equal($('sf-asr-rerecog-mount').hidden,true,'re-recognition belongs to overview');
-assert.equal($('st-models').querySelectorAll('.sf-prerequisite').length,3);
+assert.deepEqual([...$('st-models').querySelectorAll('.sf-prerequisite .sm-name')].map(el => el.textContent),
+  ['ffmpeg', 'yt-dlp', 'Python', '说话人分离'], '前置卡片按 ffmpeg / yt-dlp / Python / 说话人分离 排列');
 assert.equal($('st-models').querySelectorAll('.sm-pyinstall').length,1);
 assert.equal($('st-models').querySelectorAll('.sm-nemoinstall').length,0);
 assert.equal($('st-models').querySelectorAll('.sf-prerequisite .sm-dl').length,1);

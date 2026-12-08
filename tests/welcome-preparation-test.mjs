@@ -62,7 +62,9 @@ assert.ok(start > 0 && end > start);
 let nvidiaCalls = 0;
 let controllerMemory = null;
 let gpuLines = ['NVIDIA GeForce RTX 4060, 8192, 6144, 560.00', 'NVIDIA RTX 4090, 24576, N/A, 560.00'];
-const sandbox = { path, process: { env: {} }, fs: { statSync: () => ({ isFile: () => true }) },
+/* server.js 的 detectNvidia→asrBackends 之间夹着 yt-dlp 的模块级常量（引用 ASR_DIR），
+ *  一起被切进来；这里给个固定目录即可，探测函数本身用不到它。 */
+const sandbox = { ASR_DIR: '/tmp/subfabric-asr', path, process: { env: {} }, fs: { statSync: () => ({ isFile: () => true }) },
   setTimeout, clearTimeout,
   command: async (cmd, args) => {
     if (cmd === 'nvidia-smi') { nvidiaCalls++; return gpuLines; }
