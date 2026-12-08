@@ -1216,22 +1216,22 @@ export function recalcWords(sentence, newText, newStart, newEnd) {
 
   let words;
   if (m === n) {
-    const textChanged = tokens.some((t, i) => String(sentence.words[i].w || '') !== t);
     const sameTime = Math.abs(newStart - sentence.start) < 1e-6 && Math.abs(newEnd - sentence.end) < 1e-6;
-    if (sameTime && !textChanged) {
+    if (sameTime) {
+      /* 词数不变、句时间也没动 → **逐词时间原样保留，只换词**（本次改动）。
+       * 用户只是把一个词改成另一个词（"builders" → "builder"），音频没动，
+       * 不该按字母数把整句重铺：实测改一个词会让其余 4 个词的起止全变、
+       * 词间真实空档也被抹平，卡拉 OK 横扫整体错位。 */
       words = tokens.map((t, i) => ({ w: t, s: sentence.words[i].s, e: sentence.words[i].e }));
-    } else if (!textChanged) {
-      /* **只动了块时间**（拖动整块或拖左右边缘）：按原相对位置缩放，保住每个词的真实时长。
-       * 以前这里与"改了文本"走同一分支、直接按字母数重铺 —— 用户拖动字幕块后
-       * 每个词分到的时长全乱（整块后移 0.3s，词时长却被按字母数重新分配）。 */
+    } else {
+      /* **只动了块时间**（拖动整块或拖左右边缘，也可能同时改了文字）：按原相对位置缩放，
+       * 保住每个词的真实时长。以前这里与"改了文本"走同一分支、直接按字母数重铺 ——
+       * 用户拖动字幕块后每个词分到的时长全乱（整块后移 0.3s，词时长却被按字母数重新分配）。 */
       words = tokens.map((t, i) => {
         const r1 = (sentence.words[i].s - sentence.start) / oldSpan;
         const r2 = (sentence.words[i].e - sentence.start) / oldSpan;
         return { w: t, s: newStart + r1 * span, e: newStart + r2 * span };
       });
-    } else {
-      // 文本改了（换词/改拼写）→ 以新文本的字母数在块内重铺。
-      return allocateWordTimes(tokens, newStart, newEnd);
     }
     return normalizeWords(words, newStart, newEnd);
   }
