@@ -6563,8 +6563,12 @@ function stripLeadSpeakerTag(text) {
  *  旧实现直接按字数比例切，中文没有词边界，于是经常切在词/名字中间
  *  （用户实测："ABCDE FGHIJ" 被切成 "ABCD" / "E FGHIJ"）。现在按优先级就近吸附：
  *    ① 标点之后（，。！？；：、,.!?;:…— 等）—— 语义边界最可靠；
- *    ② 落在英文/数字串中间时，挪到该串的起点或终点（离哪边近去哪边）；
- *    ③ 都没有才切在字间，并避免拆开代理对（emoji）。
+ *    ② **空格处** —— 译文用空格分隔子句（"是啊 必须做出改变 但幸好…"），
+ *       没有标点的长句就靠它，否则只能按字数硬切、切进词里
+ *       （用户实测："最好的建筑师 最好的采" ｜ "集者 甚至最强的战士"）；
+ *    ③ 落在英文/数字串中间时，挪到该串的起点或终点（离哪边近去哪边）；
+ *    ④ 都没有才切在字间，并避免拆开代理对（emoji）。
+ *  ①/② 按「离目标多远」竞争，一样近时标点优先（比空格更像句子边界）。
  *  只影响**文本切点**，词级时间仍按英文词数 k / nEn 分配。 */
 function splitZhText(zhText, k, nEn) {
   const zh = stripLeadSpeakerTag(zhText).trim();
@@ -6573,24 +6577,28 @@ function splitZhText(zhText, k, nEn) {
   const target = Math.max(1, Math.min(len - 1, Math.round(len * k / nEn)));
   const isPunct = ch => /[，。！？；：、,.!?;:…—）》」』”’]/.test(ch || '');
   const isAlnum = ch => /[0-9A-Za-z]/.test(ch || '');
+  const isSpace = ch => ch === ' ' || ch === '\u00A0' || ch === '\u3000';
   let cut = target;
-  // ① 就近找"标点之后"：标点留在前半句
+  // ①+② 就近找「标点之后」或「空格处」：标点留在前半句
   const win = Math.max(3, Math.round(len * 0.25));
-  let best = -1, bestD = Infinity;
+  let best = -1, bestD = Infinity, bestPunct = false;
   for (let i = Math.max(1, target - win); i <= Math.min(len - 1, target + win); i++) {
-    if (!isPunct(zh[i - 1]) || isPunct(zh[i])) continue;
+    const afterPunct = isPunct(zh[i - 1]) && !isPunct(zh[i]);
+    if (!afterPunct && !isSpace(zh[i])) continue;
     const d = Math.abs(i - target);
-    if (d < bestD) { best = i; bestD = d; }
+    if (d < bestD || (d === bestD && afterPunct && !bestPunct)) {
+      best = i; bestD = d; bestPunct = afterPunct;
+    }
   }
   if (best > 0) cut = best;
-  // ② 切在英文/数字串中间 → 挪到最近的串边界
+  // ③ 切在英文/数字串中间 → 挪到最近的串边界
   else if (isAlnum(zh[cut - 1]) && isAlnum(zh[cut])) {
     let a = cut, b = cut;
     while (a > 0 && isAlnum(zh[a - 1])) a--;
     while (b < len && isAlnum(zh[b])) b++;
     cut = (cut - a <= b - cut) ? a : b;
   }
-  // ③ 兜底：不拆代理对
+  // ④ 兜底：不拆代理对
   if (cut > 0 && cut < len && /[\uDC00-\uDFFF]/.test(zh[cut]) && /[\uD800-\uDBFF]/.test(zh[cut - 1])) cut--;
   cut = Math.max(1, Math.min(len - 1, cut));
   return [zh.slice(0, cut).trim(), zh.slice(cut).trim()];
