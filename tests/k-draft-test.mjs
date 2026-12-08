@@ -30,7 +30,7 @@ assert.equal(draftKaraokeOptions({ karaokeStyle: 'invalid', karaokeBase: 'bad' }
     modelById: () => ({ id: 'fixture', engine: 'test' }), resolveAsrModel: () => ({ id: 'fixture' }), draftAllowedOf: () => true,
     projDir: id => '/isolated/' + id, fs: { mkdirSync() {} }, draftOutputPlan: async () => ({ wordLevel: true, align: false }),
     draftKaraokeOptions, FETCH_STAGE: 'fetch', writeMeta: m => { saved = m; }, readMeta: () => saved,
-    metaView: x => x, pushDraftLog() {}, normalizePart: () => 1, projectSchemeId: x => String(x || ''), startFetchJob: async (_id, opts) => { fetchOptions = opts; }, finishDraft() {},
+    metaView: x => x, pushDraftLog() {}, logTime: () => '12-09 00:00:00', normalizePart: () => 1, projectSchemeId: x => String(x || ''), startFetchJob: async (_id, opts) => { fetchOptions = opts; }, finishDraft() {},
     res: {}, sendJson: (_res, status, data) => { response = { status, data }; } };
   await vm.runInNewContext('(async()=>{' + source.slice(a,b) + '})()', ctx);
   assert.equal(response.status, 200);
@@ -50,7 +50,7 @@ assert.equal(draftKaraokeOptions({ karaokeStyle: 'invalid', karaokeBase: 'bad' }
     readMeta: () => meta, writeMeta: x => { meta = x; }, fs: { existsSync: () => true }, path,
     projDir: () => '/isolated', modelById: () => ({ id: 'fixture', name: 'fixture' }), resolveAsrModel: () => ({ id: 'fixture' }),
     draftAllowedOf: () => true, draftOutputPlan: async () => ({ wordLevel: true, align: false }), draftKaraokeOptions,
-    STAGE: { extract: 'extract' }, CONFIDENCE_MODES: ['full'], pendingAsr: new Map(), pushDraftLog() {},
+    STAGE: { extract: 'extract' }, CONFIDENCE_MODES: ['full'], pendingAsr: new Map(), pushDraftLog() {}, logTime: () => '12-09 00:00:00',
     safeDraftStep: (_id, fn) => fn(), startDraftAsr() {}, startPrepare() {},
   });
   await startDraftForExisting('p-existing', options);
@@ -69,6 +69,8 @@ function write(segments, sweep = false, style = 'k', opts, translated = true) {
     llmText: { normalizeZhPunctuation: x => x }, cast: { roleNameFor: (_map,n) => 'SPK' + n },
     ROLE_PALETTE: ['#ff0000'], kLine, escAss: kLine.escAss, realignWordsMod,
     pushDraftLog: (_id, line) => logs.push(line),
+    // server.js 的日志前缀统一走 logTime()（MM-DD HH:mm:ss），沙箱里给个固定值
+    logTime: () => '12-09 00:00:00',
   });
   const segs = structuredClone(segments);
   const info = writeSubtitle('p-write', true, segs, translated ? segs.map(() => '中文字幕') : null, opts);

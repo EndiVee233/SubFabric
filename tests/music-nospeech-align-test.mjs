@@ -53,6 +53,8 @@ function build(files, alignItems) {
     hasAlignedWords: (s) => Array.isArray(s.words) && s.words.length > 0,
     checkAsrOwner: () => {},
     pushDraftLog: (id, m) => logs.push(m),
+    // server.js 的日志前缀统一走 logTime()（MM-DD HH:mm:ss），沙箱里给个固定值
+    logTime: () => '12-09 00:00:00',
     openAiChunkRange: (c) => '[' + c.start + '-' + c.end + ']',
     realignPrep: async () => ({}),
     realignAlignBatch: async (prep, segs) => ({ items: segs.map((s, i) => alignItems[i]) }),
