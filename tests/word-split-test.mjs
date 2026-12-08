@@ -59,12 +59,8 @@ ok(w.length === 4 && j(w.map(x => x.w)) === j(['SMP,', 'I', 'plan.', 'to']), 're
   const changedText = K.recalcWords({ words: weighted, start: 0, end: 8 }, 'i can do it', 0, 8);
   ok(j(changedText) === j(weighted), '同文本重算保持已确认词级时间');
   const changedWord = K.recalcWords({ words: weighted, start: 0, end: 8 }, 'i longer do it', 0, 8);
-  ok(changedWord.length === 4
-    && Math.abs(changedWord[0].e - 8 / 11) < 1e-6
-    && Math.abs(changedWord[1].e - 56 / 11) < 1e-6
-    && Math.abs(changedWord[2].e - 72 / 11) < 1e-6
-    && changedWord[3].e === 8,
-    '改字幕即使词数不变也按新字母数重分配', j(changedWord));
+  ok(changedWord.length === 4 && j(changedWord.map(x => [x.s, x.e])) === j(weighted.map(x => [x.s, x.e])),
+    '词数不变时改词只换字，逐词时间原样保留', j(changedWord));
 }
 
 /* 拖动字幕块（只改时间、不改文本）→ 按原相对位置缩放，保住每词真实时长。
@@ -122,8 +118,9 @@ ok(j(S('a . b')) === j(['a.', 'b']), '空格+标点混合', j(S('a . b')));
   ok(same.every((w, i) => Math.abs(w.s - words[i].s) < 1e-6 && Math.abs(w.e - words[i].e) < 1e-6),
     '文本不变时保持原词时间');
   const renamed = K.recalcWords({ ...base, words, text: base.text }, 'We just got24 iron', 1, 3);
-  ok(renamed.length === words.length && renamed.some((w, i) => Math.abs(w.e - words[i].e) > 1e-6),
-    '词数不变但文本改变时按新字母数重分配');
+  ok(renamed.length === words.length
+    && renamed.every((w, i) => Math.abs(w.s - words[i].s) < 1e-6 && Math.abs(w.e - words[i].e) < 1e-6),
+    '词数不变但文本改变时也保持原词时间');
   const changed = K.recalcWords({ ...base, words, text: base.text }, 'We got 24 iron today now', 1, 3);
   ok(changed.length === 6 && changed[0].s === 1 && changed.at(-1).e === 3,
     '词数变化后仍按现有分配策略铺满句时长');
