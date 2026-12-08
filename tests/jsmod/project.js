@@ -4249,7 +4249,21 @@ async function renderAsrModels(providedStatus = null) {
         ffState = '<span class="sm-state">检测中…</span>';
       }
       const ffmpegCard = `<div class="sm-model sf-prerequisite"><div class="sm-head"><span class="sm-name">ffmpeg</span>${ffState}${ffBtn}</div>${ffDesc}</div>`;
-      rows = ffmpegCard + `<div class="sm-model sf-prerequisite"><div class="sm-head"><span class="sm-name">Python</span><span class="sm-state${py?.ok ? ' ok' : ''}">${esc(pyStatus)}</span>${pyButton}</div><details class="sf-settings-details sf-details-anim"${GROUP_OPEN.get('python-options') ? ' open' : ''}><summary>Python 路径设置</summary><div class="sf-details-body"><code>${esc(pyExe || '(未定)')}</code><div class="sf-prerequisite-actions"><button type="button" class="btn btn-mini sm-pyset">指定其他 Python…</button><button type="button" class="btn btn-mini sm-pyreset">用回默认</button></div><div class="sm-pymsg" role="status"></div></div></details></div>`;
+      /* yt-dlp 前置：从链接新建项目时用它下载视频。它不随程序打包（版本会冻结），
+       * 独立放在 asr/ytdlp/，这里显示真实版本并能一键从 PyPI 更新。 */
+      const yt = d.ytdlp || null;
+      let ytState, ytBtn = '', ytDesc = '';
+      if (!yt) {
+        ytState = '<span class="sm-state">检测中…</span>';
+      } else if (yt.update && yt.update.running) {
+        ytState = `<span class="sm-state running">更新中…${yt.update.message ? ' · ' + esc(yt.update.message) : ''}</span>`;
+      } else {
+        ytState = `<span class="sm-state${yt.ok ? ' ok' : ''}">${yt.ok ? '✓ ' + esc(yt.version || '已安装') : '未安装'}</span>`;
+        ytBtn = '<button type="button" class="btn btn-mini sm-ytupdate">更新</button>';
+        ytDesc = `<div class="sm-desc" style="margin-top:6px">外置组件 · <code>${esc(yt.dir || '')}</code>，不随程序更新。${yt.update && yt.update.message ? esc(yt.update.message) : ''}</div>`;
+      }
+      const ytCard = `<div class="sm-model sf-prerequisite"><div class="sm-head"><span class="sm-name">yt-dlp</span>${ytState}${ytBtn}</div>${ytDesc}</div>`;
+      rows = ffmpegCard + ytCard + `<div class="sm-model sf-prerequisite"><div class="sm-head"><span class="sm-name">Python</span><span class="sm-state${py?.ok ? ' ok' : ''}">${esc(pyStatus)}</span>${pyButton}</div><details class="sf-settings-details sf-details-anim"${GROUP_OPEN.get('python-options') ? ' open' : ''}><summary>Python 路径设置</summary><div class="sf-details-body"><code>${esc(pyExe || '(未定)')}</code><div class="sf-prerequisite-actions"><button type="button" class="btn btn-mini sm-pyset">指定其他 Python…</button><button type="button" class="btn btn-mini sm-pyreset">用回默认</button></div><div class="sm-pymsg" role="status"></div></div></details></div>`;
     }
     // 各任务 key: model:<id> / runtime / runtime:crispasr / diarize（运行时按 runtimeKey 取，服务端给）
     /* ── 按系列分组（设计稿 ②「可折叠 + 硬件感知」）──
@@ -4456,6 +4470,19 @@ async function renderAsrModels(providedStatus = null) {
         const msgEl = $('#sf-asr-message') || $('#st-msg'); msgEl.textContent = '✗ 下载启动失败: ' + String((e && e.message) || e); msgEl.classList.add('err');
       }
       // 轮询靠 renderAsrModels 的既有循环（它每秒重画一次，会读到新的 ffmpeg.download 状态）
+      renderAsrModels();
+    }));
+    box.querySelectorAll('.sm-ytupdate').forEach(b => b.addEventListener('click', async () => {
+      b.disabled = true; b.textContent = '更新中…';
+      try {
+        const r = await (await fetch('/api/asr/ytdlp/update', { method: 'POST' })).json();
+        const msgEl = $('#sf-asr-message') || $('#st-msg');
+        if (r.error) { msgEl.textContent = '✗ ' + r.error; msgEl.classList.add('err'); }
+        else { msgEl.textContent = '正在从 PyPI 更新 yt-dlp，完成后上方显示新版本号'; msgEl.classList.remove('err'); }
+      } catch (e) {
+        const msgEl = $('#sf-asr-message') || $('#st-msg'); msgEl.textContent = '✗ 更新启动失败: ' + String((e && e.message) || e); msgEl.classList.add('err');
+      }
+      // 复用既有的每秒重画循环（renderAsrModels），读到新的 ytdlp.version / update.running
       renderAsrModels();
     }));
     box.querySelectorAll('.sm-nemoinstall').forEach(b => b.addEventListener('click', async () => {

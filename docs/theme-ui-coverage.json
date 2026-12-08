@@ -514,7 +514,7 @@
     },
     {
       "file": "editor/js/ass.js",
-      "sha256": "4a3b77dfb6ec0cb39dec1adf215963a79badf792863d5dec94d1d26717c2f2ef",
+      "sha256": "257b0dfe6adb077e1e24b7c0fd75bf4a2cb2a3a4e363c238fb3e895cda589feb",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -999,7 +999,7 @@
     },
     {
       "file": "editor/js/karaoke.js",
-      "sha256": "64ab212de17eb70ee16d29bd98d506f0ece0dd5d4ab7e143c332ffa39daddb84",
+      "sha256": "5e44c7d81cb78865378f8810006bc404a090ab94164ee229f3ffc1d64fd6e942",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -1379,7 +1379,7 @@
     },
     {
       "file": "editor/js/project.js",
-      "sha256": "73718b58369b797a5a0f97a7d7a847345d4f76a5caf2ecfda1bff8f371700630",
+      "sha256": "ac0314f028eb31ee43b46562acc3e6a9be8163c6114248ba22485be775925bb8",
       "ids": [],
       "dynamicIds": [
         "${esc(a.id)}",
@@ -1668,71 +1668,59 @@
           "method": "innerHTML"
         },
         {
-          "line": 4258,
+          "line": 4272,
           "method": "innerHTML"
         },
         {
-          "line": 4380,
+          "line": 4394,
           "method": "innerHTML"
         },
         {
-          "line": 4387,
+          "line": 4401,
           "method": "replaceChildren"
         },
         {
-          "line": 4723,
+          "line": 4750,
           "method": "replaceChildren"
         },
         {
-          "line": 4747,
+          "line": 4774,
           "method": "replaceChildren"
         },
         {
-          "line": 4748,
+          "line": 4775,
           "method": "createElement"
         },
         {
-          "line": 4801,
+          "line": 4828,
           "method": "innerHTML"
         },
         {
-          "line": 4921,
+          "line": 4948,
           "method": "innerHTML"
         },
         {
-          "line": 4922,
+          "line": 4949,
           "method": "innerHTML"
         },
         {
-          "line": 4937,
+          "line": 4964,
           "method": "innerHTML"
         },
         {
-          "line": 5031,
+          "line": 5058,
           "method": "createElement"
         },
         {
-          "line": 5303,
+          "line": 5330,
           "method": "innerHTML"
         },
         {
-          "line": 5305,
+          "line": 5332,
           "method": "createElement"
         },
         {
-          "line": 5307,
-          "method": "innerHTML"
-        },
-        {
-          "line": 5866,
-          "method": "innerHTML"
-        },
-        {
-          "line": 5870,
-          "method": "innerHTML"
-        },
-        {
-          "line": 5888,
+          "line": 5334,
           "method": "innerHTML"
         },
         {
@@ -1740,31 +1728,43 @@
           "method": "innerHTML"
         },
         {
-          "line": 5944,
+          "line": 5897,
           "method": "innerHTML"
         },
         {
-          "line": 6154,
+          "line": 5915,
+          "method": "innerHTML"
+        },
+        {
+          "line": 5920,
+          "method": "innerHTML"
+        },
+        {
+          "line": 5971,
+          "method": "innerHTML"
+        },
+        {
+          "line": 6181,
           "method": "createElement"
         },
         {
-          "line": 6795,
+          "line": 6822,
           "method": "innerHTML"
         },
         {
-          "line": 6936,
+          "line": 6963,
           "method": "innerHTML"
         },
         {
-          "line": 6936,
+          "line": 6963,
           "method": "innerHTML"
         },
         {
-          "line": 7188,
+          "line": 7215,
           "method": "innerHTML"
         },
         {
-          "line": 7205,
+          "line": 7232,
           "method": "innerHTML"
         }
       ],
@@ -2360,7 +2360,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "44a78e4a9b3877d74f69e981169466ac6582541bbd04a7b8a1e8e6172e75b04c",
+      "sha256": "9957ef68aba28335ab13d64f6091c1caf374b94b45240afcd0b2ba571716fde9",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],

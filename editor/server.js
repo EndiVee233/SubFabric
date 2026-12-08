@@ -137,8 +137,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.5.20.1'; // 产品显示版本
-const APP_FILE_VERSION = '1.5.20.1'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.5.20.2'; // 产品显示版本
+const APP_FILE_VERSION = '1.5.20.2'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -8654,7 +8654,10 @@ function startPrepare(id, videoPath, mode) {
       const values = style.values.slice(); values[style.format.indexOf('name')] = zhStyle;
       inserts.set(style.lineIdx, 'Style: ' + values.join(','));
     }
-    const text = raw.flatMap((line, i) => inserts.has(i) ? [line, inserts.get(i)] : [line]).join(source.eol);
+    /* 末尾补行尾：raw 是按原文 split 出来的，原文若本来就没有结尾换行（历次落盘留下的
+     * "末行缺 LF"），join 回去也补不上；这里统一保证最后一条 Dialogue 后面有换行。 */
+    const joined = raw.flatMap((line, i) => inserts.has(i) ? [line, inserts.get(i)] : [line]).join(source.eol);
+    const text = joined.endsWith(source.eol) ? joined : joined + source.eol;
     const tmp = source.file + '.' + crypto.randomUUID() + '.tmp';
     try { fs.writeFileSync(tmp, text, { flag: 'wx' }); fs.renameSync(tmp, source.file); }
     finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }

@@ -2585,6 +2585,24 @@ Electron ASAR 中四个程序模块逐字节等于固定源码，归档仅含它
 
 ### 当前主链路：Electron + NSIS
 
+- **beta 1.5.20.2（2026-12-08，已完成且已验证：定向范围）**：ASS 写出格式收敛到 `joinAssLines()` ——
+  `[Events]` 段内不再写空白行、文件末尾一律补行尾（`serialize` / 预览 / 三个导出同口径，服务端译文落盘也补行尾，
+  详见 §7「ASS 写出去的形状」）。修的就是「稿件 480 的 ASS 格式复现记录」里那两处：逐版本多出的 0 字节裸行、
+  末行缺 LF。构建 `SubFabric-1.5.20.2-setup.exe` 158,649,738 字节，SHA-256
+  `bcd9eb86830f74ae6f402acc6f625e2f9d33681248ec687e876ac0d8dbfc5be4`；123 个载荷文件 SHA-256 与源码一致、
+  0 缺 0 不符，随包 Node `v22.23.4`。本机覆盖安装：数据（`.maintenance`/`.profile`/`asr`/`projects`/`videos`/
+  `logs`/`tools`/`editor`/`cache`/`backups`/`browser-profile`，100,298 个文件、73.42 GB）先移出安装目录，
+  `/S` 静默安装后按目录重命名移回，前后文件数与总体积一致；安装后 `resources/backend/manifest.json` 的
+  123 个文件逐个复核通过，`/api/version` 返回 `beta 1.5.20.2`、`vendorOk:true`。
+  **安装器注意**：`/S --updated` 在本机返回 `-1`（不落盘），纯 `/S` 正常；不给 `/D=` 时按
+  `HKCU\Software\<appId>` 的 `InstallLocation` 复用 `D:\SubFabric`，避免 `/D=` 掉反斜杠的老问题。
+  **构建环境注意**：本机 `http_proxy/https_proxy` 指向本地代理，electron-builder 拉二进制会 502；要
+  `env -u http_proxy -u https_proxy ... NO_PROXY='*'` 并设
+  `ELECTRON_MIRROR=https://cdn.npmmirror.com/binaries/electron/`、`ELECTRON_CUSTOM_DIR=<版本>`、
+  `ELECTRON_BUILDER_BINARIES_MIRROR=https://cdn.npmmirror.com/binaries/electron-builder-binaries/` 才能构建。
+  本轮未复测真实模型推理、GPU 与媒体导出；GUI 窗口启动在本会话沙箱内无法验证（便携副本与安装版都在
+  `requestSingleInstanceLock` 处直接退出，属环境限制，与构建无关）。
+
 - **beta 1.5.20.1（2026-12-04，已完成且已验证）**：Windows x64 NSIS 构建覆盖在线获取开关、
   导入链接建稿、后台补下载视频、本地优先播放与全依赖国内镜像回退。本地全量 JS 221 通过 / 14 部分 / 0 失败；
   GitHub CI 通过（主题渲染首轮 Chrome 启动失败，仅重跑失败任务后通过）。
@@ -2614,9 +2632,9 @@ Electron ASAR 中四个程序模块逐字节等于固定源码，归档仅含它
   输出 `build/electron-stage/{payload,manifest.json,node.exe}`；随包真实 Node 限定 22.12+ 的 22.x
   （当前 `22.22.2`，可用 `SUBFABRIC_NODE` 指定），manifest 记录版本与逐文件 SHA-256。
 - **产品与版本**：产品 `SubFabric`，appId `com.endivee233.subfabric`；
-  `APP_VERSION = 'beta 1.5.20.1'`、`APP_FILE_VERSION = '1.5.20.1'`、npm version `1.5.20-beta.1`。
+  `APP_VERSION = 'beta 1.5.20.2'`、`APP_FILE_VERSION = '1.5.20.2'`、npm version `1.5.20-beta.2`。
   `stage.mjs` 检查子包与后端版本匹配；安装文件名配置同步为
-  `build/electron/build-<id>/SubFabric-1.5.20.1-setup.exe`；`build/electron/latest-build.json`
+  `build/electron/build-<id>/SubFabric-1.5.20.2-setup.exe`；`build/electron/latest-build.json`
   记录最新成功安装包路径与 SHA-256，版本推进沿用下述四段规则。
   旧 `.iss` 版本仅在构建旧链路时同步，不是 Electron 主构建入口。
 - **可自动更新的 Release**：发布 `v<主>.<次>.<补丁>` 或 `v<主>.<次>.<补丁>-beta.<序号>`，
@@ -3024,6 +3042,25 @@ Bilibili 公共样本播放 1080p25。测试覆盖入房前拒绝访问、批准
 - 两色都可自定义：已唱色复用「逐词高亮色」全链路，未唱默认色是同款选择器（无角色行才生效）。
 - 角色换色改 `\2c`、全局换高亮色改 `\1c`，且**绝不碰 k 行行首的 `\1c/\c`**（那是已唱色，不是角色色）。
 - 唯一观感差异：颜色模式是"当前词瞬时高亮、空档可熄灭"，k 模式是**高亮累积、唱过不灭**（标准卡拉OK观感）。
+
+### ASS 写出去的形状（2026-12-08）
+
+- **约定**：`AssDoc.serialize()` 与预览快照（`previewMulti`）共用一个 `joinAssLines()`；
+  `[Events]` 段内**不写空白行**，整份文件**末尾一定补一个行尾**（CRLF，与存储一致）。
+- **来源**：「稿件 480 的 ASS 格式复现记录」逐版本比对（v6963/v6964 正常，v6965 起每版都带）指出两个
+  检查点：字幕区多出一条 0 字节裸行、最后一条 Dialogue 结尾没有换行（末行 `53148 缺 LF`）。
+  实测本机该稿件（`p-mxajphja-g3p5o`，53148 条事件）与报告完全对上：`[Events]` 内 1 条空行、
+  文件末尾无换行；修复后逐行比对只有这两处变化，事件文本/时间/色标一条不差。
+- **为什么空行必须删**：ASS 规范里段的范围只由下一个 `[节名]` 决定，段内空行**没有语义**；
+  但按"空行分隔记录"解析的工具会把它当分隔符，把一句话的逐词切片拆成两条字幕。
+  文件一旦带上它就会被原样保存、跟着每一版往下传，所以在序列化这一层统一收敛（幂等）。
+- **为什么行尾必须有**：旧实现 `lines.join('\r\n')` 在原文以换行结尾时，split 出来的最后那个空串
+  会被过滤掉，于是"最后一条 Dialogue 没有行尾"，再合并时补不回来。
+- **同一口径的其它写出点**：`buildCleanAss` / `buildSpeakerAss` / `buildLangAss`（导出）一并补行尾；
+  服务端 `patchSubtitleTranslations` 落盘前补行尾。`writeSubtitle`（初稿生成器）本来就是
+  每行一个 `\n`、末行有换行，不用改。
+- **回归**：`tests/ass-serialize-format-test.mjs` 钉住「段内无空行 / 末尾有行尾 / 段间空行保留 /
+  事件逐字不变 / 序列化幂等 / 导出与预览同口径」。
 
 ### 特效兼容（Glow / Fade / Grow）
 

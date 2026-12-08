@@ -1403,7 +1403,7 @@ export function buildCleanAss(doc, sentences) {
       start: sent.start, end: sent.end, text: ev.text
     });
   });
-  return head.concat(body).join('\r\n');
+  return head.concat(body).join('\r\n') + '\r\n';   // 末尾留行尾（导出文件末行不能没有换行）
 }
 
 /** 按说话人筛选后的原始 ASS：保留 ASS 头/样式，逐句展开**全部词级事件**。
@@ -1423,7 +1423,7 @@ export function buildSpeakerAss(doc, sentences) {
       text: ev.text,
     })).filter(Boolean);
   });
-  return head.concat(body).join('\r\n');
+  return head.concat(body).join('\r\n') + '\r\n';   // 末尾留行尾（导出文件末行不能没有换行）
 }
 
 /** 按语言筛选后的 ASS：同样保留一句的全部词级事件，避免英文逐词只剩首词。 */
@@ -1439,7 +1439,7 @@ export function buildLangAss(doc, sentences, wordStyle, lang) {
       end: ev.end != null ? ev.end : sent.end,
       text: ev.text,
     })));
-  return head.concat(body).join('\r\n');
+  return head.concat(body).join('\r\n') + '\r\n';   // 末尾留行尾（导出文件末行不能没有换行）
 }
 
 /** 去掉一行的内联标签，只留**纯文本**：颜色覆盖标签(`{\c&H..&}`/`{\c}`/`{\1c..}`)、行首说话人名字

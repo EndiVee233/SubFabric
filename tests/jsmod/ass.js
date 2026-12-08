@@ -4,6 +4,39 @@ import { parseTimeAss, fmtTimeAss } from './util.js';
 /** 严格合法的 ASS 时间: h:mm:ss.cc (小数固定 2 位) */
 const ASS_TIME_RE = /^\d+:\d{1,2}:\d{2}[.,]\d{2}$/;
 
+/** 行数组 → ASS 文本（serialize / 预览共用同一套「写出去的形状」）。
+ *
+ * 两条硬约定来自「稿件 480 的 ASS 格式复现记录」的两个检查点 ——
+ * 那份稿子每存一次都带这两个毛病，逐版本比对后发现它们只在**写文件**这一层出现，
+ * 所以统一收敛到这儿，别在各个调用点各修一遍：
+ *
+ *  ① **`[Events]` 段里不写空白行**。原先只要源文件（导入的稿件、别家工具导出的文件、
+ *     手工编辑过的副本）里有一条 0 字节的裸行落在两条 Dialogue 之间，它就会被
+ *     原样保存在 `this.lines` 里、跟着每次序列化一路带下去 —— 严格按"空行分隔记录"
+ *     解析的工具会把一句话的逐词切片拆成两条字幕（实测量：480 号稿 v6965 起，
+ *     每版都在第 39255/44882 行前后多出这么一条）。
+ *     ASS 规范里空行在段内**没有任何语义**（段的范围只由下一个 `[节名]` 决定），
+ *     删掉不影响任何播放器/解析器的结果。
+ *  ② **文件末尾补一个行尾**。旧实现是 `lines.filter(l => l !== null).join('\r\n')`：
+ *     `text.split()` 在原文以换行结尾时会多出一个空串元素，join 回来正好是那个行尾；
+ *     可这份空串一旦被上面的 ①（或 `null` 过滤）吃掉，"最后一条 Dialogue 末尾没有换行"
+ *     就再也补不回来了。现在无论输入怎样，输出末尾一定有行尾。
+ *
+ * 其它段的空行（`[Script Info]` 与 `[V4+ Styles]` 之间那种分隔）**保留** —— 那是 ASS 惯例。 */
+function joinAssLines(lines) {
+  const out = [];
+  let section = '';
+  for (const line of lines) {
+    if (line === null) continue;                        // 被删除的事件
+    const sec = /^\s*\[(.+)\]\s*$/.exec(line);
+    if (sec) { section = sec[1].trim().toLowerCase(); out.push(line); continue; }
+    if (section === 'events' && !String(line).trim()) continue;   // 字幕区空白行
+    out.push(line);
+  }
+  while (out.length && !String(out[out.length - 1]).trim()) out.pop();   // 尾部空行
+  return out.length ? out.join('\r\n') + '\r\n' : '';
+}
+
 export function isAssSubtitle(text, name = '') {
   if (/\.(?:ass|ssa)$/i.test(String(name || ''))) return true;
   const source = String(text || '').replace(/^\uFEFF/, '');
@@ -466,7 +499,7 @@ export class AssDoc {
   }
 
   serialize() {
-    return this.lines.filter(l => l !== null).join('\r\n');
+    return joinAssLines(this.lines);
   }
 
   /** 临时预览快照：仅替换该句的输出事件；原始事件、行号及导出内容均不变。 */
@@ -507,7 +540,7 @@ export class AssDoc {
       if (jobs.some(j => j.indices.has(idx))) continue;   // 被替换掉的原事件不输出
       if (this.lines[idx] !== null) out.push(this.lines[idx]);
     }
-    return out.join('\r\n');
+    return joinAssLines(out);
   }
 
   previewSentence(sentence, safeText) {
