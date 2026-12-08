@@ -26,6 +26,13 @@
  *  - **断点续跑**：每批成功就通过 opts.saveCheckpoint 落盘，重试/服务重启后按词表指纹跳过做过的批次 ——
  *    1.2 万词 = 52 批，重跑一遍要几分钟、几十次模型调用，不能每次重试都从头来。
  *  - 防小模型抽风: 标点密度合理性校验（每词都加逗号 → 判失败重试/拆批），见 llm-text.js 的 punctPairsSane。
+ *  - **碎片 token 必然被连写**（2026-12-06 修）：词表里的 `%` `,000` `-ing` `'all` 是 whisper 从
+ *    `100 %` / `1,000` / `Elytra-ing` / `y'all` 里切出来的，模型只会写成 `100%`，不会把 `%` 当单词复述。
+ *    旧实现要求逐词全等，于是 200 多词里只有这一格对不上也整批判废，同一批每次都失败。
+ *    现在 `joinedCut` 允许把连写 token 拆回两个词，但**必须两半都逐字对上相邻源词**才拆。
+ *  - **复读/漏词只在最后一次重试给额度**（skip 2 / repeat 2）：模型偶尔把刚说过的词又复述一遍、
+ *    或整词漏掉（实测把独立的 "Locked." 当非台词丢了）。漏掉的词仍留在词表里，只是没拿到标点，
+ *    字幕文字不会少 —— 所以宁可带着这点偏差走下去，也不要让整份稿子停在某一批。
  *  - 输出被 max_tokens 截断（finish_reason=length）→ **直接拆批**（换同样提示词重试必然再失败）。
  *
  * 本模块保持纯净（不碰 fs / 子进程 / 网络），chat 函数由调用方注入 —— 可单测。
@@ -50,6 +57,11 @@ const PAUSE_SPLIT = 0.6;         // 视为"天然句界"的词间停顿（秒）
 const MAX_WORDS_PER_CUE = 30;    // 单句词数上限（超了软折/硬切）
 const MAX_SEC_PER_CUE = 10;      // 单句时长上限
 const MIN_SPLIT_WORDS = 40;      // 拆批下限：少于这么多词就别再拆了
+/* 容错额度（只在最后一次重试生效）：允许模型整词漏掉几个、或把刚说过的词多复述几次。
+ * 实测一份 4 小时稿子里，模型分别漏过 1 个词、多复读过 1~2 个词；给 2 格够用，
+ * 再多就该当成"这一段模型没照着原词复述"直接判失败重采样。 */
+const RESEG_SKIP_BUDGET = 2;
+const RESEG_REPEAT_BUDGET = 2;
 
 /** 首尾剥离用的标点（不含撇号 —— don't / it's 不能拆） */
 const STRIP_RE = /^[.,!?;:…—–\-"(){}[\]«»“”«»]+|[.,!?;:…—–\-"(){}[\]«»“”]+$/g;
@@ -57,6 +69,43 @@ const STRIP_RE = /^[.,!?;:…—–\-"(){}[\]«»“”«»]+|[.,!?;:…—–\-
 /** 剥掉一个词 token 首尾的标点；全剥光返回 ''（独立标点 token） */
 function cleanWordText(t) {
   return String(t || '').trim().replace(STRIP_RE, '');
+}
+
+/** 比对用的归一词：去首尾标点（含引号括号）再转小写。
+ *  模型不必逐字大小写一致，也不该因为句末多一个引号就判整批不可用。 */
+function cleanTokenText(token) {
+  return String(token || '')
+    .replace(/^[.,!?;:…—–\-"'“”‘’(){}\[\]«»]+/, '')
+    .replace(/[.,!?;:…—–\-"'“”‘’(){}\[\]«»]+$/, '')
+    .toLowerCase();
+}
+
+/**
+ * 连写还原：模型把两个源词写成一个 token（「100」+「%」→「100%」、
+ * 「1」+「000」→「1,000」、「Elytra」+「ing」→「Elytra-ing」）。
+ *
+ * 为什么必须有这一步：源词表里的「%」「000」「ing」是 whisper 从 `100 %` / `1,000` /
+ * `Elytra-ing` 里切出来的碎片 token，任何模型都不可能把它们当独立单词复述一遍 ——
+ * 于是同一批 200 多个词全部对得上、只有这一格对不上，整批判「未返回本批可用的标点」，
+ * 3 次重试都拿到同样的连写，重试等于重复同一个结果（实测 4 小时稿子卡死在第 35 批）。
+ *
+ * 只有**切开后前段等于本格原词、后段等于下一格原词**才返回切点；否则 -1。
+ * 不能放宽成"遇到数字/符号就切"：那会把改写过的词也收进来，词与时间轴立刻错位。
+ */
+function joinedCut(token, head, tail) {
+  if (!head || !tail) return -1;
+  let glue = -1;
+  for (let p = 1; p < token.length; p++) {
+    if (cleanTokenText(token.slice(0, p)) !== head || cleanTokenText(token.slice(p)) !== tail) continue;
+    if (glue < 0) glue = p;
+    const mark = token[p - 1];
+    if (!/[.,!?;:…]/.test(mark)) continue;
+    /* 数字之间的 , . 是千分位/小数点（1,000 / 3.14），属于后一段，不能当句读贴回前词；
+     * 其余位置的标点（Wait,Go / Yes.No）是模型补的断句，留给前一段。 */
+    if (/[0-9]/.test(token[p - 2] || '') && /[0-9]/.test(token[p] || '')) continue;
+    return p;
+  }
+  return glue;
 }
 
 // 只修复较明确的「小写英文词 + 至少两位数字」粘连（如 got24）；
@@ -185,27 +234,32 @@ function parsePunctReply(content, n, marks = SENT_PUNCT) {
 }
 
 /**
- * 解析模型直接返回的「原词 + 标点」纯文本。
+ * 解析模型直接返回的「原词 + 标点」纯文本（内部实现，返回 { pairs, repairs, mismatch }）。
  *
  * 这是分句的首选格式：模型只需把输入词按原顺序复述一遍，并在词后补
  * `, . ? !`，程序再按词序映射回逐词时间轴。JSON 标点对仍由
  * parsePunctReply 兼容解析，便于旧模型/缓存平滑过渡。
+ *
+ * 解析不过时不再只回 null：`mismatch` 带上第一格失配（全局词号 + 原词 + 模型 token），
+ * 调用方据此把"未返回本批可用的标点"说清楚；`repairs` 记录本次做过哪些还原
+ * （连写 / 复读 / 漏词），供日志核对。
  */
-function parsePunctTextReply(content, words, lo, hi, marks = SENT_PUNCT) {
+function parsePunctCore(content, words, lo, hi, marks = SENT_PUNCT, opts = {}) {
   const { stripReasoning } = require('./llm-text.js');
   let text = stripReasoning(content);
   text = text.replace(/```(?:text|plaintext|markdown)?/gi, '').replace(/```/g, '').trim();
-  if (!text) return null;
+  const none = (mismatch) => ({ pairs: null, repairs: [], mismatch });
+  if (!text) return none(null);
   const src = (words || []).slice(lo, hi);
-  if (!src.length) return null;
+  if (!src.length) return none(null);
 
-  const clean = (token) => String(token || '')
-    .replace(/^[.,!?;:…—–\-"'“”‘’(){}\[\]«»]+/, '')
-    .replace(/[.,!?;:…—–\-"'“”‘’(){}\[\]«»]+$/, '')
-    .toLowerCase();
   const tokens = text.match(/\S+/g) || [];
-  const pairs = [];
-  let si = 0;
+  const pairs = [], repairs = [];
+  /* 容错额度只在最后一次重试由 askBatch 给出（skip = 允许漏掉的源词数，
+   * repeat = 允许丢掉的"复读"token 数）；解析连写不需要额度。 */
+  let skip = Math.max(0, Number(opts.skip) || 0);
+  let repeat = Math.max(0, Number(opts.repeat) || 0);
+  let si = 0, mismatch = null;
   for (let oi = 0; oi < tokens.length; oi++) {
     let token = tokens[oi];
     // 容忍模型顺手保留输入编号："12. word" / "12 word"。
@@ -213,7 +267,7 @@ function parsePunctTextReply(content, words, lo, hi, marks = SENT_PUNCT) {
     // 明明复述正确的时间词对不上，整批被判不可用，且换模型重试也一样失败。
     const numbered = token.match(/^\d+[.):、：-](?=\S)/);
     if (numbered && si < src.length
-      && clean(token.slice(numbered[0].length)) === clean(src[si].word)) token = token.slice(numbered[0].length);
+      && cleanTokenText(token.slice(numbered[0].length)) === cleanTokenText(src[si].word)) token = token.slice(numbered[0].length);
     if ((/^\d+$/.test(token) || /^\d+[.):、：-]$/.test(token))
       && si < src.length && Number(token.replace(/[.):、：-]$/, '')) === lo + si) continue;
     // 独立标点 token 贴回前一个词；模型偶尔会把句号单独换行。
@@ -221,28 +275,66 @@ function parsePunctTextReply(content, words, lo, hi, marks = SENT_PUNCT) {
       if (si > 0) pairs.push([lo + si - 1, trailingPunctuation(token, marks)]);
       continue;
     }
-    if (si >= src.length) return null;
-    const expected = clean(src[si].word);
-    if (marks === EXTREME_PUNCT && clean(token) !== expected) {
-      // Recover joined output such as "Wait,go!" only if the prefix is the exact source word.
-      const cut = [...token.matchAll(/[,.;:?!…—–]+(?=\p{L}|\d)/gu)]
-        .find(mark => clean(token.slice(0, mark.index)) === expected);
-      if (cut) {
-        const next = cut.index + cut[0].length;
-        tokens.splice(oi + 1, 0, token.slice(next));
-        token = token.slice(0, next);
+    if (si >= src.length) { mismatch = { index: lo + si, expected: '', token }; return { pairs: null, repairs, mismatch }; }
+    let expected = cleanTokenText(src[si].word);
+    if (cleanTokenText(token) !== expected) {
+      /* ② 连写：两半都对上源词才拆（见 joinedCut） */
+      const cut = joinedCut(token, expected, si + 1 < src.length ? cleanTokenText(src[si + 1].word) : '');
+      if (cut > 0) {
+        tokens.splice(oi + 1, 0, token.slice(cut));
+        repairs.push(`连写「${token}」`);
+        token = token.slice(0, cut);
+      } else {
+        /* ③ 漏词：当前 token 已经对上了后面第 1~2 个源词，说明中间几格被模型漏掉了。
+         * 漏掉的词仍留在词表里（只是没拿到标点），字幕文字不会少。
+         * 先试漏词再试复读：复读 tokens 天生能和"最近 3 个词"对上，先试复读会把
+         * 本该跳过的源词留成没标点的一部分，反而对不齐后半段。 */
+        let jump = 0;
+        for (let k = 1; k <= 2 && k <= skip && si + k < src.length; k++) {
+          if (cleanTokenText(token) === cleanTokenText(src[si + k].word)) { jump = k; break; }
+        }
+        if (jump) {
+          repairs.push(`漏词「${src.slice(si, si + jump).map(w => w.word).join(' ')}」`);
+          skip -= jump;
+          si += jump;
+          expected = cleanTokenText(src[si].word);      // 跳过去的这几格不再参与比对
+        } else {
+          /* ① 复读：模型把刚复述过的词又重复一遍（"I got one, I got one, I got one"）。
+           * 只认「与最近 3 个已对上源词之一相同」，丢掉这个重复 token、不消耗源词。 */
+          const recent = src.slice(Math.max(0, si - 3), si).map(w => cleanTokenText(w.word));
+          if (repeat > 0 && recent.length && recent.includes(cleanTokenText(token))) {
+            repeat--;
+            repairs.push(`复读「${token}」`);
+            continue;
+          }
+        }
+      }
+      if (cleanTokenText(token) !== expected) {
+        mismatch = { index: lo + si, expected: src[si].word, token: tokens[oi] };
+        return { pairs: null, repairs, mismatch };
       }
     }
-    if (clean(token) !== expected) return null;
     const p = trailingPunctuation(token, marks);
     if (p) pairs.push([lo + si, p]);
     si++;
   }
-  if (si !== src.length || !pairs.length) return null;
+  if (si !== src.length) {
+    /* 句尾漏词：剩余不超过额度时照收（同样只是没有标点） */
+    const rest = src.length - si;
+    mismatch = { index: lo + si, expected: src[si].word, token: '' };
+    if (!skip || rest > skip) return { pairs: null, repairs, mismatch };
+    repairs.push(`句尾漏词「${src.slice(si).map(w => w.word).join(' ')}」`);
+  }
+  if (!pairs.length) return { pairs: null, repairs, mismatch };
   // 同一个词若同时出现尾随和独立标点，保留第一次出现的标点。
   const seen = new Map();
   for (const [i, p] of pairs) if (!seen.has(i)) seen.set(i, p);
-  return [...seen.entries()].sort((a, b) => a[0] - b[0]);
+  return { pairs: [...seen.entries()].sort((a, b) => a[0] - b[0]), repairs, mismatch: null };
+}
+
+/** 兼容入口：只返回标点对（连写还原总是开着，漏词/复读不给额度）。 */
+function parsePunctTextReply(content, words, lo, hi, marks = SENT_PUNCT) {
+  return parsePunctCore(content, words, lo, hi, marks).pairs;
 }
 
 /** 把标点贴回词上（词尾直接拼，"pearl" → "pearl,"） */
@@ -475,18 +567,35 @@ const MAX_RESEG_TOKENS = 131072;
 /* 思考几万字的批次远超默认 120s，按后台任务放宽，避免思考没写完就被掐断。 */
 const RESEG_TIMEOUT_MS = 300000;
 
-/** 只接受本区间内可映射回原词的标点。密集逗号可以丢弃，句末标点仍须来自模型。 */
-async function askBatch(chat, words, lo, hi, prompt, maxTokens, extreme) {
+/** 只接受本区间内可映射回原词的标点。密集逗号可以丢弃，句末标点仍须来自模型。
+ *  tolerate = true 时（只给最后一次重试）给"复读/漏词"各 2 格额度：
+ *  标点略偏也比整份稿子停在某一批强，而且漏掉的词仍在词表里，字幕文字不会少。 */
+async function askBatch(chat, words, lo, hi, prompt, maxTokens, extreme, tolerate = false) {
   const marks = extreme ? EXTREME_PUNCT : SENT_PUNCT;
   const list = words.slice(lo, hi).map((w, k) => (lo + k) + ' ' + w.word).join('\n');
   const content = await chat([{ role: 'system', content: prompt }, { role: 'user', content: list }],
     { maxTokens, kind: 'reseg', timeoutMs: RESEG_TIMEOUT_MS });
-  const pairs = parsePunctTextReply(content, words, lo, hi, marks)
+  const exact = parsePunctCore(content, words, lo, hi, marks);
+  let pairs = exact.pairs
     || parsePunctReply(content, words.length, marks)?.filter(([i]) => i >= lo && i < hi);
-  if (!pairs?.length) throw new LlmError('未返回本批可用的标点', 'format');
-  if (extreme || punctPairsSane(pairs, hi - lo)) return { pairs };
+  let repairs = exact.repairs;
+  if (!pairs && tolerate) {
+    const soft = parsePunctCore(content, words, lo, hi, marks, { skip: RESEG_SKIP_BUDGET, repeat: RESEG_REPEAT_BUDGET });
+    if (soft.pairs) { pairs = soft.pairs; repairs = soft.repairs; }
+  }
+  if (!pairs?.length) {
+    /* 带上第一格失配：只说"未返回本批可用的标点"，排查时根本看不出是模型没给标点，
+     * 还是像这次一样词表里有个它不可能独立复述的碎片 token（实测排查花了 2 小时）。 */
+    const m = exact.mismatch;
+    const detail = m && m.expected
+      ? `（第 ${m.index} 词应为「${m.expected}」，收到「${String(m.token || '无').slice(0, 40)}」）`
+      : '';
+    throw new LlmError('未返回本批可用的标点' + detail, 'format');
+  }
+  const result = repairs?.length ? { pairs, repairs } : { pairs };
+  if (extreme || punctPairsSane(pairs, hi - lo)) return result;
   const only = pairs.filter(p => p[1] !== ',');
-  if (only.length && punctPairsSane(only, hi - lo)) return { pairs: only, salvaged: true };
+  if (only.length && punctPairsSane(only, hi - lo)) return { ...result, pairs: only, salvaged: true };
   throw new LlmError(`标点密度异常（${pairs.length} 个标点 / ${hi - lo} 词）`, 'format');
 }
 
@@ -520,7 +629,12 @@ async function resegRange(chat, words, lo, hi, state, budget, label, extreme) {
     const prompt = (strict ? STRICT_PROMPT : (state.prompt || SYS_PROMPT))
       + (extreme ? ' Semicolons, colons and dashes may mark natural boundaries as well.' : '');
     try {
-      return await askBatch(chat, words, lo, hi, prompt, maxTokens, extreme);
+      /* 最后一次重试才放开"复读/漏词"额度：先用干净的原词复述试两次，仍不过再容错。
+       * 连写还原不受这条限制 —— 它在任何一次尝试里都只在两半逐字对上源词时才生效。 */
+      const r = await askBatch(chat, words, lo, hi, prompt, maxTokens, extreme,
+        state.retries >= MAX_RESEG_RETRIES - 1);
+      if (r.repairs?.length) state.onLog(`批次 ${label} 已按原词对齐：${r.repairs.join('；')}`);
+      return r;
     } catch (error) {
       state.signal?.throwIfAborted();
       if (error?.name === 'AbortError') throw error;
@@ -641,7 +755,8 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
 }
 
 module.exports = {
-  SENT_PUNCT, EXTREME_PUNCT, cleanWordText, flattenWords, fusedEnglishNumberParts, repairFusedEnglishNumbers,
-  parsePunctReply, parsePunctTextReply, applyPunct, groupResegWords, mergeTinyFrags, groupsToSegments, resegWithLLM,
+  SENT_PUNCT, EXTREME_PUNCT, cleanWordText, cleanTokenText, joinedCut, flattenWords, fusedEnglishNumberParts,
+  repairFusedEnglishNumbers, parsePunctReply, parsePunctTextReply, parsePunctCore, applyPunct, groupResegWords,
+  mergeTinyFrags, groupsToSegments, resegWithLLM,
   planBatches, softFold, wordsSig, resegTextOnly, DEFAULT_RESEG_PROMPT: SYS_PROMPT,
 };
