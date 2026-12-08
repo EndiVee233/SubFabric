@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "1408e075af1c6cc63d45bce10e8e48d9799410a136f17d4845cbd1afcb16e109",
+      "sha256": "4a568a15f71933dfa65635600f1d4fd6662e040569157550ce0a7e34310d5a50",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -1015,7 +1015,7 @@
     },
     {
       "file": "editor/js/main.js",
-      "sha256": "e656e1845bfe3b67b957c102a108ea5ed1714c05892119b70a9704d8ec45fe01",
+      "sha256": "12324a009a012fdd0bb2939d7b35edda92085aa023932c331f73bd4c1b6b3bfc",
       "ids": [],
       "dynamicIds": [
         "${escapeHtml(n.id)}",
@@ -1202,63 +1202,63 @@
           "method": "innerHTML"
         },
         {
-          "line": 8523,
+          "line": 8527,
           "method": "insertAdjacentHTML"
         },
         {
-          "line": 8524,
+          "line": 8528,
           "method": "innerHTML"
         },
         {
-          "line": 8555,
+          "line": 8559,
           "method": "innerHTML"
         },
         {
-          "line": 8818,
+          "line": 8822,
           "method": "innerHTML"
         },
         {
-          "line": 8973,
+          "line": 8977,
           "method": "replaceChildren"
         },
         {
-          "line": 8979,
+          "line": 8983,
           "method": "innerHTML"
         },
         {
-          "line": 9024,
+          "line": 9028,
           "method": "innerHTML"
         },
         {
-          "line": 9025,
+          "line": 9029,
           "method": "innerHTML"
         },
         {
-          "line": 9046,
+          "line": 9050,
           "method": "innerHTML"
         },
         {
-          "line": 9059,
+          "line": 9063,
           "method": "innerHTML"
         },
         {
-          "line": 9388,
+          "line": 9392,
           "method": "createElement"
         },
         {
-          "line": 9393,
+          "line": 9397,
           "method": "innerHTML"
         },
         {
-          "line": 9402,
+          "line": 9406,
           "method": "createElement"
         },
         {
-          "line": 9408,
+          "line": 9412,
           "method": "createElement"
         },
         {
-          "line": 9410,
+          "line": 9414,
           "method": "createElement"
         }
       ],
