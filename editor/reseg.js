@@ -192,6 +192,23 @@ function flattenWords(segs, extreme = false) {
         }
         continue;
       }
+      /* 术语表会把一个融合词整词改写成多词词条（whisper 的 "Jumperwho" →
+       * 词条原文 "Jumper Who"），于是**一个 token 里带空格**。分句是逐词回显的，
+       * 这种 token 模型只会拆成两个词写回来（实测整份稿子卡在某一批，重试无效），
+       * 所以在这里就拆成两个词；时间按字母数比例分，句读标点留给最后一个词。 */
+      const parts = c.split(/\s+/).filter(Boolean);
+      if (parts.length > 1 && Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start) {
+        const total = parts.reduce((n, p) => n + p.length, 0) || parts.length;
+        const span = w.end - w.start;
+        let t = w.start;
+        parts.forEach((p, i) => {
+          const last = i === parts.length - 1;
+          const e = last ? w.end : t + span * p.length / total;
+          words.push({ word: p, start: t, end: e, ...(last && punct ? { punct } : {}) });
+          t = e;
+        });
+        continue;
+      }
       words.push({ word: c, start: w.start, end: w.end, ...(punct ? { punct } : {}) });
     }
     if (words.length !== before) continue;                 // 这段有词级时间, 正常走
@@ -277,6 +294,29 @@ function parsePunctCore(content, words, lo, hi, marks = SENT_PUNCT, opts = {}) {
     }
     if (si >= src.length) { mismatch = { index: lo + si, expected: '', token }; return { pairs: null, repairs, mismatch }; }
     let expected = cleanTokenText(src[si].word);
+    /* 术语表会把一个融合词改写成多个词（whisper 的 "Jumperwho" → 词条原文 "Jumper Who"），
+     * 于是源词表里出现**一个含空格的 token**。模型只会把它回显成 "Jumper Who" 两个 token
+     * （或重新粘成 "Jumperwho" 一个），逐词全等就永远对不上 —— 实测整份稿子卡在第 6 批，
+     * 每次重试都是同一份回复。这里按空格把源词拆成几段分别对齐，标点落在最后一段上。 */
+    const parts = expected.split(/\s+/).filter(Boolean);
+    if (parts.length > 1 && cleanTokenText(token) !== expected) {
+      if (cleanTokenText(token) === parts.join('')) {
+        repairs.push(`合并词「${src[si].word}」`);
+        expected = cleanTokenText(token);            // 模型把它粘回一个词了，直接算对上
+      } else if (cleanTokenText(token) === parts[0]) {
+        let k = 1, last = token;
+        while (k < parts.length && oi + k < tokens.length && cleanTokenText(tokens[oi + k]) === parts[k]) {
+          last = tokens[oi + k];
+          k++;
+        }
+        if (k === parts.length) {
+          repairs.push(`多词「${src[si].word}」`);
+          oi += parts.length - 1;                    // 后面的段已消费掉
+          token = last;                              // 标点落在最后一段上
+          expected = cleanTokenText(token);
+        }
+      }
+    }
     if (cleanTokenText(token) !== expected) {
       /* ② 连写：两半都对上源词才拆（见 joinedCut） */
       const cut = joinedCut(token, expected, si + 1 < src.length ? cleanTokenText(src[si + 1].word) : '');

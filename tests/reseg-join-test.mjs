@@ -40,6 +40,24 @@ for (const { list, reply, name } of joinCases) {
   ok(r.repairs.some(x => x.startsWith('连写')), '连写记进 repairs: ' + name, JSON.stringify(r.repairs));
 }
 
+/* ── ①b 术语表把融合词改写成多词词条 → flattenWords 拆成两个词 ── */
+{
+  const segs = [{ start: 0, end: 3, text: "x", words: [
+    { word: "earlier", start: 0, end: 0.5 },
+    { word: "Jumper Who", start: 1.0, end: 1.7 },   // 词条原文含空格
+    { word: "Um", start: 2, end: 2.5 },
+  ] }];
+  const fw = R.flattenWords(segs, false);
+  ok(fw.length === 4 && fw[1].word === "Jumper" && fw[2].word === "Who",
+    "含空格的词条拆成两个词", JSON.stringify(fw.map(x => x.word)));
+  ok(Math.abs(fw[1].start - 1) < 1e-9 && Math.abs(fw[2].end - 1.7) < 1e-9
+    && Math.abs(fw[1].end - fw[2].start) < 1e-9, "时间按比例切开且首尾不变", JSON.stringify(fw));
+  /* 模型把词条粘回一个词、或写成两个词，两种都要收 */
+  const one = R.parsePunctCore("earlier Jumperwho. Um", fw, 0, fw.length, R.SENT_PUNCT);
+  const two = R.parsePunctCore("earlier Jumper Who. Um", fw, 0, fw.length, R.SENT_PUNCT);
+  ok(one.pairs && two.pairs, "词条融写/分写都能解析", JSON.stringify([one.pairs, two.pairs]));
+}
+
 /* 反例：真的改写过的词不能靠"拆"混过去 */
 const rewritten = parse(['100', '%'], '200%.');
 ok(rewritten.pairs === null, '改写过的词仍然判失败（200% 不能拆成 100 + %）', JSON.stringify(rewritten));
