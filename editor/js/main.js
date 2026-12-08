@@ -8505,10 +8505,14 @@ function renderOpLog(entries, stats = { total: 0, byAction: {} }, append = false
   if (empty) empty.hidden = stats.total > 0;
   const html = list.map((value) => {
     const e = value || {};
-    // 时间只显示 时:分:秒（完整日期占地方、日常排查用不上）
+    // 时间带日期：只显示时分秒时，跨天重试的操作记录（一份 4 小时稿子常常隔天还在改）
+    // 在列表里分不清是哪天。格式与 draft.log 的 [MM-DD HH:mm:ss] 对齐，便于对照。
     const d = new Date(e.t);
-    const hh = isNaN(d) ? String(e.t || '').slice(11, 19)
-      : d.toLocaleTimeString('zh-CN', { hour12: false });
+    const p2 = n => String(n).padStart(2, '0');
+    const hh = isNaN(d)
+      ? String(e.t || '').slice(5, 19).replace('T', ' ')
+      : `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`
+        + ` ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
     const act = opActionLabel(e.action);
     return `<div class="oplog-row">`
       + `<span class="oplog-t">${escapeHtml(hh)}</span>`

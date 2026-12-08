@@ -2757,7 +2757,7 @@ body:has(#rim-overlay:not([hidden])) #confirm-overlay { z-index: 89; }
 #btn-oplog-more[hidden] { display: none; }
 .oplog-row {
   display: grid;
-  grid-template-columns: 62px 96px 1fr;
+  grid-template-columns: 104px 96px 1fr;   /* 时间列带日期（MM-DD HH:mm:ss）*/
   gap: 8px; align-items: start;
   padding: 7px 10px;
   border-bottom: 1px solid var(--border);
