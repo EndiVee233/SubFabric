@@ -29,14 +29,6 @@ Dialogue: 0,0:01:30.76,0:01:30.99,Default,,0,0,0,,Each fighter will have three T
 两者都不新增事件 不改时间轴 也**不打断多行字幕的自动避让**
 淡入时长会自动按每条字幕自身的长度钳制 短字幕不会被超长动画拖住
 
-词生长 Grow 目前已暂停 控件与运行入口关闭 保留旧存档解析与实现供兼容和后续评估
-
-关于词生长为什么是「静态放大」而不是渐变缩放
-ASS 的 `\t()` 变换会让 libass 关闭该行的碰撞避让 —— libass 源码 `ass_parse.c` 里
-`\t` 分支无条件执行 `state->detect_collisions = 0` 随后渲染阶段该事件会被整个跳过
-实测后果是中英两行直接叠压 而且**哪怕 `\t()` 里什么都没动也一样**
-所以全部特效都只用静态标签或 `\fade` / `\k` 这类不碰避让的标签实现
-
 ## 首次启动
 
 第一次打开会先检测本机加速能力：
@@ -47,10 +39,6 @@ ASS 的 `\t()` 变换会让 libass 关闭该行的碰撞避让 —— libass 源
 - 选择结果会决定语音识别里显示哪些模型：只勾 Vulkan 就只显示 Vulkan，只勾 CUDA 就只显示 CUDA，两个都勾才都显示；NPU 按硬件显示，云端识别免显卡、始终保留。
 - 以前下载过但当前后端未勾选/硬件不匹配的模型不会丢，会收进「其它模型」，可以删除释放空间，但不会参与识别。
 - 之后可在「设置 → 性能与调度 → 重新进入欢迎界面」重新配置。
-
-## 改界面文案
-
-所有界面文案集中在 `editor/lang/zh-CN.json`，键是原文，值是实际显示内容。想换一种说法直接改值，刷新页面即可；新增文案由 `node tests/gen-lang.mjs` 补齐，`tests/i18n-coverage-test.mjs` 会检查是否有漏掉的用户可见文字。
 
 ## 创建稿件
 
@@ -64,7 +52,7 @@ ASS 的 `\t()` 变换会让 libass 关闭该行的碰撞避让 —— libass 源
 
 ### 使用语音识别创建初稿
 
-选择视频或受支持的视频链接，选择识别方式后点击 **「开始识别」**。项目会立即出现在列表里，可随时进入「详细信息」查看处理步骤 进度和日志
+选择视频或受支持的视频链接 选择识别方式后点击 **「开始识别」** 项目会立即出现在列表里 可随时进入「详细信息」查看处理步骤 进度和日志
 
 1. 在「生成设置」中选择是否生成逐词字幕 开启后生成 ASS 逐词字幕 关闭后生成普通 SRT
 2. 选择识别引擎 
@@ -115,98 +103,12 @@ ASS 的 `\t()` 变换会让 libass 关闭该行的碰撞避让 —— libass 源
 
 ### Windows 安装版
 
-从 [GitHub Releases](https://github.com/EndiVee233/SubFabric/releases) 列表选择已发布的 Windows 安装包。
-
-当前桌面源码实现为 **SubFabric**（NSIS，Windows x64），版本 `beta 1.5.20.1`，
-安装包命名为 `SubFabric-1.5.20.1-setup.exe`；实际已发布资产以 Releases 列表为准。
-这是未签名的测试版；实际 GPU 推理与真实媒体导出仍需单独验收。
-
-带有自动更新功能的 Windows 安装版可在「全局设置 → 软件更新」查看版本、检查更新或关闭自动检查与下载。
-下载完成后，选择「安装并重启」即可在原目录升级。
-
-SEA 链路安装包命名为 `SubFabric-1.5.12.1-sea-setup.exe`（Inno Setup + Node SEA 单文件）。
-
-**两个版本可以装进同一个目录，数据完全互通**：模型、项目、视频、翻译方案与热词都放在程序目录里，
-所以你可以先装 SEA 版、再用 Electron 版覆盖安装（或反过来），装完直接接着用，不需要搬数据。
-后装的版本会接管该目录：清掉对方只剩程序文件的残留（Electron 的 `resources/`、`*.dll`、`*.pak`；
-SEA 的 `unins000.*`、`main.py` 等）和它的「应用和功能」登记，不会留下两条重复记录。
-两个包默认都按当前用户安装（SEA 版的向导首屏仍可选「为所有用户安装」），互不要求管理员权限。
-
-卸载时会给一个「保留数据」页面，**默认全部保留**，也可以分别取消勾选来删除 ASR 模型与 Python 运行时、
-项目与视频、或配置（翻译方案 / 热词 / 术语表 / 浏览器数据）。静默卸载（`/S` 或 `/VERYSILENT`）永远保留数据，
-确实要清空得显式加 `/DELETE-DATA`。
-安装包包含 Electron、真实 Node 22 运行时和字幕渲染资源，无需自行安装 Node 或 Python；
-语音识别所需的 Python 运行时与模型仍按需下载。
-
-安装向导会优先复用当前 Electron、首个 Electron 或旧 SEA/Inno 的已有安装目录，也可以手动选择其它**有写权限**的目录。
-**代码与本地数据都放在安装目录**（`editor/`、`asr/`、`projects/`、`videos/`、`logs/`），
-Chromium 配置（主题、欢迎页等偏好）也在安装目录的 `.profile/`。
-装到 `Program Files` 这类只读位置时程序会提示无法写入并退出，而不是把数据偷偷放进 AppData。
-覆盖更新只替换校验过的随包代码与渲染资源，不复制或删除设置、项目、视频、模型与已下载运行时。
-从首个 Electron 版升级时，会把原 AppData `workspace/` 中的用户状态和 Chromium 配置只补缺地迁回，来源保留作回滚；
-设置里的模型目录、Python 路径与项目视频若位于旧 workspace，会同步改写到新安装目录，外部盘符路径不动。
-从旧 SEA/Edge 启动链路升级时，还会在首次启动打开一次本机迁移页，继承 `127.0.0.1:8321–8324` 的界面偏好。
-当前 Electron 已有的设置优先，迁移失败不会删除旧数据或将其静默当成新安装。
-默认后端端口固定为 `8325`，以保持桌面窗口设置的本源；可用 `SUBFABRIC_DESKTOP_PORT` 覆盖，
-测试时可设为 `0` 使用临时端口。
-
-关闭窗口只把程序收进右下角托盘，**右键托盘图标 →「完全退出」**才会保存并结束进程；
-托盘菜单另有「打开界面」「打开数据目录」。
-
-### 从源码构建与运行 Electron
-
-需要 Node.js **22.12+（22.x，当前构建运行时为 22.22.2）**。在仓库根目录执行：
-
-```bash
-npm --prefix desktop ci
-node editor/scripts/fetch-vendor.js
-npm --prefix desktop run dist:win
-```
-
-安装包输出到 `build/electron/build-<id>/SubFabric-1.5.20.1-setup.exe`；
-`build/electron/latest-build.json` 记录最新成功构建的位置和 SHA-256。每次使用新目录，不删除旧构建。
-只启动开发版时，前两步完成后执行：
-
-```bash
-npm --prefix desktop run stage
-npm --prefix desktop start
-```
-
-`start` **不会自动 stage**，代码或渲染资源变动后须重新执行 `stage`。
-Electron `45.1.0` 与 electron-builder `26.18.0` 的依赖仅在 `desktop/` 独立子包；
-根目录不建 `package.json`，后端仍零 npm 依赖，前端仍为无构建步骤的原生 ESM。
-
-### 从源码运行浏览器版（保留入口）
-
-需要 Node.js 22.12+（22.x），不需要安装 `desktop/` 依赖。
-
-> **⚠ 第一次跑必须先生成渲染依赖，否则视频区不会有任何字幕**
->
-> ```bash
-> node editor/scripts/fetch-vendor.js     # 约 18MB：libass(WASM) + 中文字体
-> ```
->
-> `editor/vendor/` 没有入库（体积原因），所以**每个新克隆都要跑一次**。
-> 缺了它会发生什么：字幕**列表**正常、时间轴正常，但**视频画面上不显示字幕**，
-> 而且样式面板里也**看不到「ASS 渲染就绪」这行状态** —— 因为 libass 的 worker
-> 起不来。这不是字幕文件的问题，是渲染器缺失。
->
-> 从 Releases 下载的**安装版不需要**这一步（安装包里已包含）。
-
-然后启动本地服务：
-
-```bash
-node editor/server.js
-```
-
-打开 <http://127.0.0.1:8321/>
+从 [GitHub Releases](https://github.com/EndiVee233/SubFabric/releases) 列表选择已发布的 Windows 安装包并安装
 
 ## 项目文件与本地数据
 
-- 每个项目的数据保存在本机 `projects/` 下 包括字幕副本 项目资料 以及为波形和后续处理生成的音频数据
-- 通过浏览器选择的视频会保存一份到程序目录的 `videos/` 下 项目引用这份持久副本 旧项目若直接引用外部视频路径 移动或删除该文件后需要重新关联
+- 每个项目的数据保存在本机 `projects/` 下 包括视频 字幕副本 项目资料 以及为波形和后续处理生成的音频数据
 - 识别 模型与 LLM 等全局设置保存在本机 请妥善保管 API Key 不要把含凭据的设置文件公开分享
-- 删除项目会删除该项目目录中的副本与派生文件 不会删除原始视频和原始字幕文件
 
 ## 受支持的模型
 | 模型 | 硬件要求 |
@@ -220,13 +122,6 @@ node editor/server.js
 | Whisper large-v2（Vulkan 通用） | 无 N 卡时的质量档兜底：CrispASR + Vulkan，约 3.1GB；逐词需另下对齐模型；有 N 卡请优先 CUDA 版 |
 | 必剪 ASR | 会上传至 bilibili 服务器进行语音识别 无硬件要求 |
 | 剪映 ASR | 会上传至字节跳动服务器进行语音识别 无硬件要求 |
-
-> 2026-10-21 起停用：Parakeet CUDA（sherpa-onnx）、Whisper large-v3-turbo（whisper.cpp）、
-> Multitalker Parakeet Streaming 0.6B v1（NeMo）、NPU+GPU 双引擎、VibeVoice ASR 4bit。
-> 对应模型、运行时安装、设置入口与速度测试均已关闭；已下载的文件不会自动删除。
-
-Whisper 与 CrispASR 模型行上有「参数」入口：可调识别语言、VAD 开关/阈值/方法、MDX 人声分离、
-逐词时间戳、线程数等；面板显示当前值和默认值，支持保存与恢复默认。
 
 ## 开发与文档
 
@@ -243,7 +138,6 @@ Whisper 与 CrispASR 模型行上有「参数」入口：可调识别语言、VA
 - 对比 SubForges 来说 SubFabric 的初稿创建烂透了 而我根本不知道从何下手 所以我建议在 SubForges 创建初稿 再将字幕导入到 SubFabric 进行编辑
 - SubFabric 的核心逻辑其实并不是 EndiVee233 提出的 而是 WhitherRoseE`（无法联系）` 提出的
 - SubFabric 完全由 AI 负责 而 EndiVee233 实际上并没有看过任何代码 也看不懂任何代码 所以有时 EndiVee233 会怀疑自己能不能胜任这个项目 甚至会想将它拱手让人
-- 如果你使用了此项目并会在bilibili发布视频 我`希望`能在联合投稿`研发`里露面`UID:2121076233` 若对此条感到反感 就忽略这个请求吧
+- 如果你使用了此项目并会在bilibili发布视频 我`希望`能在联合投稿`研发`里露面`UID:2121076233` 若对此条感到反感 请忽略此请求
 - EndiVee is the biggest bird
-- R2FtYml0 是 EndiVee 的主人
-- 目前 Material You 与 Windows 10 主题的主页油管主更新卡片都写死是这四位主播 后面做成开放可自定义的选项
+- EndiVee 是 R2FtYml0 的主人
