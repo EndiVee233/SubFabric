@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "455f6e65cd3a25b52b8b86712b4d89bdb4461d5b8cdb82d930d01491c993c963",
+      "sha256": "1408e075af1c6cc63d45bce10e8e48d9799410a136f17d4845cbd1afcb16e109",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -2315,28 +2315,28 @@
     },
     {
       "file": "editor/js/workload-panel.js",
-      "sha256": "83b0328fb312185b4589a8742955f2f5491340cd11edf8043ceb2778ae2fd1b5",
+      "sha256": "b5fbf9a0bf7ebd0e1cda8305011f27800a277f9b4884083b19d4832cb0e6bc46",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
         {
-          "line": 78,
+          "line": 100,
           "method": "innerHTML"
         },
         {
-          "line": 113,
+          "line": 135,
           "method": "replaceChildren"
         },
         {
-          "line": 114,
+          "line": 136,
           "method": "replaceChildren"
         },
         {
-          "line": 121,
+          "line": 147,
           "method": "innerHTML"
         },
         {
-          "line": 123,
+          "line": 152,
           "method": "innerHTML"
         }
       ],
@@ -2360,7 +2360,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "9957ef68aba28335ab13d64f6091c1caf374b94b45240afcd0b2ba571716fde9",
+      "sha256": "8197128bcf00d78522dcca4ad962404658573f18626d7f77fbf295220ab274a8",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
