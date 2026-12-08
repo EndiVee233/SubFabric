@@ -13,20 +13,42 @@ function segmentValue(segment, mode) {
   return mode === 'operations' ? copy('◇ 次', segment.operations) : `${Number(segment.relative.toFixed(2))}×`;
 }
 
-function chartMarkup(segments, model, { chart, mode }) {
+function chartMarkup(segments, model, { chart, mode }, { width, page, pageCount }) {
+  if (!segments.length) return '';
   const relative = mode === 'relative';
   const metric = relative ? 'relative' : 'operations';
   const caption = t(relative ? '相对工作量' : '预计修改次数');
   const max = relative ? model.max / (model.baseline || 1) : model.max;
   const step = Math.max(1, Math.ceil(max / 4));
-  const left = 56, right = 340, top = 12, bottom = 110;
+  /* 整幅图一张画完：viewBox 宽度取面板实际宽度，1 单位 = 1 像素，
+   * 这样 48~144 个分段也只占一屏，文字不会被缩放得忽大忽小。 */
+  const height = 190, top = 12, bottom = 162;
+  const left = 56, right = Math.max(left + 120, width - 10);
   const slot = (right - left) / segments.length;
-  const barWidth = Math.min(24, slot * 0.64);
+  const barWidth = Math.max(1, Math.min(24, slot * 0.64));
+  const radius = Math.max(1.1, Math.min(3, slot * 0.3));
   const grid = Array.from({ length: 5 }, (_, i) => {
     const y = bottom - (bottom - top) * i / 4;
     return `<line class="workload-chart-grid" x1="${left}" x2="${right}" y1="${y}" y2="${y}"/>`
       + `<text x="${left - 6}" y="${y + 4}" text-anchor="end">${step * i}</text>`;
   }).join('');
+  /* 横向时间刻度：只有首尾两个时间点看不出位置，按宽度给 3 或 5 个刻度 */
+  const span = Math.max(0, segments.at(-1).end - segments[0].start);
+  const tickCount = width < 520 ? 3 : 5;
+  const ticks = Array.from({ length: tickCount }, (_, i) => {
+    const f = i / (tickCount - 1);
+    const x = left + (right - left) * f;
+    const anchor = f === 0 ? 'start' : f === 1 ? 'end' : 'middle';
+    const vLine = f > 0 && f < 1
+      ? `<line class="workload-chart-grid" x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" y1="${top}" y2="${bottom}"/>` : '';
+    return { vLine, label: `<text x="${x.toFixed(1)}" y="${height - 8}" text-anchor="${anchor}">${fmtTime(segments[0].start + span * f, 0)}</text>` };
+  });
+  /* 下方列表仍然分页，画一条淡色带标出「当前这 20 段」在图上的位置 */
+  const band = pageCount > 1
+    ? `<rect class="workload-chart-page" x="${(left + page.from * slot).toFixed(1)}" y="${top}"`
+      + ` width="${((page.to - page.from) * slot).toFixed(1)}" height="${bottom - top}">`
+      + `<title>${escapeHtml(copy('第 ◇ / ◇ 页', page.index + 1, pageCount))}</title></rect>`
+    : '';
   let line = '', contiguous = false;
   const marks = segments.map((segment, index) => {
     const value = segment[metric];
@@ -37,20 +59,20 @@ function chartMarkup(segments, model, { chart, mode }) {
     const title = `<title>${escapeHtml(time + ' · ' + segmentValue(segment, mode))}</title>`;
     if (chart === 'bar') {
       // A baseline mark makes a measured zero distinguishable from an unknown value.
-      return `<rect x="${x - barWidth / 2}" y="${value ? y : bottom - 2}" width="${barWidth}" height="${Math.max(2, bottom - y)}">${title}</rect>`;
+      return `<rect x="${(x - barWidth / 2).toFixed(1)}" y="${(value ? y : bottom - 2).toFixed(1)}" width="${barWidth.toFixed(1)}" height="${Math.max(2, bottom - y).toFixed(1)}">${title}</rect>`;
     }
-    line += `${contiguous ? 'L' : 'M'}${x} ${y} `;
+    line += `${contiguous ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)} `;
     contiguous = true;
-    return `<circle cx="${x}" cy="${y}" r="3">${title}</circle>`;
+    return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${radius.toFixed(1)}">${title}</circle>`;
   }).join('');
   const chartType = chart === 'bar' ? t('柱状图') : t('折线图');
   const gapNote = segments.some(segment => segment.operations == null)
     ? `<p class="workload-note">${escapeHtml(t('无法估算的时段在图中留空。'))}</p>` : '';
   return `<figcaption>${escapeHtml(caption)}</figcaption>`
-    + `<svg viewBox="0 0 352 134" role="img" aria-label="${escapeHtml(caption + ' · ' + chartType)}">`
-    + grid + `<g class="workload-chart-series">${line ? `<path d="${line}"/>` : ''}${marks}</g>`
-    + `<text x="${left}" y="130">${fmtTime(segments[0].start, 0)}</text>`
-    + `<text x="${right}" y="130" text-anchor="end">${fmtTime(segments.at(-1).end, 0)}</text></svg>`
+    + `<svg viewBox="0 0 ${Math.round(width)} ${height}" role="img" aria-label="${escapeHtml(caption + ' · ' + chartType)}">`
+    + grid + ticks.map(tick => tick.vLine).join('') + band
+    + `<g class="workload-chart-series">${line ? `<path d="${line.trim()}"/>` : ''}${marks}</g>`
+    + ticks.map(tick => tick.label).join('') + '</svg>'
     + gapNote;
 }
 
@@ -116,9 +138,16 @@ export function initWorkloadPanel({ element, getItems, getDuration, onSeek }) {
     }
     const pageCount = Math.max(1, Math.ceil(model.segments.length / PAGE_SIZE));
     page = Math.max(0, Math.min(page, pageCount - 1));
-    const pageSegments = model.segments.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
-    controls.chart.hidden = options.chart === 'hidden' || !model.known || !pageSegments.length;
-    controls.chart.innerHTML = controls.chart.hidden ? '' : chartMarkup(pageSegments, model, options);
+    const first = page * PAGE_SIZE;
+    const pageSegments = model.segments.slice(first, first + PAGE_SIZE);
+    controls.chart.hidden = options.chart === 'hidden' || !model.known || !model.segments.length;
+    /* 图表始终画全部分段（一屏看完），分页器只翻下面的列表；
+     * 宽度按面板实测值给，隐藏/折叠时量不到宽度则退回原来的 352。 */
+    const measured = Math.round((controls.chart.clientWidth || 0) - 20);
+    controls.chart.innerHTML = controls.chart.hidden ? '' : chartMarkup(model.segments, model, options, {
+      width: measured >= 200 ? measured : 352,
+      page: { from: first, to: first + pageSegments.length, index: page }, pageCount,
+    });
     controls.summary.textContent = copy('◇ 句 · ◇ 句纳入预测 · 预计修改 ◇ 次', model.total, model.belowThreshold, model.operations);
     controls.list.innerHTML = pageSegments.map(segment => {
       const color = segment.heat <= 0.5
@@ -139,7 +168,7 @@ export function initWorkloadPanel({ element, getItems, getDuration, onSeek }) {
     }).join('');
     controls.pager.hidden = pageCount <= 1;
     controls.previous.disabled = page === 0; controls.next.disabled = page >= pageCount - 1;
-    controls.page.textContent = copy('第 ◇ / ◇ 页', page + 1, pageCount);
+    controls.page.textContent = copy('列表第 ◇ / ◇ 页', page + 1, pageCount);
   }
   function schedule() { if (visible && !frame) frame = requestAnimationFrame(render); }
   element.addEventListener('change', event => {
@@ -169,6 +198,8 @@ export function initWorkloadPanel({ element, getItems, getDuration, onSeek }) {
   }, true);
   controls.previous.addEventListener('click', () => { page--; schedule(); });
   controls.next.addEventListener('click', () => { page++; schedule(); });
+  // 图表按实测宽度画一屏，窗口变宽变窄后要重算 viewBox（否则文字会被缩放）
+  window.addEventListener('resize', schedule);
   return {
     invalidate() { dirty = true; schedule(); },
     setVisible(on) {

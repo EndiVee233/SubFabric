@@ -719,6 +719,7 @@ select.btn option { background: var(--bg-3); color: var(--text-0); }
 .workload-chart svg { display:block; width:100%; height:auto; max-height:220px; margin-top:6px; }
 .workload-chart svg text { fill:var(--text-2); font-size:12px; font-variant-numeric:tabular-nums; }
 .workload-chart-grid { stroke:var(--border); }
+.workload-chart-page { fill:var(--accent); opacity:.07; }
 .workload-chart-series { color:var(--accent-text,var(--accent)); }
 .workload-chart-series :is(circle,rect) { fill:currentColor; }
 .workload-chart-series path { fill:none; stroke:currentColor; stroke-width:2; }
