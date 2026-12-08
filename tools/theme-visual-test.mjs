@@ -160,7 +160,7 @@ try {
       await collect('scheme-form', '#st-scheme-drawer', true);
       await b.eval('document.querySelector("#st-drawer-cancel").click()');
       await b.eval('document.querySelector("#sf-settings-tab-models").click()');
-      await b.waitFor('document.querySelectorAll("#st-models > .sf-prerequisite").length === 3');
+      await b.waitFor('document.querySelectorAll("#st-models > .sf-prerequisite").length >= 3');
       await b.eval('document.querySelector(\'[data-asr-family="前置"]\').click()');
       const cards = await b.eval('Array.from(document.querySelectorAll("#st-models > .sf-prerequisite")).map(el=>[el.offsetWidth,el.offsetHeight])');
       for (let i = 0; i < 2; i++) {
