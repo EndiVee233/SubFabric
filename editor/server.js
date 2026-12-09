@@ -7166,6 +7166,12 @@ function startPrepare(id, videoPath, mode) {
   const RESEG_BATCH = 120;
   const RESEG_ZH_MAX = 14;      // 单行中文超过这个长度才考虑拆
   const RESEG_EN_MAX = 42;      // 单行英文超过这个长度才考虑拆
+  /* 「超长句重分句」：一口气说十几秒、中英各上百字的那种行，按普通阈值拆成 2~3 段
+   * 每段还是太长（实测 29 秒的行拆两段，每段仍 70 多个英文词）。这一档只挑真正超长的行，
+   * 并且要求拆成 3~8 段。前端的候选筛选（时长 ≥12s / 中文 ≥40 字 / 英文 ≥120 字符）
+   * 用同一组口径，改这里记得同步 main.js 的 resegXlong()。 */
+  const RESEG_ZH_LONG = 40;
+  const RESEG_EN_LONG = 120;
   function normResegText(s) {
     return String(s || '').replace(/\s+/g, ' ').trim();
   }
@@ -7176,7 +7182,15 @@ function startPrepare(id, videoPath, mode) {
     try { const v = JSON.parse(body); return Array.isArray(v) ? v : []; } catch {}
     return [];
   }
-  async function planResegRows(id, rows, cfg) {
+  async function planResegRows(id, rows, cfg, opts = {}) {
+    const xlong = opts.xlong === true;
+    const zhMax = xlong ? RESEG_ZH_LONG : RESEG_ZH_MAX;
+    const enMax = xlong ? RESEG_EN_LONG : RESEG_EN_MAX;
+    /* 「超长句」档：行本身就长得离谱（一口气十几秒），两段的拆法等于没拆，
+     * 所以要求 3~8 段，并且给每段的长度上限，逼模型切到从句一级。 */
+    const rule1 = xlong
+      ? `1) 只判断**需要拆的行**：中文超过 ${zhMax} 字、或英文超过 ${enMax} 个字符的一行，按语义拆成 **3~8 段**：每段中文约 8~20 字、英文约 4~12 个词（行越长拆得越多，宁可多拆一段）；其余行不要列出。`
+      : `1) 只判断**需要拆的行**：中文超过 ${zhMax} 字、或英文超过 ${enMax} 个字符（约 8 个词）的一行，按语义拆成 2~3 段；其余行不要列出。`;
     const plan = [];
     const notes = [];
     for (let lo = 0; lo < rows.length; lo += RESEG_BATCH) {
@@ -7185,7 +7199,7 @@ function startPrepare(id, videoPath, mode) {
       const user = [
         '你在帮一部双语影片做「语义重分句」。下面按时间顺序给出每一行（数字是行号，制表符分隔：行号、中文、英文）。',
         `规则：`,
-        `1) 只判断**需要拆的行**：中文超过 ${RESEG_ZH_MAX} 字、或英文超过 ${RESEG_EN_MAX} 个字符（约 8 个词）的一行，按语义拆成 2~3 段；其余行不要列出。`,
+        rule1,
         '2) 先按语义、标点和从句边界判断（逗号/句号/转折/从句前），中文和英文必须在同一个意思处对应。',
         '3) **不要改写任何文字**：每段的 zh 必须原句连续字符、en 必须原句连续单词；各段按顺序拼起来（中文直接相连、英文以单个空格相连）要等于原句，只允许去掉段首尾空格。',
         '4) 不要合并行、不要跨行移动文字或角色、不要翻译。',
@@ -13843,7 +13857,7 @@ function handleProjectsRoutes(req, res, u) {
           return sendJson(res, 400, { error: '重分句要用「字幕翻译」的模型：先到「设置 → 大模型方案」把接口地址、模型和 API Key 配好' });
         }
         try {
-          const out = await planResegRows(id, rows, cfg);
+          const out = await planResegRows(id, rows, cfg, { xlong: p.xlong === true });
           return sendJson(res, 200, { ...out, rows: rows.length });
         } catch (e) {
           return sendJson(res, 500, { error: String((e && e.message) || e) });

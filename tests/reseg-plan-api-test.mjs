@@ -47,7 +47,33 @@ try {
   const r3 = await s.call('/api/projects/p-rs/reseg-plan', { method: 'POST', body: JSON.stringify({ rows: [] }) });
   assert.equal(r3.status, 400);
 
-  console.log('reseg-plan: 合法拆分保留、改写/越界丢弃、空计划与空输入校验通过');
+  /* 超长句档：提示词要改成 3~8 段，且 4 段的结果必须原样收下（普通档最多 3 段的印象） */
+  const xl = await mockLlm(() => ([
+    { row: 0, parts: [
+      { zh: "通常终末会有一位守护者", en: "there is usually an end guardian" },
+      { zh: "保护那些刚到终末的玩家", en: "that protects players who just walk up" },
+      { zh: "确保他们不会死", en: "and make sure they do not die" },
+      { zh: "他也阻止威胁", en: "he also stops threats" },
+    ] },
+  ]));
+  s.settings({ translate: { provider: 'custom', baseUrl: xl.url, apiKey: 'test-key', model: 'fake' } });
+  const longRows = [{
+    zh: "通常终末会有一位守护者 保护那些刚到终末的玩家 确保他们不会死 他也阻止威胁",
+    en: "there is usually an end guardian that protects players who just walk up and make sure they do not die he also stops threats",
+    start: 28 * 60 + 28.96, end: 28 * 60 + 57.94,
+  }];
+  const xr = await s.call('/api/projects/p-rs/reseg-plan', { method: 'POST', body: JSON.stringify({ xlong: true, rows: longRows }) });
+  const xt = await xr.text();
+  assert.equal(xr.status, 200, xt);
+  const xj = JSON.parse(xt);
+  assert.equal(xj.plan.length, 1, '超长句档接受 4 段拆分');
+  assert.equal(xj.plan[0].parts.length, 4);
+  const xreq = xl.requests.at(-1).messages.map(m => m.content).join("\n");
+  assert.ok(xreq.includes('3~8 段'), '超长句档提示词要求 3~8 段');
+  assert.ok(!xreq.includes('2~3 段'), '超长句档不再给 2~3 段的口径');
+  await xl.close();
+
+  console.log('reseg-plan: 合法拆分保留、改写/越界丢弃、空计划与空输入校验、超长句档 3~8 段通过');
 } finally {
   await s.close();
   await llm.close();

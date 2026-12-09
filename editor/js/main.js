@@ -6756,6 +6756,13 @@ const resegEls = {
 let resegRows = [], resegPlans = [], resegBusy = false;
 const resegNorm = (s) => String(s || '').replace(/\\[Nn]/g, ' ').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
 const resegStrip = (s) => String(s || '').replace(/^\s*(?:\{[^}]*\}\s*)*\[[^\]]+\]\s*/, '').trim();
+/** 「超长句」的候选口径：一口气说 ≥12 秒、或中英各长到离谱的行。
+ *  与 server.js 的 RESEG_ZH_LONG / RESEG_EN_LONG 同一组阈值（那边只用来写提示词）。
+ *  普通档拆 2~3 段对这种行没用（实测 29 秒的行拆两段，每段仍 70 多个英文词）。 */
+const resegXlong = (it) => {
+  const dur = Number(it && it.end) - Number(it && it.start);
+  return (dur >= 12) || resegStrip(it && it.l1).length >= 40 || resegNorm(it && it.l2).length >= 120;
+};
 
 function resegSync() {
   if (!resegEls.apply) return;
@@ -6806,7 +6813,8 @@ function resegRender() {
   });
 }
 
-async function resegOpen(region) {
+async function resegOpen(region, opts = {}) {
+  const xlong = opts.xlong === true;
   /* 只在拿到真正的区间对象时才按区域处理：按钮的 click 会把 MouseEvent 传进来。 */
   const rg = region && Number.isFinite(Number(region.start)) && Number.isFinite(Number(region.end))
     ? { start: Number(region.start), end: Number(region.end) } : null;
@@ -6816,6 +6824,13 @@ async function resegOpen(region) {
   let items = (state.items || []).filter(it => it && it.l1 && it.l2
     && String(it.l1).trim() && String(it.l2).trim());
   if (rg) items = items.filter(it => it.end > rg.start && it.start < rg.end);
+  /* 超长句档只把真正的怪物行送给模型：全片几千行都发过去也是白花 token，
+   *  而且模型没法判断时长，只能用这里的阈值先筛一遍。 */
+  if (xlong) items = items.filter(resegXlong);
+  if (xlong && !items.length) {
+    toast('没有找到超长句（≥12 秒，或中文 ≥40 字 / 英文 ≥120 字符）：可以先用普通「全片重分句」', 5200);
+    return;
+  }
   if (!items.length) {
     toast(rg ? '选中区间里没有中英对照的行' : '当前稿件没有中英对照的行', 3600);
     return;
@@ -6827,10 +6842,12 @@ async function resegOpen(region) {
   resegBusy = true;
   resegEls.overlay.hidden = false;
   const titleEl = document.querySelector('#reseg-overlay .rn-title');
-  if (titleEl) titleEl.textContent = rg ? '区域重分句 · 预览' : '全片重分句 · 预览';
-  resegEls.msg.textContent = rg
-    ? `正在让模型通读 ${fmtTime(rg.start)}~${fmtTime(rg.end)} 这一段的字幕，按语义规划断句…`
-    : '正在让模型通读全片，按语义规划断句…（长片可能要一两分钟）';
+  if (titleEl) titleEl.textContent = xlong ? '超长句重分句 · 预览' : (rg ? '区域重分句 · 预览' : '全片重分句 · 预览');
+  resegEls.msg.textContent = xlong
+    ? '正在让模型通读这些超长句，按语义拆成更短的多段…（长片可能要一两分钟）'
+    : rg
+      ? `正在让模型通读 ${fmtTime(rg.start)}~${fmtTime(rg.end)} 这一段的字幕，按语义规划断句…`
+      : '正在让模型通读全片，按语义规划断句…（长片可能要一两分钟）';
   resegEls.summary.hidden = true;
   resegEls.list.hidden = true;
   resegEls.list.innerHTML = '';
@@ -6839,7 +6856,7 @@ async function resegOpen(region) {
   try {
     const r = await fetch(`/api/projects/${state.project.id}/reseg-plan`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rows: resegRows.map(({ zh, en, start, end }) => ({ zh, en, start, end })) }),
+      body: JSON.stringify({ xlong, rows: resegRows.map(({ zh, en, start, end }) => ({ zh, en, start, end })) }),
       signal: AbortSignal.timeout(600000),
     });
     const j = await r.json().catch(() => ({}));
@@ -6848,7 +6865,9 @@ async function resegOpen(region) {
       .filter(p => p && resegRows[p.row] && Array.isArray(p.parts) && p.parts.length >= 2)
       .map(p => ({ row: p.row, parts: p.parts, picked: true }));
     if (!resegPlans.length) {
-      resegEls.msg.textContent = '通读完成：没有需要拆分的行（已经很短，或模型认为不必拆）。';
+      resegEls.msg.textContent = xlong
+        ? '通读完成：模型认为这些超长句不必再拆（或拆分没对上原文，已跳过）。'
+        : '通读完成：没有需要拆分的行（已经很短，或模型认为不必拆）。';
       return;
     }
     resegEls.msg.textContent = `通读完成：${resegPlans.length} 行可以拆得更短。勾选后应用，只拆行、不合并。`;
@@ -7056,6 +7075,9 @@ function initAdvancedOpMenus() {
   ]));
   bindOpMenu(document.getElementById('btn-reseg-llm'), () => ([
     { label: '全片重分句', run: () => resegOpen() },
+    /* 一口气十几秒、中英各上百字的行（普通档只会拆成 2~3 段，每段还是太长）：
+     * 只挑这类行，要求模型拆成 3~8 段。 */
+    { label: '超长句重分句', run: () => resegOpen(null, { xlong: true }) },
     {
       label: '区域重分句…',
       run: () => openOpRangeDialog({
