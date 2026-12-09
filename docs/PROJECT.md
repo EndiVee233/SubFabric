@@ -2595,6 +2595,18 @@ Electron ASAR 中四个程序模块逐字节等于固定源码，归档仅含它
 
 ### 当前主链路：Electron + NSIS
 
+- **beta 1.5.20.3（2026-12-09，已完成：分句稳定性 + 超长句重分句）**：修掉三类会让整份稿子卡在某一批的
+  词表问题 —— 碎片 token 被连写（`100%` / `1,000` / `y'all` / `pre-loot`）、术语表多词词条被塞进单个 token
+  （`Jumper Who`）、以及中文行带 `\N` 时「各段拼回原文」校验必然失败（实测 47 行里 34 行被静默丢掉）。
+  分片并行补了按片断点（`reseg-chunks.json`）与失败降级整篇分句；重分句按钮右键新增「超长句重分句」（3~8 段）；
+  改英文单词（词数不变）不再重铺整句逐词时间；手动分句的中文切点优先落在子句空格；工作量图表一屏画完；
+  日志时间带日期。构建 `SubFabric-1.5.20.3-setup.exe` 158,687,120 字节，SHA-256
+  `4b9ded803d4dbc5423f029fdf3a4a465816f08546aa5f0e1038fc23de0bd8c3f`；124 个载荷文件，manifest
+  `fileVersion: 1.5.20.3` / `appVersion: beta 1.5.20.3`。
+  **本机未跑安装器**（延续 11-04 事故后的规矩），验收改为：把 `win-unpacked/resources/backend` 复制到
+  临时目录跑 `node.exe payload/editor/server.js --no-tray --port 8399`，`/api/version` 返回
+  `beta 1.5.20.3`、`vendorOk:true`，`/api/projects` 200；载荷里逐个核对 `logTime` / `joinedCut` /
+  `xlong` / `reseg-chunks.json` 标记存在。**真实安装与升级路径未在本机复测**（需要干净环境或用户自带机器）。
 - **beta 1.5.20.2（2026-12-08，已完成且已验证：定向范围）**：ASS 写出格式收敛到 `joinAssLines()` ——
   `[Events]` 段内不再写空白行、文件末尾一律补行尾（`serialize` / 预览 / 三个导出同口径，服务端译文落盘也补行尾，
   详见 §7「ASS 写出去的形状」）。修的就是「稿件 480 的 ASS 格式复现记录」里那两处：逐版本多出的 0 字节裸行、
