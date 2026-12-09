@@ -6661,7 +6661,9 @@ function splitRowAt(item, enPlainText, caret, opts = {}) {
   // 前半就地改写时 applyAnchorSentence 会从原事件继承, 但后半是新建事件、没有来源, 必须显式带上,
   // 否则那一半丢掉角色颜色(用户报的分句后两半变黄)。
   const zhLead = (row.zh && row.zh.events[0]) ? (((/^\s*(\{\\[^}]*\})/.exec(row.zh.events[0].text) || [])[1]) || '') : '';
-  const zhBody = zhText.slice(zhTag.length);
+  /* 模型给的中文前半是纯文本（没有 \N）；这里也把行内换行当空格比较，
+   * 否则折过行的字幕一句都对不上，整行回落成按字数比例切（语义切点白给）。 */
+  const zhBody = zhText.slice(zhTag.length).replace(/\\[Nn]/g, ' ');
   /* 语义重分句：用模型给的精确中文前半（原文子串）来切；对不上再退回按英文比例分。 */
   const zhWant = typeof opts.zhFirst === 'string' ? String(opts.zhFirst).trim() : '';
   let zhA0, zhB0;
@@ -6836,7 +6838,9 @@ async function resegOpen(region, opts = {}) {
     return;
   }
   resegRows = items.map(it => ({
-    ref: it.ref, zh: resegStrip(it.l1), en: resegNorm(it.l2), start: it.start, end: it.end,
+    // l1 是 assPlainText(..., true) 取的，里面带 \N；模型给的分段是纯文本，
+    // 直接拿去校验会永远拼不回原文，于是折过行的字幕整行被丢掉（实测 34 行全带 \N）。
+    ref: it.ref, zh: resegNorm(resegStrip(it.l1)), en: resegNorm(it.l2), start: it.start, end: it.end,
   }));
   resegPlans = [];
   resegBusy = true;
