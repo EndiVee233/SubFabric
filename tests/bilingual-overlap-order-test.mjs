@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AssDoc } from '../editor/js/ass.js';
 import { orderOverlappingBilingualCues } from '../editor/js/karaoke.js';
-import { prepareAssPresentation } from '../editor/js/postprocess.js';
+import { prepareAssPresentation, stripEffectTagsSafe, cloneConfig, DEFAULT_POSTPROCESS_CONFIG } from '../editor/js/postprocess.js';
 
 function makeAss(lines, alignment = 2) {
   const style = (name, color) =>
@@ -72,6 +72,35 @@ const simultaneousEn2 = [
 assert.equal(orderOverlappingBilingualCues(makeAss([...slices, ...simultaneousEn2, zh1, simultaneousZh2])),
   makeAss([...slices, zh1, ...simultaneousEn2, simultaneousZh2]),
   'simultaneous bilingual cues with separate word sequences remain distinct');
+
+// Mixed cumulative and color slices must advance independently, even with repeated
+// words and a translation containing only a name in Latin characters.
+const config = cloneConfig(DEFAULT_POSTPROCESS_CONFIG);
+config.enabled = true;
+Object.assign(config.glow, { enabled: true, target: 'active_word', followRole: true });
+const targets = { zh: 'Chinese', en: 'English' };
+const repeated = slices.map(s => s.replace('original', 'First'));
+const bilingual = [
+  ...repeated, event('00.00', '05.50', 'English', 'en2', '{\\k200}Second {\\k350}original'),
+  zh1.replace('zh1', 'en1').replace('中文 First', '[A] Bob'),
+  simultaneousZh2.replace('zh2', 'en2').replace('中文 Second', '[B] 第二句'),
+];
+const mixed = makeAss([...bilingual,
+  event('07.00', '08.00', 'English', 'en1', '{\\c&H0000FF&}First{\\c} original'),
+  event('08.00', '09.00', 'English', 'en1', 'First {\\c&H0000FF&}original{\\c}'),
+  event('07.00', '09.00', 'Chinese', 'en1', '{\\c&HFF0000&}[A] 中文'),
+]);
+const rendered = prepareAssPresentation(mixed, config, targets);
+const lit = new AssDoc(rendered).events.filter(ev => ev.style === 'English');
+const highlights = t => lit.filter(ev => ev.start <= t && t < ev.end)
+  .map(ev => [...ev.text.matchAll(/\\4c&H(\w{6})&/g)].map(m => m[1]));
+assert.deepEqual(highlights(2.5), [['FF0000'], ['00FFFF', '00FFFF']]);
+assert.deepEqual(highlights(3), [['FF0000', 'FF0000'], ['00FFFF', '00FFFF']]);
+assert.equal(highlights(8.5)[0].length, 1, 'isolated color slices remain single-word');
+assert.equal(stripEffectTagsSafe(rendered).text, orderOverlappingBilingualCues(mixed));
+assert.equal(prepareAssPresentation(rendered, config, targets), rendered);
+assert.ok(!prepareAssPresentation(sliced, config, targets).includes('{sfLit1}'),
+  'a color-only document keeps its original highlight mode');
 
 const filters = spawnSync('ffmpeg', ['-hide_banner', '-filters'], { encoding: 'utf8', windowsHide: true });
 if (filters.status !== 0 || !/\bass\s+V->V/.test(filters.stdout)) {

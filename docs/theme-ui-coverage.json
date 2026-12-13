@@ -999,7 +999,7 @@
     },
     {
       "file": "editor/js/karaoke.js",
-      "sha256": "765073e2b0a09175364ff2c4da0dbe043f911703f8d98efd261ab3f3a8252518",
+      "sha256": "68719cbc2a7b90093eed2cf812432bbf01106e7d3681eb1b929e3791e84f9fcd",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -1371,7 +1371,7 @@
     },
     {
       "file": "editor/js/postprocess.js",
-      "sha256": "d7fc95d1796b3e9a8ee60235f81b3e29f98ca9e2dcd926e480e10716c8e41353",
+      "sha256": "5e31273d3e7a1b3b250df1191828c96ed35d0de6f1b906079858c0cb02dc4d7c",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],

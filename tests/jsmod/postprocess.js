@@ -405,13 +405,13 @@ function collectRoleInfo(assText, targets) {
   }
   return {
     // k 行有完整的句范围。优先同跨度的中文行，只有撞时才用 Name 区分。
-    kColor(start, end, name) {
+    kColor(start, end, name, pairedColor) {
       const matches = byCue.get(start + '/' + end);
       if (matches) {
         const key = String(name || '').trim().toLowerCase();
-        return (matches.find(s => s.role.toLowerCase() === key) || matches[0]).color;
+        return (key && matches.find(s => s.role.toLowerCase() === key)?.color) || pairedColor || matches[0].color;
       }
-      return this.colorFor(start, '');
+      return pairedColor || this.colorFor(start, '');
     },
     colorFor(start, role) {
       const key = String(role || '').trim().toLowerCase();
@@ -637,7 +637,7 @@ function renderKGroup(parts, startIdx, endIdx, textIdx, open, close, lineCmd, fa
  * @param {{zh:string,en:string}|null} [styleTargets] - 可选：调用方已解析好的中英样式名
  * @returns {string} 处理后的 ASS 文本；关闭时**原样返回**（逐字节一致）
  */
-export function applyPostProcess(assText, config, styleTargets) {
+export function applyPostProcess(assText, config, styleTargets, overlapWords) {
   if (typeof assText !== 'string' || !assText) return '';
   if (!config || !config.enabled) return assText;   // 关闭 → 原样直通，零开销
 
@@ -727,11 +727,12 @@ export function applyPostProcess(assText, config, styleTargets) {
     const rawText = parts[textIdx] || '';
     const startMs = startIdx === -1 ? null : assTimeToMs(parts[startIdx]);
     const isK = /\{[^{}]*\\[kK][fo]?\s*\d/.test(rawText);
+    const paired = overlapWords?.get(i);
     let roleColor = null;
     if (roleInfo) {
       roleColor = isK && !isZh(style)
-        ? roleInfo.kColor(startMs, assTimeToMs(parts[endIdx]), parts[formatCols.indexOf('name')])
-        : roleInfo.colorFor(startMs, isZh(style) ? roleLabelOf(rawText) : '');
+        ? roleInfo.kColor(startMs, assTimeToMs(parts[endIdx]), parts[formatCols.indexOf('name')], paired?.color)
+        : paired?.color || roleInfo.colorFor(startMs, isZh(style) ? roleLabelOf(rawText) : '');
     }
     const zhTags = roleColor && glowTags.zh ? buildGlowTags({ ...zhBlock, color: roleColor }) : glowTags.zh;
     const enTags = roleColor && glowTags.en ? buildGlowTags({ ...enBlock, color: roleColor }) : glowTags.en;
@@ -750,6 +751,7 @@ export function applyPostProcess(assText, config, styleTargets) {
     const wordOpens = [];
     const wordCloses = [];
     if (glowTarget === 'active_word' && enTags) {
+      if (paired) text = paired.text;
       wordOpens.push(enTags.openCmd);
       wordCloses.push(enTags.closeCmd);
     }
@@ -807,15 +809,45 @@ export function applyPostProcess(assText, config, styleTargets) {
   return changedAny ? outputLines.join('\r\n') : assText;
 }
 
+// 同一叠声组可能混有 k 行与单词颜色切片。按每句原有的高亮位置积累，
+// 不按词面查找（同一句中可以连续出现相同的词）。只标记额外点亮的区间。
+function collectOverlapWords(map, zh, events) {
+  const color = leadingRoleColor(zh);
+  if (events.length === 1) {
+    map.set(events[0].line, { color, text: events[0].text });
+    return;
+  }
+  const pending = [];
+  let plain = null, prefix = '', cursor = 0;
+  for (const { line, text } of events) {
+    const hit = HL_SPAN_TEST.exec(text);
+    const src = hit ? text.slice(0, hit.index) + hit[2] + text.slice(hit.index + hit[0].length) : text;
+    if (plain == null) plain = src;
+    if (plain !== src || /[{}]/.test(src) || (hit && hit.index < cursor)) return;
+    pending.push([line, prefix + text.slice(cursor)]);
+    if (hit) {
+      prefix += src.slice(cursor, hit.index) + '{sfLit1}' + hit[0];
+      cursor = hit.index + hit[2].length;
+    }
+  }
+  for (const [line, text] of pending) map.set(line, { color, text });
+}
+
 /** Apply the same ASS layout and effects for preview and export. */
 export function prepareAssPresentation(text, config, styleTargets) {
   // 带特效的旧导出需要先还原成整句，才能按中英配对重排。
-  if (typeof text === 'string' && text.includes('{sfK1:')) {
+  if (typeof text === 'string' && (text.includes('{sfK1:') || text.includes('{sfLit1}'))) {
     const restored = restoreKGroups(text);
     if (restored == null) return text;
-    if (restored !== text) text = stripEffectTags(restored);
+    if (restored !== text || text.includes('{sfLit1}')) text = stripEffectTags(restored);
   }
-  return applyPostProcess(orderOverlappingBilingualCues(text), config, styleTargets);
+  const mixed = config?.enabled && config.glow && config.glow.enabled !== false
+    && normTarget(config.glow.target, 'active_word') === 'active_word'
+    && /\{[^{}]*\\[kK][fo]?\s*\d/.test(text);
+  const overlapWords = new Map();
+  const ordered = orderOverlappingBilingualCues(text, mixed
+    ? (zh, events) => collectOverlapWords(overlapWords, zh, events) : null);
+  return applyPostProcess(ordered, config, styleTargets, overlapWords);
 }
 
 /**
@@ -839,7 +871,7 @@ export function stripEffectTags(assText) {
   const restored = restoreKGroups(assText);
   if (restored == null) return assText;
   assText = restored;
-  return assText.replace(/\{([^{}]*)\}/g, (m, inner) => {
+  const clean = assText.replace(/\{([^{}]*)\}/g, (m, inner) => {
     if (inner.indexOf('\\') === -1) return m;                 // 不含覆盖命令的字面大括号 → 原样
     const s = inner
       .replace(/\\[34][ca](?:&H[0-9A-Fa-f]{1,8}&?)?/g, '')    // 微光色/透明度（含无参复位）
@@ -850,6 +882,7 @@ export function stripEffectTags(assText) {
     const t = s.trim();
     return t ? '{' + t + '}' : '';                            // 剥空的覆盖块直接删除
   });
+  return clean.includes('{sfLit1}') ? clean.replace(new RegExp('\\{sfLit1\\}' + HL_SPAN_SRC, 'g'), '$2') : clean;
 }
 
 /**

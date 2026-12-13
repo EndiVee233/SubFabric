@@ -940,7 +940,7 @@ function layoutSentences(sentence) {
 }
 
 /** Reorder complete bilingual cues on a preview/export copy of an ASS track. */
-export function orderOverlappingBilingualCues(text) {
+export function orderOverlappingBilingualCues(text, onOverlap) {
   if (typeof text !== 'string' || !text) return text;
   const doc = new AssDoc(text);
   if (doc.events.length < 4) return text;
@@ -971,9 +971,12 @@ export function orderOverlappingBilingualCues(text) {
     const { sentences } = analyzeKaraoke(context, block, draftColor);
     const classified = [];
     for (const sentence of sentences.flatMap(layoutSentences)) {
-      const plain = assPlainText(sentence.text).replace(/^\[[^\]]{1,64}\]\s*/, '');
+      const labeled = assPlainText(sentence.text);
+      const plain = labeled.replace(/^\[[^\]]{1,64}\]\s*/, '');
       if (/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(plain)) continue;
-      const style = /\p{Script=Han}/u.test(plain) ? 'zh' : /\p{Script=Latin}/u.test(plain) ? 'en'
+      // A labeled translation can consist entirely of a player's Latin name.
+      const zhLabel = labeled !== plain && sentence.style === zhStyle && zhStyle !== wordStyle;
+      const style = zhLabel || /\p{Script=Han}/u.test(plain) ? 'zh' : /\p{Script=Latin}/u.test(plain) ? 'en'
         : sentence.style === zhStyle ? 'zh' : sentence.style === enStyle ? 'en' : '';
       if (style) classified.push({ ...sentence, style });
     }
@@ -1000,6 +1003,12 @@ export function orderOverlappingBilingualCues(text) {
       const events = group.flatMap(({ zh, en }) => fromTop
         ? [...zh.events, ...en.events] : [...en.events, ...zh.events]);
       const slots = events.map(ev => ev.lineIdx).sort((a, b) => a - b);
+      if (onOverlap) {
+        const positions = new Map(events.map((ev, i) => [ev, slots[i]]));
+        for (const { zh, en } of group) {
+          onOverlap(zh.events[0].text, en.events.map(ev => ({ line: positions.get(ev), text: ev.text })));
+        }
+      }
       slots.forEach((slot, i) => {
         if (slot !== events[i].lineIdx) replacements.set(slot, doc.lines[events[i].lineIdx]);
       });
