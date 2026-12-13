@@ -939,6 +939,36 @@ function layoutSentences(sentence) {
   return [...byText.values()].flat();
 }
 
+// Keep the same collision owner alive for the whole sentence. Work only on the
+// presentation copy, and only when every slice can be represented losslessly.
+function collapseOverlap(doc, events) {
+  const first = events[0], last = events.at(-1);
+  const base = /&H(?:\w\w)?([\da-f]{6})&?$/i.exec(doc.getStyle(first.style)?.primarycolour);
+  if (!base || events.length > 256) return;
+  const words = [];
+  let text, highlightTag, cursor = 0, end = first.start;
+  for (const ev of events) {
+    if (ev.start < end || ev.bad || ev.name !== first.name || ev.style !== first.style) return;
+    end = ev.end;
+    const hit = HL_RE.exec(ev.text);
+    const plain = ev.text.replace(HL_RE, '$1');
+    if (/[{}]/.test(plain) || (text != null && text !== plain)) return;
+    text = plain;
+    if (!hit) continue;
+    const tag = hit[0].slice(0, hit[0].indexOf('}') + 1);
+    if ((highlightTag && tag !== highlightTag) || hit.index < cursor || text.slice(cursor, hit.index).trim()) return;
+    cursor = hit.index + hit[1].length;
+    words.push({ w: hit[1], s: ev.start, e: ev.end, pStart: hit.index, pEnd: cursor });
+    highlightTag = tag;
+  }
+  if (!words.length || text.slice(cursor).trim()) return;
+  const [spec] = buildWordSpecsK({ proto: first, style: first.style, start: first.start, end,
+    text, words, highlightTag, kBaseHex: assColorToHex(base[1]) });
+  doc.setEventTime(first, first.start, last.end);
+  doc.setEventText(first, spec.text);
+  for (const ev of events.slice(1)) doc.lines[ev.lineIdx] = '';
+}
+
 /** Reorder complete bilingual cues on a preview/export copy of an ASS track. */
 export function orderOverlappingBilingualCues(text, onOverlap) {
   if (typeof text !== 'string' || !text) return text;
@@ -1003,14 +1033,10 @@ export function orderOverlappingBilingualCues(text, onOverlap) {
       const events = group.flatMap(({ zh, en }) => fromTop
         ? [...zh.events, ...en.events] : [...en.events, ...zh.events]);
       const slots = events.map(ev => ev.lineIdx).sort((a, b) => a - b);
-      if (onOverlap) {
-        const positions = new Map(events.map((ev, i) => [ev, slots[i]]));
-        for (const { zh, en } of group) {
-          onOverlap(zh.events[0].text, en.events.map(ev => ({ line: positions.get(ev), text: ev.text })));
-        }
-      }
+      for (const { en } of group) collapseOverlap(doc, en.events);
+      if (onOverlap) onOverlap(doc, group, new Map(events.map((ev, i) => [ev, slots[i]])));
       slots.forEach((slot, i) => {
-        if (slot !== events[i].lineIdx) replacements.set(slot, doc.lines[events[i].lineIdx]);
+        replacements.set(slot, doc.lines[events[i].lineIdx]);
       });
     }
   }

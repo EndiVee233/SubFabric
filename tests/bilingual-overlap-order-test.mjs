@@ -61,16 +61,16 @@ const slices = [
   event('02.80', '05.50', 'English', 'en1', 'First {\\c&H0000FF&}original{\\c}'),
 ];
 const sliced = orderOverlappingBilingualCues(makeAss([...slices, en2, zh1, zh2]));
-assert.equal(sliced, makeAss([...slices, zh1, en2, zh2]),
-  'all word-highlight slices travel with their Chinese cue, retaining text and timing');
+assert.deepEqual(names(sliced), ['en1', 'zh1', 'en2', 'zh2']);
+assert.ok(sliced.includes('{\\k280}First {\\k270}original'));
 
 const simultaneousZh2 = zh2.replace('02.00', '00.00').replace('04.50', '05.50');
 const simultaneousEn2 = [
   event('00.00', '02.00', 'English', 'en2', '{\\c&H00FF00&}Second{\\c} original'),
   event('02.00', '05.50', 'English', 'en2', 'Second {\\c&H00FF00&}original{\\c}'),
 ];
-assert.equal(orderOverlappingBilingualCues(makeAss([...slices, ...simultaneousEn2, zh1, simultaneousZh2])),
-  makeAss([...slices, zh1, ...simultaneousEn2, simultaneousZh2]),
+assert.deepEqual(names(orderOverlappingBilingualCues(makeAss([...slices, ...simultaneousEn2, zh1, simultaneousZh2]))),
+  ['en1', 'zh1', 'en2', 'zh2'],
   'simultaneous bilingual cues with separate word sequences remain distinct');
 
 // Mixed cumulative and color slices must advance independently, even with repeated
@@ -94,13 +94,20 @@ const rendered = prepareAssPresentation(mixed, config, targets);
 const lit = new AssDoc(rendered).events.filter(ev => ev.style === 'English');
 const highlights = t => lit.filter(ev => ev.start <= t && t < ev.end)
   .map(ev => [...ev.text.matchAll(/\\4c&H(\w{6})&/g)].map(m => m[1]));
-assert.deepEqual(highlights(2.5), [['FF0000'], ['00FFFF', '00FFFF']]);
+assert.equal(lit.length, 4);
+assert.deepEqual(lit.slice(0, 2).map(e => [e.start, e.end]), [[0, 5.5], [0, 5.5]]);
+assert.ok(lit[0].text.includes('\\t(2799,2800,'));
+assert.ok(lit[1].text.includes('\\t(1999,2000,'));
+assert.equal(new Set(new AssDoc(rendered).events.slice(0, 4).map(e => e.text.match(/\\pos\([^)]+\)/)[0])).size, 4);
 assert.deepEqual(highlights(3), [['FF0000', 'FF0000'], ['00FFFF', '00FFFF']]);
 assert.equal(highlights(8.5)[0].length, 1, 'isolated color slices remain single-word');
 assert.equal(stripEffectTagsSafe(rendered).text, orderOverlappingBilingualCues(mixed));
 assert.equal(prepareAssPresentation(rendered, config, targets), rendered);
-assert.ok(!prepareAssPresentation(sliced, config, targets).includes('{sfLit1}'),
-  'a color-only document keeps its original highlight mode');
+// Give libass a real border to blur, otherwise it blurs the fill itself.
+const bordered = makeAss([...slices, en2, zh1, zh2]).replaceAll(',1,0,0,2,10,10,18,1', ',1,2,0,2,10,10,18,1');
+const colorOnly = prepareAssPresentation(bordered, config, targets);
+assert.ok(colorOnly.includes('{\\k280}') && !colorOnly.includes('{sfK1:'),
+  'color-only documents also collapse overlapping words');
 
 const filters = spawnSync('ffmpeg', ['-hide_banner', '-filters'], { encoding: 'utf8', windowsHide: true });
 if (filters.status !== 0 || !/\bass\s+V->V/.test(filters.stdout)) {
@@ -136,6 +143,8 @@ if (filters.status !== 0 || !/\bass\s+V->V/.test(filters.stdout)) {
     assert.deepEqual(frameOrder(expected, 2)[0], order, 'seeking into an overlap retains Chinese-English pairs');
     assert.deepEqual(frameOrder(sliced, 0, 9).slice(4), Array.from({ length: 5 }, () => order),
       'continuous playback preserves the pairing across a word-slice boundary');
+    assert.deepEqual(frameOrder(colorOnly, 0, 9).slice(4), Array.from({ length: 5 }, () => order),
+      'animated glow keeps the same four bands during continuous playback');
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
