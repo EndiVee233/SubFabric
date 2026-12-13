@@ -147,7 +147,7 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
 | `editor/studio.html` | 唯一生产界面入口，由 `tools/templates/studio.html` 经 `node tools/generate-studio.mjs` 逐字节生成 |
 | `editor/css/`、`editor/js/`、`editor/lang/`、`editor/themes/`、`editor/assets/`、`editor/vendor/` | 样式、前端 ESM 模块（含 `welcome-model.js` 首次启动可见性逻辑、`workload.js` 分段工作量纯计算及 `workload-panel.js` 稿件详情卡片和图表）、`zh-CN.json` 文案、主题包 JSON、Logo、libass 资源（vendor 不入库） |
 | `editor/js/project.js`、`editor/js/studio.js`、`editor/js/storage.js` | 桌面设置的业务表单与热词自动保存、设置分类和路由、存储扫描与清理界面 |
-| `editor/js/effect-schemes.js`、`editor/js/subtitle-scheme-preview.js`、`editor/js/postprocess.js` | 桌面字幕方案管理与选择、示例视频的 libass 预览、稿件快照归一化与 ASS 后处理 |
+| `editor/js/effect-schemes.js`、`editor/js/subtitle-scheme-preview.js`、`editor/js/postprocess.js` | 桌面字幕方案管理与选择、示例视频的 libass 预览、稿件快照归一化、ASS 后处理与累计高亮展示片回读 |
 | `editor/collab-session.js` | 联机编辑会话核心，维护条目映射、版本、租约、回执和每位成员的撤销历史。持久化由主机项目服务提供。 |
 | `editor/collab-loopback.js`、`editor/collab-discovery.js`、`editor/collab.html` | 独立协作 HTTP/SSE、局域网发现、加入审批、成员区段、在线和本地媒体共享与校对页。 |
 | `editor/*.js`（顶层） | 后端 CJS 辅助模块：`cast.js`、`llm-text.js`、`reseg.js`、`k-line.js`、`fonts.js`、`secret-store.js`、`asr-chunks.js`（长音频分片、跨片去重和初稿语义队列）、`audio-slice.js`、`bcut-asr.js`、`capcut-asr.js`、`faster-whisper.js`（Whisper large-v2 参数/JSON 适配与 MDX 重试）、`glossary-repair.js`（术语表拼写修复，所有 ASR 共用）、`hardsub.js`（视频导出，见 §11）、`ffmpeg-tool.js`（ffmpeg 定位与自动下载）、
@@ -166,6 +166,8 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
 | `eslint.config.js` | ESLint 9 flat config，仅开发/CI 期使用，不是运行时依赖 |
 
 ## 3. 后端与数据流
+
+- 累计高亮的词级特效由前端在预览、导出时生成。压制接口优先沿用前端提交的 ASS，直接读取项目原稿的回退路径只整理双语顺序。项目保存仍使用整句卡拉 OK 事件。
 
 - **SenseNova 翻译服务商**使用模型官方示例的 `https://token.sensenova.cn/v1` 与 `sensenova-6.8-flash-lite`。测试与翻译共用 Bearer 鉴权的 Chat Completions 请求，发送模型、消息、输出预算和方案温度。结构化任务用提示词约定 JSON，解析最终正文。旧自定义方案指向商汤官方域名时也遵循此请求格式。
   上游明确拒绝审核的批次直接报告原因和本批字幕行号范围，保留已成功的译文。参数错误和限流继续按各自的错误类型处理。[SenseNova 模型接入文档](https://github.com/OpenSenseNova/SenseNova6.8/blob/main/API_CN.md)
@@ -1901,6 +1903,7 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
   编辑窗的预览固定在顶部，样式与特效表单在预览下方滚动，特效标题随卡片滚动。内置无音轨视频默认停在示例帧，可手动播放或重播。
   调参数时用现有 libass/后处理链实时重绘字幕，离开释放预览渲染器。
   方案表单隐藏逐词扫过和 SRT 预览字号，原方案字段仍可读取。Android 保留原编辑入口。
+  累计模式沿用「仅活动词」微光设置，已唱文字保留高亮色，停顿期间无活动词微光。预览和导出共用同一处理逻辑，见 §7 特效兼容。
 - **桌面编辑入口**：编辑器隐藏胶片图和外观设置，主题颜色在全局外观中管理。新建初稿的逐词输出统一使用
   颜色高亮，涵盖本地、链接和批量任务；创建流程隐藏自动重校入口。
 - **设置作用域**：字体/字号/颜色等 ASS 设置写入当前项目稿件；文件夹只在浏览器本地记录分组，
@@ -3086,12 +3089,12 @@ Bilibili 公共样本播放 1080p25。测试覆盖入房前拒绝访问、批准
 
 ### 特效兼容（Glow / Fade / Grow）
 
-- 整行淡入（`\fade`）与整行微光（`\4c/\4a/\blur`）：颜色模式与 `\k` 模式都支持，`postprocess.js` 无需改动。
-- 活动词微光 / 词生长：k 行暂不能表达（`\k` 没有"词级活动态"可包裹，且 `\t` 是项目明令禁区）；
-  生成器对 k 行自动跳过。
+- 整行微光和淡入适用于两种模式。累计行启用词级特效时，`postprocess.js` 按词首、词尾切出首尾相接的展示片。
+  已唱段时长归零，当前词保留瞬切或扫过，未唱段保持原色。整行淡入按句首计时，切词不重启。角色光色优先匹配同跨度中文行，重叠同跨度时用 Name 区分。
+  保持原图层与碰撞避让，不叠画、不用 `\t`。含外部动画、移动、绘图、非空 Effect、逆向时间，或超过 128 个时段、8192 字符的行不展开。
 - **Grow（词生长）已暂停**：模板中整段控件注释、生成产物同步注释、初始化强制 `grow.enabled=false`，
   旧 localStorage/项目配置也不会再生效；生长引擎与旧存档解析保留，生产 UI/运行时不可达。Glow/Fade 仍在。
-- `stripEffectTagsSafe` 对 k 行逐字节零改动。
+- 首片保留原词时，末片保留原句尾。`stripEffectTagsSafe` 用首片末尾的 `{sfK1:片数:校验值}` 注释验证连续片组，合并后再剥特效并核对行数。缺片或校验不符时保留输入，避免覆盖外部编辑。
 
 ### WhisperX 前置 MDX 人声分离（2026-11-16）
 

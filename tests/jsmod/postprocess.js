@@ -4,7 +4,7 @@ import { orderOverlappingBilingualCues } from './karaoke.js';
  * ASS 字幕后处理特效管线（纯文本变换，零侵入编辑层）
  *
  * ── 设计要点（全部是实测出来的，改之前先看这几条）────────────────────
- *  1. **只在「已有事件」的文本里内联标签，绝不新增事件。**
+ *  1. **只内联标签，不叠加同时显示的事件。** k 词级特效在展示时按时间切片。
  *     叠加事件（底层发光事件 + 原文抬 Layer+1）会被 libass 的碰撞避让重排 ——
  *     collision 是「按 Layer 分组」的，原文抬层后脱离原碰撞组、不再被避让，
  *     于是回落到自然位置与另一条字幕叠压。实测：两行字幕互相穿插。
@@ -397,7 +397,22 @@ function collectRoleInfo(assText, targets) {
     .concat(entries.filter(e => !e.color && e.role && byRole.has(e.role.toLowerCase()))
       .map(e => ({ start: e.start, end: e.end, color: byRole.get(e.role.toLowerCase()), role: e.role })));
   if (!byRole.size && !spans.length) return null;
+  const byCue = new Map();
+  for (const span of spans) {
+    const key = span.start + '/' + span.end;
+    if (!byCue.has(key)) byCue.set(key, []);
+    byCue.get(key).push(span);
+  }
   return {
+    // k 行有完整的句范围。优先同跨度的中文行，只有撞时才用 Name 区分。
+    kColor(start, end, name) {
+      const matches = byCue.get(start + '/' + end);
+      if (matches) {
+        const key = String(name || '').trim().toLowerCase();
+        return (matches.find(s => s.role.toLowerCase() === key) || matches[0]).color;
+      }
+      return this.colorFor(start, '');
+    },
     colorFor(start, role) {
       const key = String(role || '').trim().toLowerCase();
       if (key && byRole.has(key)) return byRole.get(key);
@@ -457,12 +472,14 @@ function buildGrowTags(block) {
  * alpha 参数是**十进制整数**（不是 &H..& 形式），所以这里用 opacityToAlphaValue。
  * @returns {string|null} 起始已完全不透明时返回 null
  */
-function buildFadeInCommands(block, evMs) {
+function buildFadeInCommands(block, evMs, elapsed = 0) {
   const from = clamp(Math.round(num(block.from, 55)), 0, 100);
-  if (from >= 100) return null;
+  if (from >= 100) return '';
   const dur = resolveAnimDuration(block.duration, evMs, block.ratio);
-  const a1 = opacityToAlphaValue(from);
-  return `\\fade(${a1},0,0,0,${dur},${dur},${dur})`;
+  if (elapsed >= dur) return '';
+  const a1 = Math.round(opacityToAlphaValue(from) * (1 - elapsed / dur));
+  const left = dur - elapsed;
+  return `\\fade(${a1},0,0,0,${left},${left},${left})`;
 }
 
 /**
@@ -495,6 +512,119 @@ function lineScopeHit(effTarget, isZh, isEn, hasTargets) {
   return false;
 }
 
+// \k 自身只改变填充色。展示时按词界切成不重叠的时间片，始终只画一行。
+// 第一片保留原 k 时间；后续片把已唱时长归零，未唱和正在扫过的段由 libass 渲染。
+function kTime(cs) {
+  const pad = n => String(n).padStart(2, '0');
+  return Math.floor(cs / 360000) + ':' + pad(Math.floor(cs / 6000) % 60)
+    + ':' + pad(Math.floor(cs / 100) % 60) + '.' + pad(cs % 100);
+}
+
+// 校验整组后才允许回收后续片，避免导入时丢失用户在外部编辑过的内容。
+function sliceChecksum(lines) {
+  let h = 2166136261;
+  for (const line of lines) {
+    for (let i = 0; i < line.length; i++) h = Math.imul(h ^ line.charCodeAt(i), 16777619);
+    h = Math.imul(h ^ 10, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
+function restoreKGroups(src) {
+  if (!src.includes('{sfK1:')) return src;
+  const lines = src.split(/\r?\n/), out = [];
+  let endIdx = -1, inEvents = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*\[/.test(line)) {
+      inEvents = /^\s*\[Events\]\s*$/i.test(line);
+      endIdx = -1;
+    }
+    if (inEvents && /^\s*Format\s*:/i.test(line)) {
+      endIdx = line.slice(line.indexOf(':') + 1).toLowerCase().split(',').findIndex(c => c.trim() === 'end');
+    }
+    const mark = endIdx < 0 ? null : /\{sfK1:(\d{1,3}):([a-f0-9]{1,8})\}$/.exec(line);
+    if (!mark) { out.push(line); continue; }
+    const count = Number(mark[1]);
+    const group = lines.slice(i, i + count);
+    if (count < 2 || group.length !== count || !group.every(l => /^\s*Dialogue\s*:/i.test(l))) return null;
+    group[0] = line.slice(0, mark.index);
+    if (sliceChecksum(group) !== mark[2]) return null;
+    const first = group[0].split(','), end = group[count - 1].split(',')[endIdx];
+    if (assTimeToMs(end) == null || endIdx >= first.length - 1) return null;
+    first[endIdx] = end;
+    out.push(first.join(','));
+    i += count - 1;
+  }
+  return out.join(src.includes('\r\n') ? '\r\n' : '\n');
+}
+
+function renderKGroup(parts, startIdx, endIdx, textIdx, open, close, lineCmd, fade) {
+  const raw = parts[textIdx];
+  const ms = assTimeToMs(parts[startIdx]), endMs = assTimeToMs(parts[endIdx]);
+  if (ms == null || endMs == null || endMs <= ms || textIdx !== parts.length - 1) return null;
+  // 不重置已有动画、移动或绘图的局部时钟。限制异常长行的展开成本。
+  if (raw.length > 8192 || /\\(?:t\s*\(|move\s*\(|fad[e]?\s*\(|p[1-9])/.test(raw)) return null;
+  const start = Math.round(ms / 10), duration = Math.round(endMs / 10) - start;
+  const tokens = raw.match(/\{[^{}]*\}|[^{}]+/g) || [];
+  if (tokens.join('') !== raw) return null;
+  const segments = [];
+  let cursor = 0, current;
+  const tag = /\\([kK][fot]?)\s*(\d+)/g;
+  for (const token of tokens) {
+    if (token.startsWith('{')) {
+      for (const m of token.matchAll(tag)) {
+        const value = Number(m[2]);
+        if (!Number.isSafeInteger(value) || segments.length >= 128) return null;
+        if (m[1].endsWith('t')) {
+          if (value < cursor) return null;
+          cursor = value;
+          current = null;
+        } else {
+          current = { at: cursor, end: cursor + value, visible: false };
+          segments.push(current);
+          cursor += value;
+        }
+      }
+    } else if (current && token.replace(/\\[Nnh]/g, '').trim()) current.visible = true;
+  }
+  const words = segments.filter(s => s.visible && s.end > s.at && s.at < duration);
+  if (!words.length) return null;
+  const cuts = [...new Set([0, ...words.flatMap(s => [s.at, Math.min(duration, s.end)]), duration])];
+  const group = [];
+  for (let i = 0; i < cuts.length - 1; i++) {
+    const at = cuts[i], until = cuts[i + 1];
+    let index = -1, active = false;
+    let text = tokens.map(token => {
+      if (token.startsWith('{')) {
+        return token.replace(tag, (all, kind, value) => {
+          if (kind.endsWith('t')) {
+            active = false;
+            return at ? '\\' + kind + Math.max(0, Number(value) - at) : all;
+          }
+          const s = segments[++index];
+          active = s.at === at && s.end > at;
+          if (s.at >= at) return all;
+          return '\\' + (s.end <= at ? 'k0' : kind + (s.end - at));
+        });
+      }
+      if (!active || !token.trim()) return token;
+      const word = token.trim(), pos = token.indexOf(word);
+      return token.slice(0, pos) + '{' + open + '}' + word + '{' + close + '}' + token.slice(pos + word.length);
+    }).join('');
+    const cmds = lineCmd + (fade ? buildFadeInCommands(fade, duration * 10, at * 10) : '');
+    // 整行命令放在词作用域之前，避免首词复位覆盖整行设置。
+    if (cmds) text = '{' + cmds + '}' + text;
+    const row = parts.slice();
+    if (at) row[startIdx] = kTime(start + at);
+    if (until < duration) row[endIdx] = kTime(start + until);
+    row[textIdx] = text;
+    group.push('Dialogue: ' + row.join(','));
+  }
+  if (group.length > 1) group[0] += '{sfK1:' + group.length + ':' + sliceChecksum(group) + '}';
+  return group.join('\r\n');
+}
+
 /**
  * 应用后处理特效核心纯函数。
  * 逐事件跑一遍「多 pass 管线」：
@@ -517,6 +647,11 @@ export function applyPostProcess(assText, config, styleTargets) {
   const growOn = !!grow && grow.enabled === true;
   const fadeOn = !!fadein && fadein.enabled === true;
   if (!glowOn && !growOn && !fadeOn) return assText;
+  if (assText.includes('{sfK1:')) {
+    const restored = restoreKGroups(assText);
+    if (restored == null) return assText;
+    if (restored !== assText) assText = stripEffectTags(restored);
+  }
 
   const glowTarget = glowOn ? normTarget(glow.target, 'active_word') : null;
   const zhBlock = (glow && glow.zh) || DEFAULT_POSTPROCESS_CONFIG.glow.zh;
@@ -590,9 +725,13 @@ export function applyPostProcess(assText, config, styleTargets) {
     const style = styleColIdx === -1 ? '' : parts[styleColIdx];
     const rawText = parts[textIdx] || '';
     const startMs = startIdx === -1 ? null : assTimeToMs(parts[startIdx]);
-    const roleColor = roleInfo
-      ? roleInfo.colorFor(startMs, isZh(style) ? roleLabelOf(rawText) : '')
-      : null;
+    const isK = /\{[^{}]*\\[kK][fo]?\s*\d/.test(rawText);
+    let roleColor = null;
+    if (roleInfo) {
+      roleColor = isK && !isZh(style)
+        ? roleInfo.kColor(startMs, assTimeToMs(parts[endIdx]), parts[formatCols.indexOf('name')])
+        : roleInfo.colorFor(startMs, isZh(style) ? roleLabelOf(rawText) : '');
+    }
     const zhTags = roleColor && glowTags.zh ? buildGlowTags({ ...zhBlock, color: roleColor }) : glowTags.zh;
     const enTags = roleColor && glowTags.en ? buildGlowTags({ ...enBlock, color: roleColor }) : glowTags.en;
 
@@ -635,7 +774,17 @@ export function applyPostProcess(assText, config, styleTargets) {
       }
       if (block) lineCmds.push(block.openCmd);
     }
-    if (fadeOn && lineScopeHit(fadein.target, isZh(style), isEn(style), !!targets)) {
+    const fade = fadeOn && lineScopeHit(fadein.target, isZh(style), isEn(style), !!targets);
+    if (isK && wordOpens.length && startIdx >= 0 && endIdx >= 0 && !parts[formatCols.indexOf('effect')]) {
+      const group = renderKGroup(parts, startIdx, endIdx, textIdx, wordOpens.join(''),
+        wordCloses.join(''), lineCmds.join(''), fade && fadein);
+      if (group) {
+        outputLines[i] = group;
+        changedAny = true;
+        continue;
+      }
+    }
+    if (fade) {
       const fc = buildFadeInCommands(fadein, evMs);
       if (fc) lineCmds.push(fc);
     }
@@ -659,6 +808,12 @@ export function applyPostProcess(assText, config, styleTargets) {
 
 /** Apply the same ASS layout and effects for preview and export. */
 export function prepareAssPresentation(text, config, styleTargets) {
+  // 带特效的旧导出需要先还原成整句，才能按中英配对重排。
+  if (typeof text === 'string' && text.includes('{sfK1:')) {
+    const restored = restoreKGroups(text);
+    if (restored == null) return text;
+    if (restored !== text) text = stripEffectTags(restored);
+  }
   return applyPostProcess(orderOverlappingBilingualCues(text), config, styleTargets);
 }
 
@@ -680,6 +835,9 @@ export function prepareAssPresentation(text, config, styleTargets) {
  */
 export function stripEffectTags(assText) {
   if (typeof assText !== 'string' || !assText) return assText;
+  const restored = restoreKGroups(assText);
+  if (restored == null) return assText;
+  assText = restored;
   return assText.replace(/\{([^{}]*)\}/g, (m, inner) => {
     if (inner.indexOf('\\') === -1) return m;                 // 不含覆盖命令的字面大括号 → 原样
     const s = inner
@@ -695,7 +853,7 @@ export function stripEffectTags(assText) {
 
 /**
  * stripEffectTags 的带兜底版本（导入/加载路径用）：转换异常、结果变空、
- * 或 Dialogue 行数对不上时，一律**原样返回**（"硬塞"语义）——
+ * 或校验合并展示片后 Dialogue 行数对不上时，一律**原样返回**（"硬塞"语义）——
  * 宁可回到旧行为, 也不要把用户的内容弄丢。
  * @param {string} assText
  * @returns {{text:string, cleaned:boolean}} 结果文本与"是否真的清理过"
@@ -703,9 +861,11 @@ export function stripEffectTags(assText) {
 export function stripEffectTagsSafe(assText) {
   const src = typeof assText === 'string' ? assText : '';
   try {
-    const out = stripEffectTags(src);
+    const restored = restoreKGroups(src);
+    if (restored == null) return { text: src, cleaned: false };
+    const out = stripEffectTags(restored);
     if (!out || !out.trim()) return { text: src, cleaned: false };
-    const n0 = (src.match(/^\s*Dialogue\s*:/gmi) || []).length;
+    const n0 = (restored.match(/^\s*Dialogue\s*:/gmi) || []).length;
     const n1 = (out.match(/^\s*Dialogue\s*:/gmi) || []).length;
     if (n0 !== n1) return { text: src, cleaned: false };   // 清理只动 {...} 块, 行数理应不变
     return { text: out, cleaned: out !== src };

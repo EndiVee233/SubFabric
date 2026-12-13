@@ -452,7 +452,7 @@ console.log('\n── 7. 边界与护栏 ──');
 }
 
 /* ══════════════ 8. 特效面板 × k 行 ══════════════ */
-console.log('\n── 8. 特效面板 × k 行（postprocess 零改动）──');
+console.log('\n── 8. 特效面板 × k 行（累计着色与当前词特效）──');
 {
   const PP_DOC = [
     '[Script Info]', 'ScriptType: v4.00+', 'PlayResX: 1920', 'PlayResY: 1080', '',
@@ -475,30 +475,37 @@ console.log('\n── 8. 特效面板 × k 行（postprocess 零改动）──'
   const dlg = (t) => t.split(/\r?\n/).filter(l => /^Dialogue:/.test(l));
   const cfgLine = (k, v) => { const c = mkCfg(x => { x[k].enabled = true; if (v) Object.assign(x[k], v); }); return c; };
   const PP_CASES = [
-    ['整行淡入', cfgLine('fadein', { target: 'all' }), true],
-    ['整行微光(en)', cfgLine('glow', { target: 'en' }), true],
-    ['活动词微光', cfgLine('glow', { target: 'active_word' }), false],
-    ['词生长', cfgLine('grow', { scale: 130 }), false],
+    ['整行淡入', cfgLine('fadein', { target: 'all' })],
+    ['整行微光(en)', cfgLine('glow', { target: 'en' })],
+    ['活动词微光', cfgLine('glow', { target: 'active_word' })],
+    ['词生长', cfgLine('grow', { scale: 130 })],
     ['全特效', mkCfg(c => {
       c.glow.enabled = true; c.glow.target = 'active_word';
       c.grow.enabled = true; c.grow.scale = 130;
       c.fadein.enabled = true; c.fadein.target = 'all';
-    }), true],
+    })],
   ];
   const src = dlg(PP_DOC);
-  for (const [name, cfg, kTouched] of PP_CASES) {
+  for (const [name, cfg] of PP_CASES) {
     const out = applyPostProcess(PP_DOC, cfg);
     const after = dlg(out);
     const kSame = after[0] === src[0];
-    const colorChanged = after[2] !== src[2];
+    const colorChanged = after.at(-2) !== src[2];
     ok(colorChanged, name + ': 特效确实生效（同文档的颜色行被改）');
-    ok(kSame === !kTouched, name + ': k 行' + (kTouched ? '接受整行特效' : '**零改动**（词级特效自动跳过）'),
+    ok(!kSame, name + ': k 行应用特效',
       { k: after[0].slice(after[0].indexOf(',,') + 2) });
-    if (kTouched) {
-      ok(/\\k\d/.test(after[0]) && /\\1c&H00FF00&/.test(after[0]) && /\\2c&H0000FF&/.test(after[0]),
-        name + ': k 行加上特效后 \\k 与颜色头都还在');
-    }
+    ok(/\\k\d/.test(after[0]) && /\\1c&H00FF00&/.test(after[0]) && /\\2c&H0000FF&/.test(after[0]),
+      name + ': k 行加上特效后 \\k 与颜色头都还在');
     const { text: back, cleaned } = stripEffectTagsSafe(out);
+    if (cfg.grow.enabled || (cfg.glow.enabled && cfg.glow.target === 'active_word')) {
+      ok(after.length === 6 && after[0].includes('0:00:01.00,0:00:01.40')
+        && after[1].includes('0:00:01.40,0:00:01.80') && after[2].includes('0:00:01.80,0:00:03.00'),
+        name + ': 词片与停顿无缝覆盖句范围');
+      ok(/(?:\\blur|\\fscx)[^}]*\}hello/.test(after[0]) && !/\\blur|\\fscx/.test(after[1])
+        && after[1].includes('{\\k0}hello {\\k40}') && /(?:\\blur|\\fscx)[^}]*\}world/.test(after[2]),
+        name + ': 发光或放大只跟当前词，空档保留累计颜色');
+      ok(!/\\t\(|\\pos\(|\\move\(/.test(out), name + ': 不破坏碰撞避让');
+    }
     ok(cleaned === true && back.replace(/\r\n/g, '\n') === PP_DOC.replace(/\r\n/g, '\n'),
       name + ': 「转普通字幕」逐字节还原（k 行也走通再导入清理）');
     // 重建（编辑后保存）不会把特效块带进 k 行 —— 与颜色形态同构：特效只在导出时注入
@@ -508,6 +515,42 @@ console.log('\n── 8. 特效面板 × k 行（postprocess 零改动）──'
     ok(!/\\fade\(|\\blur|\\fscx/.test(rebuilt) && /\\k\d/.test(rebuilt),
       name + ': 编辑后重建的 k 行干净（特效不落进项目文件）');
   }
+  const glow = cfgLine('glow', { target: 'active_word' });
+  const fade = mkCfg(c => {
+    c.glow.enabled = true;
+    Object.assign(c.fadein, { enabled: true, target: 'en', duration: 800, from: 0 });
+  });
+  for (const tag of ['k', 'kf', 'K', 'ko']) {
+    const raw = PP_DOC.replace(src[0], src[0].split('{')[0]
+      + '{\\fs39\\1c&H00FF00&\\2c&H0000FF&\\' + tag + '20}{\\' + tag + '40}First, {\\' + tag + '60}next!');
+    const out = applyPostProcess(raw, fade), rows = dlg(out);
+    ok(rows.length === 7 && !rows[0].includes('\\blur') && !rows[3].includes('\\blur')
+      && rows[1].includes('\\' + tag + '40}') && rows[2].includes('\\' + tag + '60}'),
+      tag + ': 首尾空档无光，当前词保留原扫过形态');
+    ok(rows[0].includes('\\fade(255,0,0,0,800,') && rows[1].includes('\\fade(191,0,0,0,600,')
+      && rows[2].includes('\\fade(64,0,0,0,200,') && !rows[3].includes('\\fade('),
+      tag + ': 整句淡入只运行一次');
+    ok(stripEffectTagsSafe(out).text.replace(/\r\n/g, '\n') === raw, tag + ': 复合标签、标点、词时原样回读');
+    const edited = out.replace('next!', 'other!');
+    ok(stripEffectTagsSafe(edited).text === edited, tag + ': 外部修改后不吞行');
+  }
+  const timed = PP_DOC.replace('{\\k40}{\\k120}', '{\\kt80}{\\kf120}');
+  const timedOut = applyPostProcess(timed, glow);
+  ok(dlg(timedOut)[1].includes('{\\kt40}{\\kf120}') && dlg(timedOut)[2].includes('{\\kt0}{\\kf120}'),
+    '绝对时间按片首平移');
+  ok(applyPostProcess(timedOut, glow) === timedOut, '重复生成不再次展开');
+  const missing = timedOut.split('\r\n').filter(l => !l.includes('0:00:01.40,0:00:01.80')).join('\r\n');
+  ok(stripEffectTagsSafe(missing).text === missing, '展示片不完整时不合并其他对白');
+  fade.fadein.from = 100;
+  ok(applyPostProcess(timed, fade) === timedOut, '起始不透明度 100% 跳过淡入');
+  const names = PP_DOC.replace(src[0], src[0].replace('Default,,', 'Default,B,'))
+    .replace(src[1], src[1].replace('你好世界', '[A] 你好') + '\n'
+      + src[1].replace('0000FFFF', 'CC3344').replace('你好世界', '[B] 世界'));
+  const roleGlow = cfgLine('glow', { target: 'active_word', followRole: true });
+  ok(dlg(applyPostProcess(names, roleGlow))[0].includes('\\4c&HCC3344&'), '重叠时按角色取光色');
+  ok(applyPostProcess(PP_DOC, { enabled: false }) === PP_DOC, '总开关关闭原样直通');
+  const motion = PP_DOC.replace('{\\k40}hello', '{\\move(0,0,20,20)\\k40}hello');
+  ok(dlg(applyPostProcess(motion, glow))[0] === dlg(motion)[0], '保留外部动画的时间轴');
 }
 
 /* ══════════════ 9. P2：形态/颜色自定义 ══════════════ */
