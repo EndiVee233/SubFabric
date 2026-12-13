@@ -594,21 +594,22 @@ function renderKGroup(parts, startIdx, endIdx, textIdx, open, close, lineCmd, fa
   const group = [];
   for (let i = 0; i < cuts.length - 1; i++) {
     const at = cuts[i], until = cuts[i + 1];
-    let index = -1, active = false;
+    let index = -1, lit = false;
     let text = tokens.map(token => {
       if (token.startsWith('{')) {
         return token.replace(tag, (all, kind, value) => {
           if (kind.endsWith('t')) {
-            active = false;
+            lit = false;
             return at ? '\\' + kind + Math.max(0, Number(value) - at) : all;
           }
           const s = segments[++index];
-          active = s.at === at && s.end > at;
+          // 累计着色的词一旦亮起就保持特效，直到本句消失。空段只推进时间。
+          lit = s.visible && s.at <= at;
           if (s.at >= at) return all;
           return '\\' + (s.end <= at ? 'k0' : kind + (s.end - at));
         });
       }
-      if (!active || !token.trim()) return token;
+      if (!lit || !token.trim()) return token;
       const word = token.trim(), pos = token.indexOf(word);
       return token.slice(0, pos) + '{' + open + '}' + word + '{' + close + '}' + token.slice(pos + word.length);
     }).join('');

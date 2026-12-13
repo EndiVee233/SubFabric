@@ -452,7 +452,7 @@ console.log('\n── 7. 边界与护栏 ──');
 }
 
 /* ══════════════ 8. 特效面板 × k 行 ══════════════ */
-console.log('\n── 8. 特效面板 × k 行（累计着色与当前词特效）──');
+console.log('\n── 8. 特效面板 × k 行（累计着色与累计特效）──');
 {
   const PP_DOC = [
     '[Script Info]', 'ScriptType: v4.00+', 'PlayResX: 1920', 'PlayResY: 1080', '',
@@ -501,9 +501,10 @@ console.log('\n── 8. 特效面板 × k 行（累计着色与当前词特效�
       ok(after.length === 6 && after[0].includes('0:00:01.00,0:00:01.40')
         && after[1].includes('0:00:01.40,0:00:01.80') && after[2].includes('0:00:01.80,0:00:03.00'),
         name + ': 词片与停顿无缝覆盖句范围');
-      ok(/(?:\\blur|\\fscx)[^}]*\}hello/.test(after[0]) && !/\\blur|\\fscx/.test(after[1])
-        && after[1].includes('{\\k0}hello {\\k40}') && /(?:\\blur|\\fscx)[^}]*\}world/.test(after[2]),
-        name + ': 发光或放大只跟当前词，空档保留累计颜色');
+      const fxWords = row => [...row.matchAll(/(?:\\blur|\\fscx)\d[^}]*\}(\w+)/g)].map(m => m[1]).join(' ');
+      ok(fxWords(after[0]) === 'hello' && fxWords(after[1]) === 'hello'
+        && fxWords(after[2]) === 'hello world' && after[1].includes('{\\k40}{\\k120}world'),
+        name + ': 停顿保留已亮词特效，下一词亮起时两词都有特效');
       ok(!/\\t\(|\\pos\(|\\move\(/.test(out), name + ': 不破坏碰撞避让');
     }
     ok(cleaned === true && back.replace(/\r\n/g, '\n') === PP_DOC.replace(/\r\n/g, '\n'),
@@ -524,9 +525,10 @@ console.log('\n── 8. 特效面板 × k 行（累计着色与当前词特效�
     const raw = PP_DOC.replace(src[0], src[0].split('{')[0]
       + '{\\fs39\\1c&H00FF00&\\2c&H0000FF&\\' + tag + '20}{\\' + tag + '40}First, {\\' + tag + '60}next!');
     const out = applyPostProcess(raw, fade), rows = dlg(out);
-    ok(rows.length === 7 && !rows[0].includes('\\blur') && !rows[3].includes('\\blur')
+    const lit = rows.slice(0, 4).map(row => (row.match(/\\blur\d/g) || []).length);
+    ok(rows.length === 7 && lit.join() === '0,1,2,2'
       && rows[1].includes('\\' + tag + '40}') && rows[2].includes('\\' + tag + '60}'),
-      tag + ': 首尾空档无光，当前词保留原扫过形态');
+      tag + ': 句首无光、句尾保留两词微光，当前词保留原扫过形态');
     ok(rows[0].includes('\\fade(255,0,0,0,800,') && rows[1].includes('\\fade(191,0,0,0,600,')
       && rows[2].includes('\\fade(64,0,0,0,200,') && !rows[3].includes('\\fade('),
       tag + ': 整句淡入只运行一次');
