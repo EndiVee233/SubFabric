@@ -3467,8 +3467,15 @@ ffmpeg 是波形、抽音频与视频压制的前提。定位顺序（`editor/ff
 - 验证：全量 JS 回归 `_test/maintenance/js-results-20261214-overlap-open.json`
   **227 通过 / 14 部分执行 / 0 失败 / 2 排除**；新增 `project-open-route-test`、`project-online-source-test`
   与双语重叠双方向断言；`theme-audit` 53 文件、1031 个 DOM id、339 个动态点通过。
-- **未验证**：截图中的真实稿件没有随仓库提供，界面点击与真实网络延迟未做人工验收；安装版未重建。
-- GitHub：**尚未提交**。
+- **安装包**：Electron/NSIS `SubFabric-1.5.20.3-setup.exe` 158,428,844 B，
+  SHA-256 `6e6e8c30ea655ef965f23e14b2aa47973dc776d21abf317d8734933fc9bfad80`；
+  PE FileVersion / ProductVersion 均为 `1.5.20.3`，载荷 104 文件含 `project-open.js`。
+- **安装结果**：覆盖安装到 `D:\Program Files\SubFabric` 需要 UAC；本机 UAC 提权被安全策略拦截，
+  安装器返回 5，现有安装仍是 `1.5.20.1`，程序与用户数据未被改写。安装前程序、配置和 `.profile`
+  已备份到 `.workbuddy/backups/install-20261214`。
+- **未验证**：截图中的真实稿件没有随仓库提供，界面点击与真实网络延迟未做人工验收。
+- GitHub：**云端提交成功且已核对**，提交 `698c86561c6840ef113b3743846e12feb971faa5`；
+  新标签 `v1.5.20-beta.4` 指向该提交，Release 资产大小与 SHA-256 已核对，`v1.5.20-beta.3` 旧包保留。
 
 **2026-11-04（MY 主页 YouTube 主播最近更新，beta 1.5.1.1）**
 
