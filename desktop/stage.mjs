@@ -26,7 +26,14 @@ if (!paths.includes('asr/whisper_npu.py')) paths.push('asr/whisper_npu.py');
 for (const file of ['editor/js/style-preset.js', 'editor/js/log-import.js', 'editor/js/workload.js', 'editor/js/workload-panel.js',
   'editor/collab-session.js', 'editor/collab-loopback.js', 'editor/collab-discovery.js', 'editor/collab.html', 'editor/css/collab.css',
   'editor/js/collab-portal.js', 'editor/js/collab-room.js', 'editor/js/poor-mode.js', 'editor/js/effect-schemes.js',
-  'editor/js/subtitle-scheme-preview.js', 'editor/js/project-open.js']) {
+  'editor/js/subtitle-scheme-preview.js', 'editor/js/project-open.js',
+  // 当前工作区的 Git 索引仍是旧快照；下面这些是远端已有但本地 ls-files 看不到的运行模块。
+  // 少任何一个都会让全新安装后的后端 require 失败（旧安装因残留文件碰巧能跑）。
+  'asr/fetch/README.md', 'asr/qwen_align.py', 'asr/qwen_asr.py',
+  'editor/asr-params.js', 'editor/faster-whisper.js', 'editor/glossary-merge.js', 'editor/glossary-repair.js',
+  'editor/js/glass-contrast.js', 'editor/js/glossary-review.js', 'editor/js/monet.js', 'editor/js/storage.js',
+  'editor/js/welcome-boot.js', 'editor/js/welcome-model.js', 'editor/js/zip.js',
+  'editor/realign-batch.js', 'editor/srt-ass.js', 'editor/storage-scan.js']) {
   if (!paths.includes(file)) paths.push(file);
 }
 const vendor = ['editor/vendor/subtitles-octopus.js', 'editor/vendor/subtitles-octopus-worker.js', 'editor/vendor/subtitles-octopus-worker.wasm', 'editor/vendor/fonts/NotoSansCJKsc-Regular.otf'];

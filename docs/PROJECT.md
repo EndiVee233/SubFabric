@@ -3470,12 +3470,28 @@ ffmpeg 是波形、抽音频与视频压制的前提。定位顺序（`editor/ff
 - **安装包**：Electron/NSIS `SubFabric-1.5.20.3-setup.exe` 158,428,844 B，
   SHA-256 `6e6e8c30ea655ef965f23e14b2aa47973dc776d21abf317d8734933fc9bfad80`；
   PE FileVersion / ProductVersion 均为 `1.5.20.3`，载荷 104 文件含 `project-open.js`。
-- **安装结果**：覆盖安装到 `D:\Program Files\SubFabric` 需要 UAC；本机 UAC 提权被安全策略拦截，
-  安装器返回 5，现有安装仍是 `1.5.20.1`，程序与用户数据未被改写。安装前程序、配置和 `.profile`
-  已备份到 `.workbuddy/backups/install-20261214`。
+- **安装结果**：自动化覆盖安装需要 UAC，本机提权被安全策略拦截，安装器返回 5；用户随后手动完成安装，
+  当前安装版 FileVersion 已核对为 `1.5.20.3`。安装前程序、配置和 `.profile` 已备份到
+  `.workbuddy/backups/install-20261214`。
 - **未验证**：截图中的真实稿件没有随仓库提供，界面点击与真实网络延迟未做人工验收。
 - GitHub：**云端提交成功且已核对**，提交 `698c86561c6840ef113b3743846e12feb971faa5`；
   新标签 `v1.5.20-beta.4` 指向该提交，Release 资产大小与 SHA-256 已核对，`v1.5.20-beta.3` 旧包保留。
+
+**2026-12-14（续：行内编辑框过期快照）**
+
+- **现象**：安装版里 `I Got REVENGE on the Unstable SMP` 的 `[Spongs] 得走过去兄弟` 行，点英文进入编辑时
+  输入框显示上一条 `[Willsion] We can't. We use all pearls together`；随后拖时间轴块会把这条错误文本写进 ASS。
+- **核对**：安装版 ASS 的这两个双语对时间、样式、Name 与正文都正确；用当前代码重新 `analyzeKaraoke` +
+  `pairRows` 得到的第 57/58 行也正确。安装版 `resources/backend/payload` 与源码哈希一致。
+  项目 `oplog.json` 记录了第 58 条在拖动时被写成 `We can't...`，说明错误来自编辑框而不是配对。
+- **根因**：`EditorPanel.startEdit()` 用列表构建时的 `item.l1/l2` 快照填编辑框。重叠句在切换编辑行、
+  自动保存重建或时间轴交互后，快照可能落后于当前 `row.zh/row.en`；全局“点别处即提交”又把编辑框里的
+  旧英文写回这一行。
+- **修复**：`startEdit()` 打开编辑框前通过 `panel.readEditText()` 从当前 ASS 句子重取中英正文，并同步
+  `item.textRaw` 提交基线；新增 `tests/inline-editor-source-test.mjs` 钉住这条约束。
+- **打包补齐**：本地旧 Git 索引让 `git ls-files` 漏掉 17 个远端模块（含 `editor/faster-whisper.js`、
+  `glossary-repair.js`、`welcome-model.js`），全新安装会因后端 require 失败。`desktop/stage.mjs` 已显式
+  补齐，`tests/stage-payload-completeness-test.mjs` 钉住；staging 从 104 增至 121 文件。
 
 **2026-11-04（MY 主页 YouTube 主播最近更新，beta 1.5.1.1）**
 

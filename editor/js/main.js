@@ -4536,6 +4536,22 @@ function settleEditPreview(draft) {
   if (draft === editPreview && editRowVisible(draft.row)) queueEditPreview();
 }
 
+/** 行内编辑打开时，以当前模型为准重取中英两行正文。
+ *  卡片上的 l1/l2 是列表构建时的快照；重叠句的配对、逐词预览或自动保存可能让快照过期。
+ *  编辑框若拿旧快照开局，下一次拖动字幕块时会被全局 commitEdit 写回旧文本。 */
+panel.readEditText = (item) => {
+  const row = item && item.ref;
+  if (state.format !== 'ass' || !row) return null;
+  const zhS = row.zh, enS = row.en;
+  const textOf = (sent) => {
+    if (!sent) return '';
+    if (sent.words && sent.words.length) return sent.text || '';
+    const ev = sent.events && sent.events[0];
+    return ev ? assPlainText(ev.text, true) : '';
+  };
+  return { l1: textOf(zhS), l2: textOf(enS) };
+};
+
 /** 英文行行内草稿变化 → 临时预览(与中文行共用同一份 editPreview) */
 panel.onEnglishInput = (item, text) => {
   if (state.format !== 'ass' || !state.assDoc || !item || !item.ref.en) return;

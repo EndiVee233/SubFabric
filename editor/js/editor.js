@@ -98,6 +98,10 @@ export class EditorPanel {
     this.onChineseInput = null; // 行内中文草稿变化，同上(以前只有英文行实时预览，中文要等提交)
     this.onEditCancel = null;   // Esc/外部重置只撤销草稿，不提交
     this.onEditFinish = null;   // 内容未改变时仍需清理临时预览
+    /* 可选：打开行内编辑时从当前字幕模型重取两行文本。
+     * 卡片快照可能在“切换编辑行 / 时间轴拖动 / 自动保存重建”之间过期；编辑框必须
+     * 以模型为准，否则会把上一条的英文带进这一条，下一次拖动又被全局提交写坏。 */
+    this.readEditText = null;
     this.onModeChange = null;
 
     // Tab / 角色状态
@@ -1535,6 +1539,18 @@ export class EditorPanel {
     const idx = this.filtered.indexOf(item);
     if (idx === -1) return;
 
+    /* 从模型重取一次正文。旧的 item.l1/l2 只是建列表时的快照；同一条经历预览、
+     * 自动保存或换编辑行后可能已经过期。编辑框拿过期英文开局，时间轴拖动时又会被
+     * 全局 commitEdit 写回，正是“画面是 walk up there、列表却变 We can't”的成因。 */
+    const source = (typeof this.readEditText === 'function') ? this.readEditText(item) : null;
+    const editL1 = source && typeof source.l1 === 'string' ? source.l1 : (item.l1 || '');
+    const editL2 = source && typeof source.l2 === 'string' ? source.l2 : (item.l2 || '');
+    if (source) {
+      item.l1 = editL1;
+      item.l2 = editL2;
+      item.textRaw = editL1 + '\n' + editL2;   // commitEdit 的“未改动”判定要用同一份基线
+    }
+
     this.editItem = item;
     // 正在把编辑转移到这一条(或刚开): 随后到达的 pointerdown/focusout 是**同一轮点击**的
     // 后续阶段, 不能当成"点了别处"再提交一次 —— 否则刚开好的编辑框会被立刻收掉。
@@ -1557,11 +1573,11 @@ export class EditorPanel {
       <div class="ie-line ie-l1" contenteditable="true" spellcheck="false" data-ph="（输入中文）"></div>
       <div class="ie-line ie-l2" contenteditable="true" spellcheck="false" data-ph="（输入英文）"></div>
       <div class="ie-hint">点击别处保存 · Tab 中英互切 · 回车提交 · Ctrl+回车 分句 · Ctrl+退格 并上一条</div>`;
-    div.querySelector('.ie-line.ie-l2').textContent = item.l2 || '';
+    div.querySelector('.ie-line.ie-l2').textContent = editL2;
     // 编辑框里不显示角色名 [Spoke](它由角色栏管理, 混在正文里既碍眼又容易改坏): 只显示正文, 提交时补回
-    const tagM = /^\s*\[[^\]]+\]\s*/.exec(item.l1 || '');
+    const tagM = /^\s*\[[^\]]+\]\s*/.exec(editL1);
     this._editTag = tagM ? tagM[0] : '';
-    div.querySelector('.ie-line.ie-l1').textContent = tagM ? (item.l1 || '').slice(tagM[0].length) : (item.l1 || '');
+    div.querySelector('.ie-line.ie-l1').textContent = tagM ? editL1.slice(tagM[0].length) : editL1;
     // 编辑器沿用卡片的角色色作为边框/焦点强调；正文本身跟卡片一样用主题文字色
     // （旧版把中文行直接染成角色色，浅色主题下亮角色色会糊在白底上）。
     if (item.color) div.style.setProperty('--role', item.color);
