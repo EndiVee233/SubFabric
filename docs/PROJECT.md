@@ -3492,6 +3492,12 @@ ffmpeg 是波形、抽音频与视频压制的前提。定位顺序（`editor/ff
 - **打包补齐**：本地旧 Git 索引让 `git ls-files` 漏掉 17 个远端模块（含 `editor/faster-whisper.js`、
   `glossary-repair.js`、`welcome-model.js`），全新安装会因后端 require 失败。`desktop/stage.mjs` 已显式
   补齐，`tests/stage-payload-completeness-test.mjs` 钉住；staging 从 104 增至 121 文件。
+- 验证与发布：全量 JS 回归 `_test/maintenance/js-results-20261214-inline-editor-final.json`
+  **230 通过 / 13 部分执行 / 0 失败 / 2 排除**；Electron 后端冒烟通过。
+  云端提交 `f3e816a17f8ed5a59dc5652529c10d1ccccf6478`，标签 `v1.5.20-beta.5`；
+  安装包 `SubFabric-1.5.20.3-setup.exe` 158,482,917 B，
+  SHA-256 `7bf7de9a52d9df5d066eaaa07c1d4b8f6c8cfe3340df15363b1268259d06058f`，资产已核对。
+  旧 `v1.5.20-beta.4` 与 `v1.5.20-beta.3` 保留。
 
 **2026-11-04（MY 主页 YouTube 主播最近更新，beta 1.5.1.1）**
 
