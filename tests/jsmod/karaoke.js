@@ -969,8 +969,12 @@ function collapseOverlap(doc, events) {
   for (const ev of events.slice(1)) doc.lines[ev.lineIdx] = '';
 }
 
-/** Reorder complete bilingual cues on a preview/export copy of an ASS track. */
-export function orderOverlappingBilingualCues(text, onOverlap) {
+/** Reorder complete bilingual cues on a preview/export copy of an ASS track.
+ *  @param {string} text
+ *  @param {Function|null} [onOverlap]
+ *  @param {'zh-top'|'en-top'|null} [order] 当前方案：中文在上 / 英文在上。缺省时从稿件里
+ *    已有的双语对反推，避免服务端导出和外部稿件套用同一个写死方向。 */
+export function orderOverlappingBilingualCues(text, onOverlap, order) {
   if (typeof text !== 'string' || !text) return text;
   const doc = new AssDoc(text);
   if (doc.events.length < 4) return text;
@@ -1026,11 +1030,23 @@ export function orderOverlappingBilingualCues(text, onOverlap) {
       else groupEnd = Math.max(end, groupEnd);
       groups.at(-1).push({ zh, en });
     }
+    /* 上下方向以**当前方案**为准；调用方没传时，从稿件已有双语对的先后反推。
+     * 不能继续写死“英文在下”：用户把方案改成中文在下后，非重叠行会按方案排，
+     * 一到重叠组又被这里翻回中文在上的中英中英。 */
+    let zhBelow = order === 'en-top' ? true : order === 'zh-top' ? false : null;
+    if (zhBelow == null) {
+      let votes = 0;
+      for (const { zh, en } of pairs) {
+        const zhFirst = zh.events[0].lineIdx < en.events[0].lineIdx;
+        if (fromTop ? !zhFirst : zhFirst) votes++;
+      }
+      zhBelow = pairs.length > 0 && votes * 2 >= pairs.length;
+    }
+    // fromTop 时先写的事件在上；底部对齐时先写的贴 margin、在下面。
+    const zhFirst = fromTop ? !zhBelow : zhBelow;
     for (const group of groups) {
       if (group.length < 2) continue;
-      // libass allocates lines from the anchor outwards. For bottom-aligned cues the
-      // first Dialogue is lowest, so place each cue's English slices before its Chinese.
-      const events = group.flatMap(({ zh, en }) => fromTop
+      const events = group.flatMap(({ zh, en }) => zhFirst
         ? [...zh.events, ...en.events] : [...en.events, ...zh.events]);
       const slots = events.map(ev => ev.lineIdx).sort((a, b) => a - b);
       for (const { en } of group) collapseOverlap(doc, en.events);

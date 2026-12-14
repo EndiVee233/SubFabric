@@ -38,12 +38,24 @@ const expected = makeAss([en1, zh1, en2, zh2]);
 assert.equal(prepareAssPresentation(raw, { enabled: false }), expected,
   'preview/export orders a legacy file even with effects disabled and preserves original bytes within each line');
 assert.equal(orderOverlappingBilingualCues(expected), expected, 'normalization is idempotent');
+
+// 方案选“英文在上 / 中文在下”时，重叠组也必须按这个方向排，不能固定英文在下。
+const zhBelow = makeAss([zh1, en1, zh2, en2]);
+assert.equal(prepareAssPresentation(raw, { enabled: false }, null, 'en-top'), zhBelow,
+  '中文在下的方案让重叠组排成英文在上、中文在下');
+assert.deepEqual(names(orderOverlappingBilingualCues(raw, null, 'en-top')),
+  ['zh1', 'en1', 'zh2', 'en2'], '显式方案优先于文件旧顺序');
+assert.equal(prepareAssPresentation(raw, { enabled: false }, null, 'zh-top'), expected,
+  '中文在上的方案保持原方向');
+// 没有显式方案（服务端导出回退）时，按同一组里已有的中英先后保留方向。
+assert.equal(orderOverlappingBilingualCues(zhBelow), zhBelow,
+  '已按中文在下排好的重叠组重排后保持字节不变');
 assert.deepEqual(names(orderOverlappingBilingualCues(makeAss([zh2, zh1, en1, en2]))),
-  ['en1', 'zh1', 'en2', 'zh2']);
+  ['zh1', 'en1', 'zh2', 'en2'], '中文先写表示中文在下，按对重排后方向不变');
 assert.deepEqual(names(orderOverlappingBilingualCues(makeAss([en1, en2, note, zh1, zh2]))),
   ['en1', 'zh1', 'note', 'en2', 'zh2'], 'positioned event stays in its original slot');
 assert.deepEqual(names(orderOverlappingBilingualCues(makeAss([en1, en2, zh1, zh2], 8))),
-  ['zh1', 'en1', 'zh2', 'en2'], 'top-aligned events stack downwards');
+  ['en1', 'zh1', 'en2', 'zh2'], 'top-aligned events keep English above and stack downwards');
 assert.deepEqual(names(orderOverlappingBilingualCues(makeAss([en1, en2, zh1, zh2]
   .map(line => line.replace(',Chinese,', ',English,'))))), ['en1', 'zh1', 'en2', 'zh2'],
   'language can be identified even when both use the same style');

@@ -878,8 +878,9 @@ function glowOverlap(text, open, close) {
   });
 }
 
-/** Apply the same ASS layout and effects for preview and export. */
-export function prepareAssPresentation(text, config, styleTargets) {
+/** Apply the same ASS layout and effects for preview and export.
+ *  order = 当前字幕方案的中英上下方向；不传时由 overlap 重排从稿件本身推断。 */
+export function prepareAssPresentation(text, config, styleTargets, order) {
   // 带特效的旧导出需要先还原成整句，才能按中英配对重排。
   if (typeof text === 'string' && /\{sf(?:K1:|Lit1\}|Pos1\})/.test(text)) {
     const restored = restoreKGroups(text);
@@ -890,7 +891,7 @@ export function prepareAssPresentation(text, config, styleTargets) {
     && config.glow.en?.enabled !== false && normTarget(config.glow.target, 'active_word') === 'active_word';
   const overlapWords = new Map();
   const ordered = orderOverlappingBilingualCues(text, active
-    ? (doc, group, positions) => placeOverlap(overlapWords, doc, group, positions) : null);
+    ? (doc, group, positions) => placeOverlap(overlapWords, doc, group, positions) : null, order);
   return applyPostProcess(ordered, config, styleTargets, overlapWords);
 }
 

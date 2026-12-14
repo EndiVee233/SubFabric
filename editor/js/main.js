@@ -170,7 +170,9 @@ const assPlayer = new AssPlayer(video, (msg) => {
 });
 /* 预览通道：带上编辑器已解析好的中英样式名（比纯样式名推断更准 —— 它会结合逐词分析） */
 function presentAss(text) {
-  return prepareAssPresentation(text, state.postProcessConfig, state.assStyleTargets);
+  /* 方案里选过“中文在下/英文在上”时，重叠组也必须按同一方向排。
+   * 没选过才让 overlap 重排从稿件现有双语对反推。 */
+  return prepareAssPresentation(text, state.postProcessConfig, state.assStyleTargets, state.zhEnOrder);
 }
 assPlayer.postProcessor = presentAss;
 const timeline = new Timeline(document.getElementById('timeline'), video);
@@ -190,6 +192,7 @@ const state = {
   srtCues: [],
   assDoc: null,
   assStyleTargets: null,
+  zhEnOrder: null,        // 'zh-top' | 'en-top'；用户/方案显式选择后，重叠组也按它排
   postProcessConfig: cloneConfig(legacyFxConfig),
   items: [],             // 编辑面板视图模型
   itemByRef: new Map(),  // ref(cue|event) → item
@@ -890,7 +893,18 @@ function currentOrderInfo() {
   const t = state.assStyleTargets;
   const evs = state.assDoc.events;
   const zh = String(t.zh).toLowerCase(), en = String(t.en).toLowerCase();
-  // 找第一对时间重叠的中英事件
+  /* 先看**不和时间上别的行重叠**的双语对。重叠组本身的旧顺序可能正是要修的
+   * “中英中英”，拿它反推会把用户刚选的方案又读回去。 */
+  const rows = (state.kar && state.kar.rows) || [];
+  for (const row of rows) {
+    if (!row.zh || !row.en || !row.zh.events?.length || !row.en.events?.length) continue;
+    const busy = rows.some(other => other !== row
+      && row.start < other.end - 1e-6 && other.start < row.end - 1e-6);
+    if (busy) continue;
+    const zhBelow = row.zh.events[0].lineIdx < row.en.events[0].lineIdx;
+    return { order: zhBelow ? 'en-top' : 'zh-top', pair: [row.zh.events[0].lineIdx, row.en.events[0].lineIdx] };
+  }
+  // 全片都在重叠时再退回旧办法：找第一对时间重叠的中英事件
   for (let i = 0; i < evs.length; i++) {
     const a = evs[i];
     const as = String(a.style || '').toLowerCase();
@@ -913,6 +927,7 @@ function currentOrderInfo() {
 /** 按「谁在上」重排 Dialogue 行序。@returns 是否改动过 */
 function applyZhEnOrder(order) {
   if (state.format !== 'ass' || !state.assDoc || !state.assStyleTargets) return false;
+  state.zhEnOrder = order === 'en-top' ? 'en-top' : 'zh-top';
   const t = state.assStyleTargets;
   // 要显示在下面的是谁：'zh-top' → 英文在下面 → 英文事件排前面
   const bottomStyle = order === 'zh-top' ? t.en : t.zh;
@@ -936,9 +951,12 @@ function refreshOrderControl() {
   const el = assStyleEls.order, val = assStyleEls.orderVal;
   if (!el) return;
   const info = currentOrderInfo();
-  if (!info) { if (val) val.textContent = '未找到中英重叠的句子'; return; }
-  el.value = info.order;
-  if (val) val.textContent = '多句重叠时，每句中文自动排列在对应的英文上方。';
+  if (!info && !state.zhEnOrder) { if (val) val.textContent = '未找到中英重叠的句子'; return; }
+  // 用户/方案刚显式选过就以下拉值为准；否则才按稿件实际行序反推。
+  el.value = state.zhEnOrder || info.order;
+  if (val) val.textContent = el.value === 'en-top'
+    ? '多句重叠时，每句英文在对应中文的上方（中文在下）。'
+    : '多句重叠时，每句中文在对应英文的上方（英文在下）。';
 }
 
 /** 把稿件样式的字体名推给时间轴 —— 字幕块上的字要跟视频里真播出来的字一致。
@@ -2097,6 +2115,7 @@ function setSrt(text, name) {
   assPlayer.dispose();
   state.format = 'srt';
   state.fileName = name;
+  state.zhEnOrder = null;
   state.assDoc = null;
   effectSchemes?.loadSelection();
   state.kar = null;
@@ -2234,6 +2253,7 @@ function setAss(text, name, options = {}) {
   overlay.setCues([]);
   state.format = 'ass';
   state.fileName = name;
+  state.zhEnOrder = null;
   state.srtCues = [];
   state.assDoc = new AssDoc(text);
   effectSchemes?.loadSelection(state.assDoc);
@@ -8315,7 +8335,7 @@ window.__sfExportContext = {
   getAssDoc: () => (state.format === 'ass' ? state.assDoc : null),
   getPostProcessConfig: () => state.postProcessConfig,
   getStyleTargets: () => state.assStyleTargets,
-  applyPostProcess: prepareAssPresentation,
+  applyPostProcess: (text, config, targets) => prepareAssPresentation(text, config, targets, state.zhEnOrder),
 };
 initExportVideoButton();
 

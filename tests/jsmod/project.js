@@ -24,6 +24,7 @@ import { stripEffectTagsSafe } from './postprocess.js';
 import { escapeHtml, fmtTime } from './util.js';
 import { visibleModels, extraModels, pickVisibleModel, backendOf, BACKEND_LABEL,
   welcomeRecommendations, gpuMemoryText } from './welcome-model.js';
+import { projectCreationActive as isCreating, projectOpenTarget } from './project-open.js';
 
 export function initProjects(ctx) {
   const { state, video, timeline, panel, toast, toastAfterCueIntro = toast, routeSub, loadVideoUrl, setPlaybackAudioMode, resumeRerecog, logOp,
@@ -993,7 +994,9 @@ export function initProjects(ctx) {
         if (!m.playbackSource) promptRelink(m);
       } else {
         video.removeAttribute('src'); video.load();
-        promptRelink(m);
+        // 有在线源时，解析失败只是暂时没就绪；不要再弹“没有可用的视频播放源”，
+        // 否则用户刚建完稿就被一个几分钟后自己会好的提示挡住。
+        if (!m.playbackSource) promptRelink(m);
       }
       syncAudioModeUI(m);
     };
@@ -1005,29 +1008,46 @@ export function initProjects(ctx) {
     video.load();
     const playbackFailed = () => {
       media.onlineTrack = '';
-      toast(m.videoExists || m.hasAudio ? '在线播放不可用，已切换到本地媒体' : '在线播放不可用，请检查网络或重新绑定播放源', 4800);
+      toast(m.videoExists || m.hasAudio
+        ? '在线播放不可用，已切换到本地媒体'
+        : (m.playbackSource
+          ? '在线播放源暂时不可用，字幕和波形仍可使用；稍后重新打开稿件会再试'
+          : '在线播放不可用，请检查网络或重新绑定播放源'), 5200);
       fallback();
     };
-    try {
-      const r = await fetch(base + '/playback');
-      const result = await r.json();
+    /* 新建稿件时后台还在取流，在线源经常晚几秒才解析出来。第一次失败就弹
+     * “没有可用的视频播放源”是误报；按短退避重试，期间编辑器照常可用。 */
+    const retryDelays = [1500, 3000, 6000];
+    const tryPlayback = async (attempt = 0) => {
       if (!current()) return;
-      if (!r.ok || !result.video) { playbackFailed(); return; }
-      media.onlineTrack = result.audio || '';
-      loadVideoUrl(result.video, result.title || m.name, true);
-      syncAudioModeUI(m);
-      const src = video.src;
-      const abort = new AbortController();
-      video.addEventListener('emptied', () => { if (!current() || video.src !== src) abort.abort(); }, { signal: abort.signal });
-      video.addEventListener('error', () => {
-        abort.abort();
-        if (!current() || video.src !== src) return;
-        if (!pendingPlayback) pendingPlayback = { id: project.id, time: video.currentTime };
+      try {
+        const r = await fetch(base + '/playback');
+        const result = await r.json().catch(() => ({}));
+        if (!current()) return;
+        if (!r.ok || !result.video) throw new Error(result.error || ('HTTP ' + r.status));
+        media.onlineTrack = result.audio || '';
+        loadVideoUrl(result.video, result.title || m.name, true);
+        syncAudioModeUI(m);
+        const src = video.src;
+        const abort = new AbortController();
+        video.addEventListener('emptied', () => { if (!current() || video.src !== src) abort.abort(); }, { signal: abort.signal });
+        video.addEventListener('error', () => {
+          abort.abort();
+          if (!current() || video.src !== src) return;
+          if (!pendingPlayback) pendingPlayback = { id: project.id, time: video.currentTime };
+          playbackFailed();
+        }, { once: true, signal: abort.signal });
+      } catch {
+        if (!current()) return;
+        if (attempt < retryDelays.length) {
+          if (attempt === 0) toast('在线播放源还没准备好，正在重试…', 3600);
+          setTimeout(() => void tryPlayback(attempt + 1), retryDelays[attempt]);
+          return;
+        }
         playbackFailed();
-      }, { once: true, signal: abort.signal });
-    } catch {
-      if (current()) playbackFailed();
-    }
+      }
+    };
+    void tryPlayback();
   }
 
   const playbackSourceInput = $('#set-playback-source');
@@ -1223,14 +1243,6 @@ export function initProjects(ctx) {
       : p.playbackSource ? '在线播放' : (p.hasAudio ? '本地音频' : '无视频');
     return `${media} · ${p.subName || (p.draft ? '初稿处理中…' : '还没字幕')} · 修改于 ${fmtDate(p.modifiedAt)}`;
   }
-  /** 下载、提取、识别等真实活动置顶；失败/暂停的无字幕稿件不能一直占据活动区。 */
-  function isCreating(p) {
-    const dr = p.draft || null;
-    if (p.fetching || (p.prepare && p.prepare.status === 'running') || (dr && dr.status === 'running')) return true;
-    // 新建项目在 prepare / draft 建立前的短暂空窗期仍视为活动。
-    return !p.format && !(dr && dr.status)
-      && (!p.prepare || !p.prepare.status || p.prepare.status === 'none');
-  }
   /** 进度、消息与显示时间就地更新；任务进度会 touchMeta，时间不属于卡片结构签名。 */
   function syncCardProgress(card, p) {
     const metaEl = card.querySelector('.pc-meta');
@@ -1391,8 +1403,12 @@ export function initProjects(ctx) {
        * 用户看不到进度、也容易在写入过程中编辑。 */
       const processing = isCreating(p);
       const openCard = () => {
-        if (processing) { openProjectDetails(p); return; }
-        if (locked) return;
+        /* 已有字幕时，后台下载/提取还没跑完也必须能进编辑器 —— 以前这里一看到
+         * processing 就把「打开」改道去详情页，于是下载一直没结束时，点打开和点更多
+         * 都只能看到同一个更多界面。没有字幕的初稿仍先去详情页看进度。 */
+        const intent = projectOpenTarget(p);
+        if (intent === 'none') return;
+        if (intent === 'details') { openProjectDetails(p); return; }
         location.hash = '#/project/' + p.id;
       };
       card.querySelector('.pc-details').addEventListener('click', (e) => {

@@ -25,7 +25,8 @@ if (!paths.includes('asr/whisperx_asr.py')) paths.push('asr/whisperx_asr.py');
 if (!paths.includes('asr/whisper_npu.py')) paths.push('asr/whisper_npu.py');
 for (const file of ['editor/js/style-preset.js', 'editor/js/log-import.js', 'editor/js/workload.js', 'editor/js/workload-panel.js',
   'editor/collab-session.js', 'editor/collab-loopback.js', 'editor/collab-discovery.js', 'editor/collab.html', 'editor/css/collab.css',
-  'editor/js/collab-portal.js', 'editor/js/collab-room.js', 'editor/js/poor-mode.js', 'editor/js/effect-schemes.js', 'editor/js/subtitle-scheme-preview.js']) {
+  'editor/js/collab-portal.js', 'editor/js/collab-room.js', 'editor/js/poor-mode.js', 'editor/js/effect-schemes.js',
+  'editor/js/subtitle-scheme-preview.js', 'editor/js/project-open.js']) {
   if (!paths.includes(file)) paths.push(file);
 }
 const vendor = ['editor/vendor/subtitles-octopus.js', 'editor/vendor/subtitles-octopus-worker.js', 'editor/vendor/subtitles-octopus-worker.wasm', 'editor/vendor/fonts/NotoSansCJKsc-Regular.otf'];
