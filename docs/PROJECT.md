@@ -3461,6 +3461,7 @@ ffmpeg 是波形、抽音频与视频压制的前提。定位顺序（`editor/ff
 - **下一批 Context（实施）**：无标点兜底时给每批 user 消息附上「下一批开头 12 词」只读 Context（`buildResegUserMessage`，带 ASR 标点；末批不带），系统提示说明只读用法（`RESEG_CONTEXT_RULES`，自定义提示词也自动补）。`parsePunctCore` 在词表逐词对齐后忽略多余词（Context 回显不废批）；穷人模式导出同样带 Context。
 - **重识别不再丢英文**：LLM 未配置 / 语义分句报错时，重识别任务原来直接抛错 —— ASR 结果只在任务内存里，任务失败连英文都没写回。现在 catch 后走 `resegHeuristic`（ASR 自带标点 + 停顿兜底切句）继续写回英文，原因并入任务 warning 返回界面；`resegHeuristic` 贴在 `reseg.js`，单测覆盖（标点保真、词数守恒）。
 - **提示统一为右下角任务卡**：用户两张截图（重识别失败 toast+卡片各报一遍、卡片脚注残留「正在重识别这一段…」；「打开稿件 · 完成」旁又弹「ASS 渲染就绪」toast）→ `jobCardDone` 收掉运行期脚注；重识别轮询 4 处、重排逐词 2 处、分段导入、全片重分句、全片逐词重校对（停止/失败/无法开始）、说话人分离（开始失败/停止/轮询失败/写入结果）、打开字幕/项目失败、音频/波形提取（项目准备，`cardNotice` 先 show 再 done）、ASS 渲染失败，全部只在卡片报一次；「重新识别已在后台开始」「纠错重识别已在后台开始」两处 start ack toast 也归并（时间轴紫区 + ≤1 秒出现的进行中卡片已说明）；`ASS 渲染就绪`/`libass 初始化中…`/`波形已就绪` 不再弹 toast（样式状态行 + 打开卡片已覆盖），`toastAfterCueIntro` 入场队列随之删除；特效剥离提示并入打开卡片结束文案。顶部 toast 仅保留用户直接操作的短反馈与参数校验。
+- **发布**：版本推进 1.5.20.5（npm 1.5.20-beta.5）。安装包 `build/electron/build-86021a69922f/SubFabric-1.5.20.5-setup.exe` 158,405,003 字节，SHA-256 `64f991ec331c2d2a6eea3ecf36448736f00e5d3035222145a4958e7fa2239f01`；载荷 `reseg.js`/`main.js`/`project.js`/`server.js` 与源码 blob 哈希一致。云端提交 `80b25a7504a149341bd411fa250ee6cdb3bf2dd6`（父提交 `92ff973`，18 文件、0 删除，force:false 快进）；Release `v1.5.20-beta.7` 指向该提交，资产大小与摘要已核对。
 - **验证**：`tests/card-hint-unify-test.mjs`（20 项源码钉住）、`tests/reseg-test.mjs` 114 项（新增 Context/回显容忍/resegHeuristic/服务端接线断言）；`i18n-coverage` 补 19 键后通过；主题审计快照已刷新；全量 JS 回归结果见文末更新。
 
 **2026-12-15（切批按 ASR 句末标点落位，已完成且已验证）**
