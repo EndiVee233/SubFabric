@@ -158,16 +158,21 @@ video.addEventListener('click', (e) => {
 
 /* ─────────── 模块实例 ─────────── */
 const overlay = new SrtOverlay(document.getElementById('srt-overlay'), video);
-const assPlayer = new AssPlayer(video, (msg) => {
-  if (msg === 'ASS 渲染就绪') toastAfterCueIntro(msg);
-  else toast(msg);
-  if (msg === 'ASS 渲染就绪' && state.format === 'ass' && assStyleEls.status) {
-    assStyleEls.status.textContent = pendingFontNotice
-      ? `ASS 预览已就绪；${pendingFontNotice}。`
-      : 'ASS 预览已就绪，当前稿件样式已同步。';
-    pendingFontNotice = '';
+/* ASS 渲染状态统一：就绪/初始化只写样式状态行（不再叠顶部 toast 抢「打开稿件 · 完成」的卡）；
+ * 失败走右下角任务卡 —— 与其它任务同一种提示（用户截图：卡片与「ASS 渲染就绪」toast 叠在一起）。 */
+const assRendererNotice = (msg) => {
+  const ready = msg === 'ASS 渲染就绪';
+  if (state.format === 'ass' && assStyleEls.status) {
+    assStyleEls.status.textContent = ready
+      ? (pendingFontNotice ? `ASS 预览已就绪；${pendingFontNotice}。` : 'ASS 预览已就绪，当前稿件样式已同步。')
+      : msg;
+    if (ready) pendingFontNotice = '';
   }
-});
+  if (ready || /^libass 初始化中/.test(msg)) return;
+  if (jobCardEls.box) { jobCardShow('ASS 渲染 · 失败', msg, 100, ''); jobCardDone('ASS 渲染 · 失败', msg, false); }
+  else toast(msg);
+};
+const assPlayer = new AssPlayer(video, assRendererNotice);
 /* 预览通道：带上编辑器已解析好的中英样式名（比纯样式名推断更准 —— 它会结合逐词分析） */
 function presentAss(text) {
   /* 方案里选过“中文在下/英文在上”时，重叠组也必须按同一方向排。
@@ -256,34 +261,6 @@ function toast(msg, ms = 2600, forceKind) {
     el.classList.remove('toast-in');
     el.classList.add('toast-out');            // 动画结束后不用手动隐藏: 停在最后一帧(opacity 0)
   }, ms);
-}
-
-/* 进入编辑器时，波形/ASS 就绪提示如果在字幕卡入场期间弹出，会打断列表动画。
-   先把这类提示排队，等 cue-list 的入场类摘掉后再依次显示。 */
-const cueToastQueue = [];
-let cueToastTimer = 0, cueToastSince = 0;
-function flushCueToasts() {
-  if (!cueToastQueue.length) return;
-  const list = document.getElementById('cue-list');
-  const busy = !!list && (list.classList.contains('is-my-cue-entering') || list.classList.contains('is-uwp-cue-entering'));
-  if (busy && performance.now() - cueToastSince < 1600) {
-    clearTimeout(cueToastTimer);
-    cueToastTimer = setTimeout(flushCueToasts, 50);
-    return;
-  }
-  const item = cueToastQueue.shift();
-  toast(item.msg, item.ms);
-  if (cueToastQueue.length) {
-    clearTimeout(cueToastTimer);
-    cueToastTimer = setTimeout(flushCueToasts, 650);
-  } else {
-    cueToastSince = 0;
-  }
-}
-function toastAfterCueIntro(msg, ms) {
-  cueToastQueue.push({ msg, ms });
-  if (!cueToastSince) cueToastSince = performance.now();
-  flushCueToasts();
 }
 
 /* ─────────── 图标注入 ───────────
@@ -2058,7 +2035,6 @@ async function loadSubUrl(url, name) {
   try {
     const resp = await fetch(url);
     if (!resp.ok) {
-      toast('字幕打开失败：' + resp.status);
       openCardFail('读取失败：HTTP ' + resp.status);
       return;
     }
@@ -2067,7 +2043,6 @@ async function loadSubUrl(url, name) {
   } catch (e) {
     // fetch reject(示例字幕 URL 失败) → 避免 unhandledrejection, 给出用户提示
     const msg = (e && e.message ? e.message : e);
-    toast('字幕打开失败：' + msg);
     openCardFail('读取失败：' + msg);
   }
 }
@@ -2088,17 +2063,19 @@ async function openSubFile(file) {
 }
 
 function routeSub(text, name) {
+  let note = '';
   if (isAssSubtitle(text, name)) {
     // 带特效的导出文件（微光/生长/淡入）直接进来会"字幕块破碎"：逐词 span 被特效标签污染,
     // 切片识别失败, 一句话的每个词都变成独立的块。先转成普通字幕再加载;
     // 转换异常/结果可疑 → stripEffectTagsSafe 会原样返回（硬塞, 宁可回到旧行为也不丢内容）。
     const { text: t, cleaned } = stripEffectTagsSafe(text);
-    if (cleaned) toast('已把带特效的字幕转成普通字幕（微光/生长/淡入标签已剥离）', 5000);
+    // 剥离提示并入打开卡片的结束文案（同一件事只在卡片里说一次，不再另弹 toast）
+    if (cleaned) note = '已把带特效的字幕转成普通字幕（微光/生长/淡入标签已剥离）';
     setAss(t, name);
   }
   else setSrt(text, name);
   // 打开走完（解析 + 首次构建都在上面同步做完）→ 卡片收尾
-  openCardDone();
+  openCardDone(note);
 }
 
 /* ─────────── SRT ─────────── */
@@ -3572,14 +3549,14 @@ async function rimApply(force) {
       + (coloredRoles.size ? `，按角色配色 ${coloredRoles.size} 个` : '')
       + (healed ? `；顺带修好 ${healed} 行错位的逐词文本` : '')
       + `；区间 ${rg.ok ? fmtTime(rg.start) + '~' + fmtTime(rg.end) : '?'}，来源 ${rimName}`;
-    toast(sum, 8000);
+    jobCardDone('分段导入 · 完成', sum, true);
     if (typeof logOp === 'function') logOp('导入', '分段字幕', sum);
     rimEls.overlay.hidden = true;
   } catch (error) {
     if (clearSelection && state.project === project && state.fileName === fileName) panel.resumeInlineEdit(inlineEdit);
+    jobCardDone('分段导入 · 失败', String((error && error.message) || error).slice(0, 160), false);
     throw error;
   } finally {
-    jobCardHide();
     rimBusy = false;
   }
 }
@@ -3653,7 +3630,7 @@ rimEls.applySelection.addEventListener('click', () => {
         return;
       }
       rimRecheck();
-      rimApply('selection').catch(error => toast('清空选区后导入失败：' + error.message, 6000));
+      rimApply('selection').catch(() => {});
     });
 });
 
@@ -5747,29 +5724,25 @@ function startRerecogPoll(pid) {
         if (region.guard !== rerecogSignature(regs || [{ start: a, end: b }])) {
           clearReRecogRegion();
           jobCardDone('重新识别 · 已保留当前修改', '该区间在识别期间被修改，识别结果未覆盖当前字幕', false);
-          toast('重新识别已完成，但该区间已被修改，已保留当前字幕', 7000);
           return;
         }
         const n = segs.length ? applyRecognized(a, b, segs, regs) : 0;
         clearReRecogRegion();
-        // warning 里可能是「API Key 为空，未翻译」这类必须让用户看到的提示
+        // warning 里可能是「API Key 为空，未翻译」这类必须让用户看到的提示；结果只在右下角卡片提示一次
         const span = regs
           ? `（${regs.length} 段，共 ${Math.round(regs.reduce((s, r) => s + (r.end - r.start), 0))} 秒音频）`
           : '';
         jobCardDone('重新识别 · 完成', `${n} 行已写回字幕${span}`
           + (j.warning ? ` —— ${j.warning}` : ''), true);
-        toast(`重新识别已完成：${n} 行已写回字幕${span}` + (j.warning ? ' —— ' + j.warning : ''), 9000);
       } else {
         const err = j.error || '未知错误';
         clearReRecogRegion();
         jobCardDone('重新识别 · 失败', String(err).slice(0, 160), false);
-        toast(`重新识别失败：${err}`, 6600);
       }
     } catch (e) {
       if (state.project?.id === pid && generation + 1 === reRecogPollGeneration) {
         clearReRecogRegion();
         jobCardDone('重新识别 · 写回失败', String(e.message || e), false);
-        toast('重新识别写回失败：' + e.message, 6600);
       }
     } finally { reading = false; }
   }, 1000);
@@ -5822,7 +5795,7 @@ async function pumpRerecogQueue() {
     timeline.touch();
   }
   reRecogActive = task; reRecogBusy = true;
-  const { a, b, why } = task, pidAtStart = task.project.id;
+  const { a, b } = task, pidAtStart = task.project.id;
   const current = () => state.project === task.project && reRecogActive === task;
   // API Key 为空时明确告诉用户"只识别不翻译", 别让结果悄无声息地缺了中文
   let llmReadyNow = false;
@@ -5851,7 +5824,7 @@ async function pumpRerecogQueue() {
     setReRecogRegion(a, b, { status: 'running', progress: 2, message: '正在切出音频片段…', guard });
     startRerecogPoll(pidAtStart);
     started = true;
-    toast(`重新识别已在后台开始（${why}），可以继续编辑其它字幕，完成后会提示`, 6600);
+    /* 不再另弹「已在后台开始」toast：时间轴紫区 + 1 秒内出现的右下角卡片已说明进行中（同一种提示） */
     return true;
   } catch (e) {
     if (current()) toast('重新识别启动失败: ' + e.message, 5600);
@@ -5920,7 +5893,9 @@ function jobCardShow(title, msg, pct, foot, onClose, owner) {
   }
 }
 
-/** 结束态：成功绿、失败红，停留几秒后自动收起（用户也能立刻手动关） */
+/** 结束态：成功绿、失败红，停留几秒后自动收起（用户也能立刻手动关）。
+ *  右下角卡片是任务结果**唯一**的提示出口（不再叠顶部 toast 同报一遍）；
+ *  运行期的脚注（"正在重识别这一段…"）同时收掉，不能挂在失败原因下面糊在一起。 */
 function jobCardDone(title, msg, ok) {
   const e = jobCardEls;
   if (!e.box || e.box.hidden) return;
@@ -5929,6 +5904,7 @@ function jobCardDone(title, msg, ok) {
   e.box.classList.remove('jc-indet');
   e.box.classList.add(ok ? 'jc-done' : 'jc-err');
   if (e.bar) e.bar.style.width = '100%';
+  if (e.foot) { e.foot.hidden = true; e.foot.innerHTML = ''; }
   clearTimeout(jobCardHideTimer);
   // 出错多留一会儿（用户要看原因），成功 4 秒足够
   jobCardHideTimer = setTimeout(jobCardHide, ok ? 4000 : 12000);
@@ -5990,8 +5966,9 @@ function openCardLabel(name) {
   jobCardEls.foot.textContent = `来源 ${String(name || '未命名字幕')}`;
 }
 
-/** 打开成功：把真实规模写进卡里（行数/句数），4 秒后自动收起。 */
-function openCardDone() {
+/** 打开成功：把真实规模写进卡里（行数/句数），4 秒后自动收起。
+ *  note 可附带打开时顺带做的处理（如「已剥离特效标签」），与完成文案合成一条。 */
+function openCardDone(note) {
   if (!openCardActive) return;
   openCardActive = false;
   const name = String(state.fileName || '');
@@ -6001,7 +5978,7 @@ function openCardDone() {
   } else if (state.format === 'srt' && state.srtCues) {
     stat = `${state.srtCues.length} 条字幕`;
   }
-  jobCardDone('打开稿件 · 完成', name ? `${name} · ${stat}` : stat, true);
+  jobCardDone('打开稿件 · 完成', (name ? `${name} · ${stat}` : stat) + (note ? ` · ${note}` : ''), true);
 }
 
 /** 打开失败：读不到文件/解析抛错时把原因留在同一张卡上（红色，12 秒后收起）。 */
@@ -6280,7 +6257,6 @@ async function applyReflect() {
     const a0 = uniq[0].start, b0 = uniq[uniq.length - 1].end;
     setReRecogRegion(a0, b0, { status: 'running', progress: 1, regions: uniq, guard, message: j.message || '纠错重识别中 …' });
     startRerecogPoll(state.project.id);
-    toast(`纠错重识别已在后台开始：${uniq.length} 段、约 ${total.toFixed(0)} 秒音频，完成后会自动写回`, 8000);
     logOp('reflect', `应用 ${picked.length} 条反思建议`,
       `重识别 ${uniq.length} 段、共约 ${total.toFixed(0)} 秒音频`
       + `（${uniq.map(r => `${r.start.toFixed(1)}~${r.end.toFixed(1)}s`).join('、')}）`,
@@ -7003,13 +6979,11 @@ async function resegApplyNow() {
     if (state.assDoc) assPlayer.updateNow(state.assDoc.serialize());
     if (done && Projects && Projects.saveNow) await Projects.saveNow();
     resegEls.overlay.hidden = true;
-    jobCardHide();
-    toast(`已重分句：${done} 行${failed ? `（${failed} 行对不上原文，已跳过）` : ''}`, 5600);
+    jobCardDone('全片重分句 · 完成', `已重分句：${done} 行${failed ? `（${failed} 行对不上原文，已跳过）` : ''}`, true);
     if (done) logOp('reseg', `LLM 语义重分句 ${done} 行`,
       '只拆行、不合并；逐词时间按切点原样分配给两半', '按语义/标点边界拆分过长行，中英在同一意思处对应');
   } catch (e) {
-    jobCardHide();
-    toast('重分句失败：' + ((e && e.message) || e), 5600);
+    jobCardDone('全片重分句 · 失败', String((e && e.message) || e).slice(0, 160), false);
   } finally {
     resegBusy = false;
     resegSync();
@@ -7433,7 +7407,6 @@ async function runRealign(queued) {
     const msec = Math.round((end - start) * 1000);
     jobCardDone('重排逐词时间 · 完成',
       `${b.words.length} 个词已重排 · ${msec}ms 区间 · Qwen3 对齐器`, true);
-    toast(`已重排逐词时间：${b.words.length} 个词（文本未改动）`, 5200);
     logOp('realign', `第 ${target.no} 条 ${fmtTime(start)}~${fmtTime(end)}`,
       `重排 ${b.words.length} 个词的逐词时间（文本未改动）`
       + `；旧值 ${beforeWords} 词`,
@@ -7446,7 +7419,6 @@ async function runRealign(queued) {
     }
     const msg = String((e && e.message) || e);
     jobCardDone('重排逐词时间 · 失败', msg.slice(0, 160), false);
-    toast('重排失败：' + msg, 6600);
     logOp('realign', `第 ${target.no} 条 ${fmtTime(start)}~${fmtTime(end)}`,
       '重排逐词时间失败，未改动', msg.slice(0, 200));
   } finally {
@@ -7761,22 +7733,23 @@ function pollRealignFull(pid) {
         pollRealignFull(pid);
         return;
       }
-      jobCardHide();
       realignFinishUi();
       if (job.status === 'canceled') {
         if (realignEls.msg) realignEls.msg.textContent = '已停止';
-        toast('已停止全片重校对', 4200);
+        jobCardDone('全片逐词重校对 · 已停止', '已停止；结果未应用', false);
         return;
       }
       if (job.status === 'error') {
         if (realignEls.msg) realignEls.msg.textContent = '失败：' + (job.error || '');
-        toast('全片重校对失败：' + (job.error || ''), 6600);
+        jobCardDone('全片逐词重校对 · 失败', String(job.error || '未知错误').slice(0, 160), false);
         return;
       }
+      jobCardHide();
       showRealignResult(job);
     } catch (e) {
       if (realignEls.msg) realignEls.msg.textContent = '轮询失败：' + ((e && e.message) || e);
       realignFinishUi();
+      jobCardDone('全片逐词重校对 · 失败', '轮询失败：' + ((e && e.message) || e), false);
     }
   }, 900);
 }
@@ -7890,11 +7863,10 @@ async function startRealignFull(region, opts) {
     if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
     pollRealignFull(pid);
   } catch (e) {
-    jobCardHide();
     realignFinishUi();
     const msg = String((e && e.message) || e);
     if (realignEls.msg) realignEls.msg.textContent = '无法开始：' + msg;
-    toast('无法开始全片重校对：' + msg, 6600);
+    jobCardDone('全片逐词重校对 · 失败', '无法开始：' + msg, false);
   }
 }
 
@@ -8091,9 +8063,8 @@ async function startDiarize() {
     if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
     pollDiarize(pid);
   } catch (e) {
-    jobCardHide();
     diarizeFinishUi();
-    toast('无法开始说话人分离：' + ((e && e.message) || e), 6600);
+    jobCardDone('说话人分离 · 失败', '无法开始：' + ((e && e.message) || e), false);
   }
 }
 
@@ -8110,21 +8081,19 @@ function pollDiarize(pid) {
       jobCardShow('说话人分离', `${job.msg || '处理中…'}${job.pct ? `（${job.pct}%）` : ''}`, job.pct,
         '本地分离模型；只改角色标注，不改文本与时间；点右上角 × 停止', cancelDiarizeJob, 'diarize');
       if (job.status === 'running' || job.status === 'pending') { pollDiarize(pid); return; }
-      jobCardHide();
       diarizeFinishUi();
       if (job.status === 'canceled') {
-        toast('已停止说话人分离', 4200);
+        jobCardDone('说话人分离 · 已停止', '已停止；未写入角色标注', false);
         return;
       }
       if (job.status === 'error') {
-        toast('说话人分离失败：' + (job.error || ''), 7600);
+        jobCardDone('说话人分离 · 失败', String(job.error || '未知错误').slice(0, 160), false);
         return;
       }
       applyDiarizeResult(job);
     } catch (e) {
-      jobCardHide();
       diarizeFinishUi();
-      toast('说话人分离轮询失败：' + ((e && e.message) || e), 5600);
+      jobCardDone('说话人分离 · 失败', '轮询失败：' + ((e && e.message) || e), false);
     }
   }, 900);
 }
@@ -8132,12 +8101,12 @@ function pollDiarize(pid) {
 /** 把分离回来的时间段落到字幕：每行取重叠最大的说话人，按首次出现编号 SPK1..N。 */
 function applyDiarizeResult(job) {
   if (state.format !== 'ass' || !state.kar || !state.assDoc) {
-    toast('当前不是 ASS 稿件，无法写入角色标注', 5200);
+    jobCardDone('说话人分离 · 失败', '当前不是 ASS 稿件，无法写入角色标注', false);
     return;
   }
   const { picks, order } = speakerSpansForRows(state.kar.rows, job.regions || []);
   if (!picks.length) {
-    toast('说话人分离没有给出与字幕重叠的片段，字幕未改动', 5600);
+    jobCardDone('说话人分离 · 失败', '说话人分离没有给出与字幕重叠的片段，字幕未改动', false);
     return;
   }
   const names = new Map(order.map((spk, i) => [spk, 'SPK' + (i + 1)]));
@@ -8167,7 +8136,7 @@ function applyDiarizeResult(job) {
   if (state.format === 'ass' && state.assDoc) assPlayer.updateNow(state.assDoc.serialize());
   if (state.project && Projects && Projects.scheduleSave) Projects.scheduleSave();
   const speakerCount = new Set(picks.map(p => p.speaker)).size;
-  toast(`已给 ${picks.length} 行写入说话人：识别到 ${speakerCount} 位（[SPK1]…可在角色页改名）`, 7600);
+  jobCardDone('说话人分离 · 完成', `已给 ${picks.length} 行写入说话人：识别到 ${speakerCount} 位（[SPK1]…可在角色页改名）`, true);
   logOp('说话人分离', `写入 ${picks.length} 行`,
     `识别到 ${speakerCount} 位说话人；只改角色标注，未改文本与时间`,
     `本机分离模型${job.speakers ? `（${job.speakers} 人）` : ''}按每行主要说话人写入 [SPKn] 与角色色`);
@@ -9283,7 +9252,8 @@ window.__dbg = { state, assPlayer, overlay, timeline, panel, video, selectItem, 
 
 /* ═══════════ 项目系统接线 ═══════════ */
 const Projects = initProjects({
-  state, video, timeline, panel, toast, toastAfterCueIntro, routeSub, loadVideoUrl, setPlaybackAudioMode, resumeRerecog,
+  state, video, timeline, panel, toast, routeSub, loadVideoUrl, setPlaybackAudioMode, resumeRerecog,
+  jobCardShow, jobCardDone,
   readWorkloadItems,
   onProjectChanged: effectSchemes?.loadSelection,
   waitForEffectSave: effectSchemes?.waitForSave,

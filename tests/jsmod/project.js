@@ -27,9 +27,20 @@ import { visibleModels, extraModels, pickVisibleModel, backendOf, BACKEND_LABEL,
 import { projectCreationActive as isCreating, projectOpenTarget } from './project-open.js';
 
 export function initProjects(ctx) {
-  const { state, video, timeline, panel, toast, toastAfterCueIntro = toast, routeSub, loadVideoUrl, setPlaybackAudioMode, resumeRerecog, logOp,
+  const { state, video, timeline, panel, toast, routeSub, loadVideoUrl, setPlaybackAudioMode, resumeRerecog, logOp,
+    jobCardShow = null, jobCardDone = null,
     openCardBegin = async () => {}, openCardLabel = () => {}, openCardFail = () => {}, onEditorLeave = () => {},
     onProjectChanged = () => {}, waitForEffectSave = () => {}, readWorkloadItems } = ctx;
+  /* 音频/波形准备任务的结果提示统一走右下角任务卡（与其它长任务同一种提示，不再另弹 toast）。
+   * 先 show 再 done：任务卡已隐藏或被别的任务占用时也能把结果重新亮出来。 */
+  const cardNotice = (title, msg, ok = true) => {
+    if (typeof jobCardShow === 'function' && typeof jobCardDone === 'function') {
+      jobCardShow(title, msg, 100, '');
+      jobCardDone(title, msg, ok);
+      return;
+    }
+    toast(msg);
+  };
   const $ = (s) => document.querySelector(s);
   const studioUI = document.body?.classList?.contains('sf-studio') === true;
   const alignmentPreferences = new WeakMap();
@@ -771,7 +782,6 @@ export function initProjects(ctx) {
         const data = new Uint8Array(await r.arrayBuffer());
         if (state.project !== project || gen !== _openGen) return false;
         timeline.setPeaks({ data, rate: parseFloat(r.headers.get('X-Peak-Rate') || '100'), ch: +(r.headers.get('X-Peak-Ch') || 2) });
-        toastAfterCueIntro('波形已就绪(来自项目缓存)', 2000);
         return true;
       } catch { return false; }
     })();
@@ -786,11 +796,12 @@ export function initProjects(ctx) {
   function handlePrepare(m) {
     clearInterval(pollTimer); pollTimer = 0;
     const st = m.prepare && m.prepare.status;
-    if (st === 'running') return pollPrepare();
+    if (st === 'running') return pollPrepare(null, true);       // 打开流程中：打开卡片已经在报，不叠提示
     if (st === 'done' && m.hasPeaks) return loadPeaks();
     if (st === 'error') {
       const msg = (m.prepare && m.prepare.error) || '';
-      toast('音频/波形提取失败: ' + msg, 4200);
+      /* 打开流程里紧接着 openCardDone 会写「打开稿件 · 完成」—— 放到下一拍再报，别被覆盖 */
+      setTimeout(() => cardNotice('音频与波形 · 失败', '音频/波形提取失败: ' + msg, false), 0);
       if (/没有音轨/.test(msg)) return;
     }
     if (!m.hasPeaks && (m.videoExists || m.sourceAudio)) retryPrepare();
@@ -802,15 +813,18 @@ export function initProjects(ctx) {
       const r = await fetch(`/api/projects/${project.id}/prepare`, { method: 'POST' });
       const m2 = await r.json();
       if (state.project !== project) return;
-      if (r.ok) { state.project.meta = m2; pollPrepare(); }
-      else toast(m2.error || '波形提取启动失败', 3600);
-    } catch { toast('波形提取启动失败', 3600); }
+      if (r.ok) { state.project.meta = m2; pollPrepare(null, true); }
+      else cardNotice('音频与波形 · 失败', m2.error || '波形提取启动失败', false);
+    } catch { cardNotice('音频与波形 · 失败', '波形提取启动失败', false); }
   }
-  function pollPrepare(onDone) {
+  function pollPrepare(onDone, quiet = false) {
     if (pollTimer) return;
     const project = state.project;
     if (!project) return;
-    toast('正在提取音频与波形…(完成后自动显示)', 4200);
+    /* 打开流程（quiet）不另弹提示：打开卡片已在报；用户手动「重新生成音频」时用卡片显示提取中 */
+    if (!quiet && typeof jobCardShow === 'function') {
+      jobCardShow('音频与波形', '正在提取音频与波形…(完成后自动显示)', null, '完成后自动显示');
+    }
     pollTimer = setInterval(async () => {
       let m;
       try { m = await (await fetch(`/api/projects/${project.id}`)).json(); } catch { return; }
@@ -822,10 +836,10 @@ export function initProjects(ctx) {
         loadPeaks();
         syncAudioModeUI(m);
         if (onDone) onDone(m);
-        toast('音频与波形已就绪', 2600);
+        cardNotice('音频与波形 · 完成', '音频与波形已就绪', true);
       } else if (st === 'error') {
         clearInterval(pollTimer); pollTimer = 0;
-        toast('音频/波形提取失败: ' + ((m.prepare && m.prepare.error) || ''), 4200);
+        cardNotice('音频与波形 · 失败', '音频/波形提取失败: ' + ((m.prepare && m.prepare.error) || ''), false);
       }
     }, 1500);
   }
@@ -857,10 +871,10 @@ export function initProjects(ctx) {
       });
       const m2 = await r.json();
       if (state.project !== project) return;
-      if (!r.ok) { toast(m2.error || '重新生成失败', 3600); return; }
+      if (!r.ok) { cardNotice('音频与波形 · 失败', m2.error || '重新生成失败', false); return; }
       state.project.meta = m2;
       pollPrepare((m) => syncAudioModeUI(m, true));   // 完成后换新音频(时间戳破缓存)并刷新播放音轨
-    } catch { toast('重新生成失败', 3600); }
+    } catch { cardNotice('音频与波形 · 失败', '重新生成失败', false); }
     finally { btn.disabled = false; btn.textContent = old; }
   }
   const audioModeSel = $('#audio-mode');
@@ -912,7 +926,6 @@ export function initProjects(ctx) {
       openCardLabel(m.name || '项目字幕');
     } catch (e) {
       if (gen !== _openGen) return;
-      toast('项目加载失败: ' + e.message, 3600);
       openCardFail('项目加载失败：' + e.message);
       location.hash = '#/home';
       return;
@@ -970,7 +983,6 @@ export function initProjects(ctx) {
         onProjectChanged();
         location.hash = '#/home';
       }
-      toast('项目字幕读取失败: ' + e.message, 3600);
       openCardFail('项目字幕读取失败：' + e.message);
       return;
     }

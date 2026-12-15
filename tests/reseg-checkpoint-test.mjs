@@ -24,7 +24,8 @@ function writeAsr(dir, n) {
 
 let failAt = 2;
 const llm = await mockLlm((body) => {
-  const list = body.messages.find(m => m.role === 'user').content;
+  /* 非末批的 user 消息在词表后附带「下一批开头几词」Context（--- 分隔）—— 只解析词表段 */
+  const list = body.messages.find(m => m.role === 'user').content.split('\n---\n')[0];
   const lines = list.split('\n').filter(Boolean);
   const lo = Number(lines[0].match(/^(\d+)\s/)[1]);
   if (Math.floor(lo / BATCH) === failAt) return { __rawContent: true, content: 'I cannot do that' };

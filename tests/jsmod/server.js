@@ -137,8 +137,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.5.20.4'; // 产品显示版本
-const APP_FILE_VERSION = '1.5.20.4'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.5.20.5'; // 产品显示版本
+const APP_FILE_VERSION = '1.5.20.5'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -8875,7 +8875,7 @@ function startPrepare(id, videoPath, mode) {
     const data = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr.json'), 'utf8'));
     const words = resegMod.flattenWords(resegMod.repairFusedEnglishNumbers(data.segments || []), extreme);
     const batches = resegMod.planBatches(words);
-    const sig = resegMod.wordsSig(words) + '|strict-v1' + (extreme ? '|extreme' : '');
+    const sig = resegMod.wordsSig(words) + '|strict-v2' + (extreme ? '|extreme' : '');
     let ck = null;
     try { ck = JSON.parse(fs.readFileSync(path.join(projDir(id), 'reseg.json'), 'utf8')); } catch {}
     const done = (ck && ck.words === words.length && ck.sig === sig && ck.batches) ? ck.batches : {};
@@ -8896,11 +8896,13 @@ function startPrepare(id, videoPath, mode) {
       const b = st.usable.findIndex(u => !u);
       if (b < 0) return { done: true, stage, batchTotal: st.batches.length, remainingBatches: 0 };
       const [lo, hi] = st.batches[b];
-      const user = st.words.slice(lo, hi).map((w, k) => (lo + k) + ' ' + w.word).join('\n');
+      const user = resegMod.buildResegUserMessage(st.words, lo, hi);
+      const hasCtx = hi < st.words.length;
+      const system = st.prompt + (hasCtx && !st.prompt.includes('Context') ? ' ' + resegMod.RESEG_CONTEXT_RULES : '');
       return {
         done: false, stage, batchIndex: b, batchTotal: st.batches.length,
         remainingBatches: st.usable.filter(u => !u).length, count: hi - lo, fromWord: lo, toWord: hi - 1,
-        system: st.prompt, user, sig: st.sig, extreme: st.extreme,
+        system, user, sig: st.sig, extreme: st.extreme,
       };
     }
     const st = manualTranslateState(id);
@@ -9354,20 +9356,33 @@ function startPrepare(id, videoPath, mode) {
           setRr({ message: '正在对齐逐词时间…' });
           await alignAsrSegments(id, segs, true, (_pct, message) => setRr({ message }));
         }
+        let resegWarning = null;
         if (model.engine !== 'vibevoice') {
           setRr({ stage: STAGE.reseg, progress: 72, message: '语义分句中 …' });
           const cfgR = translateCfgFor(id);
-          if (!llmReady(cfgR)) {
-            throw new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再重新识别这一段');
-          }
           const before = segs.length;
-          segs = await resegMod.resegWithLLM(
-            (messages, o) => llmChat(cfgR, messages, o).then(r => r.content), segs,
-            (frac, msg) => setRr({ progress: 72 + Math.round((frac || 0) * 3), message: msg || '语义分句中 …' }),
-            { extreme: readMeta(id)?.draft?.extremeReseg === true, splitOnComma: resegSplitOnComma(),
-              prompt: cfgR.resegPrompt,
-              onLog: (m) => setRr({ message: '语义分句中 … ' + m }) });
-          setRr({ message: `语义分句完成：${before} 行 → ${segs.length} 行` });
+          try {
+            if (!llmReady(cfgR)) {
+              throw new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名');
+            }
+            segs = await resegMod.resegWithLLM(
+              (messages, o) => llmChat(cfgR, messages, o).then(r => r.content), segs,
+              (frac, msg) => setRr({ progress: 72 + Math.round((frac || 0) * 3), message: msg || '语义分句中 …' }),
+              { extreme: readMeta(id)?.draft?.extremeReseg === true, splitOnComma: resegSplitOnComma(),
+                prompt: cfgR.resegPrompt,
+                onLog: (m) => setRr({ message: '语义分句中 … ' + m }) });
+            setRr({ message: `语义分句完成：${before} 行 → ${segs.length} 行` });
+          } catch (e) {
+            /* 语义分句走不了（LLM 未配置 / 额度用完 / 模型报错）时**不能把识别结果整个扔掉** ——
+             * 重识别的 ASR 结果只在任务内存里，任务失败就全没了（用户报"识别完成后分句失败，
+             * 连英文都没写回"）。按 ASR 自带标点 + 停顿兜底切句，英文照常写回；warning 说明原因。 */
+            const reason = String((e && e.message) || e).slice(0, 120);
+            segs = resegMod.resegHeuristic(segs, {
+              extreme: readMeta(id)?.draft?.extremeReseg === true, splitOnComma: resegSplitOnComma(),
+            });
+            resegWarning = `语义分句失败（${reason}），已按标点/停顿兜底切句写回英文；修好 LLM 后可重新识别这段`;
+            setRr({ message: `语义分句失败，已按标点/停顿兜底切句：${before} 行 → ${segs.length} 行` });
+          }
         }
 
         // 4) 用设置里的 LLM 翻译（没配 Key 的情况在上面 3.5 就被拦下了, 这里只兜"跑到一半配置被清掉"）
@@ -9394,6 +9409,7 @@ function startPrepare(id, videoPath, mode) {
         } else {
           warning = 'API Key 为空，本次没翻。点右上角「设置」填好之后，其它区间就能用';
         }
+        if (resegWarning) warning = warning ? `${resegWarning}；${warning}` : resegWarning;
 
         if (o.batch) {
           // 批量模式：把这一段的结果**追加**到 job.segments，并把状态留在 running

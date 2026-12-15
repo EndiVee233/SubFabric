@@ -3,6 +3,7 @@
 'use strict';
 import { createRequire } from 'module';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 const require_ = createRequire(import.meta.url);
 const R = require_('../editor/reseg.js');
 
@@ -128,10 +129,90 @@ mixed[250].end = mixed[250].start + 0.25;
 mixed[251] = w('w251', mixed[250].end + 1.0, mixed[250].end + 1.25);        // 第 250 词后有 1s 停顿
 for (let i = 252; i < 300; i++) mixed[i] = w('w' + i, mixed[251].end + (i - 251) * 0.3, mixed[251].end + (i - 251) * 0.3 + 0.25);
 const pb = R.planBatches(mixed);
-ok(pb.length === 2 && pb[0][1] === 251, 'planBatches 在停顿处收批（不切在半句上）', JSON.stringify(pb));
+ok(pb.length === 2 && pb[0][1] === 251, 'planBatches 在停顿处收批（无 ASR 句号时的兜底, 不切在半句上）', JSON.stringify(pb));
 const pbLong = R.planBatches(Array.from({ length: 2600 }, (_, i) => w('w' + i, i * 0.2, i * 0.2 + 0.15)));
 ok(pbLong.length === 3 && pbLong[0][1] - pbLong[0][0] === 1200 && pbLong[2][1] - pbLong[2][0] === 200,
   'planBatches 无停顿时按 1200 词上限切', JSON.stringify(pbLong.map(x => x[1] - x[0])));
+
+/* ── ASR 自带标点 → 切批参照（用户报: "I'm missing a couple key. items right now." 半句变两句）──
+ * faster-whisper / Parakeet 这类引擎逐词自带标点；批边界要按它的句末标点落位，
+ * 但正文标点仍然弃用 —— 输出只认模型回复的标点。 */
+{
+  const asrText = "I'm missing a couple key items right now. Next one starts here, and ends.";
+  const asrWords = asrText.split(' ').map((t, i) => w(t, i * 0.3, i * 0.3 + 0.25));
+  const fwAsr = R.flattenWords([{ start: 0, end: asrWords.length * 0.3, text: asrText, words: asrWords }]);
+  ok(fwAsr[7].word === 'now' && fwAsr[7].asrPunct === '.', 'flattenWords 记录 ASR 句末标点', JSON.stringify(fwAsr[7]));
+  ok(!fwAsr[4].asrPunct && !fwAsr[5].asrPunct, '句中词（key items）没有句末标点参照');
+  ok(fwAsr[11].asrPunct === ',' && fwAsr[13].asrPunct === '.', '逗号/句末都记进参照', JSON.stringify(fwAsr.map(x => x.asrPunct || '')));
+  const fwBare = R.flattenWords([{ start: 0, end: 1, text: '', words: [w('now.', 0, 0.5), w('yes', 0.5, 1)] }], true);
+  ok(fwBare[0].punct === '.' && fwBare[0].asrPunct === '.', 'extreme 模式参照与回填字段并存', JSON.stringify(fwBare[0]));
+  const tbAsr = R.flattenWords([{ start: 0, end: 2, text: 'hello world.', words: [] }]);
+  ok(tbAsr[0].asrPunct === '.', '无词级时间段也记录句末标点参照', JSON.stringify(tbAsr[0]));
+}
+{
+  /* 1300 词、每 20 词一句（ASR 句号在 19/39/…/1299 词后）；0.75s 长停顿故意放在第 1100 词后（句中）。
+   * 旧行为攒够 200 词就在停顿处收批 → 批尾落在半句上（1100）；新行为攒到 1200 上限后
+   * 回退到窗口内**最后一个 ASR 句号**（1199）收批 —— 批尾是完整句。 */
+  const pbWords = [];
+  for (let i = 0; i < 1300; i++) {
+    const shift = i > 1100 ? 0.7 : 0;
+    const start = i * 0.3 + shift;
+    pbWords.push({ word: i % 20 === 19 ? 'p' + i + '.' : 'p' + i, start, end: start + 0.25 });
+  }
+  const fwPb = R.flattenWords([{ start: 0, end: 500, text: '', words: pbWords }]);
+  const planAsr = R.planBatches(fwPb);
+  ok(planAsr[0][1] === 200 && planAsr.length === 7
+    && planAsr.every(([, hi]) => hi % 20 === 0)
+    && !planAsr.some(([, hi]) => hi === 1101 || hi === 1211),
+    'planBatches 只在 ASR 句号处收批（攒够 200 词的第一个句号），句中停顿不得收批', JSON.stringify(planAsr));
+  /* 无标点 → 回退窗口内最后一个停顿（Whisper 无标点兜底） */
+  const bare = pbWords.map(x => w(x.word.replace(/\.$/, ''), x.start, x.end));
+  const planBare = R.planBatches(bare);
+  ok(planBare.length === 2 && planBare[0][1] === 1101,
+    'ASR 无标点时回退到停顿收批（攒够 200 词的第一个停顿）', JSON.stringify(planBare));
+  /* 句号与停顿并存时句号优先：窗口内有句号(1150) → 停顿(1100)不得收批 → 切在 1150 */
+  const rbRaw = [];
+  for (let i = 0; i < 1300; i++) {
+    const shift = i > 1100 ? 0.7 : 0;
+    const start = i * 0.2 + shift;
+    rbRaw.push({ word: i === 1150 ? 'r1150.' : 'r' + i, start, end: start + 0.15 });
+  }
+  const rbPlan = R.planBatches(R.flattenWords([{ start: 0, end: 500, text: '', words: rbRaw }]));
+  ok(rbPlan.length === 2 && rbPlan[0][1] === 1151,
+    '窗口内有 ASR 句号（1150）时停顿（1100）不得收批', JSON.stringify(rbPlan));
+  /* findSplit（截断拆批）同样优先句号 */
+  const fsRaw = [];
+  for (let i = 0; i < 200; i++) {
+    const shift = i > 100 ? 0.7 : 0;
+    const start = i * 0.2 + shift;
+    fsRaw.push({ word: i === 150 ? 's150.' : 's' + i, start, end: start + 0.15 });
+  }
+  const fsWords = R.flattenWords([{ start: 0, end: 60, text: '', words: fsRaw }]);
+  ok(R.findSplit(fsWords, 0, 200) === 151, 'findSplit 优先 ASR 句号', String(R.findSplit(fsWords, 0, 200)));
+}
+
+/* ── 无标点兜底: 下一批开头几词 Context / 列表后杂音容忍 / 无 LLM 的兜底切句 ── */
+{
+  const fwCtx = R.flattenWords([{ start: 0, end: 3, text: '', words:
+    [w('a', 0, 0.2), w('b', 0.2, 0.4), w('now.', 0.4, 0.6), w('next', 0.7, 0.9), w('one.', 0.9, 1.1)] }]);
+  const msgCtx = R.buildResegUserMessage(fwCtx, 0, 2);
+  ok(msgCtx.startsWith('0 a\n1 b\n') && msgCtx.includes('\n---\nContext') && /now\. next one\./.test(msgCtx),
+    'buildResegUserMessage: 词表 + 下一批开头几词 Context（带 ASR 标点）', msgCtx.slice(-140));
+  ok(R.buildResegUserMessage(fwCtx, 2, 5) === '2 now\n3 next\n4 one', '末批不带 Context');
+  ok(R.RESEG_CONTEXT_WORDS === 12, 'Context 长度常量 12 词', String(R.RESEG_CONTEXT_WORDS));
+  const extras = R.parsePunctCore('Hello, world. How are you? c9 c10 c11', plainWords, 0, 5);
+  ok(extras.pairs && extras.pairs.length === 3 && extras.repairs.some(x => /忽略列表后多余/.test(x)),
+    '列表对齐后多余的词（Context 回显/杂音）不废批', JSON.stringify(extras));
+  ok(R.parsePunctCore('Hello, other. How are you?', plainWords, 0, 5).pairs === null,
+    '列表中间改词仍拒绝（宽容只限列表对齐之后）');
+  const hWords = 'One two three. Four five six, seven eight nine. Ten eleven twelve'.split(' ')
+    .map((t, i) => w(t, i * 0.25, i * 0.25 + 0.2));
+  const outH = R.resegHeuristic([{ start: 0, end: 4, text: '', words: hWords }], {});
+  ok(outH.length === 3 && outH[0].text === 'One two three.' && outH[1].text === 'Four five six, seven eight nine.'
+    && outH[2].text === 'Ten eleven twelve', 'resegHeuristic 按 ASR 句末标点直接切句（保标点）', JSON.stringify(outH.map(s => s.text)));
+  ok(outH.reduce((n, s) => n + s.words.length, 0) === 12 && outH.every(s => s.words.length > 0),
+    'resegHeuristic 词数与逐词时间守恒');
+}
 
 /* ── mergeTinyFrags ── */
 const mf = R.mergeTinyFrags([
@@ -220,7 +301,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
   const dirtyWords = Array.from({ length: 20 }, (_, i) => w('w' + i, i * 0.3, i * 0.3 + 0.25));
   const dirtySegs = [{ start: 0, end: 6, text: dirtyWords.map(x => x.word).join(' '), words: dirtyWords }];
   const dirtyChat = async (messages) => {
-    const nums = messages[1].content.split('\n').map(l => parseInt(l, 10));
+    const nums = messages[1].content.split('\n---\n')[0].split('\n').map(l => parseInt(l, 10));
     return JSON.stringify(nums.map(k => [k, ',']));       // 每词一个逗号
   };
   let dirtyErr = '';
@@ -235,7 +316,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
   const bigSegs = [{ start: 0, end: 60, text: '', words: bigWords }];
   const sizes = [];
   const truncChat = async (messages) => {
-    const nums = messages[1].content.split('\n').map(l => parseInt(l, 10));
+    const nums = messages[1].content.split('\n---\n')[0].split('\n').map(l => parseInt(l, 10));
     sizes.push(nums.length);
     if (nums.length > 90) { const e = new Error('输出被 max_tokens 截断'); e.kind = 'truncated'; throw e; }
     return '[[' + nums[nums.length - 1] + ', "."]]';
@@ -250,7 +331,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
   const longSegs = [{ start: 0, end: 600, text: '', words: longWords }];
   const idxs = [];
   const batchChat = async (messages) => {
-    const nums = messages[1].content.split('\n').map(l => parseInt(l, 10));
+    const nums = messages[1].content.split('\n---\n')[0].split('\n').map(l => parseInt(l, 10));
     idxs.push(nums.length);
     return '[[' + nums[nums.length - 1] + ', "."]]';
   };
@@ -260,6 +341,71 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
   const t5 = out5.map(s => s.text);
   ok(t5.some(t => t.endsWith('w1199.')) && t5.some(t => t.endsWith('w2399.')) && t5.some(t => t.endsWith('w2599.')),
     '分批标点全部生效（批尾那个句号也被接受）', JSON.stringify(t5.filter(t => /w(1199|2399|2599)\.$/.test(t))));
+
+  /* 端到端（用户报的场景）：ASR 句号决定批边界 → 批尾就是句尾，模型即使"见句号就收"
+   * 也不会在半句中间多出句号。1300 词、每 20 词一句（句号 19/39/…/1299），
+   * 第 1210 词后放一个 0.75s 的句中长停顿 —— 旧行为会在这里收批，批尾 "w1210" 被强加句号。 */
+  {
+    const e2eWords = [];
+    for (let i = 0; i < 1300; i++) {
+      const shift = i > 1210 ? 0.7 : 0;
+      const start = i * 0.3 + shift;
+      e2eWords.push({ word: i % 20 === 19 ? 'q' + i + '.' : 'q' + i, start, end: start + 0.25 });
+    }
+    const e2eSegs = [{ start: 0, end: 500, text: '', words: e2eWords }];
+    const plan = R.planBatches(R.flattenWords(e2eSegs));
+    ok(plan.length === 7 && plan[0][1] === 200 && plan.every(([, hi]) => hi % 20 === 0)
+      && !plan.some(([, hi]) => hi === 1211),
+      '端到端切批全部落在 ASR 句号上（旧行为会在句中停顿 1210 收批）', JSON.stringify(plan));
+    /* 模拟"批尾必收句读"的模型：给句号的位置 = 每 20 词一句的句末 + 本批最后一个词。
+     * 新批方案下两者重合（批尾=句尾），半句中间不会多出句号。 */
+    const tailChat = async (messages) => {
+      const nums = messages[1].content.split('\n').map(l => parseInt(l, 10)).filter(Number.isFinite);
+      const ends = new Set(nums.filter(k => k % 20 === 19));
+      ends.add(nums[nums.length - 1]);
+      return '[' + [...ends].sort((a, b) => a - b).map(k => `[${k}, "."]`).join(',') + ']';
+    };
+    const e2eOut = await R.resegWithLLM(tailChat, e2eSegs, () => {});
+    ok(e2eOut.length === 65, '65 句各成一条字幕（20 词/句）', String(e2eOut.length));
+    ok(e2eOut.reduce((n, s) => n + s.words.length, 0) === 1300, '端到端词数守恒');
+    const midCue = e2eOut.find(s => /q1200 /.test(s.text));
+    ok(!!midCue && midCue.text.startsWith('q1200') && midCue.text.endsWith('q1219.'),
+      '句中长停顿后的那一整句仍是完整一条（q1200…q1219.）', midCue && midCue.text);
+    ok(e2eOut.every(s => !/q1210\./.test(s.text)),
+      '半句中间（w1210 批尾）不再多出句号', JSON.stringify(e2eOut.filter(s => /q1210\./.test(s.text))));
+  }
+
+  /* Context 上下文流: 非末批 user 消息带下一批开头几词与只读规则；模型把 Context 回显也不废批 */
+  {
+    const ctxWords = Array.from({ length: 1300 }, (_, i) => w('k' + i, i * 0.2, i * 0.2 + 0.15));
+    const ctxSegs = [{ start: 0, end: 260, text: '', words: ctxWords }];
+    const seen = [];
+    const ctxChat = async (messages) => {
+      seen.push({ sys: messages[0].content, user: messages[1].content });
+      const nums = messages[1].content.split('\n---\n')[0].split('\n').map(l => parseInt(l, 10)).filter(Number.isFinite);
+      return `[[${nums[nums.length - 1]}, "."]]`;
+    };
+    await R.resegWithLLM(ctxChat, ctxSegs, () => {});
+    ok(seen.length === 2, '1300 词无标点 → 2 批', String(seen.length));
+    ok(seen[0].user.includes('\n---\nContext') && /:\nk1200 k1201/.test(seen[0].user),
+      '非末批附下一批开头几词 Context', seen[0].user.slice(-120));
+    ok(seen[0].user.split('Context —')[1].trim().split('\n').at(-1).split(' ').length === 12,
+      'Context 取下一批开头 12 词');
+    ok(/Context/.test(seen[0].sys), '系统提示说明 Context 只读用法');
+    ok(!seen[1].user.includes('Context'), '末批不带 Context');
+    /* 模型把 Context 块（连标题）原样回显在回复末尾 → 列表已对齐，多余词应被忽略而不是判失败 */
+    const echoCtxChat = async (messages) => {
+      const content = messages[1].content;
+      const sep = content.indexOf('\n---\n');
+      const listPart = sep >= 0 ? content.slice(0, sep) : content;
+      const words = listPart.split('\n').map(l => l.replace(/^\d+\s+/, ''));
+      return words.join(' ') + '.' + (sep >= 0 ? ' ' + content.slice(sep + 5) : '');
+    };
+    const echoOut = await R.resegWithLLM(echoCtxChat, ctxSegs, () => {});
+    ok(echoOut.reduce((n, s) => n + s.words.length, 0) === 1300
+      && echoOut.some(s => s.words.some(x => x.word === 'k1199.')),
+      'Context 回显杂音被忽略，分句照常成功', JSON.stringify(echoOut.map(s => s.words.length)));
+  }
 
   /* 英文词+数字粘连：所有模型共用语义分句入口，修复带词级时间的 got24 */
   {
@@ -319,7 +465,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
     { start: 3.0, end: 4.0, text: 'no word timing here', words: [] },
   ];
   const echoChat = async (messages) => {
-    const nums = messages[1].content.split('\n').map(l => parseInt(l, 10));
+    const nums = messages[1].content.split('\n---\n')[0].split('\n').map(l => parseInt(l, 10));
     return '[[' + nums[nums.length - 1] + ', "."]]';
   };
   const out7 = await R.resegWithLLM(echoChat, mixedSegs, () => {});
@@ -349,7 +495,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
       onLog: line => logs.push(line),
     };
     const flakyChat = async (messages) => {
-      const nums = messages[1].content.split('\n').map(l => parseInt(l, 10));
+      const nums = messages[1].content.split('\n---\n')[0].split('\n').map(l => parseInt(l, 10));
       if (nums[0] >= 201) throw Object.assign(new Error('HTTP 429: inference exceeds tpm/rpm limit'), { kind: 'rate', retryAfter: 0.001 });
       return '[[' + nums[nums.length - 1] + ', "."]]';
     };
@@ -379,7 +525,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
     const segments = [{ start: 0, end: 12, text: '', words }];
     let calls = 0;
     const chat = async messages => {
-      const rows = messages[1].content.split('\n');
+      const rows = messages[1].content.split('\n---\n')[0].split('\n');
       calls++;
       if (rows.length > 30) throw Object.assign(new Error('truncated'), { kind: 'truncated' });
       if (rows[0].startsWith('30 ')) {
@@ -400,7 +546,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
     const st = {};
     const denseSegs = [{ start: 0, end: 12, text: '', words: Array.from({ length: 40 }, (_, i) => w('d' + i, i * 0.3, i * 0.3 + 0.25)) }];
     const denseChat = async (messages) => {
-      const nums = messages[1].content.split('\n').map(l => parseInt(l, 10));
+      const nums = messages[1].content.split('\n---\n')[0].split('\n').map(l => parseInt(l, 10));
       return JSON.stringify(nums.map((k, i) => [k, i % 5 === 0 ? '.' : ',']));    // 每词都带标点 → 密度 1.0
     };
     const out = await R.resegWithLLM(denseChat, denseSegs, () => {}, { stats: st });
@@ -431,7 +577,7 @@ const mockChat = async () => '[[5, ","],[16, "."],[22, ","],[34, "."],[44, ","]]
       },
     });
     const goodChat = async (messages) => {
-      const nums = messages[1].content.split('\n').map(l => parseInt(l, 10));
+      const nums = messages[1].content.split('\n---\n')[0].split('\n').map(l => parseInt(l, 10));
       return '[[' + nums[nums.length - 1] + ', "."]]';
     };
     await R.resegWithLLM(goodChat, ckSegs, () => {}, withCk({}));

@@ -42,7 +42,7 @@ async function run(force, color = '#ab1234', known = []) {
     panel: { stashInlineEdit() { calls.push('commit'); return null; }, resumeInlineEdit() {} },
     clearEditPreview: () => calls.push('clear-edit'), clearWordPreview: () => calls.push('clear-word'), pendingPlaybackRows: new Set([oldFirst]),
     rimReadRange: () => ({ ok: true, start: 0, end: 300 }), fmtTime: String,
-    jobCardShow() {}, jobCardHide() {}, toast() {}, logOp() {}, rimEls: { overlay: { hidden: false } },
+    jobCardShow() {}, jobCardDone() {}, jobCardHide() {}, toast() {}, logOp() {}, rimEls: { overlay: { hidden: false } },
     rebuildItemsAndLanes() { state.items = kar.rows.map(ref => ({ ref, start: ref.start, end: ref.end })); calls.push('rebuild'); },
     setTimeout: fn => { fn(); return 1; }, console,
   };
@@ -113,7 +113,7 @@ async function runSelection(format, { raw = false, invalid = false, stale = fals
     assPlayer: { updateNow() {} }, overlay: { setCues() { committed++; } },
     timeline: { touch() {} }, panel: { stashInlineEdit() {}, resumeInlineEdit() {} },
     clearEditPreview() {}, clearWordPreview() {}, pendingPlaybackRows: new Set(),
-    jobCardShow() {}, jobCardHide() {}, toast() {}, logOp() {}, rimEls: { overlay: { hidden: false } },
+    jobCardShow() {}, jobCardDone() {}, jobCardHide() {}, toast() {}, logOp() {}, rimEls: { overlay: { hidden: false } },
     rebuildItemsAndLanes: updateItems, console,
     setTimeout(fn) {
       if (stale) {

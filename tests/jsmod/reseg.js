@@ -10,11 +10,15 @@
  *  - **不让 LLM 改写/重排单词** —— 它会丢词、换词，词一时间戳立刻错位。
  *    只把「编号 词」的清单发给它，让它按原顺序复述并在词尾补标点；
  *    程序校验词序后再映射为标点对，词一个不丢，时间戳天然对齐。
- *  - 【用户报"切在半句上"的根治】**按静音边界切批**（见 planBatches）：
+ *  - 【用户报"切在半句上"的根治】**批边界只落在天然边界上**（见 planBatches）：
  *    旧实现每 400 词盲切一刀，模型拿到的是**从半句开始、到半句结束**的词表 ——
  *    它看不到后文，必然给最后一个词收个句读，于是每个批次边界附近都多出一个断点。
- *    现在批边界优先落在「词间停顿 > 0.6s」处（那本来就是天然句界），
- *    找不到才放宽到 1200 词上限硬切；提示词也明确告诉它"这是连续语音的中段，首尾可能是半句，别强行断句"。
+ *    现在批攒到 1200 词后回退到窗口内**最后一个 ASR 句末标点**（. ? !）收批 ——
+ *    引擎标了句号的地方就是语义边界（用户方案："Yes, but there's three of them.
+ *    I'm not losing, it just takes time." 要切批就切在句号后），每批拿到的都是完整句；
+ *    没有标点的引擎（whisper.cpp 常见）退到「词间停顿 > 0.6s」处，连停顿都没有
+ *    才按词数硬切；提示词也明确告诉它"这是连续语音的中段，首尾可能是半句，别强行断句"。
+ *    ASR 标点**只用来切批**，不进正文 —— 输出标点仍只认模型回复。
  *  - 【用户报"逗号也切句导致断句很碎"】**切句只认句末标点**（. ? ! …），
  *    逗号降级为"行内停顿"；只有当一整行超过 30 词 / 10 秒时才用逗号**软折**。
  *    想恢复旧行为（遇到逗号就切）：settings.json 里设 `resegSplitOnComma: true`。
@@ -47,13 +51,16 @@ const EXTREME_PUNCT = new Set([...SENT_PUNCT, ';', ':', '—', '–']);
 
 /** 句末标点：一定切句 */
 const SENT_END_RE = /[.?!…]$/;
+/** ASR 自带句末标点（切批参照）：trailingPunctuation 已把 … 归一成 . */
+const ASR_SENT_END = new Set(['.', '?', '!']);
 const EXTREME_END_RE = /[,.;:?!…—–]$/;
 /** 句内停顿：只在整行过长时用来软折（逗号/分号/破折号） */
 const SOFT_END_RE = /[,;:—–]$/;
 
-const RESeg_BATCH_MAX = 1200;    // 单批词数上限（旧实现是 400 盲切）
-const RESeg_BATCH_MIN = 200;     // 攒够这么多词后，遇到停顿就可以收批
-const PAUSE_SPLIT = 0.6;         // 视为"天然句界"的词间停顿（秒）
+const RESeg_BATCH_MAX = 1200;    // 单批词数上限（旧实现是 400 盲切）；收批点回退到窗口内最后一个天然边界
+const RESeg_BATCH_MIN = 200;     // 攒够这么多词才允许收批（批太小只会白花模型调用）
+const PAUSE_SPLIT = 0.6;         // 视为"天然句界"的词间停顿（秒，ASR 无标点时的切批兜底）
+const RESEG_CONTEXT_WORDS = 12;  // 给模型的「下一批开头几词」只读上下文长度（判断话有没有说完）
 const MAX_WORDS_PER_CUE = 30;    // 单句词数上限（超了软折/硬切）
 const MAX_SEC_PER_CUE = 10;      // 单句时长上限
 const MIN_SPLIT_WORDS = 40;      // 拆批下限：少于这么多词就别再拆了
@@ -184,11 +191,16 @@ function flattenWords(segs, extreme = false) {
       if (!w) continue;
       const c = cleanWordText(w.word);
       const punct = extreme ? trailingPunctuation(w.word, EXTREME_PUNCT) : '';
+      /* ASR 自带标点只当**切批参照**（见 planBatches），不进正文 —— 正文标点仍以模型回复为准。
+       * 引擎之间标点质量天差地别（faster-whisper / Parakeet 逐词带标点，whisper.cpp 常常整段没有），
+       * 所以只挂在词上供切批用；整段没有就自然回退停顿/词数切批。 */
+      const asrPunct = trailingPunctuation(w.word, EXTREME_PUNCT);
       if (!c) {
         if (words.length) {
           const prev = words[words.length - 1];
           prev.end = Math.max(prev.end, w.end);
           if (punct) prev.punct = punct;
+          if (asrPunct && !prev.asrPunct) prev.asrPunct = asrPunct;
         }
         continue;
       }
@@ -204,18 +216,24 @@ function flattenWords(segs, extreme = false) {
         parts.forEach((p, i) => {
           const last = i === parts.length - 1;
           const e = last ? w.end : t + span * p.length / total;
-          words.push({ word: p, start: t, end: e, ...(last && punct ? { punct } : {}) });
+          words.push({ word: p, start: t, end: e,
+            ...(last && punct ? { punct } : {}), ...(last && asrPunct ? { asrPunct } : {}) });
           t = e;
         });
         continue;
       }
-      words.push({ word: c, start: w.start, end: w.end, ...(punct ? { punct } : {}) });
+      words.push({ word: c, start: w.start, end: w.end,
+        ...(punct ? { punct } : {}), ...(asrPunct ? { asrPunct } : {}) });
     }
     if (words.length !== before) continue;                 // 这段有词级时间, 正常走
     const text = cleanWordText((s && s.text) || '');       // 只有标点的段不算内容, 丢掉无妨
     const start = Number(s && s.start), end = Number(s && s.end);
     if (!text || !(end > start)) continue;
-    if (!extreme) { words.push({ word: text, start, end }); continue; }
+    if (!extreme) {
+      const blockPunct = trailingPunctuation(String((s && s.text) || ''), EXTREME_PUNCT);
+      words.push({ word: text, start, end, ...(blockPunct ? { asrPunct: blockPunct } : {}) });
+      continue;
+    }
     // Text-only ASR has block timing. Use character offsets to place cue boundaries and
     // keep these internal estimates out of exported word timings.
     const body = String(s.text).trim();
@@ -224,8 +242,8 @@ function flattenWords(segs, extreme = false) {
       const word = cleanWordText(token[0]);
       const punct = trailingPunctuation(token[0], EXTREME_PUNCT);
       const endAt = timeAt(token.index + token[0].length);
-      if (word) words.push({ word, punct, start: timeAt(token.index), end: endAt, textBlock: s });
-      else if (punct && words.length > before) Object.assign(words.at(-1), { punct, end: endAt });
+      if (word) words.push({ word, punct, asrPunct: punct, start: timeAt(token.index), end: endAt, textBlock: s });
+      else if (punct && words.length > before) Object.assign(words.at(-1), { punct, asrPunct: punct, end: endAt });
     }
   }
   return words;
@@ -292,7 +310,12 @@ function parsePunctCore(content, words, lo, hi, marks = SENT_PUNCT, opts = {}) {
       if (si > 0) pairs.push([lo + si - 1, trailingPunctuation(token, marks)]);
       continue;
     }
-    if (si >= src.length) { mismatch = { index: lo + si, expected: '', token }; return { pairs: null, repairs, mismatch }; }
+    if (si >= src.length) {
+      /* 列表已逐词对上（词一个不少、顺序正确）：后面剩下的只可能是 Context 回显 / 重复复述 /
+       * 分隔符之类的杂音 —— 不能因此把整批判废（标点已经拿到）。 */
+      repairs.push(`忽略列表后多余的 ${tokens.length - oi} 个词`);
+      break;
+    }
     let expected = cleanTokenText(src[si].word);
     /* 术语表会把一个融合词改写成多个词（whisper 的 "Jumperwho" → 词条原文 "Jumper Who"），
      * 于是源词表里出现**一个含空格的 token**。模型只会把它回显成 "Jumper Who" 两个 token
@@ -390,35 +413,58 @@ function applyPunct(words, pairs, extreme = false) {
 }
 
 /**
- * 按「静音边界」切批 —— 这是"切在半句上"的根治点。
- *  ① 攒够 RESeg_BATCH_MIN 个词后，遇到 > PAUSE_SPLIT 的停顿就收批（天然句界）；
- *  ② 一直没停顿（连续口播）就到 RESeg_BATCH_MAX 硬切；
- *  ③ 尽量把硬切点回退到本批内**最后一个停顿**处（回退不超过 1/4 批），
- *     实在没有停顿才切在词中间。
- * 返回 [[lo, hi), …] 全局词序号区间。
+ * 切批：批边界永远落在**天然边界**上（用户方案 —— 按 ASR 标点分批）。
+ *
+ *  优先级（攒够 RESeg_BATCH_MIN 后才允许收批）：
+ *  ① ASR 自带的句末标点（. ? !）—— 引擎标了句号的地方就是语义边界
+ *     （"Yes, but there's three of them. I'm not losing, it just takes time. I can't …"
+ *     要切批就切在句号后），批尾永远是完整句，模型不再靠猜收句读；
+ *  ② 本窗口（到 RESeg_BATCH_MAX 为止）里**一个句号都没有**时（whisper.cpp 常见整段无标点）
+ *     才退回旧的「词间停顿 > 0.6s 收批」；窗口里有句号时停顿不得收批 ——
+ *     否则句中一口气（呼吸停顿）会抢在后面的句号前面把批切开；
+ *  ③ 连停顿都没有（连续口播）→ 攒到上限按词数硬切，硬切前仍回退找窗口内
+ *     最后一个句号/停顿 —— 即"回退回按词切批"。
+ *
+ *  ASR 标点**只用来切批**，不进正文 —— 输出标点仍只认模型回复。
+ *  返回 [[lo, hi), …] 全局词序号区间。
  */
 function planBatches(words) {
   const n = (words || []).length;
   const out = [];
   if (!n) return out;
   const gapAt = (i) => (i + 1 < n) ? (words[i + 1].start - words[i].end) : Infinity;
+  const asrEndAt = (i) => ASR_SENT_END.has(words[i].asrPunct);
+  /* 本窗口（[lo, lo+MAX) 内、去掉首词自己那个边界）里有没有 ASR 句号 */
+  const scanWindow = () => {
+    const hi = Math.min(lo + RESeg_BATCH_MAX, n);
+    for (let k = lo + 1; k < hi; k++) if (asrEndAt(k)) return true;
+    return false;
+  };
   let lo = 0;
+  let windowHasAsrEnd = scanWindow();
   for (let i = 0; i < n; i++) {
+    if (i === n - 1) { out.push([lo, i + 1]); break; }
     const len = i + 1 - lo;
-    const atEnd = i === n - 1;
-    const pause = gapAt(i) > PAUSE_SPLIT;
-    if (atEnd) { out.push([lo, i + 1]); break; }
     if (len >= RESeg_BATCH_MAX) {
-      // 硬切前回退到本批内最后一个停顿（最多回退 1/4 批），避免切在句子中间
-      let cut = i;
-      const floor = Math.max(lo + Math.floor(len * 0.75), lo + 1);
-      for (let k = i; k >= floor; k--) { if (gapAt(k) > PAUSE_SPLIT) { cut = k; break; } }
+      // 回退收批：窗口内最后一个 ASR 句号 → 最后一个停顿（末词自己的 Infinity 间隙不算）→ 词数硬切
+      let cut = -1;
+      for (let k = i; k > lo; k--) { if (asrEndAt(k)) { cut = k; break; } }
+      if (cut < 0) {
+        for (let k = i; k > lo && k + 1 < n; k--) { if (gapAt(k) > PAUSE_SPLIT) { cut = k; break; } }
+      }
+      if (cut < 0) cut = i;
       out.push([lo, cut + 1]);
       i = cut;
       lo = cut + 1;
+      windowHasAsrEnd = scanWindow();
       continue;
     }
-    if (pause && len >= RESeg_BATCH_MIN) { out.push([lo, i + 1]); lo = i + 1; }
+    const pause = gapAt(i) > PAUSE_SPLIT;
+    if (len >= RESeg_BATCH_MIN && (asrEndAt(i) || (pause && !windowHasAsrEnd))) {
+      out.push([lo, i + 1]);
+      lo = i + 1;
+      windowHasAsrEnd = scanWindow();
+    }
   }
   return out;
 }
@@ -588,9 +634,41 @@ const SYS_PROMPT = [
   'Return the same words in the same order as plain text, inserting punctuation (commas at short pauses, and . ? ! at real sentence ends) so the text reads naturally.',
   'IMPORTANT: this list is a MIDDLE SLICE of a continuous transcript — its first and last words may be in the middle of a sentence.',
   'Do NOT force a sentence boundary at the very first or very last word unless the speech clearly ends there.',
+  'If the user message carries a "Context" block after the list, it is the next words of the same recording (read-only, never copy it) — use it to decide whether your last word already ends a sentence.',
   'Reply ONLY the punctuated words as plain text. Do not output JSON, indexes, numbering, markdown, or explanations.',
   'Do NOT put a comma after every word. Do NOT rewrite, add, drop, or reorder any word.',
 ].join(' ');
+
+/* 无标点兜底（ASR 没有标点、批尾可能落在半句中间）：给每批附上「下一批开头几词」作只读上下文。
+ * 只在窗口内有句号时用不上 —— 有句号的场景批边界已经按句号落位，批尾本来就是句尾。 */
+const RESEG_CONTEXT_RULES = 'If the user message has a "Context" block after the list, those words come right after your slice in the same recording. Use them for the tail only: if the Context shows the sentence continues past your last word, do NOT put . ? ! on your last word; if the Context starts a new sentence, ending your slice with sentence punctuation is fine. The Context is read-only — never copy it into your reply; output only your slice\'s words, exactly once.';
+
+/** 分句批的 user 消息：编号词表 +（非末批）下一批开头几词的只读上下文。
+ *  上下文让模型知道"话还没说完"，无标点兜底时批尾不再硬收句读；带 ASR 标点（若有）一起给出。 */
+function buildResegUserMessage(words, lo, hi) {
+  const list = words.slice(lo, hi).map((w, k) => (lo + k) + ' ' + w.word).join('\n');
+  if (!words || hi >= words.length) return list;
+  const ctx = words.slice(hi, hi + RESEG_CONTEXT_WORDS)
+    .map(w => String((w && w.word) || '') + ((w && w.asrPunct) || '')).join(' ').trim();
+  if (!ctx) return list;
+  return list + '\n---\nContext — the next words that follow this slice in the same recording'
+    + ' (NOT part of your task; never include or copy them in your reply;'
+    + ' use them only to judge whether your last word already ends a sentence):\n' + ctx;
+}
+
+/** 不走 LLM 的兜底切句：贴回 ASR 自带标点，再按句末标点 + 停顿 + 长行规则直接分组。
+ *  语义分句失败 / LLM 未配置时用 —— 识别结果不能因为分句挂掉而整个丢掉
+ *  （用户报「重新识别显示识别完成 → 分句失败 → 连英文都没写回」）。 */
+function resegHeuristic(segs, opts = {}) {
+  const extreme = !!opts.extreme;
+  const words = flattenWords(repairFusedEnglishNumbers(segs), extreme);
+  if (!words.length) return (segs || []).slice();
+  const pairs = [];
+  words.forEach((w, i) => { if (w.asrPunct) pairs.push([i, w.asrPunct]); });
+  applyPunct(words, pairs, extreme);
+  const groups = groupResegWords(words, opts);
+  return groupsToSegments(extreme ? groups : mergeTinyFrags(groups));
+}
 
 const STRICT_PROMPT = '【极其重要】上一次的回复没有按原词逐字返回。这一次必须只输出纯文本：'
   + '把输入词按原顺序完整复述一遍，只在需要的位置给词尾加 , . ? !；不要 JSON、编号、markdown 或解释。'
@@ -612,7 +690,7 @@ const RESEG_TIMEOUT_MS = 300000;
  *  标点略偏也比整份稿子停在某一批强，而且漏掉的词仍在词表里，字幕文字不会少。 */
 async function askBatch(chat, words, lo, hi, prompt, maxTokens, extreme, tolerate = false) {
   const marks = extreme ? EXTREME_PUNCT : SENT_PUNCT;
-  const list = words.slice(lo, hi).map((w, k) => (lo + k) + ' ' + w.word).join('\n');
+  const list = buildResegUserMessage(words, lo, hi);
   const content = await chat([{ role: 'system', content: prompt }, { role: 'user', content: list }],
     { maxTokens, kind: 'reseg', timeoutMs: RESEG_TIMEOUT_MS });
   const exact = parsePunctCore(content, words, lo, hi, marks);
@@ -645,17 +723,23 @@ function wordsSig(words) {
   return w.length + '|' + w.slice(0, 4).map(x => x.word).join(' ') + '|' + w.slice(-4).map(x => x.word).join(' ');
 }
 
-/** 在 [lo,hi) 里找一个"最像句界"的拆点（优先本区间内最大的停顿，靠中间更好） */
+/** 在 [lo,hi) 里找一个"最像句界"的拆点：优先 ASR 句末标点（语义边界），
+ *  没有再退回停顿；同类里取离中间最近、停顿更大的位置。 */
 function findSplit(words, lo, hi) {
   const mid = (lo + hi) / 2;
-  let best = -1, bestScore = -Infinity;
-  for (let i = lo; i < hi - 1; i++) {
-    const gap = words[i + 1].start - words[i].end;
-    if (gap <= PAUSE_SPLIT) continue;
-    const score = gap - Math.abs(i - mid) * 0.01;      // 停顿越大越好，越靠中间越好
-    if (score > bestScore) { bestScore = score; best = i; }
-  }
-  return best < 0 ? -1 : best + 1;                     // 拆点 = 下一批的 lo
+  const scan = (pred) => {
+    let best = -1, bestScore = -Infinity;
+    for (let i = lo; i < hi - 1; i++) {
+      if (!pred(i)) continue;
+      const gap = words[i + 1].start - words[i].end;
+      const score = gap - Math.abs(i - mid) * 0.01;      // 停顿越大越好，越靠中间越好
+      if (score > bestScore) { bestScore = score; best = i; }
+    }
+    return best < 0 ? -1 : best + 1;                     // 拆点 = 下一批的 lo
+  };
+  const atAsr = scan(i => ASR_SENT_END.has(words[i].asrPunct));
+  if (atAsr > 0) return atAsr;
+  return scan(i => words[i + 1].start - words[i].end > PAUSE_SPLIT);
 }
 
 /** 同一批次的所有子区间共用三次重试。只有所有子区间成功后，调用方才会保存检查点。 */
@@ -666,8 +750,11 @@ async function resegRange(chat, words, lo, hi, state, budget, label, extreme) {
     state.signal?.throwIfAborted();
     const maxTokens = Math.max(budget.min,
       Math.min(MAX_RESEG_TOKENS, Math.max(1024, count * 3 + 512) + THINKING_HEADROOM));
-    const prompt = (strict ? STRICT_PROMPT : (state.prompt || SYS_PROMPT))
+    const base = (strict ? STRICT_PROMPT : (state.prompt || SYS_PROMPT))
       + (extreme ? ' Semicolons, colons and dashes may mark natural boundaries as well.' : '');
+    /* 非末批附带下一批开头几词的只读上下文：模型据此判断话有没有说完（无标点兜底时防批尾硬收句读） */
+    const hasContext = hi < words.length;
+    const prompt = base + (hasContext && !base.includes('Context') ? ' ' + RESEG_CONTEXT_RULES : '');
     try {
       /* 最后一次重试才放开"复读/漏词"额度：先用干净的原词复述试两次，仍不过再容错。
        * 连写还原不受这条限制 —— 它在任何一次尝试里都只在两半逐字对上源词时才生效。 */
@@ -738,11 +825,14 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
   stats.fromCheckpoint = stats.fromCheckpoint || 0;
 
   const batches = planBatches(words);
-  onLog(`切批方案：${words.length} 词 → ${batches.length} 批（批边界优先落在停顿处）`);
+  const asrEndCount = words.filter(w => w.asrPunct && ASR_SENT_END.has(w.asrPunct)).length;
+  onLog(`切批方案：${words.length} 词 → ${batches.length} 批`
+    + (asrEndCount ? `（批边界优先按 ASR 句末标点落位，共 ${asrEndCount} 处）` : '（ASR 无标点，按停顿/词数切批）'));
 
   // 断点续跑：上一轮已经做好的批次直接用（词表指纹对得上才算数）
   // 旧检查点可能把只完成一半的批次记成成功。
-  const sig = wordsSig(words) + '|strict-v1' + (o.extreme ? '|extreme' : '');
+  // '|strict-v2'：切批改按 ASR 句末标点落位后，旧检查点的批次边界可能对不上 —— 整体作废重跑。
+  const sig = wordsSig(words) + '|strict-v2' + (o.extreme ? '|extreme' : '');
   const ck = (typeof o.loadCheckpoint === 'function') ? o.loadCheckpoint() : null;
   const done = (ck && ck.words === words.length && ck.sig === sig && ck.batches) ? ck.batches : {};
   const usable = batches.map(([lo, hi], i) => Array.isArray(done[i]) && done[i].length > 0
@@ -795,8 +885,9 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
 }
 
 module.exports = {
-  SENT_PUNCT, EXTREME_PUNCT, cleanWordText, cleanTokenText, joinedCut, flattenWords, fusedEnglishNumberParts,
+  SENT_PUNCT, EXTREME_PUNCT, ASR_SENT_END, cleanWordText, cleanTokenText, joinedCut, flattenWords, fusedEnglishNumberParts,
   repairFusedEnglishNumbers, parsePunctReply, parsePunctTextReply, parsePunctCore, applyPunct, groupResegWords,
   mergeTinyFrags, groupsToSegments, resegWithLLM,
-  planBatches, softFold, wordsSig, resegTextOnly, DEFAULT_RESEG_PROMPT: SYS_PROMPT,
+  planBatches, softFold, findSplit, wordsSig, resegTextOnly, DEFAULT_RESEG_PROMPT: SYS_PROMPT,
+  RESEG_CONTEXT_RULES, RESEG_CONTEXT_WORDS, buildResegUserMessage, resegHeuristic,
 };
