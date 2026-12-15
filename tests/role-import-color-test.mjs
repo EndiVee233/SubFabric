@@ -12,7 +12,7 @@ assert.equal(speakerColorOf(sentence('{\\c&H00FF00&}hello')), null, 'untagged de
 for (const text of ['{\\c&H00FF00&}Okay{\\c}.', '{\\an8}{\\1c&H00FF00&}Okay{\\1c}.', '{\\c&H123456&}Okay{\\c}.']) {
   assert.equal(speakerColorOf(sentence(text, { words: [{ w: 'Okay', s: 0, e: 1 }] })), null, 'word highlight is excluded by span structure');
 }
-assert.equal(speakerColorOf(sentence('{\\1c&H123456&\\2c&H00FF00&}{\\k100}[Boosfer] Okay', { karStyle: 'k' })), '#00ff00', 'k speaker color comes from the base channel');
+assert.equal(speakerColorOf(sentence('{\\1c&H123456&\\2c&H00FF00&}{\\k100}[Boosfer] Okay', { karStyle: 'k' })), null, 'k base channel is the unsung color, not a character color');
 assert.equal(speakerColorOf(sentence('{\\1c&H00FF00&\\2c&HABCDEF&}{\\k100}Okay', { karStyle: 'k' })), null, 'untagged k base color is not a character');
 const row = (start, end, style, text) => ({ start, end, style, text });
 const grouped = groupAssRows([

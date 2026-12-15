@@ -2617,6 +2617,36 @@ function syncUwpRanges(root = document) {
 document.addEventListener('input', e => {
   if (document.body.dataset.design === 'uwp' && e.target?.matches?.('input[type=range]')) syncUwpRange(e.target);
 }, true);
+/* ── 程序化赋值也要同步 ────────────────────────────────────────────────
+ * 上面两个入口只覆盖"主题切换"和"用户真的拖动"。但设置里的滑块值是**程序写回去**的：
+ * main.js 的 applySensitivity()/applyTlHeight() 用 `.value =` 恢复记住的灵敏度与区域高度，
+ * rim-curve.js 的 syncControls()、播放器音量同理。这些赋值不派发 input，于是 --uwp-range
+ * 还停在 HTML 默认值算出的百分比 —— 轨道填充与拇指错开，用户必须先拖一下才对齐。
+ * （实测：区域高度记住 207、上限被 TLH_MAX() 改成 362，真实 32.61%，而填充停在 34.72%。）
+ *
+ * 这里拦 HTMLInputElement 的 value/min/max 三个 setter：只有 range 才重算填充，
+ * 其它 input 走原生路径、零额外开销。setter 在赋值那一刻就同步，不依赖调用方记得补一次，
+ * 也覆盖 min/max 变化（区域高度上限随窗口高度变）。 */
+{
+  const proto = typeof HTMLInputElement !== 'undefined' && HTMLInputElement.prototype;
+  for (const key of proto ? ['value', 'min', 'max'] : []) {
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (!desc || !desc.set || !desc.configurable) continue;
+    Object.defineProperty(proto, key, {
+      configurable: true,
+      enumerable: desc.enumerable,
+      get: desc.get,
+      set(v) {
+        desc.set.call(this, v);
+        if (this.type === 'range' && document.body.dataset.design === 'uwp') syncUwpRange(this);
+      },
+    });
+  }
+}
+/* 窗口尺寸变化会改区域高度上限（TLH_MAX 取 innerHeight 的 45%），填充百分比要跟着重算。 */
+window.addEventListener('resize', () => syncUwpRanges(), { passive: true });
+/* 供其它模块在批量恢复控件后显式补一次（与 __applyIcons / __refreshBadCat 同一套路）。 */
+window.__sfSyncRanges = syncUwpRanges;
 let uwpHoverTile = null;
 function resetUwpTileHover() {
   if (!uwpHoverTile) return;

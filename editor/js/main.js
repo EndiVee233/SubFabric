@@ -2,7 +2,7 @@
 import { fmtTime, parseTime, escapeHtml } from './util.js';
 import { parseSRT, serializeSRT, splitBilingual, editSrtCue } from './srt.js';
 import { AssDoc, assPlainText, isAssSubtitle, assStylePresetOf, parseAssStylePreset, applyAssStylePreset, findStyleForLang } from './ass.js';
-import { analyzeKaraoke, pairRows, recalcWords, allocateWordTimes, buildWordSpecs, buildCleanAss, buildSpeakerAss, buildLangAss, sameTime, sentenceFromEvent, assColorToHex, speakerColorOf, speakerTagOf, speakerTextTagOf, HIGHLIGHT_COLORS, replaceWordHighlightColor, replaceKaraokeBaseColor, replaceKaraokeTag, normalizeRoleGap, splitEnglishWords, kLineTokens, eligibleForWordConversion, mergeRowParts, setSpeakerTagInText, UNASSIGNED_ROLE, isUnassignedRole, stripSpeakerTag, ghostZhRows,
+import { analyzeKaraoke, pairRows, recalcWords, allocateWordTimes, buildWordSpecs, buildCleanAss, buildSpeakerAss, buildLangAss, sameTime, sentenceFromEvent, assColorToHex, speakerColorOf, speakerTagOf, speakerTextTagOf, HIGHLIGHT_COLORS, replaceWordHighlightColor, replaceKaraokeTag, normalizeKaraokeBaseColor, normalizeRoleGap, splitEnglishWords, kLineTokens, eligibleForWordConversion, mergeRowParts, setSpeakerTagInText, UNASSIGNED_ROLE, isUnassignedRole, stripSpeakerTag, ghostZhRows,
   // ── 上游 2.1.13 新增的导出（角色换色串色修复 / 中文标点归一 / 中文行预览 / 角色排序）──
   // 这些纯函数放在 karaoke.js 里以便单测；main.js 必须**显式导入**，
   // 否则下面的调用会在运行时 ReferenceError（fork 一直没导入 → 上游改动无从生效）。
@@ -1171,6 +1171,7 @@ function setAssStyleControls() {
   const targets = state.format === 'ass' && state.assDoc
     ? resolveAssStyleTargets(state.assDoc, state.kar) : null;
   state.assStyleTargets = targets;
+  refreshKStyleButton();       // 整轨切换按钮的文案/禁用态跟着稿件形态走
   const enabled = !!targets && !!state.assDoc.getStyle(targets.zh) && !!state.assDoc.getStyle(targets.en);
   if (assStyleEls.group) assStyleEls.group.classList.toggle('ass-style-disabled', !enabled);
   const controls = [assStyleEls.zhFont, assStyleEls.enFont, assStyleEls.zhSize, assStyleEls.enSize,
@@ -1294,13 +1295,10 @@ function applyAssStyleSettings(forceFontReload = false) {
   }
   if (el.wordColorVal) el.wordColorVal.textContent = color.toUpperCase();
   // ── 卡拉OK(\k)行: 未唱默认色 + 段标签形态 ──
-  // 两色都只写"没有角色色"的行：有角色的行未唱位显示该行角色色（设计稿 §5/§11）。
+  // 未唱位与角色色无关：所有 k 行统一使用「未唱默认色」，角色色只写中文行首。
   const kSents = karaokeSentencesOf(targets.en);
   const kBaseHex = (el.kBase && el.kBase.value || '').toLowerCase();
-  const kBaseApply = kSents.filter(s => !speakerColorOf(s));
-  const kBaseEvents = [...new Set(kBaseApply.flatMap(s => s.events || []))];
-  const kBaseChanged = kBaseEvents.length ? replaceKaraokeBaseColor(state.assDoc, targets.en, kBaseHex, kBaseEvents) : 0;
-  for (const s of kBaseApply) s.kBaseHex = kBaseHex;
+  const kBaseChanged = normalizeKaraokeBaseColor(state.assDoc, kSents, kBaseHex);
   const kBaseMetaChanged = kSents.length ? state.assDoc.setScriptInfoComment(ASS_K_BASE_META, kBaseHex) : false;
   if (el.kBaseVal) el.kBaseVal.textContent = kBaseHex.toUpperCase();
   const kTag = (el.kSweep && el.kSweep.checked) ? '\\kf' : '\\k';
@@ -1422,9 +1420,7 @@ function applyAssStylePresetObject(preset) {
   const kBaseHex = (assStyleEls.kBase && assStyleEls.kBase.value || '').toLowerCase();
   const kSents = karaokeSentencesOf(enDest);
   if (/^#[0-9a-f]{6}$/.test(kBaseHex) && kSents.length) {
-    const evs = [...new Set(kSents.filter(s => !speakerColorOf(s)).flatMap(s => s.events || []))];
-    if (evs.length) replaceKaraokeBaseColor(state.assDoc, enDest, kBaseHex, evs);
-    for (const s of kSents) if (!speakerColorOf(s)) s.kBaseHex = kBaseHex;
+    normalizeKaraokeBaseColor(state.assDoc, kSents, kBaseHex);
   }
   if (typeof preset.kSweep === 'boolean' && kSents.length) {
     const kTag = preset.kSweep ? '\\kf' : '\\k';
@@ -2271,6 +2267,11 @@ function setAss(text, name, options = {}) {
   const fixedColors = normalizeAssColorTags();   // 必须在分析/渲染之前
   // 双轨分析: 干净整句(编辑/列表/时间轴) + 词级映射; 原始逐词文档保留给视频渲染
   state.kar = analyzeKaraoke(state.assDoc);
+  // 旧版曾把角色色写进英文 \2c；有未唱色元数据时，载入即统一回真正未唱色。
+  const savedKBase = state.assDoc.getScriptInfoComment(ASS_K_BASE_META);
+  if (/^#[0-9a-f]{6}$/i.test(savedKBase)) {
+    normalizeKaraokeBaseColor(state.assDoc, state.kar.sentences, savedKBase);
+  }
   const speakerLabelsFixed = restoreDraftSpeakerLabels(state.assDoc, state.kar.sentences,
     state.kar.wordStyle, state.project?.meta?.draft);
   if (/^#[0-9a-f]{6}$/i.test(savedWordColor)) {
@@ -2860,6 +2861,7 @@ function rebuildItemsAndLanes(rebuildItems, keepView = false) {
 
   // 低置信度计数 → 工具栏的「只看低置信度」按钮（没有该元数据时恒为 0，按钮自动禁用）
   if (window.__refreshBadCat) setTimeout(window.__refreshBadCat, 0);   // 异常类别计数跟着列表刷新
+  refreshKStyleButton();                                             // 整轨切换按钮的文案/禁用态跟着稿件刷新
   panel.setLowCount(state.items.filter(i => i.confidence && i.confidence.low).length,
     '只显示 ASR 置信度偏低的行（识别可能不准，建议复核）');
 
@@ -4592,6 +4594,25 @@ panel.onEditFinish = () => clearEditPreview();
 
 function applyAssRow(item, s, e, text) {
   const row = item.ref;
+  /* 翻译不可用时「重新识别」只回英文：这一行只有 row.en、没有中文整句。
+   * 用户在中文行补写并回车时，editAssRow 只在 row.zh 已存在时落盘，中文会被静默丢弃
+   * （截图里回车后仍只有英文）。先用稿件的中文样式补一条空整句事件，再走既有写回路径，
+   * 这样文本、角色标签、颜色与导出都跟正常双语行同一套口径。 */
+  if (!row.zh && state.format === 'ass' && state.kar && state.assDoc) {
+    const zhText = String(text || '').replace(/\r\n?/g, '\n').split('\n')[0].trim();
+    if (zhText) {
+      const zhStyle = (state.kar.sentences.find(x => x.style !== state.kar.wordStyle) || {}).style
+        || findStyleForLang(state.assDoc, 'zh') || '';
+      if (zhStyle) {
+        const zh = appendSentence(zhStyle, s, e, '');
+        if (zh) {
+          row.zh = zh;
+          row.color = row.color || zh.color || null;
+          row.speaker = row.speaker || zh.speaker || '';
+        }
+      }
+    }
+  }
   const { zhChanged, enChanged, timeChanged, oldZh, oldEn, oldStart, oldEnd, zhText, enText } =
     editAssRow(state.assDoc, state.kar?.wordStyle, row, s, e, text);
   /* 操作日志：**编辑字幕文本**这一路以前完全没记（`logOp` 只在切分/合并/重排/重识别里调），
@@ -5206,14 +5227,15 @@ function convertKaraokeStyle(target) {
       s.karStyle = 'k';
       s.kTag = kSweep ? '\\kf' : '\\k';
       s.kHead = '';
-      // 未唱位: 该行有角色色就沿用角色色(= 颜色形态的行首 \c), 否则用「未唱默认色」
-      s.kBaseHex = speakerColorOf(s) || kBase;
+      // 未唱位统一用「未唱默认色」；角色色只保留在中文行首，不能染到英文底字。
+      s.kBaseHex = kBase;
     } else {
       s.karStyle = 'color';      // highlightTag 原样保留 → 颜色形态的高亮 span 沿用同一个色
     }
     s.events = state.assDoc.replaceEvents(s.events, buildWordSpecs(s));
   }
   state.assDoc.setScriptInfoComment(K_STYLE_META, target);
+  if (target === 'k') state.assDoc.setScriptInfoComment(ASS_K_BASE_META, kBase);
   if (todo.length) {
     clearEditPreview(false);
     assPlayer.updateNow(state.assDoc.serialize());
@@ -5229,6 +5251,19 @@ timeline.onToggleKaraokeStyle = () => convertKaraokeStyle(currentKaraokeStyle() 
 panel.onToggleKaraokeStyle = timeline.onToggleKaraokeStyle;
 timeline.kStyleLabel = karaokeStyleMenuLabel;
 panel.kStyleLabel = karaokeStyleMenuLabel;
+
+/* 「设置 → 高级字幕操作」里的整轨切换入口：与右键菜单同一套逻辑，文案同样随当前形态变。
+ * 非 ASS 稿件直接禁用（右键菜单那条仍会 toast 说明原因）；文案/禁用态在 setAssStyleControls
+ * 与列表重建后刷新。图标由 applyIcons 注入，所以只改内层 span 的文本，别用 textContent 抹掉图标。 */
+const btnKStyle = document.getElementById('btn-k-style');
+const btnKStyleLabel = document.getElementById('btn-k-style-label');
+function refreshKStyleButton() {
+  if (!btnKStyle) return;
+  if (btnKStyleLabel) btnKStyleLabel.textContent = karaokeStyleMenuLabel();
+  btnKStyle.disabled = state.format !== 'ass' || !state.assDoc;
+}
+if (btnKStyle) btnKStyle.addEventListener('click', timeline.onToggleKaraokeStyle);
+refreshKStyleButton();
 
 /** 删除一条字幕(列表删除按钮 / 时间轴右键菜单共用) */
 /** 从文档/数据里摘掉一条字幕(**不重建界面**) —— 单条删除与批量删除共用, 批量时只重建一次 */
@@ -8116,8 +8151,8 @@ function applyDiarizeResult(job) {
     const name = names.get(p.speaker);
     if (name) applyRoleToRowWith(p.row, name, colors.get(name));
   }
-  /* \k 卡拉OK行的"未唱位"颜色（头部 \2c）跟随角色色；中文行行首色上面已经写好。
-   * 这一步按角色名定位，不会改英文行的逐词高亮色。 */
+  /* 角色色只写中文行首；英文 \k 行的未唱位保持「未唱默认色」。
+   * 这里按角色名补全同名中文行，不碰英文高亮色与未唱色。 */
   for (const [name, color] of colors) {
     recolorRoleInRows(state.assDoc, state.kar.rows, [name], color);
   }

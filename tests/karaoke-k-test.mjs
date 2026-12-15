@@ -6,7 +6,7 @@
  *   ② buildWordSpecsK 黄金用例 —— 颜色头、词间空档 filler、末词贴齐、单调防御、段时长总和 = 行时长
  *   ③ 往返 ≡ 原样: 整文档 analyze → buildWordSpecs → 序列化 → 重新 analyze,
  *      words 序列与**厘秒时间严格相等**（karStyle / 高亮色 / 未唱色一并保真）
- *   ④ 说话人色: k 行从 \2c 读角色色; 无角色行不得整片染色（回归防线）
+ *   ④ 说话人色: k 行 \2c 是未唱默认色，不是角色色；角色色只从中文/整句行首取得
  *   ⑤ 混合文件（颜色切片行 + k 行）配对不受影响
  *   ⑥ 颜色路径零回归: 无 karStyle 的句子仍走原实现
  *
@@ -19,7 +19,7 @@ import {
 import {
   analyzeKaraoke, pairRows, parseKLine, buildWordSpecs, recalcWords,
   speakerColorOf, speakerTagOf, splitEnglishWords, kLineTokens,
-  replaceWordHighlightColor, replaceKaraokeBaseColor, replaceKaraokeTag
+  replaceWordHighlightColor, replaceKaraokeBaseColor, replaceKaraokeTag, normalizeKaraokeBaseColor
 } from '../editor/js/karaoke.js';
 
 let pass = 0, fail = 0;
@@ -180,7 +180,7 @@ const K_DOC = [
   // 1: 普通 + 词间空档（filler）
   'Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\1c&H00FF00&}{\\k40}hello {\\k40}{\\k120}world',
   'Dialogue: 0,0:00:01.00,0:00:03.00,中文字幕,,0,0,0,,{\\c&H0000FFFF&}你好世界',
-  // 2: 已唱色 + 未唱色（角色色）
+  // 2: 已唱色 + 未唱默认色
   'Dialogue: 0,0:00:03.50,0:00:05.50,Default,,0,0,0,,{\\1c&H0000FF&\\2c&H0B0BE5&}[Spoke]{\\k50}second {\\k150}row',
   'Dialogue: 0,0:00:03.50,0:00:05.50,中文字幕,,0,0,0,,{\\c&H0B0BE5&}[Spoke]第二行',
   // 3: \kf 读入（重新生成时统一成 \k）
@@ -276,19 +276,19 @@ ok(B.rows.length === 6, '往返: 行数不变', B.rows.length);
     '导出: 输出只带 \\k（没有逐词颜色 span 混入）');
 }
 
-/* ══════════════ 4. 说话人色（k 行 \2c） ══════════════ */
-console.log('\n── 4. 说话人色：k 行读 \\2c ──');
+/* ══════════════ 4. 说话人色（k 行 \2c 不是角色色） ══════════════ */
+console.log('\n── 4. 说话人色：k 行未唱位与角色色解耦 ──');
 const fake = (text, name) => ({
   style: 'Default', start: 1, end: 2, text, words: [],
   events: [{ text }], karStyle: 'k',
   proto: { layer: '0', name: name || '', effect: '', margins: {} }
 });
-ok(speakerColorOf(fake('{\\1c&H00FF00&\\2c&H0B0BE5&}[Spoke]{\\k50}hi')) === '#e50b0b',
-  'k 行 + 角色标签 → 角色色取自 \\2c（&HBBGGRR → #rrggbb）');
+ok(speakerColorOf(fake('{\\1c&H00FF00&\\2c&H0B0BE5&}[Spoke]{\\k50}hi')) === null,
+  'k 行 + 角色标签 → 不把未唱默认色 \\2c 当成角色色');
 ok(speakerColorOf(fake('{\\1c&H00FF00&\\2c&H0B0BE5&}{\\k50}hi')) === null,
-  'k 行但**无角色** → 不把未唱默认色当成角色色（防整行染色）');
-ok(speakerColorOf(fake('{\\1c&H00FF00&\\2c&H00FF00&}[Spoke]{\\k50}hi')) === '#00ff00',
-  '明确标注的角色可以使用与高亮色相同的绿色');
+  'k 行但无角色 → 不把未唱默认色当成角色色（防整行染色）');
+ok(speakerColorOf(fake('{\\1c&H00FF00&\\2c&H00FF00&}[Spoke]{\\k50}hi')) === null,
+  '未唱位即使与高亮色同色，也不是角色色');
 ok(speakerTagOf(fake('{\\1c&H00FF00&}{\\k50}[Spoke]hi')) === '[Spoke]',
   'k 行角色标签识别（\\k 段包住 [Spoke] 也能认）');
 ok(speakerColorOf({ style: 'Default', start: 1, end: 2, text: 'x', words: [], karStyle: 'color',
@@ -632,6 +632,17 @@ const miniDoc = (dlg) => new AssDoc(MINI_HEAD + '\n' + dlg);
   ok(replaceKaraokeBaseColor(doc3, 'Default', '#ffffff') === 0 && doc3.events[0].text.indexOf('2c') === -1,
     '未唱色: 颜色切片行绝不碰（形态隔离）');
   ok(replaceKaraokeBaseColor(doc, 'Default', 'zzz') === 0, '未唱色: 非法输入不改动');
+}
+{
+  // 存量稿件自愈：所有 k 句统一回真正未唱色，角色色不参与
+  const S = analyzeDoc(K_DOC);
+  const changed = normalizeKaraokeBaseColor(S.doc, S.kar.sentences, '#123456');
+  const enEvents = S.doc.events.filter(e => e.style === 'Default');
+  ok(changed === enEvents.length, '未唱默认色: 所有 k 行统一改写');
+  ok(enEvents.every(e => /\\2c&H563412&/.test(e.text)), '未唱默认色: 旧角色色/缺省色全部归一');
+  ok(S.kar.sentences.filter(s => s.karStyle === 'k').every(s => s.kBaseHex === '#123456'),
+    '未唱默认色: 句子模型同步');
+  ok(normalizeKaraokeBaseColor(S.doc, S.kar.sentences, 'bad') === 0, '未唱默认色: 非法输入不改动');
 }
 {
   // 改写后的行仍然可解析、可往返

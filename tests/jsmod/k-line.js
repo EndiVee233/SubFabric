@@ -42,7 +42,7 @@ function wordBoundaries(words, start, end) {
  * @param words 识别词表 [{word, start, end}]（秒；end 仅供兜底，段时长按"下一词起点"算）
  * @param start/end 句子起止（秒）—— 首词贴句首、末词收在句尾，与颜色切片同一夹取规则
  * @param sungBgr 已唱位 \1c 的 BBGGRR（逐词高亮色）
- * @param baseBgr 未唱位 \2c 的 BBGGRR（该行有角色 = 角色色；没有 = 「未唱默认色」；空串 = 不写 \2c）
+ * @param baseBgr 未唱位 \2c 的 BBGGRR（统一用「未唱默认色」；空串 = 不写 \2c）
  * @param kTag '\\k' 瞬切（默认）或 '\\kf' 扫过；其它值回退到瞬切
  * @returns 形如 `{\1c&H00FF00&\2c&HFFFFFF&}{\k40}hello {\k60}world{\k100}` 的文本
  */

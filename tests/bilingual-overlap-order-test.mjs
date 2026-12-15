@@ -74,7 +74,7 @@ const slices = [
 ];
 const sliced = orderOverlappingBilingualCues(makeAss([...slices, en2, zh1, zh2]));
 assert.deepEqual(names(sliced), ['en1', 'zh1', 'en2', 'zh2']);
-assert.ok(sliced.includes('{\\k280}First {\\k270}original'));
+assert.ok(sliced.includes('{\\kf280}First {\\kf270}original'));
 
 const simultaneousZh2 = zh2.replace('02.00', '00.00').replace('04.50', '05.50');
 const simultaneousEn2 = [
@@ -105,21 +105,22 @@ const mixed = makeAss([...bilingual,
 const rendered = prepareAssPresentation(mixed, config, targets);
 const lit = new AssDoc(rendered).events.filter(ev => ev.style === 'English');
 const highlights = t => lit.filter(ev => ev.start <= t && t < ev.end)
-  .map(ev => [...ev.text.matchAll(/\\4c&H(\w{6})&/g)].map(m => m[1]));
+  .map(ev => [...new Set([...ev.text.matchAll(/\\4c&H(\w{6})&/g)].map(m => m[1]))]);
 assert.equal(lit.length, 4);
 assert.deepEqual(lit.slice(0, 2).map(e => [e.start, e.end]), [[0, 5.5], [0, 5.5]]);
 assert.ok(lit[0].text.includes('\\t(2799,2800,'));
+assert.ok((lit[0].text.match(/\\t\(/g) || []).length >= 8, 'kf glow advances inside words instead of switching whole words');
 assert.ok(lit[1].text.includes('\\t(1999,2000,'));
 assert.equal(new Set(new AssDoc(rendered).events.slice(0, 4).map(e => e.text.match(/\\pos\([^)]+\)/)[0])).size, 4);
-assert.deepEqual(highlights(3), [['FF0000', 'FF0000'], ['00FFFF', '00FFFF']]);
+assert.deepEqual(highlights(3), [['FF0000'], ['00FFFF']]);
 assert.equal(highlights(8.5)[0].length, 1, 'isolated color slices remain single-word');
 assert.equal(stripEffectTagsSafe(rendered).text, orderOverlappingBilingualCues(mixed));
 assert.equal(prepareAssPresentation(rendered, config, targets), rendered);
 // Give libass a real border to blur, otherwise it blurs the fill itself.
 const bordered = makeAss([...slices, en2, zh1, zh2]).replaceAll(',1,0,0,2,10,10,18,1', ',1,2,0,2,10,10,18,1');
 const colorOnly = prepareAssPresentation(bordered, config, targets);
-assert.ok(colorOnly.includes('{\\k280}') && !colorOnly.includes('{sfK1:'),
-  'color-only documents also collapse overlapping words');
+assert.ok(colorOnly.includes('{\\kf280}') && !colorOnly.includes('{sfK1:'),
+  'color-only documents collapse overlapping words with a letter-level sweep');
 
 const filters = spawnSync('ffmpeg', ['-hide_banner', '-filters'], { encoding: 'utf8', windowsHide: true });
 if (filters.status !== 0 || !/\bass\s+V->V/.test(filters.stdout)) {

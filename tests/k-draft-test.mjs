@@ -138,6 +138,14 @@ for (const sweep of [false,true]) for (const words of [['hello'], ['hello','worl
   assert.deepEqual(reloaded.words.map(w=>[w.w,w.s,w.e]),before,'word timings survive rebuild/reload');
   assert.equal(reloaded.kTag,sweep?'\\kf':'\\k');
 }
+{
+  const spoken = { ...seg(['hello','world']), speaker: 0 };
+  const { text } = write([spoken], false, 'k');
+  const en = new AssDoc(text).events.find(e => e.style === 'Default');
+  assert.ok(en.text.includes('\\2c&HFFFFFF&'), 'k draft keeps the configured unsung default color');
+  assert.ok(!en.text.includes('\\2c&H0000FF&'), 'k draft never writes the role red into the English base channel');
+  assert.match(text, /\{\\c&H0000ff&\}\[SPK1\]/i, 'the role color still belongs to the Chinese line');
+}
 assert.ok(!write([seg(['hello','world'])],false,'color').text.includes('{\\k'),'legacy short color fallback remains');
 {
   const external = new AssDoc(write([seg(['hello','world'])]).text.replace(/^; SubFabricWordStyle:.*\n/gm,''));

@@ -861,20 +861,54 @@ function placeOverlap(map, doc, group, positions) {
   }
 }
 
-// Each word switches glow at its original onset. No event ends at a word boundary.
+// 估算字符占宽，只用于把 \kf 的词时长摊到字母起点；不改文字与词级时间。
+function glowCharWeight(ch) {
+  if (/\s/.test(ch)) return 0.31;
+  if (/[^\x00-\x7f]/.test(ch)) return 1;
+  if (/[ ilI.,'!]/.test(ch)) return 0.31;
+  if (/[mwMW]/.test(ch)) return 0.88;
+  return 0.55;
+}
+
+// \kf 在重叠组里按字母起点逐步点亮微光；\k/\ko 仍在词首一次亮起。
+// 所有事件已有固定 \pos，不依赖 libass 自动避让，\t 不会破坏双行位置。
 function glowOverlap(text, open, close) {
-  let ms = 0, at = null;
+  let ms = 0, at = null, kind = '';
   return text.replace(/\{[^{}]*\}|[^{}]+/g, token => {
     if (token.startsWith('{')) {
-      for (const [, kind, value] of token.matchAll(/\\([kK][fot]?)\s*(\d+)/g)) {
-        if (kind.endsWith('t')) { ms = Number(value) * 10; at = null; }
-        else { at = ms; ms += Number(value) * 10; }
+      for (const [, tag, value] of token.matchAll(/\\([kK][fot]?)\s*(\d+)/g)) {
+        if (tag.endsWith('t')) { ms = Number(value) * 10; at = null; kind = ''; }
+        else {
+          at = ms; ms += Number(value) * 10;
+          kind = tag === 'K' ? 'kf' : tag.toLowerCase();
+        }
       }
       return token;
     }
     if (at == null || !token.trim()) return token;
-    const cmd = at ? '\\t(' + (at - 1) + ',' + at + ',' + open + ')' : open;
-    return '{sfGlow1}{' + cmd + '}' + token + '{' + close + '}';
+    const duration = ms - at;
+    if (kind !== 'kf' || duration <= 0 || [...token].length > 256) {
+      const cmd = at ? '\\t(' + (at - 1) + ',' + at + ',' + open + ')' : open;
+      return '{sfGlow1}{' + cmd + '}' + token + '{' + close + '}';
+    }
+    const chars = [...token];
+    const weights = chars.map(glowCharWeight);
+    const total = weights.reduce((sum, w) => sum + w, 0) || 1;
+    let acc = 0, out = '';
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
+      if (!/\s/.test(ch)) {
+        const boundary = at + Math.round(duration * acc / total);
+        const cmd = boundary > 0
+          ? '\\t(' + Math.max(0, boundary - 1) + ',' + boundary + ',' + open + ')'
+          : open;
+        out += '{sfGlow1}{' + cmd + '}' + ch;
+      } else {
+        out += ch;
+      }
+      acc += weights[i];
+    }
+    return out + '{' + close + '}';
   });
 }
 

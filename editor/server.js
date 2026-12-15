@@ -137,8 +137,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.5.20.3'; // 产品显示版本
-const APP_FILE_VERSION = '1.5.20.3'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.5.20.4'; // 产品显示版本
+const APP_FILE_VERSION = '1.5.20.4'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -6885,7 +6885,7 @@ function startPrepare(id, videoPath, mode) {
   /** \k 卡拉OK行（整行单事件）: 每词一段 `{\k<厘秒>}`，头部自带颜色 `{\1c已唱&\2c未唱&}`。
    *  与编辑器 karaoke.js 的 buildWordSpecsK 是**同一格式**（那边管"打开后重建"，这里只管初稿生成，
    *  所以这边简单得多 —— 生成词表没有空档：每词亮到下一词起点、末词收在句尾，与颜色切片同规则，
-   *  段时长总和严格 = 行时长）。baseBgr 为空表示该行没有角色 → 写「未唱默认色」。
+   *  段时长总和严格 = 行时长）。baseBgr 为空表示不写 \2c，由样式 SecondaryColour 接管；非空统一使用未唱默认色。
    *  注意 \k 时长单位是**厘秒**，high 亮前显示 \2c、唱到时切 \1c（Aegisub 文档语义）。 */
   function wordKLine(words, start, end, name, sungBgr, baseBgr, sweep = false) {
     // 行文本构造提取在 ./k-line.js（CJS 可单测）；与编辑器 karaoke.js buildWordSpecsK 同一格式
@@ -7571,9 +7571,9 @@ function startPrepare(id, videoPath, mode) {
           return;
         }
         if (kOpt) {
-          // \k 卡拉OK形态: 整行单事件。有角色的行未唱位用角色色, 没有就用「未唱默认色」。
+          // \k 卡拉OK形态: 整行单事件。未唱位统一用「未唱默认色」；角色色只写中文行首。
           // hexToAssBgr 返回 &HAABBGGRR(8 位) → 去掉 "A" 前缀取 6 位 BBGGRR, 行内 \2c 只认 6 位
-          const baseBgr = role ? role.color : hexToAssBgr(kOpt.base, '&H00FFFFFF').slice(4);
+          const baseBgr = hexToAssBgr(kOpt.base, '&H00FFFFFF').slice(4);
           out += wordKLine(ws, s.start, s.end, role ? `${spkName(role.n)}` : '', wordAss, baseBgr, kOpt.sweep);
           return;
         }
@@ -13200,7 +13200,7 @@ function handleProjectsRoutes(req, res, u) {
       if (draftOn) {
         const draftModel = (draftModelId && modelById(draftModelId)) || resolveAsrModel() || null;
         // 逐词形态: 'color'(颜色高亮, 默认=升级前行为) | 'k'(\k 卡拉OK)。只在逐词开时有意义。
-        //   sweep = \kf(从左到右扫过), base = 未唱默认色(无角色行的 \2c) —— 见 docs/PROJECT.md §7「颜色设计」。
+        //   sweep = \kf(从左到右扫过), base = 未唱默认色（所有 \k 行的 \2c）—— 见 docs/PROJECT.md §7「颜色设计」。
         const karaoke = draftKaraokeOptions(data, draftPlan.wordLevel);
         meta.draft = {
           status: 'running', stage: STAGE.extract, progress: 3,

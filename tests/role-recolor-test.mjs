@@ -82,6 +82,21 @@ console.log('\n== 只动中文整句行: 英文逐词 span 不能被污染 ==');
   ok(rows[1].en.events[0].text === '{\\c&HFFFFFF&}What{\\c} ?', '别人家的英文 span 也没动');
 }
 
+console.log('\n== 角色换色不能改英文 \\k 未唱位 ==');
+{
+  const rows = [mkRow('Flame', '{\\c&H4080FF&}[Flame] 准备好了吗',
+    '{\\1c&HFFFFFF&\\2c&H757575&}{\\kf100}Are {\\kf50}we ready?')];
+  rows[0].en.karStyle = 'k';
+  rows[0].en.kBaseHex = '#757575';
+  const doc = fakeDoc();
+  const n = K.recolorRoleInRows(doc, rows, ['Flame'], '#ff00ae');
+  ok(n === 1 && rows[0].zh.events[0].text === '{\\c&HAE00FF&}[Flame] 准备好了吗',
+    '中文行首角色色正常更新');
+  ok(rows[0].en.events[0].text === '{\\1c&HFFFFFF&\\2c&H757575&}{\\kf100}Are {\\kf50}we ready?',
+    '英文 \\k 行的高亮色与未唱色原样保留', rows[0].en.events[0].text);
+  ok(rows[0].en.kBaseHex === '#757575', '内存模型里的未唱色也不跟随角色色');
+}
+
 console.log('\n== 名字大小写 / 别名 ==');
 {
   const rows = [mkRow('GarlicSizzler', '{\\c&HFFFFFF&}[GarlicSizzler] 甲'), mkRow('Minute', '{\\c&HFFFFFF&}[Minute] 乙')];

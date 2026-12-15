@@ -147,8 +147,7 @@ export function replaceWordHighlightColor(doc, style, hex, eventScope = null) {
   return changed;
 }
 
-/** 把「未唱默认色」写入 \k 行的头部 `\2c`。调用方需自己排除"有角色色"的行
- *  （有角色的行未唱位显示该行角色色, 见设计稿 §5/§11）。 */
+/** 把「未唱默认色」写入 \k 行的头部 `\2c`。未唱位与角色色无关，所有 k 行统一使用默认色。 */
 export function replaceKaraokeBaseColor(doc, style, hex, eventScope = null) {
   const rgb = normHex6(hex);
   if (!rgb) return 0;
@@ -161,6 +160,21 @@ export function replaceKaraokeBaseColor(doc, style, hex, eventScope = null) {
     const next = patchKHeadColor(text, '2c', bgr);
     if (next !== ev.text) { doc.setEventText(ev, next); changed++; }
   }
+  return changed;
+}
+
+/** 把同一份「未唱默认色」应用到全部 k 句，并同步句子模型；供载入自愈与设置写入共用。 */
+export function normalizeKaraokeBaseColor(doc, sentences, hex) {
+  const rgb = normHex6(hex);
+  if (!rgb) return 0;
+  const kSents = (sentences || []).filter(s => s && s.karStyle === 'k');
+  let changed = 0;
+  for (const style of new Set(kSents.map(s => s.style))) {
+    const events = [...new Set(kSents.filter(s => s.style === style).flatMap(s => s.events || []))];
+    changed += replaceKaraokeBaseColor(doc, style, rgb, events);
+  }
+  const normalized = '#' + rgb.toLowerCase();
+  for (const s of kSents) s.kBaseHex = normalized;
   return changed;
 }
 
@@ -181,19 +195,14 @@ export function replaceKaraokeTag(doc, style, tag, eventScope = null) {
 
 /**
  * 说话人颜色: 取句子首个事件行首 {\c&H......&} 的颜色(如 [Spoke] → 红 #e50b0b)。
- * 按逐词 span 结构排除高亮；明确标注角色的整句可使用绿色。k 行从未唱位取角色色。
+ * 按逐词 span 结构排除高亮；明确标注角色的整句可使用绿色。
+ * k 行的 \2c 是「未唱默认色」而不是角色色，角色色只从配对中文行取得。
  */
 export function speakerColorOf(sent) {
-  if (!sent) return null;
+  if (!sent || sent.karStyle === 'k') return null;
   for (const ev of (sent.events || [])) {
     const text = String(ev.text || '');
     const head = /^(?:\s*\{[^}]*\})*/.exec(text)[0];
-    if (sent.karStyle === 'k') {
-      if (!speakerTagOf(sent)) continue;
-      const base = [...head.matchAll(/\\2c&H([0-9a-f]{1,8})&?/gi)].at(-1);
-      if (base) return assColorToHex(base[1].padStart(6, '0').slice(-6).toUpperCase());
-      continue;
-    }
     let primary = null;
     for (const m of head.matchAll(/\\1?c(?:&H([0-9a-f]{1,8})&?)?(?=\\|\s|\}|$)/gi)) primary = m[1] || null;
     if (!primary) {
@@ -962,8 +971,9 @@ function collapseOverlap(doc, events) {
     highlightTag = tag;
   }
   if (!words.length || text.slice(cursor).trim()) return;
+  // 重叠组不能拆成多事件；用 \kf 保留词内字母级推进，\k 会退化成整词瞬切。
   const [spec] = buildWordSpecsK({ proto: first, style: first.style, start: first.start, end,
-    text, words, highlightTag, kBaseHex: assColorToHex(base[1]) });
+    text, words, highlightTag, kTag: '\\kf', kBaseHex: assColorToHex(base[1]) });
   doc.setEventTime(first, first.start, last.end);
   doc.setEventText(first, spec.text);
   for (const ev of events.slice(1)) doc.lines[ev.lineIdx] = '';
@@ -1808,13 +1818,7 @@ export function recolorRoleInRows(doc, rows, roleNames, newHex) {
       }
       zh.color = hexNorm;
     }
-    // 英文行是 \k 卡拉OK行时, 未唱位（头部 \2c）跟着角色色走; 行首 \c/\1c 是已唱高亮色, 绝不碰。
-    // (replaceKaraokeBaseColor 只匹配 k 行的 \2c, 无角色色概念的行不经过这里)
-    const en = row.en;
-    if (en && en.karStyle === 'k' && en.events && en.events.length) {
-      replaceKaraokeBaseColor(doc, en.style, newHex, en.events);
-      en.kBaseHex = hexNorm;
-    }
+    // 英文 \k 行的 \2c 是未唱默认色，不是角色色；换角色色只改中文行首。
     row.color = hexNorm;
   }
   return n;

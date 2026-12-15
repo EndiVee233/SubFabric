@@ -265,6 +265,12 @@
           </label>
           <button class="btn btn-mini warn-toggle" id="btn-bad-rows" title="只显示异常行" disabled><span data-ico="alert"></span> <span id="bad-count">0</span></button>
   <button class="btn btn-mini conf-toggle" id="btn-low-conf" title="只显示 ASR 置信度偏低的行" disabled>◔ <span id="low-conf-count">0</span></button>
+          <!-- 异常类别筛选是「⚠ / ◔」之外的第三个并列筛选条件，与它们同排同尺寸（见 .ph-row .badcat-wrap）。
+               浮层由 initBadCatFilter 挂到 <body> 下用 fixed 定位，不受 .panel-head 的 overflow 裁切。 -->
+          <div class="badcat-wrap" id="badcat-wrap">
+            <button class="btn btn-mini" id="btn-badcat" title="按异常类别筛选（可多选）：时间异常、字幕重叠、缺语言行、角色问题、逐词缺词">▾ 异常筛选<span id="badcat-count"></span></button>
+            <div class="badcat-panel" id="badcat-panel" hidden></div>
+          </div>
         </div>
         <!-- ⚠ 上面这个 </div> 是 .ph-row 的闭合。**它曾经缺失**，于是紧随其后的
              </div> 被它吃掉，#tab-subs 少闭合一层 —— 浏览器只好把 #tab-roles /
@@ -367,13 +373,12 @@
 
         <div class="set-group editor-advanced-group" id="editor-advanced-actions">
           <div class="set-group-head"><i class="set-dot" style="background:#d9a441"></i><span class="set-group-title">高级字幕操作</span></div>
-          <p class="set-group-note">低频或耗时操作集中在这里，避免打断字幕浏览。常用的角色、搜索、显示模式、跟随播放和异常快速筛选仍保留在字幕列表顶部。</p>
+          <p class="set-group-note">低频或耗时操作集中在这里，避免打断字幕浏览。常用的角色、搜索、显示模式、跟随播放和异常筛选仍保留在字幕列表顶部。</p>
           <div class="editor-advanced-actions-grid">
             <button class="btn btn-mini" id="btn-refresh-subs" title="按字幕列表的整句和逐词时间重新生成动态字幕，并重新应用到视频区。程序漏更新时可以手动兜底，只修真的对不上的行">↻ 刷新字幕</button>
-            <div class="badcat-wrap" id="badcat-wrap">
-              <button class="btn btn-mini" id="btn-badcat" title="按异常类别筛选（可多选）：时间异常、字幕重叠、缺语言行、角色问题、逐词缺词">▾ 异常筛选<span id="badcat-count"></span></button>
-              <div class="badcat-panel" id="badcat-panel" hidden></div>
-            </div>
+            <!-- 整轨形态切换原来只在时间轴/字幕卡右键菜单里（data-act="karaoke-style"），
+                 这里给一个常用入口：文案随当前形态变（karaokeStyleMenuLabel），与右键菜单同一套逻辑。 -->
+            <button class="btn btn-mini" id="btn-k-style" data-ico="music" title="整轨切换英文逐词行的形态：颜色高亮 ↔ \k 卡拉OK。词级时间、文本与中英配对都不变，只换逐词标签的写法"><span id="btn-k-style-label">整轨切换为 \k 卡拉OK</span></button>
             <button class="btn btn-mini" id="btn-reflect" title="让 LLM 通读全片，找出语句不通顺之处，先给预览，确认后再重识别那几段" hidden disabled><span data-ico="wand"></span> 反思纠错</button>
             <button class="btn btn-mini" id="btn-realign-full" title="用 Qwen3 对齐器重算全片逐词时间；只改时间、不改文本，先出预览再确认" disabled><span data-ico="wand"></span> 全片逐词重校对</button>
             <button class="btn btn-mini" id="btn-word-continuity" title="将词高亮延长到下一个词开始，消除词间空档；末词结束和整句起止保持原样" disabled><span data-ico="music"></span> 逐词连续性转换</button>
@@ -452,7 +457,7 @@
             <span id="ass-style-order-val" class="setting-val"></span>
           </div>
           <div class="setting-row ass-style-color-row">
-            <span class="setting-name" title="卡拉OK(\k)形态里「未唱」部分的颜色；有角色台词的行仍显示该行角色色">未唱默认色</span>
+            <span class="setting-name" title="卡拉OK(\k)形态里「未唱」部分的颜色；所有英文行统一使用此色，角色色只显示在中文行">未唱默认色</span>
             <input id="ass-style-k-base" type="text" data-color-input="1" value="#ffffff">
             <span id="ass-style-k-base-val" class="ass-style-color-value">#FFFFFF</span>
           </div>
