@@ -3461,7 +3461,8 @@ ffmpeg 是波形、抽音频与视频压制的前提。定位顺序（`editor/ff
 - **现象**：翻译不可用时「选区重新识别」只回英文，这一行只有英文句子（`row.zh` 为空）。用户在中文行输入译文并回车后，中文没有被加上，列表仍只显示英文。
 - **根因**：`editAssRow()` 只在 `row.zh` 已存在时写中文（`if (row.zh && …) editAnchorSentence(...)`，`zhChanged` 也被 `!!row.zh` 强制为 false）。重新识别只回英文时没有中文句子对象，用户补写的中文在写回时被静默丢弃。
 - **修复**：`applyAssRow()` 在写回前，若该行缺中文且有中文输入，先用稿件的中文样式（`kar.sentences` 里首个非逐词样式，或 `findStyleForLang(doc,'zh')`）经 `appendSentence()` 补一条空整句事件并挂回 `row.zh`，再走既有 `editAssRow()` 路径，保证文本、角色标签、颜色与导出口径一致。SRT 路径本来就把两行一起写，不受影响。
-- **验证**：新增 `tests/missing-zh-edit-test.mjs`，用真实 ASS 文档覆盖「有其它中文行可取样式」与「整轨只剩英文、按样式名找中文轨」两种情形，断言中文落盘、时间写入、序列化往返 intact；全量 JS 回归 **231 通过 / 13 部分 / 0 失败 / 2 排除**，`theme-audit` 快照已刷新。
+- **验证**：新增 `tests/missing-zh-edit-test.mjs`，用真实 ASS 文档覆盖「有其它中文行可取样式」与「整轨只剩英文、按样式名找中文轨」两种情形，断言中文落盘、时间写入、序列化往返 intact；全量 JS 回归 **231 通过 / 13 部分 / 0 失败 / 2 排除**，`theme-audit` 快照已刷新；`electron-desktop-test` 与 `electron-backend-smoke` 通过。
+- **GitHub**：**云端提交成功且已核对**。提交 `0fd2028c229f733ce9f9bb944c0cf98caab67551`，父提交为预期基线 `bc09dcc1004c294c4938cfb940fb42188876faab`，涵盖工作区 93 个源码/文档/测试文件（0 删除；不含被 ignore 的 `_test/` 与 `.diag.json`）。新标签 `v1.5.20-beta.6` 指向该提交。安装包 `SubFabric-1.5.20.4-setup.exe` 158,402,305 字节，SHA-256 `8b6c212e9e5f2d242610901f85afa6f488753b1f93b36caac101ef15859d01d0`，资产摘要与本地一致。载荷 `main.js` 已核对含本次修复且与源码哈希一致。已发布旧包 `v1.5.20-beta.5` / `beta.4` / `beta.3` 保留，未改可见性、未强制更新引用、未合并其它分支。
 
 **2026-12-15（编辑器设置迁移 / 卡拉OK 未唱色 / 重叠字母扫过，已完成且已验证；GitHub 受阻）**
 
