@@ -1479,6 +1479,10 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
 - **开关关态配色**：`.switch-slider` 的关态轨道用 `color-mix(in srgb, var(--text) 14%, var(--surface))`，
   浅色模式是浅灰胶囊、深色模式仍是深灰；旧实现写死 `#2a2a34`，浅色主题下开关仍是深色的。
   开态仍走 `--accent` 渐变，UWP 的 `--surface-2` 轨道单独覆盖。
+- **稿件归档与文件夹**：桌面 Studio 在本机偏好中用 `archived` 保存稿件 ID，独立于 `assignments`。
+  首页和普通文件夹只统计未归档稿件，归档页单独搜索、筛选和取消归档。取消后恢复原分组，原文件夹已删除时回到全部稿件。
+  归档不移动文件、不停止任务。普通文件夹右键改名或确认删除，拖到另一行上半部或下半部可插入其前后，顺序按 `folders` 保存。
+  `#sf-archive` 固定在滚动列表之外，不参与排序或文件夹分配。
 - **文件夹滚动条**：Material You 下隐藏 `#sf-folders` 的右侧滚动条（`scrollbar-width:none` 与 0 宽
   WebKit 滚动条），列表仍可用滚轮/触控板滚动；其它主题保留原滚动条。
 - **文件夹头与弹窗**：`.sf-folder-head` 右侧不留内边距，`#sf-folder-add` 与每行删除 X 同为 34×34
@@ -1486,7 +1490,7 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
   `sf-dialog-box-*` 入场（UWP 150ms 淡变 + `scale(.96)`）、退场 120ms 反向，`closeFolderDialog()`
   等 `is-closing` 动画结束后再摘 `hidden`；减少动效或 `data-motion=off` 时动画时长为 0，立即收起。
 - **文件夹不在识别时反复重建**：稿件识别进度会让主页每 1.5 秒推一次项目快照；`__sfStudio.projects()`
-  先比对 `folders + assignments` 的计数签名，只有文件夹名称/数量或归属计数真的变化才 `renderFolders()`。
+  先比对 `folders + assignments + archived` 的计数签名，只有文件夹名称/数量或归属计数真的变化才 `renderFolders()`。
   单纯进度变化只更新卡片，不重建 `#sf-folders`，也不会重播 Material 文件夹入场动画。
 - **主页入场后不再二次刷新**：进入 `#/dashboard` 时磁贴有最长 330ms 错峰 + 420ms 的入场动画，
   而项目快照是异步到的，`refreshLibrary()` 还会再走一次 `renderWidgets()` / `syncDashboardMode()`。

@@ -1,6 +1,6 @@
 // 只保存界面偏好/文件夹关系；字幕、任务、模型、凭据不进入浏览器演示状态。
 export const STUDIO_KEY = 'subfabric-studio-v1';
-export const defaults = Object.freeze({ themePack: 'windows-uwp', accent: '#5c7560', accentByPack: {}, mode: 'light', background: 'solid', image: '', imageBlur: 0, imageDim: 0, motion: 'on', auroraColors: [], auroraMotion: 'dynamic', auroraSpeed: 1, glassDim: 80, glassBlur: 18, glassOpacity: 100, rimEnabled: true, rimSatLow: 0.85, rimBriGain: 0.58, rimSpecBase: 0.60, rimPower: 1.5, custom: [], folders: [], assignments: {}, recent: '', view: 'grid' });
+export const defaults = Object.freeze({ themePack: 'windows-uwp', accent: '#5c7560', accentByPack: {}, mode: 'light', background: 'solid', image: '', imageBlur: 0, imageDim: 0, motion: 'on', auroraColors: [], auroraMotion: 'dynamic', auroraSpeed: 1, glassDim: 80, glassBlur: 18, glassOpacity: 100, rimEnabled: true, rimSatLow: 0.85, rimBriGain: 0.58, rimSpecBase: 0.60, rimPower: 1.5, custom: [], folders: [], assignments: {}, archived: [], recent: '', view: 'grid' });
 const id = s => typeof s === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(s);
 const number = (v, lo, hi, fallback) => typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : fallback;
 /* 背景图在保存前会压到长边 2560 的 JPEG；这里只防超大数据把 localStorage 撑爆，
@@ -13,6 +13,7 @@ export function normalizeStudio(value, themes) {
   const custom = themes.validList(v.custom) ? v.custom.map(pack => themes.asCustom(pack)).filter(Boolean) : [];
   const folders = Array.isArray(v.folders) ? v.folders.filter(f => f && id(f.id) && typeof f.name === 'string' && f.name.trim() && f.name.length <= 60).slice(0, 40).map(f => ({ id: f.id, name: f.name.trim() })) : [];
   const unique = folders.filter((f, i) => folders.findIndex(x => x.id === f.id) === i);
+  const archived = Array.isArray(v.archived) ? [...new Set(v.archived.filter(id))] : [];
   const assignments = Object.fromEntries(Object.entries(v.assignments && typeof v.assignments === 'object' ? v.assignments : {}).filter(([p, f]) => id(p) && unique.some(x => x.id === f)).slice(0, 5000));
   const pack = themes.get(v.themePack, custom);
   const sourceMap = v.accentByPack && typeof v.accentByPack === 'object' && !Array.isArray(v.accentByPack) ? v.accentByPack : null;
@@ -44,7 +45,7 @@ export function normalizeStudio(value, themes) {
     image: imageData(v.image) ? v.image : '',
     imageBlur: number(v.imageBlur, 0, 40, defaults.imageBlur),
     imageDim: number(v.imageDim, 0, 80, defaults.imageDim),
-    motion: v.motion === 'off' ? 'off' : 'on', custom, folders: unique, assignments, recent: id(v.recent) ? v.recent : '', view: v.view === 'list' ? 'list' : 'grid' };
+    motion: v.motion === 'off' ? 'off' : 'on', custom, folders: unique, assignments, archived, recent: id(v.recent) ? v.recent : '', view: v.view === 'list' ? 'list' : 'grid' };
 }
 /** 主页花形按钮上的问候语：语气轻、短，按本地小时切换。 */
 export function materialGreeting(hour) {
@@ -69,9 +70,21 @@ export function projectPhase(project) {  if (project.fetching || project.prepare
   if (project.format) return 'ready';
   return project.draft?.status ? 'attention' : 'active';
 }
-export function matchesProject(project, { route = '#/home', filter = 'all', search = '', folder = '' } = {}, assignments = {}) {
+// 冒号不属于合法文件夹 ID，归档入口不会与用户文件夹冲突。
+export const ARCHIVE = ':archive';
+export function reorderFolders(folders, from, target, after) {
+  if (from === target) return folders;
+  const item = folders.find(f => f.id === from);
+  const next = folders.filter(f => f.id !== from);
+  const index = next.findIndex(f => f.id === target);
+  if (!item || index < 0) return folders;
+  next.splice(index + Number(after), 0, item);
+  return next;
+}
+export function matchesProject(project, { route = '#/home', filter = 'all', search = '', folder = '', archived = false } = {}, assignments = {}) {
   if (route === '#/tasks' && !project.draft && projectPhase(project) !== 'active' && !project.fetching && project.prepare?.status !== 'error') return false;
-  if (folder && assignments[project.id] !== folder) return false;
+  if (archived !== (folder === ARCHIVE)) return false;
+  if (folder && folder !== ARCHIVE && assignments[project.id] !== folder) return false;
   if (filter !== 'all' && projectPhase(project) !== filter) return false;
   return `${project.name || ''} ${project.video?.name || ''}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase());
 }

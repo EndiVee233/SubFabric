@@ -8,7 +8,7 @@ const themesContext = { window: {} }; vm.createContext(themesContext);
 vm.runInContext(fs.readFileSync(path.join(root, 'editor/js/studio-themes.js'), 'utf8'), themesContext);
 const themes = themesContext.window.SF_THEMES;
 const stateSource = fs.readFileSync(path.join(root, 'editor/js/studio-state.js'), 'utf8');
-const { normalizeStudio, projectPhase, matchesProject, imageData, materialGreeting } = await import('data:text/javascript;base64,' + Buffer.from(stateSource).toString('base64'));
+const { ARCHIVE, reorderFolders, normalizeStudio, projectPhase, matchesProject, imageData, materialGreeting } = await import('data:text/javascript;base64,' + Buffer.from(stateSource).toString('base64'));
 assert.equal(normalizeStudio(null, themes).themePack, 'windows-uwp');
 assert.equal(materialGreeting(23), '该睡啦');
 assert.equal(materialGreeting(2), '晚安 好梦');
@@ -56,6 +56,23 @@ assert.deepEqual(normalized.auroraColors,colors); colors[0]='#000000'; assert.eq
 for(const invalid of [['url(evil)','#123456','#123456'],['#123456'],[1,2,3],null,'#123456'])assert.deepEqual(normalizeStudio({auroraColors:invalid},themes).auroraColors,[]);
 assert.equal(normalizeStudio({auroraMotion:'bad'},themes).auroraMotion,'dynamic');
 const prefs = normalizeStudio({ folders: [{ id: 'f-one', name: 'Folder' }, { id: 'f-one', name: 'duplicate' }, { id: '../x', name: 'bad' }], assignments: { 'p-one': 'f-one', 'p-bad': 'f-no' } }, themes);
+const savedArchive = normalizeStudio({ ...prefs, archived: ['p-one', 'p-one', '../bad'] }, themes);
+assert.deepEqual(savedArchive.archived, ['p-one']);
+const archivedProject = { id: 'p-one', name: 'Film' };
+for (const folder of ['', 'f-one', ARCHIVE]) {
+  for (const archived of [true, false]) {
+    assert.equal(matchesProject(archivedProject, { folder, archived }, savedArchive.assignments), archived === (folder === ARCHIVE));
+  }
+}
+assert.equal(matchesProject(archivedProject, { folder: ARCHIVE, archived: true, search: 'missing' }), false);
+const withoutFolder = normalizeStudio({ ...savedArchive, folders: [] }, themes);
+assert.deepEqual(withoutFolder.assignments, {});
+assert.deepEqual(withoutFolder.archived, ['p-one']);
+const rows = ['a','b','c'].map(id => ({ id, name: id }));
+assert.deepEqual(reorderFolders(rows, 'a', 'c', true), [rows[1], rows[2], rows[0]]);
+assert.deepEqual(reorderFolders(rows, 'c', 'a', false), [rows[2], rows[0], rows[1]]);
+assert.equal(reorderFolders(rows, 'a', ARCHIVE, true), rows);
+assert.equal(reorderFolders(rows, ARCHIVE, 'a', false), rows);
 assert.equal(prefs.folders.length, 1); assert.deepEqual(prefs.assignments, { 'p-one': 'f-one' });
 const active = { id: 'p-one', name: 'Movie', draft: { status: 'running', progress: 30 } };
 const ready = { id: 'p-ready', name: 'Ready', format: 'ass', videoExists: true };

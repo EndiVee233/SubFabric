@@ -1,4 +1,4 @@
-import { STUDIO_KEY, defaults, normalizeStudio, projectPhase, matchesProject, imageData, materialGreeting } from './studio-state.js';
+import { ARCHIVE, reorderFolders, STUDIO_KEY, defaults, normalizeStudio, projectPhase, matchesProject, imageData, materialGreeting } from './studio-state.js';
 import { configure as configureRim, updateParams as updateRimParams } from './rim-curve.js';
 import { escapeHtml as esc, fmtTime, popOrigin } from './util.js';
 import { t } from './i18n.js';
@@ -20,6 +20,7 @@ document.querySelector('.sf-brand-title').appendChild($('app-version'));
 let saved;
 try { saved = JSON.parse(localStorage.getItem(STUDIO_KEY) || '{}'); } catch { saved = {}; }
 let prefs = normalizeStudio(saved, themes);
+let projectIndex = new Map(), archived = new Set();
 let projects = [], filter = 'all', folder = '', route = location.hash || '#/dashboard';
 let routeBooted = false;   // 本页第一次收到路由（含刷新）—— 编辑器入场动画要靠它区分"刷新"与"重复 applyHash"
 let folderSnapshotSig = '';
@@ -48,7 +49,9 @@ function commit(change) {
   const next = normalizeStudio({ ...prefs, ...change }, themes);
   try { localStorage.setItem(STUDIO_KEY, JSON.stringify(next)); }
   catch { notice('外观或文件夹保存失败，浏览器存储空间可能不足。'); return false; }
-  prefs = next; return true;
+  prefs = next;
+  if ('archived' in change) syncArchive();
+  return true;
 }
 function applyTheme() {
   applying = true;
@@ -660,7 +663,7 @@ window.addEventListener('ss-accent', e => {
 systemDark.addEventListener('change', () => { if (prefs.mode === 'system') applyTheme(); });
 window.addEventListener('storage', e => {
   if (e.key !== STUDIO_KEY) return;
-  try { prefs = normalizeStudio(JSON.parse(e.newValue || '{}'), themes); applyTheme(); renderFolders(); refreshLibrary(); } catch { /* 保持当前可用界面。 */ }
+  try { prefs = normalizeStudio(JSON.parse(e.newValue || '{}'), themes); syncArchive(); applyTheme(); renderFolders(); refreshLibrary(); } catch { /* 保持当前可用界面。 */ }
 });
 /* 旧服务进程的静态白名单可能还没有 zip.js（新增文件要重启才生效）。这里保留一份
  * store 模式的 ZIP 兜底，动态 import 失败时直接用它，避免“导出主题包”被服务重启卡住。 */
@@ -1288,11 +1291,32 @@ $('sf-shortcuts').addEventListener('click', () => {
   if (document.body.dataset.design === 'material') animateMaterialPage(box, 'dl > div');
 });
 
+// 首页和普通文件夹只使用未归档快照。卡片渲染仍需完整索引以便取消归档。
+function syncArchive() {
+  archived = new Set(prefs.archived);
+  projects = [...projectIndex.values()].filter(p => !archived.has(p.id));
+}
+const archiveRow = document.createElement('div');
+archiveRow.id = 'sf-archive';
+archiveRow.className = 'sf-folder';
+archiveRow.innerHTML = `<button type="button">${ico('inbox')}<span>已归档稿件</span><small></small></button>`;
+$('sf-folders').after(archiveRow);
+archiveRow.firstElementChild.addEventListener('click', () => selectFolder(ARCHIVE));
+function selectFolder(id) {
+  folder = id;
+  filter = 'all';
+  $('sf-search').value = '';
+  location.hash = '#/home';
+  renderFolders();
+  refreshLibrary();
+}
 function folderSnapshotSignature() {
-  return prefs.folders.map(f => f.id + ':' + projects.filter(p => prefs.assignments[p.id] === f.id).length).join('|');
+  return (projectIndex.size - projects.length) + '|' + prefs.folders.map(f => f.id + ':' + projects.filter(p => prefs.assignments[p.id] === f.id).length).join('|');
 }
 function renderFolders() {
-  $('sf-folders').innerHTML = prefs.folders.map(f => `<div class="sf-folder"><button type="button" class="${folder === f.id ? 'active' : ''}" data-folder="${f.id}">${ico('folder')}<span>${esc(f.name)}</span><small>${projects.filter(p => prefs.assignments[p.id] === f.id).length}</small></button><button type="button" data-remove-folder="${f.id}" aria-label="移除文件夹">×</button></div>`).join('');
+  if (folder && folder !== ARCHIVE && !prefs.folders.some(f => f.id === folder)) folder = '';
+  archiveRow.querySelector('small').textContent = projectIndex.size - projects.length;
+  $('sf-folders').innerHTML = prefs.folders.map(f => `<div class="sf-folder" draggable="true"><button type="button" class="${folder === f.id ? 'active' : ''}" data-folder="${f.id}">${ico('folder')}<span>${esc(f.name)}</span><small>${projects.filter(p => prefs.assignments[p.id] === f.id).length}</small></button><button type="button" data-remove-folder="${f.id}" aria-label="移除文件夹">×</button></div>`).join('');
   folderSnapshotSig = folderSnapshotSignature();
   animateMaterialPage($('sf-folders'));
 }
@@ -1343,10 +1367,11 @@ function openFolderDialog(mode, id = '', trigger = null) {
   const input = folderDialog.querySelector('#sf-folder-name');
   const error = folderDialog.querySelector('#sf-folder-error');
   const ok = folderDialog.querySelector('[data-folder-ok]');
-  if (mode === 'create') {
-    title.textContent = t('新建文件夹');
+  if (mode !== 'remove') {
+    title.textContent = mode === 'rename' ? t('修改名称') : t('新建文件夹');
     desc.textContent = t('文件夹只影响稿件库分组，不会移动磁盘文件。');
-    input.value = ''; input.disabled = false; error.textContent = ''; ok.textContent = t('创建');
+    input.value = prefs.folders.find(f => f.id === id)?.name || '';
+    input.disabled = false; error.textContent = ''; ok.textContent = mode === 'rename' ? t('保存') : t('创建');
   } else {
     title.textContent = t('移除文件夹？');
     desc.textContent = t('稿件会回到全部稿件，文件不会删除。');
@@ -1354,43 +1379,109 @@ function openFolderDialog(mode, id = '', trigger = null) {
   }
   setFolderDialogButtons(document.body.dataset.design === 'uwp');
   requestAnimationFrame(() => {
-    if (mode === 'create') input.focus();
+    if (mode !== 'remove') { input.focus(); input.select(); }
     else ok.focus();
   });
 }
 function submitFolderDialog() {
   const input = folderDialog.querySelector('#sf-folder-name');
   const error = folderDialog.querySelector('#sf-folder-error');
-  if (folderDialogMode === 'create') {
+  if (folderDialogMode !== 'create' && !prefs.folders.some(f => f.id === folderDialogId)) {
+    closeFolderDialog(); return;
+  }
+  if (folderDialogMode !== 'remove') {
+    const creating = folderDialogMode === 'create';
     const name = input.value.trim();
     if (!name) { error.textContent = t('请输入文件夹名称。'); input.focus(); return; }
-    if (name.length > 60 || prefs.folders.length >= 40) { error.textContent = t('文件夹名称最多 60 字，最多 40 个文件夹。'); input.focus(); return; }
-    if (prefs.folders.some(f => f.name === name)) { error.textContent = t('已经有同名文件夹。'); input.focus(); return; }
-    if (!commit({ folders: [...prefs.folders, { id: 'f-' + crypto.randomUUID(), name }] })) { error.textContent = t('保存失败，浏览器存储空间可能不足。'); return; }
-    renderFolders(); closeFolderDialog(); return;
+    if (name.length > 60 || (creating && prefs.folders.length >= 40)) { error.textContent = t('文件夹名称最多 60 字，最多 40 个文件夹。'); input.focus(); return; }
+    if (name === t('已归档稿件') || prefs.folders.some(f => f.id !== folderDialogId && f.name === name)) { error.textContent = t('已经有同名文件夹。'); input.focus(); return; }
+    const folders = creating ? [...prefs.folders, { id: 'f-' + crypto.randomUUID(), name }]
+      : prefs.folders.map(f => f.id === folderDialogId ? { ...f, name } : f);
+    if (!commit({ folders })) { error.textContent = t('保存失败，浏览器存储空间可能不足。'); return; }
+    renderFolders(); refreshLibrary(); closeFolderDialog(); return;
   }
   if (commit({ folders: prefs.folders.filter(f => f.id !== folderDialogId) })) {
     if (folder === folderDialogId) folder = '';
     renderFolders(); refreshLibrary(); closeFolderDialog();
-  }
+  } else error.textContent = t('保存失败，浏览器存储空间可能不足。');
 }
 folderDialog.addEventListener('click', e => {
   if (e.target === folderDialog || e.target.closest('[data-folder-cancel]')) closeFolderDialog();
   else if (e.target.closest('[data-folder-ok]')) submitFolderDialog();
 });
 folderDialog.querySelector('#sf-folder-name').addEventListener('keydown', e => {
-  if (e.key === 'Enter') { e.preventDefault(); submitFolderDialog(); }
+  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submitFolderDialog(); }
   if (e.key === 'Escape') { e.preventDefault(); closeFolderDialog(); }
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !folderDialog.hidden) closeFolderDialog(); });
 $('sf-folder-add').addEventListener('click', e => openFolderDialog('create', '', e.currentTarget));
 $('sf-folders').addEventListener('click', e => {
   const f = e.target.closest('[data-folder]'), del = e.target.closest('[data-remove-folder]');
-  if (f) { folder = f.dataset.folder; filter = 'all'; location.hash = '#/home'; renderFolders(); refreshLibrary(); if (document.body.dataset.design === 'material') animateMaterialPage($('home-view')); }
+  if (f) selectFolder(f.dataset.folder);
   if (del) openFolderDialog('remove', del.dataset.removeFolder, del);
 });
-$('sf-folders').addEventListener('dragover', e => { if (e.target.closest('[data-folder]')) e.preventDefault(); });
-$('sf-folders').addEventListener('drop', e => {
+const folderList = $('sf-folders');
+const folderMenu = document.createElement('div');
+folderMenu.id = 'sf-folder-menu';
+folderMenu.popover = 'auto';
+folderMenu.innerHTML = '<button type="button" data-action="rename">修改名称</button><button type="button" data-action="remove">删除</button>';
+document.body.appendChild(folderMenu);
+folderList.addEventListener('contextmenu', e => {
+  const button = e.target.closest('.sf-folder')?.querySelector('[data-folder]');
+  if (!button) return;
+  e.preventDefault();
+  folderMenu.showPopover();
+  folderMenu.style.left = Math.max(0, Math.min(e.clientX, innerWidth - folderMenu.offsetWidth)) + 'px';
+  folderMenu.style.top = Math.max(0, Math.min(e.clientY, innerHeight - folderMenu.offsetHeight)) + 'px';
+  folderMenu.onclick = event => {
+    const mode = event.target.closest('[data-action]')?.dataset.action;
+    if (!mode) return;
+    folderMenu.hidePopover();
+    openFolderDialog(mode, button.dataset.folder, button);
+  };
+  folderMenu.firstElementChild.focus({ preventScroll: true });
+});
+let draggedFolder = '';
+function clearDropMark() {
+  folderList.querySelector('[data-insert]')?.removeAttribute('data-insert');
+}
+folderList.addEventListener('dragstart', e => {
+  const row = e.target.closest('.sf-folder');
+  if (!row) return;
+  draggedFolder = row.querySelector('[data-folder]').dataset.folder;
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('application/x-subfabric-folder', draggedFolder);
+});
+folderList.addEventListener('dragend', () => { draggedFolder = ''; clearDropMark(); });
+folderList.addEventListener('dragleave', e => {
+  if (!folderList.contains(e.relatedTarget)) clearDropMark();
+});
+function insertAfter(row, y) {
+  const rect = row.getBoundingClientRect();
+  return y >= rect.top + rect.height / 2;
+}
+folderList.addEventListener('dragover', e => {
+  const row = e.target.closest('.sf-folder');
+  if (!row) return;
+  if (draggedFolder) {
+    clearDropMark();
+    if (row.querySelector('[data-folder]').dataset.folder === draggedFolder) return;
+    row.dataset.insert = insertAfter(row, e.clientY) ? 'after' : 'before';
+  } else if (!e.target.closest('[data-folder]') || !e.dataTransfer.types.includes('application/x-subfabric-project')) return;
+  e.preventDefault();
+});
+folderList.addEventListener('drop', e => {
+  if (draggedFolder) {
+    e.preventDefault();
+    const row = e.target.closest('.sf-folder');
+    const from = draggedFolder;
+    draggedFolder = '';
+    clearDropMark();
+    if (!row) return;
+    const folders = reorderFolders(prefs.folders, from, row.querySelector('[data-folder]').dataset.folder, insertAfter(row, e.clientY));
+    if (folders !== prefs.folders && commit({ folders })) { renderFolders(); refreshLibrary(); }
+    return;
+  }
   const f = e.target.closest('[data-folder]'); if (!f) return; e.preventDefault();
   const id = e.dataTransfer.getData('application/x-subfabric-project'); if (!projects.some(p => p.id === id)) return;
   if (commit({ assignments: { ...prefs.assignments, [id]: f.dataset.folder } })) { renderFolders(); refreshLibrary(); notice('稿件已移入文件夹。'); }
@@ -1451,7 +1542,7 @@ $('sf-list-mode').addEventListener('click', () => {
     animateLibraryViewChange();
   }
 });
-$('sf-clear-filter').addEventListener('click', () => { filter = 'all'; folder = ''; $('sf-search').value = ''; renderFolders(); refreshLibrary(); });
+$('sf-clear-filter').addEventListener('click', () => { filter = 'all'; if (folder !== ARCHIVE) folder = ''; $('sf-search').value = ''; renderFolders(); refreshLibrary(); });
 /** 自定义主页：按项目真实阶段渲染小组件；UWP 下 CSS 会转成磁贴。
  *  ⚠ 只在第一次建节点；之后**只改文字**。整块 innerHTML 重建会在
  *  `#dashboard-view.is-entering` 的错峰入场还没播完时换掉所有磁贴，新节点会把
@@ -2827,26 +2918,49 @@ document.addEventListener('click', e => {
 function refreshLibrary() {
   let visible = 0;
   const current = prefs.folders.find(f => f.id === folder);
-  $('sf-library-title').textContent = t(current?.name || '稿件库');
+  const inArchive = folder === ARCHIVE;
+  const homeLink = $('sf-nav').querySelector('[data-route="home"]');
+  for (const [button, selected] of [[homeLink, !folder], [archiveRow.firstElementChild, inArchive]]) {
+    const active = selected && route === '#/home';
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
+  }
+  for (const button of folderList.querySelectorAll('[data-folder]')) {
+    button.classList.toggle('active', route === '#/home' && button.dataset.folder === folder);
+  }
+  $('sf-library-title').textContent = inArchive ? t('已归档稿件') : current?.name || t('稿件库');
   // 小组件与稿件库共用同一组卡片，必须尊重用户选择的列表/卡片视图。
   $('home-view').dataset.list = prefs.view;
   $('sf-list-mode').setAttribute('aria-pressed', String(prefs.view === 'list'));
   $('sf-list-mode').textContent = t(prefs.view === 'list' ? '卡片视图' : '列表视图');
   document.querySelectorAll('[data-filter]').forEach(b => b.classList.toggle('active', b.dataset.filter === filter));
   for (const card of $('home-list').querySelectorAll('.proj-card')) {
-    const p = projects.find(p => p.id === card.dataset.id); if (!p) continue;
-    card.hidden = !matchesProject(p, { route, filter, folder, search: $('sf-search').value }, prefs.assignments);
+    const p = projectIndex.get(card.dataset.id); if (!p) { card.hidden = true; continue; }
+    const isArchived = archived.has(p.id);
+    card.hidden = !matchesProject(p, { route, filter, folder, archived: isArchived, search: $('sf-search').value }, prefs.assignments);
     if (!card.hidden) visible++;
     card.dataset.phase = projectPhase(p);
     if (!card.querySelector('.sf-cover')) {
       const cover = document.createElement('div'); cover.className = 'sf-cover'; cover.innerHTML = ico('film') + '<span>SUBFABRIC</span>';
       card.prepend(cover);
-      card.draggable = true; card.addEventListener('dragstart', e => { if (e.target.closest('button,select,input')) { e.preventDefault(); return; } e.dataTransfer.setData('application/x-subfabric-project', p.id); });
+      card.addEventListener('dragstart', e => { if (e.target.closest('button,select,input')) { e.preventDefault(); return; } e.dataTransfer.setData('application/x-subfabric-project', p.id); });
+      const archive = document.createElement('button');
+      archive.type = 'button';
+      archive.className = 'btn pc-archive';
+      archive.addEventListener('click', e => {
+        e.stopPropagation();
+        const next = new Set(archived);
+        if (next.has(p.id)) next.delete(p.id); else next.add(p.id);
+        if (commit({ archived: [...next] })) { renderFolders(); refreshLibrary(); }
+      });
+      card.querySelector('.pc-del').before(archive);
       const assign = document.createElement('select'); assign.className = 'sf-assign'; assign.setAttribute('aria-label', t('移动到文件夹'));
       assign.addEventListener('click', e => e.stopPropagation());
       assign.addEventListener('change', e => { e.stopPropagation(); if (commit({ assignments: { ...prefs.assignments, [p.id]: assign.value } })) { renderFolders(); refreshLibrary(); } });
       card.querySelector('.pc-actions').appendChild(assign);
     }
+    card.querySelector('.pc-archive').textContent = isArchived ? t('取消归档') : t('归档');
+    card.draggable = !isArchived;
     // 已生成的封面优先显示本地缓存，在线项目尚无缓存时显示来源缩略图。
     const cover = card.querySelector('.sf-cover');
     const coverUrl = p.cover || (/^https?:\/\//.test(p.source?.thumbnail || '') ? p.source.thumbnail : '');
@@ -2860,6 +2974,7 @@ function refreshLibrary() {
       if (coverImg.getAttribute('src') !== coverUrl) coverImg.src = coverUrl;
     } else if (coverImg) coverImg.remove();
     const assign = card.querySelector('.sf-assign');
+    assign.disabled = isArchived;
     const options = `<option value="">${t('全部稿件')}</option>` + prefs.folders.map(f => `<option value="${f.id}">${esc(f.name)}</option>`).join('');
     if (assign.innerHTML !== options) assign.innerHTML = options;
     assign.value = prefs.assignments[p.id] || '';
@@ -2872,8 +2987,11 @@ function refreshLibrary() {
       window.SF_PROGRESS.set(bar, p.draft?.progress, p.draft?.status);
     }
   }
-  $('home-empty').hidden = projects.length > 0;
-  $('sf-filter-empty').hidden = visible > 0 || projects.length === 0;
+  const emptyArchive = inArchive && projectIndex.size === projects.length;
+  $('sf-filter-empty').querySelector('.sf-filter-empty-title').textContent = emptyArchive ? t('暂无已归档稿件') : t('没有符合条件的稿件');
+  $('sf-clear-filter').hidden = emptyArchive;
+  $('home-empty').hidden = inArchive || projects.length > 0;
+  $('sf-filter-empty').hidden = visible > 0 || (!inArchive && projects.length === 0);
   renderWidgets();
   syncDashboardMode();
   // Cold entry can precede the first project snapshot. Start once actual cards have arrived.
@@ -3119,7 +3237,8 @@ syncPlayerSound();
 
 window.__sfStudio = {
   projects(snapshot) {
-    projects = snapshot;
+    projectIndex = new Map(snapshot.map(p => [p.id, p]));
+    syncArchive();
     /* 识别进度每 1.5 秒推一次快照；文件夹名称和归属计数没变就不要重建
        #sf-folders，否则左侧「文件夹」会跟着识别进度反复闪。 */
     if (folderSnapshotSignature() !== folderSnapshotSig) renderFolders();
