@@ -72,6 +72,7 @@ class Element extends Surface {
   set className(value) { this._class = String(value); }
   get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
   set textContent(value) { this.replaceChildren(); this._text = String(value); }
+  get firstElementChild() { return this.children[0] ?? null; }
   get innerHTML() { return this._html; }
   set innerHTML(value) {
     this.replaceChildren(); this._html = String(value); parseHtml(this, this._html);
@@ -318,6 +319,9 @@ await loadProduction('studio.js', probe === 'initial-editor'
   ? source => source.replace(/window\.__sfStudio\.route\(route, null, ''\);/, '') : null);
 assert.equal(document.body.dataset.workspace, 'editor', 'direct Studio #/editor initializes workspace without project routing');
 assert.equal($('sf-nav').hidden, true, 'direct editor hides primary navigation');
+const navRows = $('sf-folders').parentNode.children;
+assert.equal(navRows[navRows.indexOf($('sf-folders')) + 1], $('sf-archive'), 'archive stays below the scrolling folder list');
+assert.equal($('sf-archive').querySelector('[data-folder]'), null, 'archive is not a folder assignment target');
 assert.equal(document.getElementById('sf-topbar'), null, 'application top strip is removed for all non-editor pages');
 assert.equal(Boolean($('ass-style-group').inert), false, 'direct editor style controls remain available');
 if (probe !== 'initial-editor') {
