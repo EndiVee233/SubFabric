@@ -778,7 +778,7 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
     }
     const fade = fadeOn && lineScopeHit(fadein.target, isZh(style), isEn(style), !!targets);
     if (isK && wordOpens.length && startIdx >= 0 && endIdx >= 0 && !parts[formatCols.indexOf('effect')]) {
-      if (paired?.pos) text = glowOverlap(text, wordOpens.join(''), wordCloses.join(''));
+      if (paired) text = glowOverlap(text, wordOpens.join(''), wordCloses.join(''));
       const group = !paired && renderKGroup(parts, startIdx, endIdx, textIdx, wordOpens.join(''),
         wordCloses.join(''), lineCmds.join(''), fade && fadein);
       if (group) {
@@ -917,13 +917,13 @@ function glowOverlap(text, open, close) {
  *  order = 当前字幕方案的中英上下方向；不传时由 overlap 重排从稿件本身推断。 */
 export function prepareAssPresentation(text, config, styleTargets, order) {
   // 带特效的旧导出需要先还原成整句，才能按中英配对重排。
-  if (typeof text === 'string' && /\{sf(?:K1:|Lit1\}|Pos1\})/.test(text)) {
+  if (typeof text === 'string' && /\{sf(?:K1:|Lit1\}|Pos1\}|Glow1\})/.test(text)) {
     const restored = restoreKGroups(text);
     if (restored == null) return text;
     text = stripEffectTags(restored);
   }
-  const active = config?.enabled && config.glow && config.glow.enabled !== false
-    && config.glow.en?.enabled !== false && normTarget(config.glow.target, 'active_word') === 'active_word';
+  const active = config?.enabled && (config.grow?.enabled || (config.glow && config.glow.enabled !== false
+    && config.glow.en?.enabled !== false && normTarget(config.glow.target, 'active_word') === 'active_word'));
   const overlapWords = new Map();
   const ordered = orderOverlappingBilingualCues(text, active
     ? (doc, group, positions) => placeOverlap(overlapWords, doc, group, positions) : null, order);

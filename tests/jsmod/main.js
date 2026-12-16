@@ -2,7 +2,7 @@
 import { fmtTime, parseTime, escapeHtml } from './util.js';
 import { parseSRT, serializeSRT, splitBilingual, editSrtCue } from './srt.js';
 import { AssDoc, assPlainText, isAssSubtitle, assStylePresetOf, parseAssStylePreset, applyAssStylePreset, findStyleForLang } from './ass.js';
-import { analyzeKaraoke, pairRows, recalcWords, allocateWordTimes, buildWordSpecs, buildCleanAss, buildSpeakerAss, buildLangAss, sameTime, sentenceFromEvent, assColorToHex, speakerColorOf, speakerTagOf, speakerTextTagOf, HIGHLIGHT_COLORS, replaceWordHighlightColor, replaceKaraokeTag, normalizeKaraokeBaseColor, normalizeRoleGap, splitEnglishWords, kLineTokens, eligibleForWordConversion, mergeRowParts, setSpeakerTagInText, UNASSIGNED_ROLE, isUnassignedRole, stripSpeakerTag, ghostZhRows,
+import { overlappingSentences, analyzeKaraoke, pairRows, recalcWords, allocateWordTimes, buildWordSpecs, buildCleanAss, buildSpeakerAss, buildLangAss, sameTime, sentenceFromEvent, assColorToHex, speakerColorOf, speakerTagOf, speakerTextTagOf, HIGHLIGHT_COLORS, replaceWordHighlightColor, replaceKaraokeTag, normalizeKaraokeBaseColor, normalizeRoleGap, splitEnglishWords, kLineTokens, eligibleForWordConversion, mergeRowParts, setSpeakerTagInText, UNASSIGNED_ROLE, isUnassignedRole, stripSpeakerTag, ghostZhRows,
   // ── 上游 2.1.13 新增的导出（角色换色串色修复 / 中文标点归一 / 中文行预览 / 角色排序）──
   // 这些纯函数放在 karaoke.js 里以便单测；main.js 必须**显式导入**，
   // 否则下面的调用会在运行时 ReferenceError（fork 一直没导入 → 上游改动无从生效）。
@@ -5056,11 +5056,14 @@ panel.onFixCard = (item) => openFixForRow(item.ref); // 字幕卡片右键「修
  * 同一份 words[] 模型换条序列化通道而已 —— 词级时间、文本、中英配对一律不动,
  * 用户对两种模式的操作完全一致(设计稿 §7"几乎无感")。 */
 
-/** 当前稿件的逐词形态: 有 k 句就是 'k'; 没有则看元数据(决定"新建行/初稿"的默认), 再默认颜色形态 */
+/** 重叠行固定累计，不参与整轨默认样式的判断。 */
 function currentKaraokeStyle() {
-  if (karaokeSentencesOf(state.assStyleTargets && state.assStyleTargets.en).length) return 'k';
   const meta = state.assDoc && state.assDoc.getScriptInfoComment(K_STYLE_META);
-  return meta === 'k' ? 'k' : 'color';
+  if (meta === 'color' || meta === 'k') return meta;
+  const en = state.assStyleTargets?.en?.toLowerCase();
+  const track = (state.kar?.sentences || []).filter(s => s.style.toLowerCase() === en);
+  const overlap = overlappingSentences(track);
+  return track.some(s => !overlap.has(s) && s.karStyle === 'k') ? 'k' : 'color';
 }
 function karaokeStyleMenuLabel() {
   return currentKaraokeStyle() === 'k' ? '整轨切回颜色高亮' : '整轨切换为 \\k 卡拉OK';
@@ -5071,18 +5074,20 @@ function karaokeStyleMenuLabel() {
 function convertKaraokeStyle(target) {
   if (state.format !== 'ass' || !state.kar || !state.assDoc) { toast('整轨切换仅支持 ASS 字幕'); return; }
   const en = state.assStyleTargets && state.assStyleTargets.en;
-  const all = ((state.kar && state.kar.sentences) || [])
-    .filter(s => String(s.style).toLowerCase() === String(en || '').toLowerCase() && s.words && s.words.length);
+  const track = state.kar.sentences.filter(s => String(s.style).toLowerCase() === String(en || '').toLowerCase());
+  const all = track.filter(s => s.words?.length);
   if (!all.length) {
     state.assDoc.setScriptInfoComment(K_STYLE_META, target);
     if (state.project) Projects.scheduleSave();
     toast(target === 'k' ? '这篇字幕没有英文逐词行；新行的默认形态已记为 \\k 卡拉OK' : '这篇字幕没有英文逐词行');
     return;
   }
-  const todo = all.filter(s => (target === 'k') ? s.karStyle !== 'k' : s.karStyle === 'k');
+  const overlap = overlappingSentences(track);
+  const needsK = s => target === 'k' || overlap.has(s);
+  const todo = all.filter(s => needsK(s) !== (s.karStyle === 'k'));
   const kSweep = kSweepDefault(), kBase = kBaseDefaultHex();
   for (const s of todo) {
-    if (target === 'k') {
+    if (needsK(s)) {
       s.karStyle = 'k';
       s.kTag = kSweep ? '\\kf' : '\\k';
       s.kHead = '';
@@ -5104,7 +5109,7 @@ function convertKaraokeStyle(target) {
   if (state.project) Projects.scheduleSave();
   if (!todo.length) toast(target === 'k' ? '英文行已是 \\k 卡拉OK形态' : '英文行已是颜色高亮形态');
   else if (target === 'k') toast(`已把 ${todo.length} 行英文逐词切换为 \\k 卡拉OK（${kSweep ? '扫过' : '瞬切'}）`);
-  else toast(`已把 ${todo.length} 行切回颜色高亮`);
+  else toast(`已切回颜色高亮，重叠句保持累计高亮`);
 }
 timeline.onToggleKaraokeStyle = () => convertKaraokeStyle(currentKaraokeStyle() === 'k' ? 'color' : 'k');
 panel.onToggleKaraokeStyle = timeline.onToggleKaraokeStyle;

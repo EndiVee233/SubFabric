@@ -493,6 +493,40 @@ export function restartsColorCue(prev, next) {
   return HL_RE.exec(next.text)?.index === 0;
 }
 
+/** Strict intersection, including nested and chained dialogue. Touching boundaries are independent. */
+export function overlappingSentences(sentences) {
+  const sorted = sentences.filter(s => s.end > s.start).sort((a, b) => a.start - b.start);
+  const result = new Set();
+  let until = -Infinity;
+  for (const [i, s] of sorted.entries()) {
+    if (s.start < until || sorted[i + 1]?.start < s.end) result.add(s);
+    until = Math.max(until, s.end);
+  }
+  return result;
+}
+
+// Bind complete color runs before assigning individual slices. Inside an overlap,
+// the closest translation to a single word can belong to the other speaker.
+function overlappingColorRuns(events, anchors) {
+  const spans = new Set(anchors.map(a => a.start + ':' + a.end));
+  const tails = new Map(), runs = [];
+  for (const ev of events) {
+    if (K_ANY_RE.test(ev.text)) { runs.push(ev); continue; }
+    const key = JSON.stringify([ev.layer, ev.name, stripTags(ev.text)]);
+    let run = tails.get(key);
+    if (!run || run.end !== ev.start || restartsColorCue(run.events.at(-1), ev)) {
+      run = { start: ev.start, events: [] };
+      tails.set(key, run);
+      runs.push(run);
+    }
+    run.events.push(ev);
+    run.end = ev.end;
+  }
+  return [...overlappingSentences(runs)].filter(r => r.events
+    && (!anchors.length || spans.has(r.start + ':' + r.end))
+    && r.events.some(ev => HL_RE.test(ev.text)));
+}
+
 export function analyzeKaraoke(doc, events = doc.sorted, draftColor) {
   const byStyle = new Map();
   for (const ev of events) {
@@ -504,7 +538,8 @@ export function analyzeKaraoke(doc, events = doc.sorted, draftColor) {
   let wordStyle = null, wordEvents = [], best = 0;
   for (const [style, evs] of byStyle) {
     // k 标签已明确给出词时间，外来单语短文件不必依赖切片数量或私有元数据。
-    if (evs.length < 6 && !evs.some(ev => K_ANY_RE.test(ev.text))) continue;
+    if (evs.length < 6 && !evs.some(ev => K_ANY_RE.test(ev.text))
+      && !overlappingColorRuns(evs, []).length) continue;
     let hl = 0;
     for (const ev of evs) if (HL_RE.test(ev.text) || K_ANY_RE.test(ev.text)) hl++;
     if (hl / evs.length > 0.3 && evs.length > best) { wordStyle = style; wordEvents = evs; best = evs.length; }
@@ -582,7 +617,15 @@ export function analyzeKaraoke(doc, events = doc.sorted, draftColor) {
   const loose = [];
   const wholeSents = [];      // 逐词样式里的"整句事件"(已去逐词的行): 不能并进别行的切片组
   const kSentences = [];      // \k 卡拉OK行(单事件整行): 解析成同一份 words[], 不参与切片分组
+  const bound = new Set();
+  for (const run of overlappingColorRuns(wordEvents, anchors)) {
+    const slices = run.events;
+    for (const ev of slices) bound.add(ev);
+    sentences.push(makeSentence(wordStyle, run.start, run.end, stripTags(slices[0].text),
+      slices, extractWords(slices), protoOf(slices[0], doc.format), firstTag(slices)));
+  }
   for (const sl of wordEvents) {
+    if (bound.has(sl)) continue;
     if (K_ANY_RE.test(sl.text)) {
       const parsed = parseKLine(sl.text, sl.start, sl.end);
       if (parsed.words.length) {
@@ -1068,12 +1111,9 @@ export function orderOverlappingBilingualCues(text, onOverlap, order) {
 
     // English overlap can outlast a translation or have no translation at all.
     // A running maximum also catches short sentences nested in a long one.
-    const english = classified.filter(s => s.style === 'en').sort((a, b) => a.start - b.start);
-    let until = -Infinity;
-    for (const [i, en] of english.entries()) {
-      const overlaps = en.start < until || english[i + 1]?.start < en.end;
-      until = Math.max(until, en.end);
-      if (!overlaps || replacements.has(en.events[0].lineIdx)) continue;
+    const english = classified.filter(s => s.style === 'en');
+    for (const en of overlappingSentences(english)) {
+      if (replacements.has(en.events[0].lineIdx)) continue;
       collapseOverlap(doc, en.events);
       for (const ev of en.events) replacements.set(ev.lineIdx, doc.lines[ev.lineIdx]);
       if (onOverlap) onOverlap(doc, [{ en }], new Map([[en.events[0], en.events[0].lineIdx]]));

@@ -1,10 +1,11 @@
+import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AssDoc } from '../editor/js/ass.js';
-import { orderOverlappingBilingualCues } from '../editor/js/karaoke.js';
+import { buildWordSpecs, speakerColorOf, analyzeKaraoke, overlappingSentences, orderOverlappingBilingualCues } from '../editor/js/karaoke.js';
 import { prepareAssPresentation, stripEffectTagsSafe, cloneConfig, DEFAULT_POSTPROCESS_CONFIG } from '../editor/js/postprocess.js';
 
 function makeAss(lines, alignment = 2) {
@@ -105,6 +106,17 @@ const soloGlow = prepareAssPresentation(makeAss([...slices, brief]), config, tar
 assert.deepEqual(names(soloGlow), ['en1', 'en2'], 'active glow must not split an overlapping English sentence');
 const duet = makeAss([...slices, ...simultaneousEn2]);
 assert.deepEqual(names(orderOverlappingBilingualCues(duet)), ['en1', 'en2']);
+assert.ok(soloGlow.includes('{sfGlow1}'));
+const growOnly = cloneConfig(config);
+growOnly.glow.enabled = false;
+growOnly.grow = { enabled: true, scale: 125 };
+const grown = prepareAssPresentation(makeAss([...slices, ...simultaneousEn2, zh1, simultaneousZh2]), growOnly, targets);
+assert.equal(grown.split('\n').filter(l => l.includes('sfGlow1') && l.includes('\\fscx125')).length, 2);
+const nested = makeAss([...slices, ...simultaneousEn2.map(l => l.replace('00.00', '01.00').replace('05.50', '04.00')),
+  zh1, simultaneousZh2.replace('00.00', '01.00').replace('05.50', '04.00')]);
+const parsedOverlap = analyzeKaraoke(new AssDoc(nested)).sentences.filter(s => s.style === 'English');
+assert.equal(overlappingSentences(parsedOverlap).size, 2);
+assert.equal(prepareAssPresentation(nested, config, targets).split('\n').filter(l => l.includes('sfGlow1')).length, 2);
 const repeated = slices.map(s => s.replace('original', 'First'));
 const bilingual = [
   ...repeated, event('00.00', '05.50', 'English', 'en2', '{\\k200}Second {\\k350}original'),
@@ -116,6 +128,27 @@ const mixed = makeAss([...bilingual,
   event('08.00', '09.00', 'English', 'en1', 'First {\\c&H0000FF&}original{\\c}'),
   event('07.00', '09.00', 'Chinese', 'en1', '{\\c&HFF0000&}[A] 中文'),
 ]);
+// Run the real track commands on a mixed document, including reload between toggles.
+const source = fs.readFileSync(new URL('../editor/js/main.js', import.meta.url), 'utf8');
+const commands = source.slice(source.indexOf('function currentKaraokeStyle()'), source.indexOf('timeline.onToggleKaraokeStyle ='));
+const state = { format: 'ass', assStyleTargets: targets, assDoc: new AssDoc(mixed) };
+const noop = () => {};
+const ui = vm.createContext({ state, overlappingSentences, buildWordSpecs, speakerColorOf,
+  K_STYLE_META: 'SubFabricKaraokeStyle', ASS_K_BASE_META: 'SubFabricKBaseColor',
+  kBaseDefaultHex: () => '#888888', kSweepDefault: () => false, assPlayer: { updateNow: noop },
+  toast: noop, rebuildItemsAndLanes: noop, clearEditPreview: noop, setAssStyleControls: noop });
+vm.runInContext(commands, ui);
+for (const target of ['k', 'color', 'k', 'color']) {
+  state.kar = analyzeKaraoke(state.assDoc);
+  ui.convertKaraokeStyle(target);
+  state.assDoc = new AssDoc(state.assDoc.serialize());
+  state.kar = analyzeKaraoke(state.assDoc);
+  assert.equal(ui.currentKaraokeStyle(), target);
+  const english = state.kar.sentences.filter(s => s.style === 'English');
+  assert.equal(english.length, 3);
+  assert.deepEqual(english.map(s => s.karStyle === 'k'), [true, true, target === 'k']);
+  assert.equal(english[0].words[1].s, 2.8);
+}
 const rendered = prepareAssPresentation(mixed, config, targets);
 const lit = new AssDoc(rendered).events.filter(ev => ev.style === 'English');
 const highlights = t => lit.filter(ev => ev.start <= t && t < ev.end)
