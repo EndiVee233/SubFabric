@@ -987,7 +987,7 @@ function collapseOverlap(doc, events) {
 export function orderOverlappingBilingualCues(text, onOverlap, order) {
   if (typeof text !== 'string' || !text) return text;
   const doc = new AssDoc(text);
-  if (doc.events.length < 4) return text;
+  if (doc.events.length < 2) return text;
 
   const zhStyle = findStyleForLang(doc, 'zh');
   const enStyle = findStyleForLang(doc, 'en');
@@ -1065,18 +1065,31 @@ export function orderOverlappingBilingualCues(text, onOverlap, order) {
         replacements.set(slot, doc.lines[events[i].lineIdx]);
       });
     }
+
+    // English overlap can outlast a translation or have no translation at all.
+    // A running maximum also catches short sentences nested in a long one.
+    const english = classified.filter(s => s.style === 'en').sort((a, b) => a.start - b.start);
+    let until = -Infinity;
+    for (const [i, en] of english.entries()) {
+      const overlaps = en.start < until || english[i + 1]?.start < en.end;
+      until = Math.max(until, en.end);
+      if (!overlaps || replacements.has(en.events[0].lineIdx)) continue;
+      collapseOverlap(doc, en.events);
+      for (const ev of en.events) replacements.set(ev.lineIdx, doc.lines[ev.lineIdx]);
+      if (onOverlap) onOverlap(doc, [{ en }], new Map([[en.events[0], en.events[0].lineIdx]]));
+    }
   }
 
   for (const { fromTop, events } of tracks.values()) {
     let start = 0, end = -Infinity;
     for (let i = 0; i < events.length; i++) {
-      if (events[i].start >= end) {
-        if (i - start >= 4) arrange(events.slice(start, i), fromTop);
+      if (events[i].start > end) {
+        if (i - start >= 2) arrange(events.slice(start, i), fromTop);
         start = i;
         end = events[i].end;
       } else end = Math.max(end, events[i].end);
     }
-    if (events.length - start >= 4) arrange(events.slice(start), fromTop);
+    if (events.length - start >= 2) arrange(events.slice(start), fromTop);
   }
   if (!replacements.size) return text;
   let line = 0;

@@ -818,6 +818,7 @@ function placeOverlap(map, doc, group, positions) {
   if (!group.some(({ en }) => /\\[kK][fo]?\d/.test(en.events[0].text))) return;
   const lanes = [];
   for (const { zh, en } of group) {
+    if (!zh) return; // Unpaired English keeps its original layout.
     const z = zh.events[0], e = en.events[0];
     const zs = doc.getStyle(z.style), es = doc.getStyle(e.style);
     if (zh.events.length !== 1 || !zs || !es || ![2, 8].includes(+es.alignment)

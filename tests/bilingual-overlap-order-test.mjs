@@ -72,6 +72,16 @@ const slices = [
   event('00.00', '02.80', 'English', 'en1', '{\\c&H0000FF&}First{\\c} original'),
   event('02.80', '05.50', 'English', 'en1', 'First {\\c&H0000FF&}original{\\c}'),
 ];
+const brief = en2.replace('04.50', '02.40');
+for (const extra of [[], [zh1]]) {
+  const input = makeAss([...slices, brief, ...extra]);
+  const output = prepareAssPresentation(input, { enabled: false });
+  assert.deepEqual(names(output), ['en1', 'en2', ...extra.map(() => 'zh1')]);
+  assert.match(output, /\\kf?280}First .*\\kf?270}original/);
+  assert.equal(orderOverlappingBilingualCues(output), output);
+}
+const touching = makeAss([...slices, event('05.50', '06.00', 'English', 'next', 'Next')]);
+assert.equal(orderOverlappingBilingualCues(touching), touching);
 const sliced = orderOverlappingBilingualCues(makeAss([...slices, en2, zh1, zh2]));
 assert.deepEqual(names(sliced), ['en1', 'zh1', 'en2', 'zh2']);
 assert.ok(sliced.includes('{\\kf280}First {\\kf270}original'));
@@ -91,6 +101,10 @@ const config = cloneConfig(DEFAULT_POSTPROCESS_CONFIG);
 config.enabled = true;
 Object.assign(config.glow, { enabled: true, target: 'active_word', followRole: true });
 const targets = { zh: 'Chinese', en: 'English' };
+const soloGlow = prepareAssPresentation(makeAss([...slices, brief]), config, targets);
+assert.deepEqual(names(soloGlow), ['en1', 'en2'], 'active glow must not split an overlapping English sentence');
+const duet = makeAss([...slices, ...simultaneousEn2]);
+assert.deepEqual(names(orderOverlappingBilingualCues(duet)), ['en1', 'en2']);
 const repeated = slices.map(s => s.replace('original', 'First'));
 const bilingual = [
   ...repeated, event('00.00', '05.50', 'English', 'en2', '{\\k200}Second {\\k350}original'),

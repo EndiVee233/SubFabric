@@ -3534,7 +3534,6 @@ async function rimApply(force) {
     //   放在这个位置的原因：损坏一旦写进文件就会永久留下（列表里看不出、画面只是
     //   "整句一直亮着"），所以每次导入都顺手体检一遍，而不是等用户发现再处理。
     const healed = replacedAss ? 0 : healWordRows('分段导入后');
-    reconcileKaraoke();
     /* ★ 视频区（libass 渲染层）拿的是**序列化后的整份 ASS**，不重喂就一直是导入前的那份：
      * 列表和时间轴有新行、画面上却什么都没有，非得刷新一次才出现（用户报的
      * 「视频预览区这些字幕不显示」）。与重识别写回、说话人分离同一做法。 */
@@ -4075,7 +4074,6 @@ function frReplaceField(row, field, re, replText) {
 
 function frCommit() {
   if (state.format === 'ass' && state.assDoc) assPlayer.updateNow(state.assDoc.serialize());
-  reconcileKaraoke();
   rebuildItemsAndLanes(true, true);
 }
 
@@ -4211,66 +4209,7 @@ function frReplaceRole(all) {
 frInit();
 panel.onFindReplace = frOpen;
 
-/** 去掉一行的逐词效果: 英文切片合并成一条干净整句, 时间对齐中文行(同 main.py 的 remove_karaoke) */
-function deKaraokeRow(row) {
-  const en = row.en;
-  if (!en || !en.words || !en.words.length) return false;
-  const zh = row.zh;
-  const s = zh ? zh.start : en.start;
-  const e = zh ? zh.end : en.end;
-  const text = en.text;
-  // 预留逐词时间轴: 先备份词级时间, 待该句不再与其它字幕重叠时(用户「拉回」)
-  // 由 reconcileKaraoke 自动还原, 避免 Shift 重叠去逐词后无法撤销(防止误操作)。
-  row._karaokeBackup = {
-    words: en.words.map(w => ({ w: w.w, s: w.s, e: w.e })),
-    text
-  };
-  en.words = [];
-  en.start = s; en.end = e;
-  en.events = state.assDoc.replaceEvents(en.events, [{
-    layer: en.proto.layer, style: en.style, name: en.proto.name,
-    effect: en.proto.effect, margins: en.proto.margins,
-    start: s, end: e, text
-  }]);
-  row.start = Math.min(zh ? zh.start : Infinity, en.start);
-  row.end = Math.max(zh ? zh.end : 0, en.end);
-  return true;
-}
-
-/** 行时间与其它行重叠 → 涉及的行一律去逐词(与 Shift 拖动同一约定), 返回受影响行数。
- *  不去逐词的话, 两行的逐词切片会在画面上同时渲染、叠在一起(用户截图的「逐词还在」)。
- *  词级时间已备份进 _karaokeBackup, 行被拉开后 reconcileKaraoke 自动还原。 */
-function deKaraokeOverlaps(row) {
-  if (state.format !== 'ass' || !state.kar) return 0;
-  let cleared = 0;
-  for (const r of state.kar.rows) {
-    if (r.end <= row.start + 1e-3 || row.end <= r.start + 1e-3) continue;
-    if (deKaraokeRow(r)) cleared++;
-  }
-  return cleared;
-}
-
-/** 还原一句的逐词效果: 用重叠去逐词时预留的备份恢复词级时间轴, 重建逐词切片 */
-function restoreKaraokeRow(row) {
-  const en = row.en;
-  const bk = row._karaokeBackup;
-  if (!en || !bk || !bk.words.length) return false;
-  // 把备份词级时间放回, 再按当前句时间加权重算(时间若变了按比例缩放);
-  // 文本若被改过, recalcWords 会按字母数重新分配。
-  en.words = bk.words.map(w => ({ w: w.w, s: w.s, e: w.e }));
-  en.words = recalcWords(en, en.text, en.start, en.end);
-  en.events = state.assDoc.replaceEvents(en.events, buildWordSpecs(en));
-  if (row.zh) {
-    row.start = Math.min(row.zh.start, en.start);
-    row.end = Math.max(row.zh.end, en.end);
-  } else {
-    row.start = en.start; row.end = en.end;
-  }
-  delete row._karaokeBackup;
-  return true;
-}
-
-/** 当前正在互相重叠的字幕行集合(供 reconcileKaraoke 判断是否需要保留去逐词) */
+/** 自动对齐跨度时跳过互相重叠的行。 */
 function computeOverlapRows() {
   const rows = state.kar.rows;
   const set = new Set();
@@ -4283,30 +4222,6 @@ function computeOverlapRows() {
     if (curI === -1 || r.end > curEnd) { curI = i; curEnd = r.end; }
   }
   return set;
-}
-
-/** 协调逐词状态: 凡因重叠被去逐词、而现已不再与任何字幕重叠的行, 自动还原逐词效果。
- *  用不动点迭代, 这样「互叠的两句被一起拉离」时, 后还原的那句也能正确解除。 */
-function reconcileKaraoke() {
-  if (state.format !== 'ass' || !state.kar) return 0;
-  // 快路径: 没有任何"被去逐词"的行时直接返回 —— 每次拖动/编辑都会调到这里,
-  // 不动点循环里那次全量排序+扫描(computeOverlapRows)在无事可做时纯属浪费。
-  if (!state.kar.rows.some(r => r._karaokeBackup)) return 0;
-  let restored = 0, changed = true;
-  let round = 0;
-  const maxRounds = state.kar.rows.length + 2;   // restore 正常最多两轮收敛; 上限防病态数据打转
-  while (changed) {
-    changed = false;
-    const overlap = computeOverlapRows();
-    for (const row of state.kar.rows) {
-      if (!row._karaokeBackup) continue;
-      if (overlap.has(row)) continue;
-      if (restoreKaraokeRow(row)) { restored++; changed = true; }
-    }
-    if (changed && ++round >= maxRounds) break;
-  }
-  if (restored) assPlayer.updateNow(state.assDoc.serialize());
-  return restored;
 }
 
 /** 拖动英文逐词的开始标记: 该词的起点 + 前一个词的结束一起移动(两词共享边界)。
@@ -4362,7 +4277,7 @@ timeline.onWordRetime = (row, idx, t, done, edge, hiLimit, loLimit) => {
 };
 
 const opRetimeOrigins = new WeakMap();
-timeline.onRetime = (row, s, e, done, shift) => {
+timeline.onRetime = (row, s, e, done) => {
   const item = state.itemByRef.get(row);
   if (!item) return;
   if (!opRetimeOrigins.has(row)) opRetimeOrigins.set(row, { start: item.start, end: item.end });
@@ -4380,25 +4295,6 @@ timeline.onRetime = (row, s, e, done, shift) => {
   logOp('adjust', `第 ${item.no || row.no || '?'} 条`, '', '',
     { version: 1, global: false, ranges: [origin, { start: s, end: e }].filter(r => r && r.end > r.start) });
 
-  // 按住 Shift 拖出的重叠 → 涉及的行一律去掉逐词(整句化), 避免两句话的高亮糊在一起。
-  // 去逐词前已预留词级时间轴(见 deKaraokeRow); 该句被「拉回」不再与其它字幕重叠时,
-  // 下方 reconcileKaraoke 会自动还原逐词效果, 防止误操作丢失特效。
-  let msg = '';
-  if (shift && state.format === 'ass' && state.kar) {
-    let cleared = 0;
-    for (const r of state.kar.rows) {
-      if (r.end <= s + 1e-3 || e <= r.start + 1e-3) continue;
-      if (deKaraokeRow(r)) cleared++;
-    }
-    if (cleared) {
-      assPlayer.updateNow(state.assDoc.serialize());
-      msg += `重叠：移除 ${cleared} 句逐词`;
-    }
-  }
-  // 还原因「不再重叠」而应恢复逐词的行
-  const restored = reconcileKaraoke();
-  if (restored) msg += (msg ? '；' : '') + `还原 ${restored} 句逐词`;
-  if (msg) toast(msg);
   rebuildItemsAndLanes(true, true);
 };
 
@@ -4634,7 +4530,6 @@ panel.onApply = ({ item: editItem, start, end, dur, text, switching = false }) =
   if (isNaN(e)) { toast('结束时间格式无效'); return; }
   if (e <= s) { toast('结束时间必须大于开始时间'); e = s + 0.05; }
 
-  let timeChanged = false;
   if (item.kind === 'srt') {
     const cue = item.ref;
     const oldStart = cue.start, oldEnd = cue.end, oldText = cue.lines.join('\n');
@@ -4645,16 +4540,10 @@ panel.onApply = ({ item: editItem, start, end, dur, text, switching = false }) =
     state.srtCues.forEach((c, i) => c.id = i + 1);
     overlay.setCues(state.srtCues);
   } else {
-    timeChanged = applyAssRow(item, s, e, text);
-    // 仅改文字不能波及邻行；只有改变时间范围才需执行跨行重叠规则。
-    if (timeChanged) {
-      const cleared = deKaraokeOverlaps(item.ref);
-      if (cleared) assPlayer.updateNow(state.assDoc.serialize());
-    }
+    applyAssRow(item, s, e, text);
   }
   state.newRows.delete(item.ref);     // 有内容了 → 不再是"待输入的新字幕"
   if (!switching) {
-    if (state.format === 'ass' && timeChanged) reconcileKaraoke();
     rebuildItemsAndLanes(true, true);
     toast('已应用 #' + item.no);
   } else {
@@ -5055,7 +4944,7 @@ function englishRolePrefix(row) {
 /**
  * 检测一行字幕有哪些问题(供右键「修复字幕」).
  * 返回 { issues, needConfirm, prefill }：
- *   issues 子集 { karaokeMissing(自动加逐词), overlapNoKaraoke(仅提示), roleName(待移除的角色前缀),
+ *   issues 子集 { karaokeMissing(自动加逐词), roleName(待移除的角色前缀),
  *                 wordsMismatch(逐词与文本不一致), enOverlap(英文行重复/交叠) }
  *   needConfirm=true 表示 wordsMismatch/enOverlap —— 必须让用户确认这句话到底是什么再修。
  */
@@ -5065,8 +4954,7 @@ function detectRowProblems(row) {
   let needConfirm = false, prefill = '';
   // ① 没有逐词效果
   if (en && (!en.words || !en.words.length)) {
-    if (computeOverlapRows().has(row)) issues.overlapNoKaraoke = true;  // 重叠的不加逐词(会丢特效)
-    else issues.karaokeMissing = true;                                  // 不重叠 → 可自动加
+    issues.karaokeMissing = true;
   }
   const rolePrefix = englishRolePrefix(row);
   if (rolePrefix) issues.roleName = rolePrefix;
@@ -5135,7 +5023,7 @@ function fixRow(row, issues, confirmedText) {
       ? (confirmedText ?? issues.wordsMismatch?.text ?? text).trim()
       : text.slice((issues.roleName || '').length).trim();
     if (target) {
-      rebuildEnglishFromText(en, target, { clearName: !!issues.roleName, addWords: !issues.overlapNoKaraoke });
+      rebuildEnglishFromText(en, target, { clearName: !!issues.roleName, addWords: true });
       if (issues.roleName) done.push('已移除英文行的角色标签');
       if (mismatch) done.push('已按确认句子重建逐词');
       if (issues.karaokeMissing) done.push('已自动添加逐词效果');
@@ -5144,11 +5032,9 @@ function fixRow(row, issues, confirmedText) {
   if (issues.spanMismatch) {
     if (alignEnSpanToZh(row)) done.push('已把英文逐词起止对齐到中文行');
   }
-  if (issues.overlapNoKaraoke) done.push('这句和别的字幕重叠，没有加逐词');
   if (!done.length) { toast('没有可修复的问题'); return; }
   refinalizeRow(row);
   assPlayer.updateNow(state.assDoc.serialize());
-  reconcileKaraoke();
   rebuildItemsAndLanes(true, true);
   toast('修复完成：' + done.join('；'));
 }
@@ -5160,10 +5046,6 @@ function openFixForRow(ref) {
   if (!row) { toast('没有找到这条字幕'); return; }
   const { issues, needConfirm, prefill } = detectRowProblems(row);
   if (!Object.keys(issues).length) { toast('这条字幕没有问题'); return; }
-  if (Object.keys(issues).every(key => key === 'overlapNoKaraoke')) {
-    toast('这条字幕没有可自动修复的问题：它和别的字幕重叠，重叠时不加逐词');
-    return;
-  }
   panel.showFix(row.no, issues, needConfirm, prefill, (confirmedText) => fixRow(row, issues, confirmedText));
 }
 
@@ -5601,7 +5483,6 @@ function applyRecognized(a, b, segs, regions) {
   for (const i of order) {
     n += applyRecognizedOnce(regs[i].start, regs[i].end, byReg[i]);
   }
-  reconcileKaraoke();
   // 视频区(libass 渲染层)必须同步重喂, 否则只有列表有新行、画面上还是旧的
   if (state.format === 'ass' && state.assDoc) assPlayer.updateNow(state.assDoc.serialize());
   rebuildItemsAndLanes(true, true);
@@ -6581,16 +6462,12 @@ function createRowAt(start, end) {
   state.kar.rows.push(newRow);
   state.kar.rows.sort((a, b) => a.start - b.start || a.end - b.end);
   state.kar.sentences.sort((a, b) => a.start - b.start || a.end - b.end);
-  // 新块压在现有行的时间上(双行轨下合法) → 与 Shift 拖动同一约定: 重叠行去逐词,
-  // 否则旧行的逐词切片和新块会同时渲染、在画面上叠成一团(用户报的「逐词还在」)
-  const cleared = deKaraokeOverlaps(newRow);
   assPlayer.updateNow(state.assDoc.serialize());
   rebuildItemsAndLanes(true, true);
   panel.showTab('subs', { instant: true, skipSync: true });   // 与 SRT 分支同理：立即回到字幕页
   const ni = state.itemByRef.get(newRow);
   if (ni) { selectItem(ni, false); panel.startEdit(ni, 2); }   // 直接进编辑并落到**英文区**(2=英文行); 按 Tab 回中文区
-  toast(`已新建字幕 ${fmtTime(start)} → ${fmtTime(end)}，在列表里输入内容`
-    + (cleared ? `（与 ${cleared} 行重叠，已暂去逐词）` : ''));
+  toast(`已新建字幕 ${fmtTime(start)} → ${fmtTime(end)}，在列表里输入内容`);
 }
 timeline.onCreate = (s, e) => createRowAt(s, e);
 
@@ -6771,7 +6648,6 @@ function splitRowAt(item, enPlainText, caret, opts = {}) {
   if (originalOrder && state.assStyleTargets) {
     state.assDoc.orderDialoguesByStyle(originalOrder === 'zh-top' ? state.assStyleTargets.en : state.assStyleTargets.zh);
   }
-  reconcileKaraoke();
   /* deferUi：批量应用时不要每切一刀就重建整张列表/更新播放器（长稿会卡死），
      调用方在全部切完后统一做一次。 */
   if (opts.quiet && opts.deferUi) return row2;
@@ -7195,7 +7071,6 @@ function mergeRowWithPrev(item) {
   if (wasNew) state.newRows.add(prev);
   refinalizeRow(prev);                        // 颜色/说话人与其它编辑路径一致地重算
   state.selected = null;
-  reconcileKaraoke();
   assPlayer.updateNow(state.assDoc.serialize());
   rebuildItemsAndLanes(true, true);
   const ni = state.itemByRef.get(prev);       // 光标回到合并处, 方便继续往前并
@@ -7401,7 +7276,6 @@ async function runRealign(queued) {
     sent.words = b.words.map(w => ({ w: w.w, s: w.s, e: w.e }));
     sent.events = state.assDoc.replaceEvents(sent.events, buildWordSpecs(sent));
     realignFailureKeys.delete(target.key);
-    reconcileKaraoke();
     rebuildItemsAndLanes(true, true);
     if (state.format === 'ass' && state.assDoc) assPlayer.updateNow(state.assDoc.serialize());
     const msec = Math.round((end - start) * 1000);
@@ -7904,7 +7778,6 @@ async function applyRealignFull() {
     const { changed: n, skipped: miss } = applyRealignItems(doc, state.kar, picks.map(k => data.items[k]),
       { projectId: pid, revision, repairWords: !!data.repair });
     const detail = picks.map(k => `${fmtTime(data.items[k].start)} · ${(data.items[k].words || []).length} 词`).join('、');
-    reconcileKaraoke();
     rebuildItemsAndLanes(true, true);
     if (state.format === 'ass' && state.assDoc) assPlayer.updateNow(state.assDoc.serialize());
     if (state.project && state.project.id === pid && Projects && Projects.scheduleSave) {
@@ -8125,7 +7998,6 @@ function applyDiarizeResult(job) {
   for (const [name, color] of colors) {
     recolorRoleInRows(state.assDoc, state.kar.rows, [name], color);
   }
-  reconcileKaraoke();
   /* 角色标注开关关着的话，刚写进去的 [SPKn] 在角色页/筛选里看不到 —— 与创建初稿勾了
    * 「区分说话人」时的做法一致：自动打开（写的是本机偏好，不改字幕内容）。 */
   if (localStorage.getItem(ROLE_KEY) === '0') {
