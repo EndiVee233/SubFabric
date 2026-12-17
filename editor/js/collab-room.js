@@ -146,6 +146,13 @@ for (const event of ['volumechange', 'ratechange', 'timeupdate']) roomVideo.addE
 roomAudio.addEventListener('loadedmetadata', resumeRoomAudio);
 roomAudio.addEventListener('error', roomMediaError);
 roomVideo.addEventListener('error', () => { roomAudio.pause(); roomMediaError(); });
+function pauseRoomPlayback() {
+  if (!roomVideo.paused) roomVideo.pause();
+  if (!roomAudio.paused) roomAudio.pause();
+}
+window.__subfabricPausePlayback = pauseRoomPlayback;
+document.addEventListener('visibilitychange', () => { if (document.hidden) pauseRoomPlayback(); });
+window.addEventListener('pagehide', pauseRoomPlayback);
 $('room-media-retry').addEventListener('click', loadRoomMedia);
 
 function updateButtons() {

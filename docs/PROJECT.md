@@ -102,8 +102,10 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
   不可写或旧数据校验迁移失败时启动即报错退出，不改放到 AppData，也不以空状态继续。
   `desktop/migration.cjs` 负责首个 Electron AppData 数据回迁与旧 SEA/Edge 浏览器偏好继承，详见 §3–§4。
 - **托盘与退出**：Electron 自己创建右下角托盘图标（打包后 `resources/tray.ico`，开发用 `build/installer/logo.ico`），
-  菜单为「打开界面 / 打开数据目录 / 完全退出」。点窗口关闭只隐藏到托盘并提示一次；只有托盘
-  「完全退出」、菜单「完全退出」或系统关机才走保存 → 停后端 → 退出。托盘创建失败时退回关窗即退出。
+  Windows 启动时注册与 `desktop/package.json` 一致的 `AppUserModelId`（`com.endivee233.subfabric`），
+  菜单为「打开界面 / 打开数据目录 / 完全退出」。点窗口关闭只隐藏到托盘并暂停播放，首次通过
+  `Notification`（有开始菜单快捷方式时）或带图标的 `tray.displayBalloon` 弹出「SubFabric 仍在运行」通知；
+  窗口最小化/隐藏时同样暂停编辑器与协作页播放。只有托盘「完全退出」、菜单「完全退出」或系统关机才走保存 → 停后端 → 退出。托盘创建失败时退回关窗即退出。
 - **浏览器源码入口（保留）**：`node editor/server.js --no-tray`，打开 <http://127.0.0.1:8321/>
   （`/` 与 `/index.html` 均 302 到 `/editor/studio.html`）。`--no-tray` 等价 `SUBFABRIC_TRAY=0`；
   需要旧托盘时直接 `node editor/server.js`。端口优先级为 `--port NNNN` > `PORT` > 默认 `8321`。
@@ -1337,7 +1339,9 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
   `localStorage`，按 8324→8321 合并（8321 同名键优先），所有源返回后才算完成。只导入当前缺失的键，
   已有桌面设置不会被覆盖；导入成功后写入 `.migration-v1.json`，失败则保留 `pending` 并下次启动重试，
   期间不删除旧浏览器或旧程序目录的任何数据。
-  关闭窗口只隐藏到托盘；真正退出时先把根元素设为 `inert` 冻结 renderer 编辑，再经窄钩子
+  关闭窗口只隐藏到托盘，最小化或隐藏窗口（含关窗进托盘与协作窗口）会通过主进程 `minimize`/`hide`
+  事件及页面 `visibilitychange`/`pagehide` 经窄钩子 `window.__subfabricPausePlayback` 暂停视频与外挂音轨播放；
+  真正退出时先把根元素设为 `inert` 冻结 renderer 编辑，再经窄钩子
   `window.__subfabricFlushSave` 调用 `Projects.flushSave()`；保存失败或 10s 超时默认保持编辑并恢复交互，
   只有明确确认「不保存退出」才允许丢弃。窄钩子调用与干净退出冒烟通过；真实脏稿件关闭失败的人工交互仍未验收。
 - **导入与编辑换行符**：新建项目的「导入字幕」模式提供「删除换行符」，每次新建默认开启；

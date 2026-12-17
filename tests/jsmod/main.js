@@ -8439,9 +8439,21 @@ function flushOpLogOnHide() {
   }
   if (opLogPending.length) flushOpLog().catch(() => {});
 }
-// 页面隐藏/关闭前把攒着的一起发掉（否则最后一次操作会丢）
-document.addEventListener('visibilitychange', () => { if (document.hidden) flushOpLogOnHide(); });
-window.addEventListener('pagehide', flushOpLogOnHide);
+// 页面隐藏/最小化/关闭前先暂停播放，并把攒着的操作日志发掉（否则最后一次操作会丢）
+function pausePlayback() {
+  if (!video.paused) video.pause();
+  if (!altAudio.paused) altAudio.pause();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    pausePlayback();
+    flushOpLogOnHide();
+  }
+});
+window.addEventListener('pagehide', () => {
+  pausePlayback();
+  flushOpLogOnHide();
+});
 
 const OP_ACTION_LABEL = {
   edit: '编辑字幕', split: '分句', merge: '合并', 'delete': '删除', insert: '新建',
@@ -9169,8 +9181,9 @@ const Projects = initProjects({
            //   'undefined'（模块作用域互不相通），于是"加进热词表"那条操作日志从来没记上。
 });
 
-// Narrow, renderer-only close hook: no Node or privileged IPC is exposed to the page.
+// Narrow, renderer-only close/hide hooks: no Node or privileged IPC is exposed to the page.
 window.__subfabricFlushSave = () => Promise.all([Projects.flushSave(), Projects.flushHotwordSettings()]);
+window.__subfabricPausePlayback = pausePlayback;
 
 /* 术语表校对要用 Projects.openProject() 在应用后重新载入稿件，所以放在 Projects 之后接线。 */
 initGlossaryReview({ state, toast, projects: Projects, logOp });

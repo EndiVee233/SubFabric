@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, Tray, Menu, nativeImage, dialog, shell, session, net } = require('electron');
+const { app, BrowserWindow, Tray, Menu, Notification, nativeImage, dialog, shell, session, net } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
@@ -34,7 +34,9 @@ const hadLegacyElectron = hasWorkspaceState(legacyWorkspace);
 const browserReport = readReport(dataRoot).browser;
 const shouldMigrateBrowser = app.isPackaged && !hadLegacyElectron && hasWorkspaceState(dataRoot)
   && browserReport?.status !== 'complete';
+const APP_USER_MODEL_ID = 'com.endivee233.subfabric';
 app.setName('SubFabric');
+if (process.platform === 'win32') app.setAppUserModelId(APP_USER_MODEL_ID);
 /* ── 播放性能：别让 Chromium 把"看不见的窗口"降级 ─────────────────────────
  * 窗口被别的窗口盖住、最小化到任务栏、或通过远程桌面/虚拟显示器使用时，Chromium
  * 会把渲染进程当成后台：rAF 挂起、定时器节流到 1Hz、合成器停摆。编辑器里直接表现
@@ -76,6 +78,59 @@ function trayIconPath() {
   return app.isPackaged ? path.join(process.resourcesPath, 'tray.ico') : path.join(__dirname, '../build/installer/logo.ico');
 }
 
+function hasStartMenuShortcut() {
+  if (process.platform !== 'win32') return false;
+  const bases = [process.env.APPDATA, process.env.PROGRAMDATA].filter(Boolean);
+  for (const base of bases) {
+    const programs = path.join(base, 'Microsoft', 'Windows', 'Start Menu', 'Programs');
+    if (fs.existsSync(path.join(programs, 'SubFabric.lnk')) || fs.existsSync(path.join(programs, 'SubFabric', 'SubFabric.lnk'))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function showTrayNotification(title, body) {
+  const icon = nativeImage.createFromPath(trayIconPath());
+  let balloonShown = false;
+  const fallbackBalloon = () => {
+    if (balloonShown || !tray) return;
+    balloonShown = true;
+    try {
+      tray.displayBalloon({
+        icon,
+        iconType: icon.isEmpty() ? 'info' : 'custom',
+        title,
+        content: body
+      });
+    } catch {}
+  };
+  if (app.isPackaged && Notification && typeof Notification.isSupported === 'function' && Notification.isSupported() && hasStartMenuShortcut()) {
+    try {
+      const notice = new Notification({
+        title,
+        body,
+        icon: icon.isEmpty() ? undefined : icon
+      });
+      notice.on('click', showWindow);
+      notice.on('failed', fallbackBalloon);
+      notice.show();
+      return;
+    } catch {}
+  }
+  fallbackBalloon();
+}
+
+function pauseWindowPlayback(target = window) {
+  if (!target || target.isDestroyed()) return;
+  target.webContents.executeJavaScript(`(() => {
+    if (typeof window.__subfabricPausePlayback === 'function') window.__subfabricPausePlayback();
+    for (const media of document.querySelectorAll('video, audio')) {
+      if (!media.paused) media.pause();
+    }
+  })()`).catch(() => {});
+}
+
 function showWindow() {
   if (!window || window.isDestroyed()) return;
   if (window.isMinimized()) window.restore();
@@ -103,15 +158,11 @@ function createTray() {
 
 function hideToTray() {
   if (!window || window.isDestroyed()) return;
+  pauseWindowPlayback(window);
   window.hide();
   if (tray && !trayHintShown) {
     trayHintShown = true;
-    try {
-      tray.displayBalloon({
-        title: 'SubFabric 仍在运行',
-        content: '右键任务栏托盘图标，选择「完全退出」才会结束程序。'
-      });
-    } catch {}
+    showTrayNotification('SubFabric 仍在运行', '右键任务栏托盘图标 选择「完全退出」才会结束程序');
   }
 }
 
@@ -260,7 +311,7 @@ function startWindowsUpdates() {
       if (backend.child.connected) backend.child.send({ type: 'subfabric-update-state', state }, () => {});
       if (tray && state.phase === 'ready' && state.available !== notifiedVersion) {
         notifiedVersion = state.available;
-        try { tray.displayBalloon({ title: 'SubFabric 更新已就绪', content: '在全局设置的「软件更新」中安装版本 ' + state.available }); } catch {}
+        showTrayNotification('SubFabric 更新已就绪', '在全局设置的「软件更新」中安装版本 ' + state.available);
       }
     },
     install: installUpdate
@@ -293,6 +344,8 @@ function openCollaborationRoom(room) {
   child.webContents.on('will-navigate', guard);
   child.webContents.on('will-redirect', guard);
   child.webContents.on('will-attach-webview', event => event.preventDefault());
+  child.on('minimize', () => pauseWindowPlayback(child));
+  child.on('hide', () => pauseWindowPlayback(child));
   collaborationWindows.set(key, child);
   child.on('closed', () => {
     collaborationWindows.delete(key);
@@ -329,6 +382,8 @@ async function launch() {
   window.webContents.on('will-redirect', (event, url) => { if (!sameOrigin(url, backend.origin)) event.preventDefault(); });
   window.webContents.on('will-attach-webview', event => event.preventDefault());
   window.webContents.on('render-process-gone', () => { if (!quitting) quitApp(1); });
+  window.on('minimize', () => pauseWindowPlayback(window));
+  window.on('hide', () => pauseWindowPlayback(window));
   window.on('close', event => {
     if (quitting) return;
     event.preventDefault();
