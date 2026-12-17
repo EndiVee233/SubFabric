@@ -1947,7 +1947,8 @@ export function retimeAssRow(doc, row, s, e) {
   if (row.en) {
     if (row.en.words.length) {
       row.en.words = recalcWords(row.en, row.en.text, s, e);
-      row.en.events = doc.replaceEvents(row.en.events, buildWordSpecs(row.en));
+      // recalcWords needs the old span, but fillers and k durations need the new one.
+      row.en.events = doc.replaceEvents(row.en.events, buildWordSpecs({ ...row.en, start: s, end: e }));
     } else {
       for (const ev of row.en.events) doc.setEventTime(ev, s, e);
     }

@@ -2768,6 +2768,7 @@ function buildTimelineLanes(rows, cues, label) {
  * keepView=true 时列表保持当前滚动位置, 否则回到顶部(载入新文件时用)。
  */
 function rebuildItemsAndLanes(rebuildItems, keepView = false) {
+  if (rebuildItems) refreshOverlapStyle();
   const keepRef = state.selected ? state.selected.ref : null;
   if (btnWordContinuity) btnWordContinuity.disabled = state.format !== 'ass'
     || !state.kar || !state.kar.sentences.some(s => s.words.length > 1);
@@ -4540,7 +4541,8 @@ panel.onApply = ({ item: editItem, start, end, dur, text, switching = false }) =
     state.srtCues.forEach((c, i) => c.id = i + 1);
     overlay.setCues(state.srtCues);
   } else {
-    applyAssRow(item, s, e, text);
+    const timeChanged = applyAssRow(item, s, e, text);
+    if (switching && timeChanged) refreshOverlapStyle();
   }
   state.newRows.delete(item.ref);     // 有内容了 → 不再是"待输入的新字幕"
   if (!switching) {
@@ -5064,6 +5066,31 @@ function currentKaraokeStyle() {
   const track = (state.kar?.sentences || []).filter(s => s.style.toLowerCase() === en);
   const overlap = overlappingSentences(track);
   return track.some(s => !overlap.has(s) && s.karStyle === 'k') ? 'k' : 'color';
+}
+// Snapshot by sentence identity so moving or removing one line also releases its neighbours.
+// Never infer the old track mode from a k line that has just left the overlap.
+const previousOverlaps = new WeakMap();
+function refreshOverlapStyle() {
+  if (state.format !== 'ass' || !state.assDoc || !state.kar?.sentences) return;
+  const doc = state.assDoc;
+  const en = (state.assStyleTargets?.en || state.kar.wordStyle)?.toLowerCase();
+  if (!en) return;
+  const track = state.kar.sentences.filter(s => s.style.toLowerCase() === en);
+  const active = overlappingSentences(track);
+  const previous = previousOverlaps.get(doc);
+  const mode = doc.getScriptInfoComment(K_STYLE_META);
+  let changed = false;
+  if (previous?.color && mode !== 'k') {
+    for (const s of track) {
+      if (!previous.active.has(s) || active.has(s) || s.karStyle !== 'k' || !s.words?.length) continue;
+      s.events = doc.replaceEvents(s.events, buildWordSpecs({ ...s, karStyle: 'color' }));
+      s.karStyle = 'color';
+      changed = true;
+    }
+  }
+  const color = mode === 'color' || (mode !== 'k' && !track.some(s => !active.has(s) && s.karStyle === 'k'));
+  previousOverlaps.set(doc, { active, color });
+  if (changed) assPlayer.updateNow(doc.serialize());
 }
 function karaokeStyleMenuLabel() {
   return currentKaraokeStyle() === 'k' ? '整轨切回颜色高亮' : '整轨切换为 \\k 卡拉OK';

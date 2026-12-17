@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AssDoc } from '../editor/js/ass.js';
-import { buildWordSpecs, speakerColorOf, analyzeKaraoke, overlappingSentences, orderOverlappingBilingualCues } from '../editor/js/karaoke.js';
+import { retimeAssRow, buildWordSpecs, speakerColorOf, analyzeKaraoke, overlappingSentences, orderOverlappingBilingualCues } from '../editor/js/karaoke.js';
 import { prepareAssPresentation, stripEffectTagsSafe, cloneConfig, DEFAULT_POSTPROCESS_CONFIG } from '../editor/js/postprocess.js';
 
 function makeAss(lines, alignment = 2) {
@@ -148,6 +148,25 @@ for (const target of ['k', 'color', 'k', 'color']) {
   assert.equal(english.length, 3);
   assert.deepEqual(english.map(s => s.karStyle === 'k'), [true, true, target === 'k']);
   assert.equal(english[0].words[1].s, 2.8);
+}
+// Separate a persisted overlap by dragging one line. Both it and the stationary
+// neighbour return to color at the touching boundary, unless the track is k.
+for (const mode of ['color', 'k']) {
+  state.assDoc = new AssDoc(mixed);
+  state.assDoc.setScriptInfoComment('SubFabricKaraokeStyle', mode);
+  state.kar = analyzeKaraoke(state.assDoc);
+  ui.convertKaraokeStyle(mode);
+  ui.refreshOverlapStyle();
+  const pair = state.kar.sentences.filter(s => s.style === 'English' && s.start === 0);
+  const moving = pair[1];
+  const zh = state.kar.sentences.find(s => s.style === 'Chinese' && s.events[0].name === 'en2');
+  retimeAssRow(state.assDoc, { en: moving, zh }, 5.5, 7);
+  ui.refreshOverlapStyle();
+  assert.deepEqual(pair.map(s => s.karStyle), [mode, mode]);
+  assert.equal(moving.events[0].start, 5.5);
+  assert.equal(moving.events.at(-1).end, 7);
+  const saved = analyzeKaraoke(new AssDoc(state.assDoc.serialize())).sentences.filter(s => s.style === 'English');
+  assert.deepEqual(saved.map(s => s.karStyle === 'k'), [mode === 'k', mode === 'k', mode === 'k']);
 }
 const rendered = prepareAssPresentation(mixed, config, targets);
 const lit = new AssDoc(rendered).events.filter(ev => ev.style === 'English');
