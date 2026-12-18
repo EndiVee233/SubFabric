@@ -1548,14 +1548,51 @@ function saveCurrentStylePreset() {
   toast(`${same ? '已更新' : '已保存'}预设「${preset.name}」`, 2800);
 }
 
-/** 套用选中的预设：样式写进稿件 → 重排中英顺序 → 换特效配置 → 换字号缩放。 */
+/** 初稿默认样式：切回「关闭特效」时恢复中英字体、字号、颜色、高亮色与距底部距离，仅保留逐词。 */
+const DEFAULT_DRAFT_STYLE_PRESET = {
+  style: {
+    format: 1,
+    tracks: {
+      zh: {
+        styleName: '中文字幕',
+        fields: {
+          fontname: 'Comic Sans MS', fontsize: '65',
+          primarycolour: '&H00FFFFFF', secondarycolour: '&H00FFFFFF',
+          outlinecolour: '&H00000000', backcolour: '&H00000000',
+          bold: '-1', italic: '0', underline: '0', strikeout: '0',
+          scalex: '100', scaley: '100', spacing: '0', angle: '0',
+          borderstyle: '1', outline: '3', shadow: '2', alignment: '2',
+          marginl: '10', marginr: '10', marginv: '125', encoding: '1',
+        },
+      },
+      en: {
+        styleName: 'Default',
+        fields: {
+          fontname: 'Comic Sans MS', fontsize: '65',
+          primarycolour: '&H00FFFFFF', secondarycolour: '&H0000FFFF',
+          outlinecolour: '&H00000000', backcolour: '&H00000000',
+          bold: '-1', italic: '0', underline: '0', strikeout: '0',
+          scalex: '100', scaley: '100', spacing: '0', angle: '0',
+          borderstyle: '1', outline: '3', shadow: '3', alignment: '2',
+          marginl: '20', marginr: '20', marginv: '120', encoding: '1',
+        },
+      },
+    },
+    wordColor: '#00ff00',
+    kBase: '#ffffff',
+  },
+  order: 'zh-top',
+};
+
+/** 套用选中的预设：样式写进稿件 → 重排中英顺序 → 换特效配置 → 换字号缩放。scheme 为空时恢复初稿默认样式。 */
 function applySubtitleSchemeStyle(preset) {
+  const target = preset || DEFAULT_DRAFT_STYLE_PRESET;
   const doc = state.assDoc;
   if (doc.styleNames.length === 1) {
     const styleName = doc.styleNames[0];
     const hasChinese = findStyleForLang(doc, 'zh') || doc.events.some(event => /\p{Script=Han}/u.test(assPlainText(event.text)));
     const lang = hasChinese ? 'zh' : 'en';
-    const result = applyAssStylePreset(doc, preset.style, { [lang]: styleName }, [lang]);
+    const result = applyAssStylePreset(doc, target.style, { [lang]: styleName }, [lang]);
     if (result.ok) {
       const font = doc.getStyle(styleName)?.fontname;
       ensureSystemFont(font).then(() => {
@@ -1564,9 +1601,9 @@ function applySubtitleSchemeStyle(preset) {
     }
     return result;
   }
-  const result = applyAssStylePresetObject(preset.style);
+  const result = applyAssStylePresetObject(target.style);
   if (result.ok) {
-    if (preset.order) applyZhEnOrder(preset.order);
+    if (target.order) applyZhEnOrder(target.order);
     const styles = [result.zh, result.en];
     const fonts = styles.map(style => doc.getStyle(style)?.fontname);
     Promise.all(fonts.map(font => ensureSystemFont(font))).then(loaded => {
@@ -4305,6 +4342,9 @@ function applyAnchorSentence(sent, s, e, text) {
 }
 
 function applyWordSentence(sent, s, e, text) {
+  if (sent && (!sent.words || !sent.words.length) && sent.style === state.kar?.wordStyle) {
+    applyActiveWordStyle(sent, state);
+  }
   editWordSentence(state.assDoc, state.kar?.wordStyle, sent, s, e, text);
 }
 
@@ -5059,13 +5099,37 @@ panel.onFixCard = (item) => openFixForRow(item.ref); // 字幕卡片右键「修
  * 用户对两种模式的操作完全一致(设计稿 §7"几乎无感")。 */
 
 /** 重叠行固定累计，不参与整轨默认样式的判断。 */
-function currentKaraokeStyle() {
-  const meta = state.assDoc && state.assDoc.getScriptInfoComment(K_STYLE_META);
+function currentKaraokeStyle(doc = state.assDoc, kar = state.kar, targets = state.assStyleTargets) {
+  const meta = doc && doc.getScriptInfoComment(K_STYLE_META);
   if (meta === 'color' || meta === 'k') return meta;
-  const en = state.assStyleTargets?.en?.toLowerCase();
-  const track = (state.kar?.sentences || []).filter(s => s.style.toLowerCase() === en);
+  const en = (targets?.en || kar?.wordStyle)?.toLowerCase();
+  const track = (kar?.sentences || []).filter(s => String(s.style).toLowerCase() === en);
   const overlap = overlappingSentences(track);
   return track.some(s => !overlap.has(s) && s.karStyle === 'k') ? 'k' : 'color';
+}
+function currentKaraokeMode(doc = state.assDoc, kar = state.kar, targets = state.assStyleTargets) {
+  if (currentKaraokeStyle(doc, kar, targets) !== 'k') return 'color';
+  const en = (targets?.en || kar?.wordStyle)?.toLowerCase();
+  const track = (kar?.sentences || []).filter(s => String(s.style).toLowerCase() === en);
+  const overlap = overlappingSentences(track);
+  const nonOverlapK = track.filter(s => !overlap.has(s) && s.karStyle === 'k');
+  if (nonOverlapK.length) return nonOverlapK.some(s => s.kTag === '\\kf') ? 'kf' : 'k';
+  return kSweepDefault() ? 'kf' : 'k';
+}
+function applyActiveWordStyle(sent, draft = state) {
+  if (!sent) return sent;
+  const targets = draft === state ? state.assStyleTargets : null;
+  const mode = currentKaraokeMode(draft.assDoc, draft.kar, targets);
+  if (mode === 'k' || mode === 'kf') {
+    sent.karStyle = 'k';
+    sent.kTag = mode === 'kf' ? '\\kf' : '\\k';
+    const metaBase = draft.assDoc && draft.assDoc.getScriptInfoComment(ASS_K_BASE_META);
+    sent.kBaseHex = (/^#[0-9a-f]{6}$/i.test(metaBase || '') ? metaBase : kBaseDefaultHex()).toLowerCase();
+    sent.kHead = sent.kHead || '';
+  } else {
+    sent.karStyle = 'color';
+  }
+  return sent;
 }
 // Snapshot by sentence identity so moving or removing one line also releases its neighbours.
 // Never infer the old track mode from a k line that has just left the overlap.
@@ -5092,31 +5156,36 @@ function refreshOverlapStyle() {
   previousOverlaps.set(doc, { active, color });
   if (changed) assPlayer.updateNow(doc.serialize());
 }
-function karaokeStyleMenuLabel() {
-  return currentKaraokeStyle() === 'k' ? '整轨切回颜色高亮' : '整轨切换为 \\k 卡拉OK';
-}
 
 /** 整轨切换英文逐词行的形态（已是目标形态的行原样保留）。写入 SubFabricKaraokeStyle 元数据,
- *  之后"新建行"与"创建初稿"都跟随它。 */
+ *  之后"新建行"、"重新识别"与"创建初稿"都跟随它。 */
 function convertKaraokeStyle(target) {
   if (state.format !== 'ass' || !state.kar || !state.assDoc) { toast('整轨切换仅支持 ASS 字幕'); return; }
+  const isK = target === 'k' || target === 'kf';
+  const metaMode = isK ? 'k' : 'color';
+  const wantTag = target === 'kf' ? '\\kf' : (target === 'k' ? '\\k' : (kSweepDefault() ? '\\kf' : '\\k'));
   const en = state.assStyleTargets && state.assStyleTargets.en;
   const track = state.kar.sentences.filter(s => String(s.style).toLowerCase() === String(en || '').toLowerCase());
   const all = track.filter(s => s.words?.length);
+  const kBase = kBaseDefaultHex();
   if (!all.length) {
-    state.assDoc.setScriptInfoComment(K_STYLE_META, target);
+    state.assDoc.setScriptInfoComment(K_STYLE_META, metaMode);
+    if (isK) {
+      state.assDoc.setScriptInfoComment(ASS_K_BASE_META, kBase);
+      if (typeof rememberKDefaults === 'function') rememberKDefaults(kBase, wantTag === '\\kf');
+    }
+    setAssStyleControls();
     if (state.project) Projects.scheduleSave();
-    toast(target === 'k' ? '这篇字幕没有英文逐词行；新行的默认形态已记为 \\k 卡拉OK' : '这篇字幕没有英文逐词行');
+    toast(target === 'kf' ? '已设为 \\kf 卡拉OK（逐字扫光）' : target === 'k' ? '已设为 \\k 卡拉OK（逐词）' : '已设为颜色高亮');
     return;
   }
   const overlap = overlappingSentences(track);
-  const needsK = s => target === 'k' || overlap.has(s);
-  const todo = all.filter(s => needsK(s) !== (s.karStyle === 'k'));
-  const kSweep = kSweepDefault(), kBase = kBaseDefaultHex();
+  const needsK = s => isK || overlap.has(s);
+  const todo = all.filter(s => isK ? (s.karStyle !== 'k' || s.kTag !== wantTag) : (needsK(s) !== (s.karStyle === 'k')));
   for (const s of todo) {
     if (needsK(s)) {
       s.karStyle = 'k';
-      s.kTag = kSweep ? '\\kf' : '\\k';
+      s.kTag = isK ? wantTag : '\\kf';
       s.kHead = '';
       // 未唱位统一用「未唱默认色」；角色色只保留在中文行首，不能染到英文底字。
       s.kBaseHex = kBase;
@@ -5125,8 +5194,11 @@ function convertKaraokeStyle(target) {
     }
     s.events = state.assDoc.replaceEvents(s.events, buildWordSpecs(s));
   }
-  state.assDoc.setScriptInfoComment(K_STYLE_META, target);
-  if (target === 'k') state.assDoc.setScriptInfoComment(ASS_K_BASE_META, kBase);
+  state.assDoc.setScriptInfoComment(K_STYLE_META, metaMode);
+  if (isK) {
+    state.assDoc.setScriptInfoComment(ASS_K_BASE_META, kBase);
+    if (typeof rememberKDefaults === 'function') rememberKDefaults(kBase, wantTag === '\\kf');
+  }
   if (todo.length) {
     clearEditPreview(false);
     assPlayer.updateNow(state.assDoc.serialize());
@@ -5134,26 +5206,54 @@ function convertKaraokeStyle(target) {
   rebuildItemsAndLanes(true, true);
   setAssStyleControls();
   if (state.project) Projects.scheduleSave();
-  if (!todo.length) toast(target === 'k' ? '英文行已是 \\k 卡拉OK形态' : '英文行已是颜色高亮形态');
-  else if (target === 'k') toast(`已把 ${todo.length} 行英文逐词切换为 \\k 卡拉OK（${kSweep ? '扫过' : '瞬切'}）`);
-  else toast(`已切回颜色高亮，重叠句保持累计高亮`);
+  if (!todo.length) toast(target === 'kf' ? '英文行已是 \\kf 卡拉OK（逐字扫光）' : target === 'k' ? '英文行已是 \\k 卡拉OK（逐词）' : '英文行已是颜色高亮形态');
+  else if (target === 'kf') toast(`已把 ${todo.length} 行英文逐词切换为 \\kf 卡拉OK（逐字扫光）`);
+  else if (target === 'k') toast(`已把 ${todo.length} 行英文逐词切换为 \\k 卡拉OK（逐词）`);
+  else toast('已切回颜色高亮，重叠句保持累计高亮');
 }
-timeline.onToggleKaraokeStyle = () => convertKaraokeStyle(currentKaraokeStyle() === 'k' ? 'color' : 'k');
-panel.onToggleKaraokeStyle = timeline.onToggleKaraokeStyle;
-timeline.kStyleLabel = karaokeStyleMenuLabel;
-panel.kStyleLabel = karaokeStyleMenuLabel;
 
-/* 「设置 → 高级字幕操作」里的整轨切换入口：与右键菜单同一套逻辑，文案同样随当前形态变。
- * 非 ASS 稿件直接禁用（右键菜单那条仍会 toast 说明原因）；文案/禁用态在 setAssStyleControls
- * 与列表重建后刷新。图标由 applyIcons 注入，所以只改内层 span 的文本，别用 textContent 抹掉图标。 */
+/* 「设置 → 高级字幕操作」里的「逐词字幕样式」弹窗：展示三种逐词样式，当前已选置灰不可点。 */
 const btnKStyle = document.getElementById('btn-k-style');
-const btnKStyleLabel = document.getElementById('btn-k-style-label');
+const kStyleOverlay = document.getElementById('k-style-overlay');
+const kStyleClose = document.getElementById('k-style-close');
+const kStyleOptions = kStyleOverlay ? [...kStyleOverlay.querySelectorAll('.k-style-opt')] : [];
+function refreshKStyleOptions() {
+  const mode = currentKaraokeMode();
+  for (const btn of kStyleOptions) {
+    const active = btn.dataset.kstyle === mode;
+    btn.disabled = active;
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+function openKStyleDialog() {
+  if (!kStyleOverlay) return;
+  if (state.format !== 'ass' || !state.assDoc) { toast('逐词字幕样式仅支持 ASS 字幕'); return; }
+  refreshKStyleOptions();
+  kStyleOverlay.hidden = false;
+}
+function closeKStyleDialog() {
+  if (kStyleOverlay && !kStyleOverlay.hidden) kStyleOverlay.hidden = true;
+}
 function refreshKStyleButton() {
   if (!btnKStyle) return;
-  if (btnKStyleLabel) btnKStyleLabel.textContent = karaokeStyleMenuLabel();
   btnKStyle.disabled = state.format !== 'ass' || !state.assDoc;
+  if (kStyleOverlay && !kStyleOverlay.hidden) refreshKStyleOptions();
 }
-if (btnKStyle) btnKStyle.addEventListener('click', timeline.onToggleKaraokeStyle);
+if (btnKStyle) btnKStyle.addEventListener('click', openKStyleDialog);
+if (kStyleClose) kStyleClose.addEventListener('click', closeKStyleDialog);
+if (kStyleOverlay) {
+  kStyleOverlay.addEventListener('click', (e) => {
+    if (e.target === kStyleOverlay) { closeKStyleDialog(); return; }
+    const opt = e.target.closest('.k-style-opt');
+    if (!opt || opt.disabled) return;
+    const target = opt.dataset.kstyle;
+    closeKStyleDialog();
+    convertKaraokeStyle(target);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !kStyleOverlay.hidden) closeKStyleDialog();
+  });
+}
 refreshKStyleButton();
 
 /** 删除一条字幕(列表删除按钮 / 时间轴右键菜单共用) */
@@ -5390,6 +5490,7 @@ function addRecognizedRow(seg, targetStyles = null, draft = state) {
   if (!zh && !en) return null;
   // 英文: 有 ASR 的**真实词级时间**就按它铺（逐词高亮跟着真实发音走）
   if (en) {
+    if (typeof applyActiveWordStyle === 'function') applyActiveWordStyle(en, draft);
     const words = (seg.words || [])
       .map(w => ({ w: w.word, s: w.start, e: w.end }))
       .filter(w => w.e > w.s && w.s >= s - 0.05 && w.e <= e + 0.05);
@@ -6487,7 +6588,7 @@ function createRowAt(start, end) {
   const zhStyle = (state.kar.sentences.find(s => s.style !== state.kar.wordStyle) || {}).style || '';
   const enStyle = state.kar.wordStyle || '';
   const zh = zhStyle ? appendSentence(zhStyle, start, end, '') : null;
-  const en = enStyle ? appendSentence(enStyle, start, end, '') : null;
+  const en = enStyle ? applyActiveWordStyle(appendSentence(enStyle, start, end, '')) : null;
   if (!zh && !en) { toast('新建失败：文档里没有可用的字幕样式'); return; }
   const newRow = { zh, en, start, end, no: 0, color: (zh && zh.color) || null, speaker: (zh && zh.speaker) || '' };
   state.newRows.add(newRow);          // 空文本: 输入后保留, 空着离开则撤销
@@ -6653,7 +6754,17 @@ function splitRowAt(item, enPlainText, caret, opts = {}) {
   // ── 后半: 新建(此刻该样式已有前半这条锚点事件, 所以 appendSentence 一定有地方可插) ──
   const zh2 = zhStyle ? appendSentence(zhStyle, st, t1, zhB) : null;
   const en2 = enStyle ? appendSentence(enStyle, st, t1, enRest) : null;
-  if (row.en && en2) en2.highlightTag = row.en.highlightTag || en2.highlightTag;   // 高亮色沿用原行(默认是绿)
+  if (en2) {
+    if (row.en) {
+      en2.highlightTag = row.en.highlightTag || en2.highlightTag;
+      en2.karStyle = row.en.karStyle;
+      en2.kTag = row.en.kTag;
+      en2.kBaseHex = row.en.kBaseHex;
+      en2.kHead = row.en.kHead || '';
+    } else {
+      applyActiveWordStyle(en2);
+    }
+  }
   const row2 = { zh: zh2, en: en2, start: st, end: t1, no: 0, color, speaker };
 
   // 词级时间: 原样分给两半(用原来的词, 不重算) —— 逐词效果得以保留。

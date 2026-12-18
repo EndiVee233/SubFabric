@@ -130,7 +130,7 @@ const mixed = makeAss([...bilingual,
 ]);
 // Run the real track commands on a mixed document, including reload between toggles.
 const source = fs.readFileSync(new URL('../editor/js/main.js', import.meta.url), 'utf8');
-const commands = source.slice(source.indexOf('function currentKaraokeStyle()'), source.indexOf('timeline.onToggleKaraokeStyle ='));
+const commands = source.slice(source.indexOf('function currentKaraokeStyle('), source.indexOf('/* 「设置 → 高级字幕操作」里的「逐词字幕样式」弹窗'));
 const state = { format: 'ass', assStyleTargets: targets, assDoc: new AssDoc(mixed) };
 const noop = () => {};
 const ui = vm.createContext({ state, overlappingSentences, buildWordSpecs, speakerColorOf,
@@ -167,6 +167,44 @@ for (const mode of ['color', 'k']) {
   assert.equal(moving.events.at(-1).end, 7);
   const saved = analyzeKaraoke(new AssDoc(state.assDoc.serialize())).sentences.filter(s => s.style === 'English');
   assert.deepEqual(saved.map(s => s.karStyle === 'k'), [mode === 'k', mode === 'k', mode === 'k']);
+}
+// Three-mode switching: color <-> k (\k word) <-> kf (\kf letter sweep), plus applyActiveWordStyle for insert/rerecog.
+{
+  state.assDoc = new AssDoc(mixed);
+  state.kar = analyzeKaraoke(state.assDoc);
+  ui.convertKaraokeStyle('k');
+  assert.equal(ui.currentKaraokeMode(), 'k');
+  let en = state.kar.sentences.filter(s => s.style === 'English');
+  assert.ok(en.every(s => s.karStyle === 'k' && s.kTag === '\\k'));
+  ui.convertKaraokeStyle('kf');
+  assert.equal(ui.currentKaraokeMode(), 'kf');
+  en = state.kar.sentences.filter(s => s.style === 'English');
+  assert.ok(en.every(s => s.karStyle === 'k' && s.kTag === '\\kf'));
+  const fresh = { style: 'English', words: [{ w: 'hello', s: 10, e: 11 }] };
+  ui.applyActiveWordStyle(fresh, state);
+  assert.equal(fresh.karStyle, 'k');
+  assert.equal(fresh.kTag, '\\kf');
+  ui.convertKaraokeStyle('k');
+  const freshWord = { style: 'English', words: [{ w: 'world', s: 12, e: 13 }] };
+  ui.applyActiveWordStyle(freshWord, state);
+  assert.equal(freshWord.karStyle, 'k');
+  assert.equal(freshWord.kTag, '\\k');
+  ui.convertKaraokeStyle('color');
+  assert.equal(ui.currentKaraokeMode(), 'color');
+  const freshColor = { style: 'English', words: [{ w: 'plain', s: 14, e: 15 }] };
+  ui.applyActiveWordStyle(freshColor, state);
+  assert.equal(freshColor.karStyle, 'color');
+}
+// UI wiring: centered #btn-k-style, 3-option #k-style-overlay with active disabled, right-click menus cleaned.
+{
+  const html = fs.readFileSync(new URL('../editor/studio.html', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../editor/css/studio.css', import.meta.url), 'utf8');
+  assert.match(html, /id="btn-k-style"[^>]*><span id="btn-k-style-label">逐词字幕样式<\/span>/);
+  assert.doesNotMatch(html, /data-act="karaoke-style"/);
+  assert.match(html, /id="k-style-overlay"[\s\S]*data-kstyle="color"[\s\S]*data-kstyle="k"[\s\S]*data-kstyle="kf"/);
+  assert.match(css, /\.editor-advanced-actions-grid #btn-k-style\s*\{\s*justify-content:\s*center;\s*text-align:\s*center;\s*\}/);
+  assert.match(source, /function addRecognizedRow[\s\S]{0,1600}applyActiveWordStyle\(en, draft\)/);
+  assert.match(source, /function createRowAt[\s\S]{0,1200}applyActiveWordStyle\(appendSentence/);
 }
 const rendered = prepareAssPresentation(mixed, config, targets);
 const lit = new AssDoc(rendered).events.filter(ev => ev.style === 'English');

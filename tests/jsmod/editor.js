@@ -917,7 +917,6 @@ export class EditorPanel {
         if (btn.dataset.act === 'delete' && item && this.onDeleteCard) this.onDeleteCard(item);
         else if (btn.dataset.act === 'fix' && item && this.onFixCard) this.onFixCard(item);
         else if (btn.dataset.act === 'retranslate' && item && this.onRetranslateCard) this.onRetranslateCard(item);
-        else if (btn.dataset.act === 'karaoke-style' && item && this.onToggleKaraokeStyle) this.onToggleKaraokeStyle(item.ref);
         else if (btn.dataset.act === 'realign' && item && this.onRealignCard) this.onRealignCard(item);
         else if (btn.dataset.act === 'word-continuity' && item && this.onWordContinuity) this.onWordContinuity(item.ref);
       });
@@ -943,7 +942,6 @@ export class EditorPanel {
     this._cardMenuItem = item;
     const continuity = this.cardMenu.querySelector('[data-act="word-continuity"]');
     if (continuity) continuity.disabled = !(item.ref && item.ref.en && item.ref.en.words.length > 1);
-    this._refreshKStyleLabel(this.cardMenu);
     this.cardMenu.hidden = false;
     const w = this.cardMenu.offsetWidth, h = this.cardMenu.offsetHeight;
     const left = Math.max(4, Math.min(cx, window.innerWidth - w - 6));

@@ -10,6 +10,7 @@
  *   ⑥ 预设里的样式部分**真的能用**：交给 ass.js 的 applyAssStylePreset 能落到另一份稿件
  *   ⑦ 摘要把字体字号与特效开关说清楚（下拉框直接用这句）
  */
+import fs from 'node:fs';
 import {
   makeStylePreset, normalizeStylePreset, presetSummary, parsePresetFile, serializePresetFile,
   loadPresetLibrary, savePresetLibrary, uniquePresetName, upsertPreset, removePresetById,
@@ -246,6 +247,21 @@ console.log('\n── ⑥ 摘要说清楚字体字号与特效开关 ──');
   const s3 = presetSummary(makeStylePreset({ name: 'x', fx: { ...fxConfig(), enabled: true,
     glow: { enabled: false }, grow: { enabled: false }, fadein: { enabled: false } } }));
   check('特效开着但都关了 → 说明「特效全关」', s3.includes('特效全关'), s3);
+}
+
+console.log('\n── ⑦ 关闭特效恢复初稿默认样式 ──');
+{
+  const schemeSource = fs.readFileSync(new URL('../editor/js/effect-schemes.js', import.meta.url), 'utf8');
+  check('关闭特效恢复默认样式', /默认样式 · 关闭特效/.test(schemeSource)
+    && /overlayFontScale:\s*1/.test(schemeSource)
+    && /if \(scheme\?\.style \|\| !scheme\)/.test(schemeSource)
+    && /applyStyle\(scheme \|\| null\)/.test(schemeSource));
+  const mainSource = fs.readFileSync(new URL('../editor/js/main.js', import.meta.url), 'utf8');
+  check('初稿默认样式预设完整', /const DEFAULT_DRAFT_STYLE_PRESET =/.test(mainSource)
+    && /fontname:\s*'Comic Sans MS',\s*fontsize:\s*'65'/.test(mainSource)
+    && /marginv:\s*'125'/.test(mainSource)
+    && /marginv:\s*'120'/.test(mainSource)
+    && /wordColor:\s*'#00ff00'/.test(mainSource));
 }
 
 console.log('');

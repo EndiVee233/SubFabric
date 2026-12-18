@@ -69,7 +69,7 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
       row.defaultSelected = row.selected = value === key;
       return row;
     };
-    const choices = [option(t('保留稿件样式 · 关闭特效'), 'off')];
+    const choices = [option(t('默认样式 · 关闭特效'), 'off')];
     if (value === 'snapshot') {
       const label = selection ? (selection.name || t('稿件字幕方案')) + ' · ' + t('已保存参数') : t('沿用原有特效');
       choices.push(option(label, 'snapshot'));
@@ -98,10 +98,10 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
       id: scheme.id, name: scheme.name, config: scheme.fx,
       revision: scheme.style || scheme.overlayFontScale != null ? scheme.updatedAt : undefined,
       overlayFontScale: scheme.overlayFontScale,
-    }) : normalizeEffectScheme({ config: cloneConfig(), overlayFontScale: selection?.overlayFontScale });
+    }) : normalizeEffectScheme({ config: cloneConfig(), overlayFontScale: 1 });
     if (doc) {
-      if (scheme?.style) {
-        const result = applyStyle(scheme);
+      if (scheme?.style || !scheme) {
+        const result = applyStyle(scheme || null);
         if (!result.ok) { toast(t(result.error), 4500); renderPicker(); return false; }
       }
       // 将样式行与特效快照作为同一份 ASS 自动保存。原有项目级快照仍可读取。

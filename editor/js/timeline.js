@@ -1037,7 +1037,6 @@ export class Timeline {
         if (act === 'delete' && cue && this.onDelete) this.onDelete(cue.ref);
       else if (act === 'fix' && cue && this.onFix) this.onFix(cue.ref);
       else if (act === 'retranslate' && cue && this.onRetranslate) this.onRetranslate(cue.ref);
-      else if (act === 'karaoke-style' && cue && this.onToggleKaraokeStyle) this.onToggleKaraokeStyle(cue.ref);
       // 逐词时间重对齐：只改时间不动文本，所以传整个 cue（要拿它的 row/ref 定位那条字幕）
       else if (act === 'realign' && cue && this.onRealign) this.onRealign(cue);
       else if (act === 'word-continuity' && cue && this.onWordContinuity) this.onWordContinuity(cue.ref);
@@ -1385,9 +1384,6 @@ export class Timeline {
     this._menuCue = cue;
     const continuity = el.querySelector('[data-act="word-continuity"]');
     if (continuity) continuity.disabled = !(cue.ref && cue.ref.en && cue.ref.en.words.length > 1);
-    // 整轨形态切换的文案随当前形态变（只改内层 span —— 图标是插进来的 SVG, 不能 textContent）
-    const span = el.querySelector('[data-kstyle-label]');
-    if (span && this.kStyleLabel) span.textContent = this.kStyleLabel();
     el.hidden = false;
     const w = el.offsetWidth, h = el.offsetHeight;
     const left = Math.max(4, Math.min(cx, window.innerWidth - w - 6));

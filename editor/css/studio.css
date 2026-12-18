@@ -2414,12 +2414,30 @@ input[type=number]:focus, textarea:focus, select:focus { box-shadow: 0 0 0 3px v
  * ⚠ 这两个 id 以前**没有任何 CSS 规则**，于是 position:static —— 显示时不是浮在画面中间，
  *   而是作为普通块堆到**页面最底部**（实测 top:803px，在视口之外），用户根本看不到。
  *   这里补上与 #reflect-overlay 一致的定位。 */
-#realign-overlay, #rim-overlay, #glossary-overlay, #reseg-overlay, #op-range-overlay {
+#realign-overlay, #rim-overlay, #glossary-overlay, #reseg-overlay, #op-range-overlay, #k-style-overlay {
   position: fixed; inset: 0; z-index: 88;
   display: flex; align-items: center; justify-content: center;
   background: rgba(0,0,0,.55);
 }
-#realign-overlay[hidden], #rim-overlay[hidden], #glossary-overlay[hidden], #reseg-overlay[hidden], #op-range-overlay[hidden] { display: none; }
+#realign-overlay[hidden], #rim-overlay[hidden], #glossary-overlay[hidden], #reseg-overlay[hidden], #op-range-overlay[hidden], #k-style-overlay[hidden] { display: none; }
+.k-style-box { width: min(440px, 94vw); }
+.k-style-options { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 4px; }
+.k-style-opt {
+  display: flex; flex-direction: column; gap: 4px; width: 100%;
+  padding: 10px 12px; text-align: left; font-family: inherit;
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: min(8px, var(--sf-radius, 8px));
+  cursor: pointer; transition: border-color .15s, background-color .15s, opacity .15s;
+}
+.k-style-opt:hover:not(:disabled) { border-color: var(--accent); background: var(--surface-3, var(--surface-2)); }
+.k-style-opt:disabled {
+  background: var(--surface); color: var(--muted); border-color: var(--line);
+  opacity: .65; cursor: not-allowed;
+}
+.k-style-opt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+.k-style-opt-badge { display: none; font-size: 11px; color: var(--muted); }
+.k-style-opt:disabled .k-style-opt-badge { display: inline; }
+.k-style-opt-desc { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
 #op-range-overlay {
   align-items: flex-start;          /* 顶部居中，不压暗背景 */
   padding-top: 64px;
@@ -5280,9 +5298,7 @@ body[data-theme="light"] :is(#editor-panel #cue-list, .cue-measure) {
   padding-top: 4px;
 }
 .editor-advanced-actions-grid .btn { min-width: 0; }
-/* 整轨切换按钮的文案随形态变（"整轨切换为 \k 卡拉OK" / "整轨切回颜色高亮"），
-   两句话长度不同；栅格里允许换行，别把同行另一个按钮挤出去。 */
-.editor-advanced-actions-grid #btn-k-style { white-space: normal; text-align: left; justify-content: flex-start; line-height: 1.35; }
+.editor-advanced-actions-grid #btn-k-style { justify-content: center; text-align: center; }
 
 /* ══ Material You 环境描边（仅该主题包） ══════════════════════════════
    色场来自主题的 Material 角色色，不依赖设置页被隐藏的 .sf-ambient。
