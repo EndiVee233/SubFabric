@@ -1549,37 +1549,38 @@ function saveCurrentStylePreset() {
 }
 
 /** 初稿默认样式：切回「关闭特效」时恢复中英字体、字号、颜色、高亮色与距底部距离，仅保留逐词。 */
+const DEFAULT_ASS_STYLE_FORMAT = [
+  'Name', 'Fontname', 'Fontsize', 'PrimaryColour', 'SecondaryColour', 'OutlineColour', 'BackColour',
+  'Bold', 'Italic', 'Underline', 'StrikeOut', 'ScaleX', 'ScaleY', 'Spacing', 'Angle',
+  'BorderStyle', 'Outline', 'Shadow', 'Alignment', 'MarginL', 'MarginR', 'MarginV', 'Encoding',
+];
 const DEFAULT_DRAFT_STYLE_PRESET = {
   style: {
-    format: 1,
+    kind: ASS_STYLE_PRESET_KIND,
+    version: 1,
     tracks: {
       zh: {
+        track: 'zh',
         styleName: '中文字幕',
-        fields: {
-          fontname: 'Comic Sans MS', fontsize: '65',
-          primarycolour: '&H00FFFFFF', secondarycolour: '&H00FFFFFF',
-          outlinecolour: '&H00000000', backcolour: '&H00000000',
-          bold: '-1', italic: '0', underline: '0', strikeout: '0',
-          scalex: '100', scaley: '100', spacing: '0', angle: '0',
-          borderstyle: '1', outline: '3', shadow: '2', alignment: '2',
-          marginl: '10', marginr: '10', marginv: '125', encoding: '1',
-        },
+        format: DEFAULT_ASS_STYLE_FORMAT,
+        values: [
+          '中文字幕', 'Comic Sans MS', '65', '&H00FFFFFF', '&H00FFFFFF', '&H00000000', '&H00000000',
+          '-1', '0', '0', '0', '100', '100', '0', '0', '1', '3', '2', '2', '10', '10', '125', '1',
+        ],
       },
       en: {
+        track: 'en',
         styleName: 'Default',
-        fields: {
-          fontname: 'Comic Sans MS', fontsize: '65',
-          primarycolour: '&H00FFFFFF', secondarycolour: '&H0000FFFF',
-          outlinecolour: '&H00000000', backcolour: '&H00000000',
-          bold: '-1', italic: '0', underline: '0', strikeout: '0',
-          scalex: '100', scaley: '100', spacing: '0', angle: '0',
-          borderstyle: '1', outline: '3', shadow: '3', alignment: '2',
-          marginl: '20', marginr: '20', marginv: '120', encoding: '1',
-        },
+        format: DEFAULT_ASS_STYLE_FORMAT,
+        values: [
+          'Default', 'Comic Sans MS', '65', '&H00FFFFFF', '&H0000FFFF', '&H00000000', '&H00000000',
+          '-1', '0', '0', '0', '100', '100', '0', '0', '1', '3', '3', '2', '20', '20', '120', '1',
+        ],
       },
     },
     wordColor: '#00ff00',
     kBase: '#ffffff',
+    kSweep: false,
   },
   order: 'zh-top',
 };

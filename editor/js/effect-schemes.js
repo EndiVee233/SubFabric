@@ -107,6 +107,14 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
       // 将样式行与特效快照作为同一份 ASS 自动保存。原有项目级快照仍可读取。
       doc.setScriptInfoComment(ASS_SCHEME_COMMENT, JSON.stringify(snapshot));
       selection = snapshot;
+      const project = getProject();
+      if (project) {
+        if (project.meta) project.meta.effectScheme = snapshot;
+        fetch(`/api/projects/${project.id}/effect-scheme`, {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(snapshot), signal: AbortSignal.timeout(8000),
+        }).catch(() => {});
+      }
       applyConfig(cloneConfig(snapshot.config), true, snapshot.overlayFontScale);
       saveSubtitle();
       renderPicker();

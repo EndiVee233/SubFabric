@@ -17,7 +17,7 @@ import {
   renamePresetById, newPresetId, cleanPresetName,
   STYLE_PRESET_KIND, STYLE_PRESET_BUNDLE_KIND, PRESET_STORE_KEY,
 } from './jsmod/style-preset.js';
-import { AssDoc, assStylePresetOf, applyAssStylePreset, ASS_STYLE_PRESET_KIND } from './jsmod/ass.js';
+import { AssDoc, assStylePresetOf, applyAssStylePreset, parseAssStylePreset, ASS_STYLE_PRESET_KIND } from './jsmod/ass.js';
 
 let failed = 0;
 function check(name, cond, extra) {
@@ -251,17 +251,55 @@ console.log('\n── ⑥ 摘要说清楚字体字号与特效开关 ──');
 
 console.log('\n── ⑦ 关闭特效恢复初稿默认样式 ──');
 {
+  const { normalizeEffectScheme, cloneConfig } = await import('./jsmod/postprocess.js');
   const schemeSource = fs.readFileSync(new URL('../editor/js/effect-schemes.js', import.meta.url), 'utf8');
   check('关闭特效恢复默认样式', /默认样式 · 关闭特效/.test(schemeSource)
     && /overlayFontScale:\s*1/.test(schemeSource)
     && /if \(scheme\?\.style \|\| !scheme\)/.test(schemeSource)
     && /applyStyle\(scheme \|\| null\)/.test(schemeSource));
   const mainSource = fs.readFileSync(new URL('../editor/js/main.js', import.meta.url), 'utf8');
-  check('初稿默认样式预设完整', /const DEFAULT_DRAFT_STYLE_PRESET =/.test(mainSource)
-    && /fontname:\s*'Comic Sans MS',\s*fontsize:\s*'65'/.test(mainSource)
-    && /marginv:\s*'125'/.test(mainSource)
-    && /marginv:\s*'120'/.test(mainSource)
-    && /wordColor:\s*'#00ff00'/.test(mainSource));
+  const fmtMatch = mainSource.match(/const DEFAULT_ASS_STYLE_FORMAT = (\[[\s\S]*?\]);/);
+  const presetMatch = mainSource.match(/const DEFAULT_DRAFT_STYLE_PRESET = (\{[\s\S]*?\n\});/);
+  check('提取初稿默认样式常量', !!(fmtMatch && presetMatch));
+  if (fmtMatch && presetMatch) {
+    const draftPreset = new Function(
+      'ASS_STYLE_PRESET_KIND',
+      `const DEFAULT_ASS_STYLE_FORMAT = ${fmtMatch[1]}; return (${presetMatch[1]});`
+    )(ASS_STYLE_PRESET_KIND);
+    const parsed = parseAssStylePreset(JSON.stringify(draftPreset.style));
+    check('初稿默认样式通过 parseAssStylePreset 校验', parsed.ok, parsed.error);
+
+    const modifiedAss = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+; SubFabricEffectScheme: {"id":"endivee","name":"EndiVee","config":{"enabled":true}}
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,88,&H00112233,&H00445566,&H00778899,&H00AABBCC,0,0,0,0,100,100,0,0,1,8,5,2,40,40,220,1
+Style: 中文字幕,Microsoft YaHei,92,&H00112233,&H00445566,&H00778899,&H00AABBCC,0,0,0,0,100,100,0,0,1,8,5,2,40,40,240,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`;
+    const doc = new AssDoc(modifiedAss);
+    const res = applyAssStylePreset(doc, parsed.preset, { zh: '中文字幕', en: 'Default' });
+    check('applyAssStylePreset 套用初稿默认样式成功', res.ok && res.changed === 2, JSON.stringify(res));
+    const zh = doc.getStyle('中文字幕');
+    const en = doc.getStyle('Default');
+    check('中文字幕恢复初稿默认值', zh.fontname === 'Comic Sans MS' && zh.fontsize === '65'
+      && zh.primarycolour === '&H00FFFFFF' && zh.secondarycolour === '&H00FFFFFF'
+      && zh.outline === '3' && zh.shadow === '2' && zh.marginv === '125');
+    check('英文字幕恢复初稿默认值', en.fontname === 'Comic Sans MS' && en.fontsize === '65'
+      && en.primarycolour === '&H00FFFFFF' && en.secondarycolour === '&H0000FFFF'
+      && en.outline === '3' && en.shadow === '3' && en.marginv === '120');
+    check('初稿默认 wordColor / kBase / kSweep', draftPreset.style.wordColor === '#00ff00'
+      && draftPreset.style.kBase === '#ffffff' && draftPreset.style.kSweep === false);
+  }
+  const offSnapshot = normalizeEffectScheme({ config: cloneConfig(), overlayFontScale: 1 });
+  check('关闭特效快照可被 normalizeEffectScheme 识别（不回退旧方案）',
+    offSnapshot && offSnapshot.id === '' && offSnapshot.name === '' && offSnapshot.config.enabled === false);
 }
 
 console.log('');
