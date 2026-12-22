@@ -1562,7 +1562,7 @@ export function initProjects(ctx) {
   /** 当前步骤的一句话细进度：从服务端 message 里取「下载 4% / 第 3/10 片 / 72%」这类片段。 */
   function dpStepSub(d) {
     const msg = String((d && d.message) || '');
-    const m = /(下载中?\s*\d+%|第\s*\d+\s*\/\s*\d+\s*[片段]|\d+%)/.exec(msg);
+    const m = /(下载中?\s*\d+%|已完成\s*\d+\s*\/\s*\d+\s*片|第\s*\d+\s*\/\s*\d+\s*[片段]|(?:分句|翻译)(?:第\s*)?\d+\s*\/\s*\d+\s*批|\d+%)/.exec(msg);
     return m ? m[1].replace(/\s+/g, ' ') : '';
   }
   /** 秒 → 1:23 / 1:02:03 */
@@ -1609,6 +1609,8 @@ export function initProjects(ctx) {
     // The 82–85% draft stage is weighted, so it cannot predict diarization ETA.
     // Model callback counts and worker freshness are shown in the detailed message.
     if (running && d.stage === '区分说话人中' && d.diarizeProgress) eta = null;
+    // 分片并行的语义分句/翻译等待期间百分比不反映真实耗时，避免显示失真的线性剩余时间。
+    if (running && /等待分片分句和翻译|(?:分句|翻译)第\s*\d+\/\d+\s*批/.test(String(d.message || ''))) eta = null;
     if (map.stage) map.stage.textContent = d.status === 'done' ? '阶段：完成'
       : `阶段：${dpStepName(d.failedStage || d.stage)}${d.status === 'error' ? '（失败）' : ''}`;
     if (map.elapsed) map.elapsed.textContent = elapsed > 0 ? `已用 ${dpClock(elapsed)}` : '';
@@ -1729,10 +1731,11 @@ export function initProjects(ctx) {
 
     const logEl = $('#dp-log');
     if (typeof m.log === 'string' && logEl.textContent !== m.log) {
+      const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 48;
       // 日志是多行文本：逐行剥掉时间戳前缀后过词典（服务端文案也能改）
       logEl.textContent = m.log.split('\n').map(l =>
         l.replace(/^(\[\d{2}:\d{2}:\d{2}\]\s*)([\s\S]*)$/, (all, pre, rest) => pre + t(rest))).join('\n');
-      logEl.scrollTop = logEl.scrollHeight;
+      if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
     }
     /* 任务结束收尾时才刷新主页列表 —— 而且**只在主页真的可见时**刷。
      * 这个 tick 每 1.2 秒跑一次（详情页/进度浮层在用），原来无条件调 renderList()：

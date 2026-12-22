@@ -825,6 +825,7 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
   stats.fromCheckpoint = stats.fromCheckpoint || 0;
 
   const batches = planBatches(words);
+  if (typeof o.onPlan === 'function') o.onPlan({ words: words.length, batches: batches.length });
   const asrEndCount = words.filter(w => w.asrPunct && ASR_SENT_END.has(w.asrPunct)).length;
   onLog(`切批方案：${words.length} 词 → ${batches.length} 批`
     + (asrEndCount ? `（批边界优先按 ASR 句末标点落位，共 ${asrEndCount} 处）` : '（ASR 无标点，按停顿/词数切批）'));
@@ -874,7 +875,8 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
     }
     if (onProgress) {
       const frac = (b + 1) / batches.length;
-      onProgress(frac, `语义分句中 … 批次 ${b + 1}/${batches.length}（${Math.round(frac * 100)}%）`);
+      onProgress(frac, `语义分句中 … 批次 ${b + 1}/${batches.length}（${Math.round(frac * 100)}%）`,
+        { batch: b + 1, total: batches.length, doneWords: hi, totalWords: words.length });
     }
   }
 

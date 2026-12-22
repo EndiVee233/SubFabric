@@ -122,4 +122,30 @@ const cancelled = createDraftChunkPipeline({
 cancelled.enqueue({ segments: [duplicate] }, 0, 1);
 await assert.rejects(cancelled.finish(), { name: 'AbortError' });
 
-console.log('draft-chunk-pipeline-test: overlap, FIFO, long carry, dedup, final flush, failure and cancel');
+// Verify resegWithLLM emits onPlan and batch info in onProgress.
+let planned = null;
+const batchInfos = [];
+await resegWithLLM(
+  async () => 'Okay. Keep the recognized words right there and keep going now.',
+  [cue('Okay keep the recognized words right there and keep going now', 0)],
+  (_frac, _msg, info) => { batchInfos.push(info); },
+  { onPlan: (info) => { planned = info; } },
+);
+assert.ok(planned && planned.words > 0 && planned.batches >= 1);
+assert.equal(batchInfos.length, planned.batches);
+assert.equal(batchInfos[0].batch, 1);
+assert.equal(batchInfos[0].total, planned.batches);
+
+// Verify server.js forwards (part, index, total) to post.enqueue (no NaN chunk index)
+// and project.js handles batch sub-labels, ETA suppression, and log scroll respect.
+const fs = await import('node:fs');
+const serverSrc = fs.readFileSync(new URL('../editor/server.js', import.meta.url), 'utf8');
+assert.equal((serverSrc.match(/post\.enqueue\(part, index, total\);/g) || []).length, 2);
+assert.doesNotMatch(serverSrc, /post\.enqueue\(part\);/);
+assert.match(serverSrc, /分句批次增加到/);
+assert.match(serverSrc, /已完成 ' \+ done \+ '\/' \+ total \+ ' 片，准备第 ' \+ \(done \+ 1\)/);
+const projectSrc = fs.readFileSync(new URL('../editor/js/project.js', import.meta.url), 'utf8');
+assert.match(projectSrc, /等待分片分句和翻译\|\(\?:分句\|翻译\)第/);
+assert.match(projectSrc, /const nearBottom = logEl\.scrollHeight - logEl\.scrollTop - logEl\.clientHeight < 48;/);
+
+console.log('draft-chunk-pipeline-test: overlap, FIFO, long carry, dedup, final flush, failure, cancel, plan/progress & NaN guard');

@@ -9686,8 +9686,60 @@ function startPrepare(id, videoPath, mode) {
     const terms = asrTerms().terms;
     const splitOnComma = resegSplitOnComma();
     const debugFile = path.join(projDir(id), 'llm-debug.jsonl');
-    const phase = { reseg: '语义分句', translate: '翻译', done: '翻译批次结束' };
     const log = message => pushDraftLog(id, message);
+    const countPartWords = (part) => {
+      let n = 0;
+      for (const s of (part?.segments || [])) {
+        if (Array.isArray(s.words) && s.words.length) n += s.words.length;
+        else {
+          const txt = String(s.text || '').trim();
+          if (txt) n += txt.split(/\s+/).filter(Boolean).length;
+        }
+      }
+      return n;
+    };
+    let chunksTotal = 0;
+    let chunksRecognized = 0;
+    let chunksDone = 0;
+    let resegBatchesTotal = 0;
+    let resegBatchesDone = 0;
+    let transBatchesTotal = 0;
+    let transBatchesDone = 0;
+    let currentChunk = 0;
+    let currentStep = '';
+    const chunkWordsMap = new Map();
+    const totalLabel = () => chunksTotal ? `/${chunksTotal}` : '';
+    const job = { controller, rawParts: [], waitingForPost: false };
+    const updateStatus = () => {
+      if (!job.waitingForPost) return;
+      const totChunks = Math.max(chunksTotal, currentChunk, 1);
+      const chunkText = currentChunk ? `第 ${currentChunk}/${totChunks} 片` : `已完成 ${chunksDone}/${totChunks} 片`;
+      const parts = [chunkText];
+      let pct = 76;
+      if (currentStep === 'translate' && transBatchesTotal > 0) {
+        parts.push(`翻译第 ${transBatchesDone}/${transBatchesTotal} 批`);
+        pct = 76 + Math.round((chunksDone / totChunks) * 6);
+      } else if (resegBatchesTotal > 0) {
+        const left = Math.max(0, resegBatchesTotal - resegBatchesDone);
+        parts.push(`分句第 ${resegBatchesDone}/${resegBatchesTotal} 批（还剩 ${left} 批）`);
+        pct = 76 + Math.round((resegBatchesDone / Math.max(1, resegBatchesTotal)) * 6);
+      } else {
+        parts.push('准备分句和翻译…');
+      }
+      if (chunksDone < totChunks && chunksTotal > 0) {
+        parts.push(`剩余 ${Math.max(0, chunksTotal - chunksDone)} 片`);
+      }
+      setDraft(id, { stage: STAGE.reseg, progress: Math.min(82, Math.max(76, pct)), message: parts.join(' · ') });
+    };
+    const recordRecognized = (part, index, total) => {
+      const idx = Number.isInteger(index) ? index : chunksRecognized;
+      if (Number.isInteger(total) && total > 0) chunksTotal = total;
+      const words = countPartWords(part);
+      chunkWordsMap.set(idx, words);
+      chunksRecognized = Math.max(chunksRecognized + 1, idx + 1);
+      const tag = chunksTotal ? `（已识别 ${chunksRecognized}/${chunksTotal} 片）` : '';
+      log(`第${idx + 1}个分片识别完成 ${words}词${tag}`);
+    };
     /* 分片断点（reseg-chunks.json）：按「片号 → 该片的批」存。
      * 为什么需要：分片 reseg 以前没有任何检查点，一旦某片失败（或服务重启）
      * 这一片的十几批全部作废，重跑要再来一遍；而整篇 reseg 是有检查点的，
@@ -9698,54 +9750,95 @@ function startPrepare(id, videoPath, mode) {
     const queue = asrChunks.createDraftChunkPipeline({
       signal,
       onPhase(index, step) {
-        log(`[分片并行] 第 ${index + 1} 片 · ${phase[step]}`);
+        const idx = Number.isInteger(index) ? index : 0;
+        currentChunk = idx + 1;
+        currentStep = step;
+        if (step === 'done') {
+          chunksDone++;
+          const left = chunksTotal ? `，剩余 ${Math.max(0, chunksTotal - chunksDone)} 片` : '';
+          log(`第${idx + 1}${totalLabel()}个分片处理完成（分句与翻译已完成${left}）`);
+        }
+        updateStatus();
       },
       async reseg(input, index, keepTail) {
+        const idx = Number.isInteger(index) ? index : 0;
         if (terms.length) glossaryRepair.repairSegments(input, terms);
         if (confMode === 'off') stripConfidence(input);
         let carry = [];
         const onCarry = keepTail ? tail => { carry = tail; } : undefined;
-        const key = String(index);
+        const key = String(idx);
         const loadCheckpoint = () => readChunkCk()[key] || null;
-        const saveCheckpoint = (idx, pairs, meta) => {
+        const saveCheckpoint = (bIdx, pairs, meta) => {
           try {
             const all = readChunkCk();
             const ck = all[key] || {};
             if (ck.words !== meta.words || ck.sig !== meta.sig) { ck.words = meta.words; ck.sig = meta.sig; ck.batches = {}; }
             ck.batches = ck.batches || {};
-            ck.batches[String(idx)] = pairs;
+            ck.batches[String(bIdx)] = pairs;
             ck.total = meta.total; ck.model = cfg.model; ck.updatedAt = new Date().toISOString();
             all[key] = ck;
             fs.writeFileSync(ckPath + '.tmp', JSON.stringify(all));
             fs.renameSync(ckPath + '.tmp', ckPath);
           } catch {}
         };
+        const onPlan = ({ words, batches }) => {
+          resegBatchesTotal += batches;
+          const recognizedW = chunkWordsMap.get(idx) ?? words;
+          if (idx === 0) {
+            log(`第1个分片分句批次 ${resegBatchesTotal}批（${recognizedW}词） 目前${resegBatchesDone}/${resegBatchesTotal}`);
+          } else {
+            log(`第${idx + 1}个分片识别完成 ${recognizedW}词 分句批次增加到${resegBatchesTotal} 目前${resegBatchesDone}/${resegBatchesTotal}`);
+          }
+          updateStatus();
+        };
+        const onProgress = (_frac, _msg, info) => {
+          resegBatchesDone++;
+          const b = info?.batch ?? 0;
+          const t = info?.total ?? 0;
+          const left = Math.max(0, resegBatchesTotal - resegBatchesDone);
+          log(`第${idx + 1}${totalLabel()}个分片 分句第${b}/${t}批（总进度 ${resegBatchesDone}/${resegBatchesTotal}，还剩 ${left}批）`);
+          updateStatus();
+        };
+        const resegLog = (m) => {
+          if (/^(切批方案：|批次 \d+\/\d+ 完成（累计 )/.test(String(m || ''))) return;
+          log(`[第${idx + 1}${totalLabel()}片] ${m}`);
+        };
         const segments = await resegMod.resegWithLLM(
           (messages, options) => llmChat(cfg, messages, { ...options, debugFile, signal }).then(r => r.content),
-          input, null,
-          { extreme: draft.extremeReseg === true, splitOnComma, signal, onLog: log, onCarry, prompt: cfg.resegPrompt,
+          input, onProgress,
+          { extreme: draft.extremeReseg === true, splitOnComma, signal, onLog: resegLog, onPlan, onCarry, prompt: cfg.resegPrompt,
             model: cfg.model, loadCheckpoint, saveCheckpoint });
         if (confMode !== 'off') carryConfidence(input, segments.concat(carry));
         return { segments, carry };
       },
-      async translate(prefix, rows) {
+      async translate(prefix, rows, index) {
         if (!cfg.autoTranslate && !readMeta(id)?.draft?.translateQueued) return;
+        const idx = Number.isInteger(index) ? index : 0;
         const all = prefix.concat(rows);
         const lines = all.map(s => s.zh || '');
         const first = prefix.length;
         const batchSize = transBatchSize(cfg);
+        const chunkTransTotal = Math.ceil(rows.length / batchSize);
+        transBatchesTotal += chunkTransTotal;
+        log(`第${idx + 1}${totalLabel()}个分片 开始翻译（本片 ${chunkTransTotal}批，翻译批次增加到 ${transBatchesTotal}，目前 ${transBatchesDone}/${transBatchesTotal}）`);
+        updateStatus();
+        let localBatch = 0;
         for (let start = 0; start < rows.length; start += batchSize) {
           signal.throwIfAborted();
+          localBatch++;
           const idxs = rows.slice(start, start + batchSize).map((_, i) => first + start + i);
           const result = await translateBatch(cfg, all, idxs, 0, debugFile, null, lines, signal);
-          if (result.texts) idxs.forEach((idx, i) => { lines[idx] = all[idx].zh = result.texts[i]; });
-          else log('[分片并行] 翻译批次失败：' + result.err);
+          if (result.texts) idxs.forEach((rowIdx, i) => { lines[rowIdx] = all[rowIdx].zh = result.texts[i]; });
+          else log(`第${idx + 1}${totalLabel()}个分片 翻译第${localBatch}/${chunkTransTotal}批失败：${result.err}`);
+          transBatchesDone++;
+          log(`第${idx + 1}${totalLabel()}个分片 翻译第${localBatch}/${chunkTransTotal}批（总进度 ${transBatchesDone}/${transBatchesTotal}）`);
+          updateStatus();
         }
       },
     });
     /* rawParts 收的是**每片识别原样**（不经过分句/翻译）。分片里的分句失败时，
      * 靠它把这份识别结果落盘并降级成整篇分句 —— 否则 1 小时的识别白跑。 */
-    const job = { ...queue, controller, rawParts: [] };
+    Object.assign(job, queue, { recordRecognized, updateStatus });
     draftChunkPosts.set(id, job);
     return job;
   }
@@ -9969,14 +10062,16 @@ function startPrepare(id, videoPath, mode) {
       waitBetweenMs: () => asrChunks.randomWaitMs(),          // 云端: 片间 10~15 秒随机
       /* 同时留一份识别原样：分片里的分句失败时要能降级成整篇分句，
        * 不能把这一小时的识别结果一起丢掉（见 finishAsr 的 catch）。 */
-      onPart: part => {
+      onPart: (part, index, total) => {
         const post = draftChunkPosts.get(id);
         if (!post) return;
         post.rawParts.push(part);
-        post.enqueue(part);
+        post.recordRecognized?.(part, index, total);
+        post.enqueue(part, index, total);
       },
       onProgress: (done, total) => setDraft(id, {
-        stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45), message: '第 ' + done + '/' + total + ' 片识别中 …',
+        stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45),
+        message: done < total ? ('已完成 ' + done + '/' + total + ' 片，准备第 ' + (done + 1) + ' 片…') : ('已识别 ' + done + '/' + total + ' 片'),
       }),
       runOne: async (c) => {
         const mp3 = path.join(os.tmpdir(), 'ss-chunk-' + process.pid + '-' + c.index + '-' + Date.now().toString(36) + '.mp3');
@@ -10015,14 +10110,16 @@ function startPrepare(id, videoPath, mode) {
       chunks: o.plan, log: lg, waitBetweenMs: null,            // 本地: 片间不等候
       /* 同时留一份识别原样：分片里的分句失败时要能降级成整篇分句，
        * 不能把这一小时的识别结果一起丢掉（见 finishAsr 的 catch）。 */
-      onPart: part => {
+      onPart: (part, index, total) => {
         const post = draftChunkPosts.get(id);
         if (!post) return;
         post.rawParts.push(part);
-        post.enqueue(part);
+        post.recordRecognized?.(part, index, total);
+        post.enqueue(part, index, total);
       },
       onProgress: (done, total) => setDraft(id, {
-        stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45), message: '第 ' + done + '/' + total + ' 片识别中 …',
+        stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45),
+        message: done < total ? ('已完成 ' + done + '/' + total + ' 片，准备第 ' + (done + 1) + ' 片…') : ('已识别 ' + done + '/' + total + ' 片'),
       }),
       runOne: async (c) => {
         checkAsrOwner(id);
@@ -10542,7 +10639,9 @@ function startPrepare(id, videoPath, mode) {
         if (deletedProjects.has(id) || shuttingDown) return;
         releaseDraftAsrSlot(id);
         const signal = chunkPost.controller.signal;
+        chunkPost.waitingForPost = true;
         setDraft(id, { stage: STAGE.reseg, progress: 76, message: '等待分片分句和翻译…' });
+        chunkPost.updateStatus?.();
         try {
           const segments = await chunkPost.finish();
           signal.throwIfAborted();
