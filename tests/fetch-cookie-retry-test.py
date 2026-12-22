@@ -95,6 +95,20 @@ class CookieRetryTest(unittest.TestCase):
         self.assertFalse(cli.youtube_bot_check_error(other))
         self.assertEqual(cli.friendly_fetch_error(other, 'youtube'), 'RuntimeError: HTTP Error 404: Not Found')
 
+    def test_enables_ejs_remote_component_with_js_runtime(self):
+        fake = FakeYtdlp(failure='')
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()), \
+                patch.object(cli.ytdlp_mod, 'ensure', return_value=(True, '')), \
+                patch.object(cli.ytdlp_mod, 'require', return_value=fake), \
+                patch.object(cli.ytdlp_mod, 'installed_version', return_value='test'), \
+                patch.object(cli, 'find_js_runtimes', return_value=[('node', 'node')]), \
+                patch.object(cli, '_runtime_version', return_value='22.22.2'), \
+                patch.object(cli, 'find_ffmpeg', return_value=None):
+            code = cli.main(['--url', 'https://youtu.be/fixture', '--out', root, '--simulate'])
+            self.assertEqual(code, 0)
+            self.assertEqual(fake.calls[0].get('remote_components'), ['ejs:github'])
+            self.assertEqual(fake.calls[0].get('js_runtimes'), {'node': {'path': 'node'}})
+
 
 if __name__ == '__main__':
     unittest.main()

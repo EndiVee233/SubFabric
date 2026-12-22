@@ -413,9 +413,10 @@ def main(argv=None) -> int:
             log("ffmpeg: " + ff)
         if js_runtimes:
             opts["js_runtimes"] = {name: {"path": p} for name, p in js_runtimes}
+            opts["remote_components"] = ["ejs:github"]
             desc = "、".join(
                 ("%s %s" % (name, _runtime_version(name, p))).strip() for name, p in js_runtimes)
-            log("JS 运行时: " + desc + "（YouTube 完整格式解析已启用）")
+            log("JS 运行时: " + desc + "（YouTube 完整格式解析与挑战求解组件已启用）")
         else:
             log("未找到 JavaScript 运行时（Node.js / Deno / Bun）：YouTube 会退回兼容客户端，"
                 "个别高清格式可能缺失；安装 Node.js 或 Deno 后自动启用完整解析")
