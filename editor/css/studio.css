@@ -3849,6 +3849,11 @@ body.sf-studio { background:var(--bg); color:var(--text); font-size:13px; }
 .sf-eyebrow { font-size:9px; letter-spacing:.12em; opacity:.75; margin-bottom:12px; }.sf-resume h2 { font-size:21px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }.sf-resume p:not(.sf-eyebrow) { font-size:11px; margin:10px 0 16px; }.sf-resume .btn { font-size:11px; }
 .sf-orbit { width:110px; height:148px; justify-self:center; align-self:center; border:0; border-radius:999px; background:var(--tertiary-container); color:var(--text); transform:rotate(40deg); cursor:pointer; transition:transform .3s var(--sf-spring); }.sf-orbit>span { display:flex; flex-direction:column; align-items:center; transform:translate(-3px,-4px) rotate(-40deg); }.sf-orbit b { font-size:38px; font-weight:400; }.sf-orbit small { font-size:11px; }.sf-orbit:hover { transform:rotate(40deg) scale(1.04); }.sf-orbit:hover>span { transform:translate(-3px,-4px) rotate(-40deg); }.sf-orbit:active { transform:rotate(40deg) scale(.96); }.sf-orbit:active>span { transform:translate(-3px,-4px) rotate(-40deg); }
 .sf-studio .home-toolbar { margin:18px 0; }.sf-studio .home-toolbar .home-toolbar-btns { display:flex; gap:8px; }.sf-studio .home-list-title { font-size:13px; font-weight:500; }
+/* 侧栏已常驻「设置」，工作台页头已有统一「返回项目」；隐藏重复按钮，保留 DOM 供旧测试与无侧栏模式兼容。 */
+.sf-studio #btn-settings,
+.sf-studio #detail-cancel,
+.sf-studio #dp-close,
+.sf-studio #np-cancel { display: none; }
 /* Material You 主页：复刻上一版稿件库的三段式 hero，并保留明暗模式下的 Material 令牌。 */
 .sf-studio[data-theme-pack="material-you"] .dashboard-view { background: transparent; }
 .sf-studio[data-theme-pack="material-you"] .dashboard-view[data-home-mode="material"] .dashboard-inner { display: none; }
