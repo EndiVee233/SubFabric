@@ -2400,10 +2400,13 @@ function setAss(text, name, options = {}) {
    * 这里只**报**不自动改：怎么修取决于内容，猜着改比报出来更危险。
    * 提示里给出条数，用户就知道该不该用导出包/备份回退。 */
   {
-    const blankWordRows = state.kar.rows.filter(r =>
-      r.en && !r.en.words.length && !String(r.en.text || '').trim());
+    const isEmptyEn = r => r.en && !r.en.words.length && !String(r.en.text || '').trim();
+    const blankWordRows = state.kar.rows.filter(isEmptyEn);
+    const blankTimes = new Set(blankWordRows.map(r =>
+      `${Number(r.en.start).toFixed(3)}|${Number(r.en.end).toFixed(3)}`));
     const enInZhRows = state.kar.rows.filter(r =>
       r.zh && !r.zh.words.length
+      && (isEmptyEn(r) || blankTimes.has(`${Number(r.zh.start).toFixed(3)}|${Number(r.zh.end).toFixed(3)}`))
       && /^[A-Za-z]/.test(String(r.zh.text || '').trim())
       && !/[\u3400-\u9fff]/.test(String(r.zh.text || '')));
     if (blankWordRows.length || enInZhRows.length) {

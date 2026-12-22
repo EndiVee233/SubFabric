@@ -145,5 +145,33 @@ console.log('\n== ⑥ 摘要文案 ==');
   ok(repairSummary({ damaged: false }, null) === '', '无损坏时不产出文案');
 }
 
+// ── ⑦ 编辑器健康检查：英文人名/语气词不误报为逐词损坏 ──
+{
+  const fs = await import('node:fs');
+  const mainSrc = fs.readFileSync(new URL('../editor/js/main.js', import.meta.url), 'utf8');
+  const blockMatch = mainSrc.match(/const isEmptyEn = r =>[\s\S]*?const enInZhRows = state\.kar\.rows\.filter\([\s\S]*?\);/);
+  ok(!!blockMatch, 'main.js 健康检查包含 isEmptyEn 关联判定');
+  if (blockMatch) {
+    const evalHealth = (rows) => new Function('state', `${blockMatch[0]} return { blankWordRows, enInZhRows };`)({ kar: { rows } });
+    // 正常初稿：中文行有纯英文专有名词/感叹词，但英文逐词行完整
+    const healthy = evalHealth([
+      { zh: { start: 0, end: 1.5, text: 'OK', words: [] }, en: { start: 0, end: 1.5, text: 'Okay.', words: [{ text: 'Okay.' }] } },
+      { zh: { start: 2, end: 4, text: 'Sword4000', words: [] }, en: { start: 2, end: 4, text: 'Sword4000', words: [{ text: 'Sword4000' }] } },
+    ]);
+    ok(healthy.blankWordRows.length === 0 && healthy.enInZhRows.length === 0, '正常初稿英文人名/感叹词不误报损坏');
+    // 真损坏：同时间戳英文行为空，英文落入中文行
+    const damaged = evalHealth([
+      { zh: { start: 0, end: 1.5, text: 'and in the end', words: [] }, en: { start: 0, end: 1.5, text: '', words: [] } },
+    ]);
+    ok(damaged.blankWordRows.length === 1 && damaged.enInZhRows.length === 1, '真损坏仍被准确报出');
+    // 拆行真损坏：空英文行与纯英文中文行未配对但时间戳相同
+    const splitDamaged = evalHealth([
+      { zh: { start: 5, end: 6.2, text: 'and then he fell', words: [] }, en: null },
+      { zh: null, en: { start: 5, end: 6.2, text: '', words: [] } },
+    ]);
+    ok(splitDamaged.blankWordRows.length === 1 && splitDamaged.enInZhRows.length === 1, '拆行但同时间戳的真损坏仍被准确报出');
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

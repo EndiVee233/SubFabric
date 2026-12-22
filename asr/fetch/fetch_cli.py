@@ -190,6 +190,21 @@ def browser_cookie_error(exc):
             or ("cookie" in message and ("database is locked" in message or "app-bound" in message)))
 
 
+def youtube_bot_check_error(exc):
+    message = str(exc).lower()
+    return ("sign in to confirm" in message and "not a bot" in message)
+
+
+def friendly_fetch_error(exc, site):
+    if site == "youtube" and youtube_bot_check_error(exc):
+        return (
+            "YouTube 触发了登录或人机验证（游客 Cookie 无法通过此校验）。"
+            "请在「设置 → 下载与登录」导入自己已登录的 YouTube cookies.txt，"
+            "或更换网络/代理节点后重试；也可以先在「设置 → 前置」更新 yt-dlp。"
+        )
+    return "%s: %s" % (type(exc).__name__, exc)
+
+
 def extract_with_cookie_retry(yt_dlp, opts, url, download):
     """浏览器数据库被锁/不能解密时，为公开 YouTube 资源尝试一次未登录解析。"""
     try:
@@ -417,7 +432,7 @@ def main(argv=None) -> int:
         try:
             info, cookie_warning = extract_with_cookie_retry(yt_dlp, opts, url, not a.simulate)
         except Exception as exc:
-            emit({"type": "error", "msg": "%s: %s" % (type(exc).__name__, exc)})
+            emit({"type": "error", "msg": friendly_fetch_error(exc, site)})
             return 4
 
         if info is None:

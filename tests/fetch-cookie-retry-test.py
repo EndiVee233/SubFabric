@@ -83,6 +83,18 @@ class CookieRetryTest(unittest.TestCase):
             self.assertFalse(any(e['type'] == 'error' for e in events))
             self.assertTrue(next(e for e in events if e['type'] == 'done')['meta']['cookieWarning'])
 
+    def test_youtube_bot_check_error_message(self):
+        exc = RuntimeError("ERROR: [youtube] bvNEkUYBCZg: Sign in to confirm you're not a bot.")
+        self.assertTrue(cli.youtube_bot_check_error(exc))
+        msg = cli.friendly_fetch_error(exc, 'youtube')
+        self.assertIn('cookies.txt', msg)
+        self.assertIn('下载与登录', msg)
+        self.assertIn('游客 Cookie 无法通过', msg)
+        self.assertEqual(cli.friendly_fetch_error(exc, 'bilibili'), 'RuntimeError: ' + str(exc))
+        other = RuntimeError('HTTP Error 404: Not Found')
+        self.assertFalse(cli.youtube_bot_check_error(other))
+        self.assertEqual(cli.friendly_fetch_error(other, 'youtube'), 'RuntimeError: HTTP Error 404: Not Found')
+
 
 if __name__ == '__main__':
     unittest.main()
