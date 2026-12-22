@@ -1678,7 +1678,7 @@ export function initProjects(ctx) {
       });
       const m = await r.json();
       if (!r.ok) { toast(m.error || '重试失败', 4600); return; }
-      const from = m.from === 'translate' ? '翻译' : (m.from === 'asr' ? '语音识别' : (m.from === 'reseg' ? '语义分句' : '音频提取'));
+      const from = m.from === 'translate' ? '翻译' : (m.from === 'asr' ? '语音识别' : (m.from === 'reseg' ? '语义分句' : (m.from === 'fetch' ? '下载' : '音频提取')));
       toast('已从「' + from + '」继续，已完成的进度不会丢', 4200);
       startDp();
     } catch (e) { toast('重试失败: ' + e.message, 3600); }

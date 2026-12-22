@@ -113,7 +113,10 @@ try {
   assert.match(exportJs, /querySelectorAll\('\.sf-ev-step'\)[\s\S]*?hidden = true/);
   const css = fs.readFileSync(path.join(editor, 'css/studio.css'), 'utf8');
   assert.match(css, /#tab-settings \.settings-list #set-video-download-row \.setting-val \{[^}]*white-space:normal;[^}]*overflow-wrap:anywhere;/);
-  console.log('online-fetch: 默认关闭、在线音频/完整视频导入、下载状态、换行与绑定本地视频切轨契约通过');
+  const serverJs = fs.readFileSync(path.join(editor, 'server.js'), 'utf8');
+  assert.match(serverJs, /if \(!input && meta\.draft\.fetch\?\.url\) \{/);
+  assert.match(ui, /m\.from === 'fetch' \? '下载' : '音频提取'/);
+  console.log('online-fetch: 默认关闭、在线音频/完整视频导入、下载状态、换行、下载失败重试与绑定本地视频切轨契约通过');
 } finally {
   await server.close();
 }

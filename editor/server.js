@@ -9053,9 +9053,14 @@ function startPrepare(id, videoPath, mode) {
       return { ok: true, from: 'asr' };
     }
     const input = projectAudioInput(meta) || (meta.video?.path && fs.existsSync(meta.video.path) ? meta.video.path : '');
-    if (!input && meta.draft.fetch?.audioOnly) {
+    if (!input && meta.draft.fetch?.url) {
       draftJobs.add(id);
-      setDraft(id, { status: 'running', stage: FETCH_STAGE, progress: 1, message: '准备重新下载音频…', error: null, failedStage: '' });
+      const isAudioOnly = !!meta.draft.fetch.audioOnly;
+      setDraft(id, {
+        status: 'running', stage: FETCH_STAGE, progress: 1,
+        message: isAudioOnly ? '准备重新下载音频…' : '准备下载…',
+        error: null, failedStage: '',
+      });
       safeDraftStep(id, () => startFetchJob(id, { ...meta.draft.fetch, wordLevel, align: meta.draft.align }));
       return { ok: true, from: 'fetch' };
     }
