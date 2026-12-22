@@ -943,6 +943,10 @@ select.btn option { background: var(--bg-3); color: var(--text-0); }
 #tab-settings .settings-list .setting-row .setting-name { flex:0 1 92px; width:auto; min-width:56px; }
 #tab-settings .settings-list .setting-row .range { flex:1 1 0; width:auto; min-width:44px; }
 #tab-settings .settings-list .setting-row .setting-val { flex:0 0 auto; width:auto; min-width:52px; white-space:nowrap; }
+#tab-settings .settings-list #set-video-download-row .setting-val {
+  flex:1 1 100%; width:auto; min-width:0; max-width:100%;
+  text-align:left; white-space:normal; overflow-wrap:anywhere; word-break:break-word; line-height:1.5;
+}
 /* 中英上下顺序的判定说明独占一行，避免和下拉框挤在同一行被折成两行。 */
 #tab-settings .ass-order-row { flex-wrap:wrap; }
 #tab-settings #ass-style-order-val {

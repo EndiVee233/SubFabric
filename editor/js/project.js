@@ -499,6 +499,7 @@ export function initProjects(ctx) {
     }
     detailName.value = project.name || '';
     $('#detail-video').textContent = project.fetching ? '正在下载…'
+      : project.videoExists && project.video?.name ? project.video.name
       : project.playbackSource?.title || (project.playbackSource && '在线播放') || project.video?.name || '未关联视频';
     $('#detail-subtitle').textContent = (project.subtitle && project.subtitle.name) || '尚无字幕';
     $('#detail-format').textContent = String((project.subtitle && project.subtitle.format) || (project.draft ? '初稿' : '—')).toUpperCase();
@@ -1181,6 +1182,40 @@ export function initProjects(ctx) {
       `项目「${m.name}」没有本地视频，也没有可用的在线播放源。\n请导入视频，或在右侧「设置 → 导入与音频 → 在线播放源」中输入链接。\n\n字幕和波形不受影响。`,
       '导入视频', '暂不', () => pickVideoForProject());
   }
+  async function bindVideoFile(file) {
+    const project = state.project;
+    if (!project || !file) return false;
+    toast('正在上传并关联视频…', 6000);
+    try {
+      const up = await fetch('/api/upload-video?name=' + encodeURIComponent(file.name), {
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file
+      });
+      const um = await up.json().catch(() => ({}));
+      if (!up.ok || !um.path) { toast('视频上传失败: ' + (um.error || up.status), 5000); return false; }
+      if (state.project !== project) return false;
+      const r = await fetch(`/api/projects/${project.id}/relink`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoPath: um.path })
+      });
+      const m2 = await r.json().catch(() => ({}));
+      if (state.project !== project) return false;
+      if (!r.ok) { toast(m2.error || '重新关联失败', 3600); return false; }
+      project.meta = m2;
+      project.media = { onlineTrack: '', audioOnly: false };
+      video.pause();
+      setPlaybackAudioMode(null, false);
+      stopVideoDownloadPolling();
+      syncPlaybackSourceField(m2);
+      loadVideoUrl('/api/media?path=' + encodeURIComponent(um.path), um.name || file.name || 'video');
+      syncAudioModeUI(m2);
+      handlePrepare(m2);
+      toast('视频已关联: ' + (um.name || file.name || ''), 3000);
+      return true;
+    } catch (e) {
+      if (state.project === project) toast('视频关联失败: ' + ((e && e.message) || e), 5000);
+      return false;
+    }
+  }
   async function pickVideoForProject() {
     const project = state.project;
     if (!project) return;
@@ -1189,25 +1224,7 @@ export function initProjects(ctx) {
        层级也不属于浏览器。代价是视频要复制一份进程序目录（下面的 upload-video）。 */
     const f = await browserPickVideo();
     if (!f) return;
-    toast('正在上传视频…', 6000);
-    const up = await fetch('/api/upload-video?name=' + encodeURIComponent(f.name), {
-      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f
-    });
-    const um = await up.json().catch(() => ({}));
-    if (!up.ok || !um.path) { toast('视频上传失败: ' + (um.error || up.status), 5000); return; }
-    const pick = { path: um.path, name: um.name };
-    if (state.project !== project) return;
-    const r = await fetch(`/api/projects/${project.id}/relink`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ videoPath: pick.path })
-    });
-    const m2 = await r.json();
-    if (state.project !== project) return;
-    if (!r.ok) { toast(m2.error || '重新关联失败', 3600); return; }
-    state.project.meta = m2;
-    loadVideoUrl('/api/media?path=' + encodeURIComponent(pick.path), pick.name || 'video');
-    handlePrepare(m2);
-    toast('视频已重新关联: ' + (pick.name || ''), 3000);
+    await bindVideoFile(f);
   }
 
   /* ─────────── 主界面(项目列表) ─────────── */
@@ -7315,6 +7332,7 @@ async function renderAsrModels(providedStatus = null) {
     openProject, detachProject, flushSave, saveNow,
     flushHotwordSettings,
     applyHash,
+    bindVideoFile,
     scheduleSave,                                    // main.js 在数据变化后调
     getProject: () => state.project
   };

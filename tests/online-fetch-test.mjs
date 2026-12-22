@@ -103,7 +103,17 @@ try {
   assert.match(ui, /const available = !!m\?\.playbackSource && !m\?\.videoExists/);
   assert.match(ui, /if \(m\.videoExists \|\| !m\.playbackSource\)/);
   assert.match(ui, /onlineOnly: !!\$\('#np-online-fetch'\)\?\.checked/);
-  console.log('online-fetch: 默认关闭、在线音频/完整视频导入、下载状态与播放源回退契约通过');
+  assert.match(ui, /async function bindVideoFile\(file\)/);
+  assert.match(ui, /project\.media = \{ onlineTrack: '', audioOnly: false \}/);
+  assert.match(ui, /bindVideoFile,/);
+  const mainJs = fs.readFileSync(path.join(editor, 'js/main.js'), 'utf8');
+  assert.match(mainJs, /if \(!streaming\) setPlaybackAudioMode\(null, false\)/);
+  assert.match(mainJs, /Projects\.bindVideoFile\(file\)/);
+  const exportJs = fs.readFileSync(path.join(editor, 'js/export-video.js'), 'utf8');
+  assert.match(exportJs, /querySelectorAll\('\.sf-ev-step'\)[\s\S]*?hidden = true/);
+  const css = fs.readFileSync(path.join(editor, 'css/studio.css'), 'utf8');
+  assert.match(css, /#tab-settings \.settings-list #set-video-download-row \.setting-val \{[^}]*white-space:normal;[^}]*overflow-wrap:anywhere;/);
+  console.log('online-fetch: 默认关闭、在线音频/完整视频导入、下载状态、换行与绑定本地视频切轨契约通过');
 } finally {
   await server.close();
 }

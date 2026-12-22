@@ -344,6 +344,7 @@ export async function openExportVideoDialog(projectId) {
     if (cb) cb.checked = savedKinds.includes(k);
   }
   $('sf-ev-progress').hidden = true;
+  for (const stepEl of el.querySelectorAll('.sf-ev-step')) stepEl.hidden = true;
   $('sf-ev-notes').hidden = true;
   $('sf-ev-outputs').hidden = true;
   $('sf-ev-out-list').innerHTML = '';

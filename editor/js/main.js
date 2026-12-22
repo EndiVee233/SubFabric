@@ -460,6 +460,7 @@ async function uploadWaveform(file) {
 /* ═══════════ 视频加载 ═══════════ */
 function loadVideoUrl(url, name, streaming = false) {
   ++waveLoadGen;
+  if (!streaming) setPlaybackAudioMode(null, false);
   // 换视频源前, 释放上一个已确定不再使用的 blob URL(本地文件用完后防泄漏); 同一 URL 不重复 revoke
   const old = state.videoUrl;
   if (old && old !== url && String(old).startsWith('blob:')) URL.revokeObjectURL(old);
@@ -476,6 +477,10 @@ function loadVideoUrl(url, name, streaming = false) {
 }
 
 function loadVideoFile(file) {
+  if (state.project && typeof Projects?.bindVideoFile === 'function') {
+    void Projects.bindVideoFile(file);
+    return;
+  }
   loadVideoUrl(URL.createObjectURL(file), file.name);
   // 本地文件: 流式上传到服务端临时文件提取波形, 用完立即删除(服务端不保存视频)
   uploadWaveform(file);
