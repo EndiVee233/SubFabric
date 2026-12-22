@@ -1185,7 +1185,7 @@ export function initProjects(ctx) {
   async function bindVideoFile(file) {
     const project = state.project;
     if (!project || !file) return false;
-    toast('正在上传并关联视频…', 6000);
+    toast('正在上传视频…', 6000);
     try {
       const up = await fetch('/api/upload-video?name=' + encodeURIComponent(file.name), {
         method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file
@@ -1209,7 +1209,7 @@ export function initProjects(ctx) {
       loadVideoUrl('/api/media?path=' + encodeURIComponent(um.path), um.name || file.name || 'video');
       syncAudioModeUI(m2);
       handlePrepare(m2);
-      toast('视频已关联: ' + (um.name || file.name || ''), 3000);
+      toast('视频已重新关联: ' + (um.name || file.name || ''), 3000);
       return true;
     } catch (e) {
       if (state.project === project) toast('视频关联失败: ' + ((e && e.message) || e), 5000);

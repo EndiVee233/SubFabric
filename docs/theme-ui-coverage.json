@@ -1391,7 +1391,7 @@
     },
     {
       "file": "editor/js/project.js",
-      "sha256": "9f6b020d093ab8f723564fe54e4d099a4a15f0ee86b755f4c37e8a7c04ceb857",
+      "sha256": "f66f6dfa68cd37724d3c8cc9df8b2ba4f1abfd8cd1e9546845b2d9eb111ce45c",
       "ids": [],
       "dynamicIds": [
         "${esc(a.id)}",
