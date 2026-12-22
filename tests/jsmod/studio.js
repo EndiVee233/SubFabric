@@ -1837,10 +1837,10 @@ function saveYoutubeFollows() {
 
 ytFollowAdd?.addEventListener('click', () => appendYoutubeFollow().focus());
 window.addEventListener('sf-settings-panel-shown', event => {
-  if (event.detail?.panel?.id === 'st-panel-theme') loadYoutubeFollows();
+  if (event.detail?.panel?.id === 'st-panel-follows') loadYoutubeFollows();
 });
 function maybeLoadYoutubeFollows() {
-  if (location.hash === '#/settings' && !$('st-panel-theme')?.hidden) loadYoutubeFollows();
+  if (location.hash === '#/settings' && !$('st-panel-follows')?.hidden) loadYoutubeFollows();
 }
 window.addEventListener('hashchange', maybeLoadYoutubeFollows);
 maybeLoadYoutubeFollows();

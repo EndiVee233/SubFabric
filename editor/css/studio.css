@@ -3851,6 +3851,10 @@ body.sf-studio { background:var(--bg); color:var(--text); font-size:13px; }
 .sf-studio .home-toolbar { margin:18px 0; }.sf-studio .home-toolbar .home-toolbar-btns { display:flex; gap:8px; }.sf-studio .home-list-title { font-size:13px; font-weight:500; }
 /* 侧栏已常驻「设置」，工作台页头已有统一「返回项目」；隐藏重复按钮，保留 DOM 供旧测试与无侧栏模式兼容。 */
 .sf-studio #btn-settings,
+.sf-studio #btn-batch-draft,
+.sf-studio [data-mu-action="batch"],
+.sf-studio [data-mu-action="settings"],
+.sf-studio .sf-widget[data-widget="settings"],
 .sf-studio #detail-cancel,
 .sf-studio #dp-close,
 .sf-studio #np-cancel { display: none; }
@@ -3898,7 +3902,7 @@ body.sf-studio { background:var(--bg); color:var(--text); font-size:13px; }
 .sf-mu-widget[data-kind="processing"] { grid-column:span 2; }
 /* 底部第二行四张小卡：全部稿件 / 新建稿件 / 批量初稿 / 全局设置。
  * 全部稿件不再独占两格 —— 右半格留给新建稿件（用户要求把新建卡放进这块空位）。 */
-.sf-mu-widget[data-kind="all"] { grid-column:span 1; }
+.sf-mu-widget[data-kind="all"] { grid-column:span 2; }
 .sf-mu-widget-action { grid-column:span 1; }
 .sf-mu-widget-action .sf-mu-widget-title { font-size:22px; font-weight:550; letter-spacing:-.02em; }
 .sf-mu-widget-arrow { margin-top:auto; color:var(--muted); font-size:16px; }
@@ -3957,7 +3961,7 @@ body.sf-studio { background:var(--bg); color:var(--text); font-size:13px; }
   .sf-studio[data-design=material] .sf-mu .sf-orbit { width:88px; height:130px; }
   .sf-mu-widgets { grid-template-columns:repeat(2, minmax(0, 1fr)); }
   .sf-mu-widget[data-kind="processing"] { grid-column:span 2; }
-  .sf-mu-widget[data-kind="all"] { grid-column:span 1; }
+  .sf-mu-widget[data-kind="all"] { grid-column:span 2; }
   .sf-mu-widget-action { grid-column:span 1; }
   .sf-mu .sf-resume { width:100%; max-width:100%; justify-self:stretch; margin-left:0; }
 }

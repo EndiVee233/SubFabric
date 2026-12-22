@@ -168,7 +168,7 @@
   <header id="toolbar">
     <div class="tb-group">
       <span class="app-logo"><img src="/editor/assets/app-logo.png" alt=""><b>SubFabric</b></span>
-      <button class="btn" id="btn-home" data-ico="home" title="返回项目列表，编辑内容会自动保存">项目</button>
+      <button class="btn" id="btn-home" data-ico="home" title="返回稿件库，编辑内容会自动保存">稿件库</button>
     </div>
     <div class="tb-group">
       <input type="file" id="file-video" accept="video/*,.mkv,.avi,.mov" hidden>
@@ -1385,7 +1385,7 @@
       </div>
       <section class="sf-mu-yt" id="sf-mu-youtube" aria-label="主播最近更新">
         <div class="sf-mu-yt-grid" id="sf-mu-yt-grid"></div>
-        <p class="gl-hint" id="sf-mu-yt-empty" hidden>在「设置 → 外观与体验」添加 YouTube 主播。</p>
+        <p class="gl-hint" id="sf-mu-yt-empty" hidden>在「设置 → 关注的主播」添加 YouTube 主播。</p>
       </section>
     </div>
   </div>
@@ -1407,7 +1407,7 @@
         </div>
       </div>
       <div class="sf-uwp-yt-grid" id="sf-uwp-yt-grid"></div>
-      <p class="gl-hint" id="sf-uwp-yt-empty" hidden>在「设置 → 外观与体验」添加 YouTube 主播。</p>
+      <p class="gl-hint" id="sf-uwp-yt-empty" hidden>在「设置 → 关注的主播」添加 YouTube 主播。</p>
     </section>
     <div class="dashboard-foot"><a class="btn" href="#/home" data-ico="folder">打开稿件库</a></div>
   </div>
@@ -1997,6 +1997,7 @@
       <button type="button" id="sf-settings-tab-fetch" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-fetch" data-stp="fetch" data-ico="download">下载与登录</button>
       <button type="button" id="sf-settings-tab-perf" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-perf" data-stp="perf" data-ico="activity">性能与调度</button>
       <button type="button" id="sf-settings-tab-update" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-update" data-stp="update" data-ico="download" hidden>软件更新</button>
+      <button type="button" id="sf-settings-tab-follows" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-follows" data-stp="follows" data-ico="globe">关注的主播</button>
     </div>
 
     <div class="st-body">
@@ -2005,6 +2006,16 @@
           <div><h2 id="stg-settings-title">存储空间</h2></div>
         </header>
       </section>
+      <div class="st-panel" id="st-panel-follows" role="tabpanel" data-stp="follows" hidden>
+        <div class="sf-settings-heading"><h2>关注的主播</h2><p>管理主页展示的 YouTube 频道更新名单。</p></div>
+        <section class="st-card" id="sf-youtube-follows" aria-labelledby="sf-youtube-follows-title">
+          <div class="st-card-title"><span id="sf-youtube-follows-title">关注的主播</span> <span class="st-card-note">一格一个频道</span></div>
+          <div class="hotword-list" id="sf-youtube-follows-list"></div>
+          <button type="button" class="btn btn-mini" id="sf-youtube-follows-add" disabled>＋ 添加主播</button>
+          <p class="gl-hint">填写 YouTube 频道主页链接或 @账号，按 Enter 或离开输入框后自动保存。</p>
+          <p class="gl-hint" id="sf-youtube-follows-status" role="status" hidden></p>
+        </section>
+      </div>
       <div class="st-panel" id="st-panel-update" role="tabpanel" data-stp="update" hidden>
         <div class="sf-settings-heading"><h2>软件更新</h2></div>
         <div class="st-card">
@@ -2578,13 +2589,6 @@
            放在全局设置里是因为侧栏只在打开项目时才在，首页进不来。 -->
       <div class="st-panel active" id="st-panel-theme" role="tabpanel" data-stp="theme">
         <div class="sf-settings-heading"><span class="sf-settings-scope">此浏览器</span><h2 id="sf-settings-heading-theme">外观与体验</h2><p>安静的背景、恰好的层次，以及自然的反馈。</p><p class="sf-settings-save-note">外观更改即时保存，稿件库与编辑器同步使用。</p></div>
-        <section class="st-card" id="sf-youtube-follows" aria-labelledby="sf-youtube-follows-title">
-          <div class="st-card-title"><span id="sf-youtube-follows-title">关注的主播</span> <span class="st-card-note">一格一个频道</span></div>
-          <div class="hotword-list" id="sf-youtube-follows-list"></div>
-          <button type="button" class="btn btn-mini" id="sf-youtube-follows-add" disabled>＋ 添加主播</button>
-          <p class="gl-hint">填写 YouTube 频道主页链接或 @账号，按 Enter 或离开输入框后自动保存。</p>
-          <p class="gl-hint" id="sf-youtube-follows-status" role="status" hidden></p>
-        </section>
         <div class="st-card sf-appearance-card"><h3>让工作空间，成为你的空间。</h3><p class="gl-hint">背景留在内容之下，清晰阅读始终优先。</p>
           <div class="sf-settings-backgrounds" role="group" aria-label="背景材质"><button type="button" class="sf-background-choice" data-appearance-background="solid" aria-pressed="false"><span class="sf-background-thumb solid"><i></i></span><span>纯色<span class="sf-background-check" aria-hidden="true">✓</span></span></button><button type="button" class="sf-background-choice" data-appearance-background="aurora" aria-pressed="false"><span class="sf-background-thumb aurora"><i></i></span><span>模糊流光<span class="sf-background-check" aria-hidden="true">✓</span></span></button><button type="button" class="sf-background-choice" data-appearance-background="image" aria-pressed="false"><span class="sf-background-thumb image"><i></i></span><span>自定义图片<span class="sf-background-check" aria-hidden="true">✓</span></span></button></div>
           <div hidden><select id="sf-background" aria-label="背景材质"><option value="solid">纯色</option><option value="aurora">模糊流光</option><option value="image">自定义图片</option></select></div>

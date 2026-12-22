@@ -18,7 +18,7 @@ assert.match(server, /youtubePowerShellFetch/, 'Node 直连失败时走系统代
 assert.match(server, /UCkzzNLnuM-VsATWC53ehwOQ/, 'Wemmbu 主频道 ID 固定');
 assert.match(server, /mqdefault\.jpg/, '封面使用 16:9 mqdefault，避免黑边');
 assert.match(server, /youtube-updates\.json/, '缓存落盘');
-assert.match(template, /id="st-panel-theme"[\s\S]*?id="sf-youtube-follows"[\s\S]*?class="hotword-list"/, '名单在外观与体验复用热词布局');
+assert.match(template, /id="st-panel-follows"[\s\S]*?id="sf-youtube-follows"[\s\S]*?class="hotword-list"/, '名单在独立关注的主播设置页复用热词布局');
 assert.match(studio, /\$\{d\.getFullYear\(\)\}-\$\{pad\(d\.getMonth\(\) \+ 1\)\}/, '更新时间显示绝对日期时间');
 assert.match(studio, /function ytRecentWeekCount[\s\S]*?7 \* 86400000/, '圆环胶囊统计一周内更新视频');
 assert.match(template, /一周内更新/, '胶囊文案改为近期更新数');

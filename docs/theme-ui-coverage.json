@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "2b9c8a9d62b32bcdb74bac36da5b124b7bb26bb84eaf41829ef133cb4115fea8",
+      "sha256": "c1d5f17a1f2d042234f11ef64f71f3b7995c7f92679fddac0509f97065032fc9",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -1910,7 +1910,7 @@
     },
     {
       "file": "editor/js/studio.js",
-      "sha256": "143770808f0520fef2ad8c866283d40ec275ee9590c411ae40980f7d169d9a3f",
+      "sha256": "828fd98a6a308ef289c22c6257d7b4759d809a7f5931cc5b7fb3e8662096472b",
       "ids": [],
       "dynamicIds": [
         "sf-archive",
@@ -2394,7 +2394,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "e0b3b6d96e1f6ae64672a7898be9962b90c07deac137bb7a5191ea04b13b1b4c",
+      "sha256": "83f0933493a7b02b8385a2d1b7b41835bb8747e39d5076b24e09aff790135adf",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -2434,7 +2434,7 @@
     },
     {
       "file": "tools/templates/studio.html",
-      "sha256": "639b4fa0f4327f9ecc5253a5202ce47640a9733eda6f986359a609c39aeee119",
+      "sha256": "7a89b1ca9fea18d8e7e6dc2a52b1d57adf498b8f20c1fd8c3507686254df99af",
       "ids": [
         "adv-export-all",
         "adv-export-cancel",
@@ -3217,6 +3217,7 @@
         "sf-settings-tab-effects",
         "sf-settings-tab-enhance",
         "sf-settings-tab-fetch",
+        "sf-settings-tab-follows",
         "sf-settings-tab-models",
         "sf-settings-tab-perf",
         "sf-settings-tab-storage",
@@ -3316,6 +3317,7 @@
         "st-panel-effects",
         "st-panel-enhance",
         "st-panel-fetch",
+        "st-panel-follows",
         "st-panel-models",
         "st-panel-perf",
         "st-panel-storage",
