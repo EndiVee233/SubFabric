@@ -85,7 +85,7 @@ const touching = makeAss([...slices, event('05.50', '06.00', 'English', 'next', 
 assert.equal(orderOverlappingBilingualCues(touching), touching);
 const sliced = orderOverlappingBilingualCues(makeAss([...slices, en2, zh1, zh2]));
 assert.deepEqual(names(sliced), ['en1', 'zh1', 'en2', 'zh2']);
-assert.ok(sliced.includes('{\\kf280}First {\\kf270}original'));
+assert.ok(sliced.includes('{\\k280}First {\\k270}original'));
 
 const simultaneousZh2 = zh2.replace('02.00', '00.00').replace('04.50', '05.50');
 const simultaneousEn2 = [
@@ -102,6 +102,32 @@ const config = cloneConfig(DEFAULT_POSTPROCESS_CONFIG);
 config.enabled = true;
 Object.assign(config.glow, { enabled: true, target: 'active_word', followRole: true });
 const targets = { zh: 'Chinese', en: 'English' };
+const multi = (count, chain = false) => makeAss(Array.from({ length: count }, (_, i) => {
+  const from = chain ? '0' + i * 2 + '.00' : '00.00';
+  const to = chain ? '0' + (i * 2 + 3) + '.00' : '03.00';
+  return [
+    event(from, to, 'English', 'cue' + i, '{\\kf100}First {\\K100}word{\\k100}'),
+    event(from, to, 'Chinese', 'cue' + i, '中文字幕'),
+  ];
+}).flat());
+for (const count of [2, 3, 4]) {
+  const src = multi(count);
+  const plain = prepareAssPresentation(src, { enabled: false }, targets);
+  const events = new AssDoc(plain).events;
+  assert.equal(events.length, 2 * count);
+  assert.equal(events.filter(ev => ev.text.includes('{sfSize1}{\\fs24}')).length, count >= 3 ? 2 * count : 0);
+  assert.ok(events.filter(ev => ev.style === 'English').every(ev => ev.text.includes('{\\k100}First {\\k100}word')));
+  assert.doesNotMatch(plain, /sfGlow1/);
+  const lit = prepareAssPresentation(src, config, targets);
+  assert.equal(new AssDoc(lit).events.filter(ev => ev.text.includes('{sfGlow1}')).length, count);
+  assert.equal(prepareAssPresentation(lit, config, targets), lit);
+  assert.equal(prepareAssPresentation(lit, { enabled: false }, targets), plain);
+  assert.equal(stripEffectTagsSafe(lit).text, orderOverlappingBilingualCues(src));
+}
+assert.doesNotMatch(prepareAssPresentation(multi(3, true), config, targets), /sfSize1/,
+  'three chained cues with only two simultaneous rows keep their font sizes');
+const soloSweep = makeAss([event('00.00', '03.00', 'English', 'solo', '{\\kf100}One {\\K200}cue')]);
+assert.equal(prepareAssPresentation(soloSweep, { enabled: false }, targets), soloSweep);
 const soloGlow = prepareAssPresentation(makeAss([...slices, brief]), config, targets);
 assert.deepEqual(names(soloGlow), ['en1', 'en2'], 'active glow must not split an overlapping English sentence');
 const duet = makeAss([...slices, ...simultaneousEn2]);
@@ -213,7 +239,7 @@ const highlights = t => lit.filter(ev => ev.start <= t && t < ev.end)
 assert.equal(lit.length, 4);
 assert.deepEqual(lit.slice(0, 2).map(e => [e.start, e.end]), [[0, 5.5], [0, 5.5]]);
 assert.ok(lit[0].text.includes('\\t(2799,2800,'));
-assert.ok((lit[0].text.match(/\\t\(/g) || []).length >= 8, 'kf glow advances inside words instead of switching whole words');
+assert.equal((lit[0].text.match(/\\t\(/g) || []).length, 1);
 assert.ok(lit[1].text.includes('\\t(1999,2000,'));
 assert.equal(new Set(new AssDoc(rendered).events.slice(0, 4).map(e => e.text.match(/\\pos\([^)]+\)/)[0])).size, 4);
 assert.deepEqual(highlights(3), [['FF0000'], ['00FFFF']]);
@@ -223,7 +249,7 @@ assert.equal(prepareAssPresentation(rendered, config, targets), rendered);
 // Give libass a real border to blur, otherwise it blurs the fill itself.
 const bordered = makeAss([...slices, en2, zh1, zh2]).replaceAll(',1,0,0,2,10,10,18,1', ',1,2,0,2,10,10,18,1');
 const colorOnly = prepareAssPresentation(bordered, config, targets);
-assert.ok(colorOnly.includes('{\\kf280}') && !colorOnly.includes('{sfK1:'),
+assert.ok(colorOnly.includes('{\\k280}') && !colorOnly.includes('{sfK1:'),
   'color-only documents collapse overlapping words with a letter-level sweep');
 
 const filters = spawnSync('ffmpeg', ['-hide_banner', '-filters'], { encoding: 'utf8', windowsHide: true });

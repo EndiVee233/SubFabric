@@ -35,7 +35,7 @@ const netProxy = require('./net-proxy.js'); // 代理自动探测(系统/环境/
 // 长稿反思纠错：让 LLM 通读全片找"语句不通顺"，产出可预览的建议与去重后的重识别区间
 const reflectMod = require('./reflect.js');
 const packMod = require('./project-pack.js');      // 项目压缩包: 文件分类与校验(纯逻辑)
-const { normalizeEffectScheme } = require('./js/postprocess.js');
+const { normalizeEffectScheme, prepareAssPresentation } = require('./js/postprocess.js');
 const alignMod = require('./align.js');           // 逐词时间映射/对齐纯逻辑（realign 用 Qwen3 对齐器）
 const speechGapMod = require('./speech-gap.js');   // 波形漏字幕检测: 有说话、没字幕覆盖的区间
 const mtLocal = require('./mt-local.js');
@@ -14482,7 +14482,7 @@ function handleProjectsRoutes(req, res, u) {
               let text = inlineText.trim() ? inlineText : null;
               if (text === null && (subExt === '.ass' || subExt === '.ssa')) {
                 const raw = fs.readFileSync(subPath, 'utf8');
-                const ordered = karaokeMod.orderOverlappingBilingualCues(raw);
+                const ordered = prepareAssPresentation(raw);
                 if (ordered !== raw) text = ordered;
               }
               if (text !== null) {

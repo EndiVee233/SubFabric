@@ -639,15 +639,13 @@ function renderKGroup(parts, startIdx, endIdx, textIdx, open, close, lineCmd, fa
  */
 export function applyPostProcess(assText, config, styleTargets, overlapWords) {
   if (typeof assText !== 'string' || !assText) return '';
-  if (!config || !config.enabled) return assText;   // 关闭 → 原样直通，零开销
-
-  const glow = config.glow;
-  const grow = config.grow;
-  const fadein = config.fadein;
+  const hasLayout = overlapWords?.size > 0;
+  if (!config?.enabled && !hasLayout) return assText;
+  const { glow, grow, fadein } = config?.enabled ? config : {};
   const glowOn = !!glow && glow.enabled !== false;
   const growOn = !!grow && grow.enabled === true;
   const fadeOn = !!fadein && fadein.enabled === true;
-  if (!glowOn && !growOn && !fadeOn) return assText;
+  if (!glowOn && !growOn && !fadeOn && !hasLayout) return assText;
   if (assText.includes('{sfK1:')) {
     const restored = restoreKGroups(assText);
     if (restored == null) return assText;
@@ -666,7 +664,7 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
   const roleInfo = glowOn && glow.followRole === true ? collectRoleInfo(assText, targets) : null;
 
   // 只有微光生效时，若它自己无事可做才能整体直通（保住要点1 的零改动语义）
-  if (glowOn && !growOn && !fadeOn) {
+  if (glowOn && !growOn && !fadeOn && !hasLayout) {
     if (glowTarget !== 'active_word' && zhBlock.enabled === false && enBlock.enabled === false) return assText;
     if (glowTarget === 'active_word' && !glowTags.en) return assText;
   }
@@ -797,6 +795,7 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
     }
 
     if (paired?.pos) text = paired.pos + text;
+    if (paired?.fontSize) text = '{sfSize1}{\\fs' + paired.fontSize + '}' + text;
     if (text === rawText) { outputLines[i] = line; continue; }   // 原样保留，不做任何重写
 
     const outParts = parts.slice();
@@ -812,13 +811,33 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
 
 // Animated glow disables libass collisions. Give each simultaneous bilingual
 // pair one stable lane for its lifetime, reusing lanes only after both lines end.
-function placeOverlap(map, doc, group, positions) {
+const COMPACT_OVERLAP_SCALE = 0.8;
+
+function placeOverlap(map, doc, group, positions, compact, active) {
+  if (!active && !compact) return;
+  const fontSizes = new Map();
+  if (compact) {
+    for (const { zh, en } of group) {
+      for (const ev of [...(zh?.events ?? []), ...en.events]) {
+        const slot = positions.get(ev);
+        const size = Number(doc.getStyle(ev.style)?.fontsize);
+        if (slot != null && size > 0) {
+          const fontSize = Math.max(1, Math.round(size * COMPACT_OVERLAP_SCALE));
+          fontSizes.set(ev, fontSize);
+          map.set(slot, { fontSize });
+        }
+      }
+    }
+  }
   // Even if custom styles preclude fixed lanes, never split overlapping k lines.
-  for (const { en } of group) map.set(positions.get(en.events[0]), {});
+  for (const { en } of group) {
+    const slot = positions.get(en.events[0]);
+    if (!map.has(slot)) map.set(slot, {});
+  }
   if (!group.some(({ en }) => /\\[kK][fo]?\d/.test(en.events[0].text))) return;
   const lanes = [];
   for (const { zh, en } of group) {
-    if (!zh) return; // Unpaired English keeps its original layout.
+    if (!zh) return; // Unpaired English relies on the renderer for collision avoidance.
     const z = zh.events[0], e = en.events[0];
     const zs = doc.getStyle(z.style), es = doc.getStyle(e.style);
     if (zh.events.length !== 1 || !zs || !es || ![2, 8].includes(+es.alignment)
@@ -830,8 +849,8 @@ function placeOverlap(map, doc, group, positions) {
       lane = { height: 0, longest: 0, pairs: [] };
       lanes.push(lane);
     }
-    const height = s => Math.ceil(+s.fontsize * (+s.scaley || 100) / 100 + 2 * (+s.outline || 0));
-    const eh = height(es), zhHeight = height(zs);
+    const height = (ev, s) => Math.ceil((fontSizes.get(ev) ?? +s.fontsize) * (+s.scaley || 100) / 100 + 2 * (+s.outline || 0));
+    const eh = height(e, es), zhHeight = height(z, zs);
     if (!(eh > 0 && zhHeight > 0)) return;
     lane.height = Math.max(lane.height, eh + zhHeight);
     lane.end = Math.max(z.end, e.end);
@@ -850,10 +869,11 @@ function placeOverlap(map, doc, group, positions) {
         for (const c of ev.text.replace(/\{[^}]*\}/g, '')) {
           width += /[^\x00-\x7f]/.test(c) ? 1 : /[ ilI.,'!]/.test(c) ? 0.31 : /[mwMW]/.test(c) ? 0.88 : 0.55;
         }
-        const scale = Math.min(+style.scalex || 100, Math.floor(doc.playResX * 92 / (width * +style.fontsize)));
+        const fontSize = fontSizes.get(ev);
+        const scale = Math.min(+style.scalex || 100, Math.floor(doc.playResX * 92 / (width * (fontSize ?? +style.fontsize))));
         const fit = scale < (+style.scalex || 100) ? '\\fscx' + Math.max(1, scale) : '';
         const pos = '{sfPos1}{\\pos(' + Math.round(doc.playResX / 2) + ',' + y + ')\\q2' + fit + '}';
-        map.set(positions.get(ev), { color, pos });
+        map.set(positions.get(ev), { color, pos, fontSize });
       };
       place(z, zs, top ? edge : doc.playResY - edge - eh);
       place(e, es, top ? edge + zhHeight : doc.playResY - edge, leadingRoleColor(z.text));
@@ -862,62 +882,27 @@ function placeOverlap(map, doc, group, positions) {
   }
 }
 
-// 估算字符占宽，只用于把 \kf 的词时长摊到字母起点；不改文字与词级时间。
-function glowCharWeight(ch) {
-  if (/\s/.test(ch)) return 0.31;
-  if (/[^\x00-\x7f]/.test(ch)) return 1;
-  if (/[ ilI.,'!]/.test(ch)) return 0.31;
-  if (/[mwMW]/.test(ch)) return 0.88;
-  return 0.55;
-}
-
-// \kf 在重叠组里按字母起点逐步点亮微光；\k/\ko 仍在词首一次亮起。
-// 所有事件已有固定 \pos，不依赖 libass 自动避让，\t 不会破坏双行位置。
+// Each word switches glow at its original onset. No event ends at a word boundary.
 function glowOverlap(text, open, close) {
-  let ms = 0, at = null, kind = '';
+  let ms = 0, at = null;
   return text.replace(/\{[^{}]*\}|[^{}]+/g, token => {
     if (token.startsWith('{')) {
-      for (const [, tag, value] of token.matchAll(/\\([kK][fot]?)\s*(\d+)/g)) {
-        if (tag.endsWith('t')) { ms = Number(value) * 10; at = null; kind = ''; }
-        else {
-          at = ms; ms += Number(value) * 10;
-          kind = tag === 'K' ? 'kf' : tag.toLowerCase();
-        }
+      for (const [, kind, value] of token.matchAll(/\\([kK][fot]?)\s*(\d+)/g)) {
+        if (kind.endsWith('t')) { ms = Number(value) * 10; at = null; }
+        else { at = ms; ms += Number(value) * 10; }
       }
       return token;
     }
     if (at == null || !token.trim()) return token;
-    const duration = ms - at;
-    if (kind !== 'kf' || duration <= 0 || [...token].length > 256) {
-      const cmd = at ? '\\t(' + (at - 1) + ',' + at + ',' + open + ')' : open;
-      return '{sfGlow1}{' + cmd + '}' + token + '{' + close + '}';
-    }
-    const chars = [...token];
-    const weights = chars.map(glowCharWeight);
-    const total = weights.reduce((sum, w) => sum + w, 0) || 1;
-    let acc = 0, out = '';
-    for (let i = 0; i < chars.length; i++) {
-      const ch = chars[i];
-      if (!/\s/.test(ch)) {
-        const boundary = at + Math.round(duration * acc / total);
-        const cmd = boundary > 0
-          ? '\\t(' + Math.max(0, boundary - 1) + ',' + boundary + ',' + open + ')'
-          : open;
-        out += '{sfGlow1}{' + cmd + '}' + ch;
-      } else {
-        out += ch;
-      }
-      acc += weights[i];
-    }
-    return out + '{' + close + '}';
+    const cmd = at ? '\\t(' + (at - 1) + ',' + at + ',' + open + ')' : open;
+    return '{sfGlow1}{' + cmd + '}' + token + '{' + close + '}';
   });
 }
 
-/** Apply the same ASS layout and effects for preview and export.
- *  order = 当前字幕方案的中英上下方向；不传时由 overlap 重排从稿件本身推断。 */
+/** Apply the same ASS layout and effects for preview and export. */
 export function prepareAssPresentation(text, config, styleTargets, order) {
   // 带特效的旧导出需要先还原成整句，才能按中英配对重排。
-  if (typeof text === 'string' && /\{sf(?:K1:|Lit1\}|Pos1\}|Glow1\})/.test(text)) {
+  if (typeof text === 'string' && /\{sf(?:K1:|Lit1\}|Pos1\}|Glow1\}|Size1\})/.test(text)) {
     const restored = restoreKGroups(text);
     if (restored == null) return text;
     text = stripEffectTags(restored);
@@ -925,8 +910,8 @@ export function prepareAssPresentation(text, config, styleTargets, order) {
   const active = config?.enabled && (config.grow?.enabled || (config.glow && config.glow.enabled !== false
     && config.glow.en?.enabled !== false && normTarget(config.glow.target, 'active_word') === 'active_word'));
   const overlapWords = new Map();
-  const ordered = orderOverlappingBilingualCues(text, active
-    ? (doc, group, positions) => placeOverlap(overlapWords, doc, group, positions) : null, order);
+  const ordered = orderOverlappingBilingualCues(text,
+    (doc, group, positions, compact) => placeOverlap(overlapWords, doc, group, positions, compact, active), order);
   return applyPostProcess(ordered, config, styleTargets, overlapWords);
 }
 
@@ -951,6 +936,7 @@ export function stripEffectTags(assText) {
   const restored = restoreKGroups(assText);
   if (restored == null) return assText;
   assText = restored.replace(/\{sfPos1\}\{\\pos\(\d+,-?\d+\)\\q2(?:\\fscx\d+)?\}/g, '')
+    .replace(/\{sfSize1\}\{\\fs\d+\}/g, '')
     .replace(/\{sfGlow1\}\{[^{}]*\}/g, '');
   const clean = assText.replace(/\{([^{}]*)\}/g, (m, inner) => {
     if (inner.indexOf('\\') === -1) return m;                 // 不含覆盖命令的字面大括号 → 原样

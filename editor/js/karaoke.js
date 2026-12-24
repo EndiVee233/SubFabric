@@ -995,6 +995,13 @@ function layoutSentences(sentence) {
 // presentation copy, and only when every slice can be represented losslessly.
 function collapseOverlap(doc, events) {
   const first = events[0], last = events.at(-1);
+  // Keep the original word offsets, including \kt resets and silent gaps.
+  if (events.length === 1 && K_ANY_RE.test(first.text)) {
+    const text = first.text.replace(/\{[^{}]*\}/g, block =>
+      block.replace(/\\(?:K|kf|ko)(?=\s*\d)/g, '\\k'));
+    if (text !== first.text) doc.setEventText(first, text);
+    return;
+  }
   const base = /&H(?:\w\w)?([\da-f]{6})&?$/i.exec(doc.getStyle(first.style)?.primarycolour);
   if (!base || events.length > 256) return;
   const words = [];
@@ -1014,9 +1021,8 @@ function collapseOverlap(doc, events) {
     highlightTag = tag;
   }
   if (!words.length || text.slice(cursor).trim()) return;
-  // 重叠组不能拆成多事件；用 \kf 保留词内字母级推进，\k 会退化成整词瞬切。
   const [spec] = buildWordSpecsK({ proto: first, style: first.style, start: first.start, end,
-    text, words, highlightTag, kTag: '\\kf', kBaseHex: assColorToHex(base[1]) });
+    text, words, highlightTag, kTag: '\\k', kBaseHex: assColorToHex(base[1]) });
   doc.setEventTime(first, first.start, last.end);
   doc.setEventText(first, spec.text);
   for (const ev of events.slice(1)) doc.lines[ev.lineIdx] = '';
@@ -1069,11 +1075,24 @@ export function orderOverlappingBilingualCues(text, onOverlap, order) {
     }
     classified.sort((a, b) => a.events[0].lineIdx - b.events[0].lineIdx);
     const pairs = [];
+    const pairedChinese = new Set();
     for (const { zh, en } of pairRows(classified, 'en')) {
       if (!zh || !en) continue;
       const start = Math.max(zh.events[0].start, en.events[0].start);
       const end = Math.min(zh.events.at(-1).end, en.events.at(-1).end);
-      if (start < end) pairs.push({ zh, en, start, end });
+      if (start < end) {
+        pairs.push({ zh, en, start, end });
+        pairedChinese.add(zh);
+      }
+    }
+    // Count each bilingual cue once. Touching edges and chains of two don't trigger the smaller font.
+    const rows = classified.filter(s => !pairedChinese.has(s)).sort((a, b) => a.start - b.start);
+    const compact = new Set();
+    let live = [];
+    for (const row of rows) {
+      live = live.filter(s => s.end > row.start);
+      live.push(row);
+      if (live.length >= 3) for (const s of live) compact.add(s);
     }
     pairs.sort((a, b) => a.start - b.start);
     const groups = [];
@@ -1103,7 +1122,8 @@ export function orderOverlappingBilingualCues(text, onOverlap, order) {
         ? [...zh.events, ...en.events] : [...en.events, ...zh.events]);
       const slots = events.map(ev => ev.lineIdx).sort((a, b) => a - b);
       for (const { en } of group) collapseOverlap(doc, en.events);
-      if (onOverlap) onOverlap(doc, group, new Map(events.map((ev, i) => [ev, slots[i]])));
+      if (onOverlap) onOverlap(doc, group, new Map(events.map((ev, i) => [ev, slots[i]])),
+        group.some(({ en }) => compact.has(en)));
       slots.forEach((slot, i) => {
         replacements.set(slot, doc.lines[events[i].lineIdx]);
       });
@@ -1116,7 +1136,7 @@ export function orderOverlappingBilingualCues(text, onOverlap, order) {
       if (replacements.has(en.events[0].lineIdx)) continue;
       collapseOverlap(doc, en.events);
       for (const ev of en.events) replacements.set(ev.lineIdx, doc.lines[ev.lineIdx]);
-      if (onOverlap) onOverlap(doc, [{ en }], new Map([[en.events[0], en.events[0].lineIdx]]));
+      if (onOverlap) onOverlap(doc, [{ en }], new Map(en.events.map(ev => [ev, ev.lineIdx])), compact.has(en));
     }
   }
 
