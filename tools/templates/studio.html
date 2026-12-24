@@ -2115,6 +2115,16 @@
               placeholder="留空 = 程序目录\asr\models（改完点别处即保存）">
             <button type="button" class="btn btn-mini" id="st-model-dir-open" title="在资源管理器中打开模型目录">打开目录</button>
           </div>
+          <div class="st-row" style="margin-top:8px">
+            <span class="st-lbl">下载源</span>
+            <select id="st-hf-mirror-mode" class="select">
+              <option value="auto">自动（测速 HuggingFace，慢则切国内镜像）</option>
+              <option value="mirror">国内镜像站优先（hf-mirror.com）</option>
+              <option value="official">HuggingFace 官方源优先</option>
+            </select>
+            <button type="button" class="btn btn-mini" id="st-hf-probe-btn">测速</button>
+          </div>
+          <p class="gl-hint" id="st-hf-net-status">下载模型自动跟随系统代理或已填代理；自动模式会在连接 HuggingFace 过慢时切至国内镜像站。</p>
           <p class="gl-hint">识别模型和说话人模型都下到这里，可以同时下载。已有模型不会被移动，重新下载时才会用新位置。</p>
         </div>
 
@@ -2254,7 +2264,7 @@
           </div>
           <div class="st-grid">
             <span class="st-lbl">代理</span>
-            <input type="text" id="st-fetch-proxy" class="st-input" spellcheck="false" placeholder="留空 = 不用代理（YouTube 一般需要，如 http://127.0.0.1:7890）">
+            <input type="text" id="st-fetch-proxy" class="st-input" spellcheck="false" placeholder="留空 = 模型下载自动跟随系统代理；也可手动指定如 http://127.0.0.1:7890">
           </div>
           <p class="gl-hint">只支持 bilibili 与 YouTube 链接。下载的视频存在项目目录里（删项目会连视频一起删）。</p>
         </div>

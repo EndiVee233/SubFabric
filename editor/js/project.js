@@ -4686,9 +4686,10 @@ async function renderAsrModels(providedStatus = null) {
     const openBtn = document.getElementById('st-model-dir-open');
     if (!inp || inp.dataset.bound) return;
     inp.dataset.bound = '1';
+    let statusData = null;
     try {
-      const d = await (await fetch('/api/asr/status', { signal: AbortSignal.timeout(8000) })).json();
-      inp.value = d.modelsRoot || '';
+      statusData = await (await fetch('/api/asr/status', { signal: AbortSignal.timeout(8000) })).json();
+      inp.value = statusData.modelsRoot || '';
     } catch {}
     const save = async () => {
       const r = await fetch('/api/asr/set-dir', {
@@ -4708,6 +4709,59 @@ async function renderAsrModels(providedStatus = null) {
         if (!r.ok) toast(m.error || '打开目录失败', 4200);
       } catch (e) {
         toast('打开目录失败：' + e.message, 4200);
+      }
+    });
+    const mirrorSel = document.getElementById('st-hf-mirror-mode');
+    const probeBtn = document.getElementById('st-hf-probe-btn');
+    const netNote = document.getElementById('st-hf-net-status');
+    const renderNetNote = (info) => {
+      if (!netNote || !info) return;
+      const p = info.detectedProxy || {};
+      const srcLabel = p.source === 'setting' ? '已填代理' : p.source === 'env' ? '环境代理' : p.source === 'system' ? '系统代理' : '';
+      const proxyPart = p.active && p.proxy ? `当前代理：${srcLabel}（${p.proxy}）` : '当前未检测到代理（直连）';
+      if (info.probe) {
+        const pr = info.probe;
+        const route = pr.useMirror ? '使用国内镜像站（hf-mirror.com）' : '使用 HuggingFace 官方源';
+        netNote.textContent = `${proxyPart} · HuggingFace ${pr.reason} → ${route}`;
+      } else {
+        netNote.textContent = `${proxyPart}。自动模式在连接 HuggingFace 过慢时切换国内镜像站。`;
+      }
+    };
+    if (mirrorSel) {
+      if (statusData && statusData.downloadNetwork) {
+        if (statusData.downloadNetwork.mirrorMode) mirrorSel.value = statusData.downloadNetwork.mirrorMode;
+        renderNetNote(statusData.downloadNetwork);
+      }
+      mirrorSel.addEventListener('change', async () => {
+        try {
+          const r = await fetch('/api/asr/download-network', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mirrorMode: mirrorSel.value }),
+          });
+          const m = await r.json().catch(() => ({}));
+          if (r.ok) { renderNetNote(m); toast('模型下载源设置已保存', 2600); }
+          else toast(m.error || '保存失败', 4200);
+        } catch (e) { toast('保存失败：' + e.message, 4200); }
+      });
+    }
+    if (probeBtn) probeBtn.addEventListener('click', async () => {
+      const old = probeBtn.textContent;
+      probeBtn.disabled = true;
+      probeBtn.textContent = '测速中…';
+      if (netNote) netNote.textContent = '正在检测本机代理与 HuggingFace 连接速度…';
+      try {
+        const r = await fetch('/api/asr/download-network', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ test: true }),
+        });
+        const m = await r.json().catch(() => ({}));
+        if (r.ok) renderNetNote(m);
+        else if (netNote) netNote.textContent = '测速失败：' + (m.error || '未知错误');
+      } catch (e) {
+        if (netNote) netNote.textContent = '测速失败：' + e.message;
+      } finally {
+        probeBtn.disabled = false;
+        probeBtn.textContent = old;
       }
     });
   }

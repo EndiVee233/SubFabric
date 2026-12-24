@@ -12,7 +12,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(root, 'desktop/package.json'), 
 const server = fs.readFileSync(path.join(root, 'editor/server.js'), 'utf8');
 const appVersion = /const APP_VERSION = '([^']+)'/.exec(server)?.[1];
 const fileVersion = /const APP_FILE_VERSION = '([^']+)'/.exec(server)?.[1];
-if (pkg.version !== '1.5.20-beta.11' || appVersion !== 'beta 1.5.20.11' || fileVersion !== '1.5.20.11') throw Error('Desktop/server version mismatch');
+if (pkg.version !== '1.5.20-beta.12' || appVersion !== 'beta 1.5.20.12' || fileVersion !== '1.5.20.12') throw Error('Desktop/server version mismatch');
 /* NSIS 包名是版本号第五处：artifactName 硬编码文件版本，漏改会让 Electron 包停在旧版本号。 */
 const expectedArtifact = `SubFabric-${fileVersion}-setup.\${ext}`;
 if (pkg.build?.win?.artifactName !== expectedArtifact) throw Error(`win.artifactName must be ${expectedArtifact}, got ${pkg.build?.win?.artifactName}`);
@@ -50,7 +50,7 @@ if (!paths.includes('asr/whisper_npu.py')) paths.push('asr/whisper_npu.py');
 for (const file of ['editor/js/style-preset.js', 'editor/js/log-import.js', 'editor/js/workload.js', 'editor/js/workload-panel.js',
   'editor/collab-session.js', 'editor/collab-loopback.js', 'editor/collab-discovery.js', 'editor/collab.html', 'editor/css/collab.css',
   'editor/js/collab-portal.js', 'editor/js/collab-room.js', 'editor/js/poor-mode.js', 'editor/js/effect-schemes.js',
-  'editor/js/subtitle-scheme-preview.js', 'editor/js/project-open.js', 'editor/agent-cli.js',
+  'editor/js/subtitle-scheme-preview.js', 'editor/js/project-open.js', 'editor/agent-cli.js', 'editor/net-proxy.js',
   // 当前工作区的 Git 索引仍是旧快照；下面这些是远端已有但本地 ls-files 看不到的运行模块。
   // 少任何一个都会让全新安装后的后端 require 失败（旧安装因残留文件碰巧能跑）。
   'asr/fetch/README.md', 'asr/qwen_align.py', 'asr/qwen_asr.py',

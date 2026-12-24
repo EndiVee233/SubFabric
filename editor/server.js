@@ -31,6 +31,7 @@ const srtAssMod = require('./srt-ass.js');   // SRT → 逐词 ASS 的纯逻辑(
 const realignBatchMod = require('./realign-batch.js'); // 全片重校对的批量分段(有单测)
 const kLine = require('./k-line.js');        // \k 卡拉OK行文本构造(初稿生成用; 与 karaoke.js 同一格式)
 const llmText = require('./llm-text.js');
+const netProxy = require('./net-proxy.js'); // 代理自动探测(系统/环境/配置) + HTTP/SOCKS5 流式下载 + HF 测速切镜像
 // 长稿反思纠错：让 LLM 通读全片找"语句不通顺"，产出可预览的建议与去重后的重识别区间
 const reflectMod = require('./reflect.js');
 const packMod = require('./project-pack.js');      // 项目压缩包: 文件分类与校验(纯逻辑)
@@ -137,8 +138,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.5.20.11'; // 产品显示版本
-const APP_FILE_VERSION = '1.5.20.11'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.5.20.12'; // 产品显示版本
+const APP_FILE_VERSION = '1.5.20.12'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -2835,11 +2836,36 @@ function asrCanServe(script) {
  *  另外把**当前 Node 解释器**的位置告诉 Python 侧：yt-dlp 的 YouTube 完整解析需要一个
  *  JavaScript 运行时（nsig/挑战脚本）。源码运行时进程就是 node.exe，直接复用即可；
  *  安装版是 SEA（SubFabric.exe），拿它当 node 跑不起来，所以只在 basename 是 node 时传。 */
-const pySpawnEnv = () => Object.assign({}, process.env, {
-  PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1',
-  ...(/^node(?:\.exe)?$/i.test(path.basename(process.execPath || ''))
-    ? { SUBFABRIC_NODE_PATH: process.execPath } : {}),
-});
+function explicitDownloadProxy() {
+  try { return String((readAsrSettings().fetch || {}).proxy || '').trim(); } catch { return ''; }
+}
+function hfMirrorMode() {
+  try {
+    const m = String(readAsrSettings().hfMirrorMode || '').trim();
+    return ['auto', 'mirror', 'official'].includes(m) ? m : 'auto';
+  } catch { return 'auto'; }
+}
+const pySpawnEnv = () => {
+  const mode = hfMirrorMode();
+  const hfEnv = process.env.HF_ENDPOINT
+    ? {}
+    : mode === 'mirror'
+      ? { HF_ENDPOINT: netProxy.HF_MIRROR }
+      : mode === 'official'
+        ? { HF_ENDPOINT: netProxy.HF_OFFICIAL }
+        : {};
+  return Object.assign(
+    {},
+    process.env,
+    netProxy.proxyEnvForChild(explicitDownloadProxy(), process.env),
+    hfEnv,
+    {
+      PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1',
+      ...(/^node(?:\.exe)?$/i.test(path.basename(process.execPath || ''))
+        ? { SUBFABRIC_NODE_PATH: process.execPath } : {}),
+    },
+  );
+};
 
 /** 检测 NVIDIA 显卡(驱动自带 nvidia-smi); 返回显卡名或 null。结果由调用方缓存。 */
 async function detectNvidia() {
@@ -3615,31 +3641,84 @@ function netErrMsg(e, url) {
   return `网络错误${code ? '（' + code + '）' : ''}${hint}，连不上 ${host}`;
 }
 
+const CN_MIRROR_HOSTS = new Set(['hf-mirror.com', 'mirrors.aliyun.com', 'gh-proxy.com', 'gh.con.sh']);
+
 async function downloadFileOnce(url, dest, onProgress) {
   const existing = fs.existsSync(dest) ? fs.statSync(dest).size : 0;
   const headers = { 'User-Agent': 'K-ASS-Editor/1.0' };
   if (existing > 0) headers.Range = `bytes=${existing}-`;
-  const resp = await fetch(url, { headers, redirect: 'follow' });
-  if (!resp.ok && resp.status !== 206) throw new Error(`HTTP ${resp.status}`);
-  const resumed = resp.status === 206;
-  const len = Number(resp.headers.get('content-length') || 0);
-  const total = resumed ? existing + len : len;
-  let done = resumed ? existing : 0;
-  const ws = fs.createWriteStream(dest, { flags: resumed ? 'a' : 'w' });
+  const ctl = new AbortController();
+  const STALL_MS = 45 * 1000;
+  let stallTimer = setTimeout(() => ctl.abort(Object.assign(new Error('下载超时（45 秒无数据）'), { code: 'ETIMEDOUT' })), STALL_MS);
+  const bump = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => ctl.abort(Object.assign(new Error('下载超时（45 秒无数据）'), { code: 'ETIMEDOUT' })), STALL_MS);
+  };
+  let host = '';
+  try { host = new URL(url).hostname.toLowerCase(); } catch {}
+  const reqOpts = {
+    explicitProxy: explicitDownloadProxy(),
+    headers,
+    connectTimeoutMs: 20000,
+    signal: ctl.signal,
+    fallbackDirectOnProxyFail: true,
+  };
+  let streamObj = null;
   try {
-    const reader = resp.body.getReader();
-    for (;;) {
-      const { done: fin, value } = await reader.read();
-      if (fin) break;
-      const buf = Buffer.from(value);
-      done += buf.length;
-      if (!ws.write(buf)) await new Promise(r => ws.once('drain', r));
-      if (onProgress) onProgress(done, total);
+    try {
+      streamObj = await netProxy.openHttpStream(url, reqOpts);
+    } catch (e) {
+      // 国内镜像站经海外代理有时会被拦截或超慢；若刚才走了代理则自动改直连再试一次
+      const resolved = netProxy.resolveProxyForUrl(url, reqOpts);
+      if (CN_MIRROR_HOSTS.has(host) && resolved.proxy) {
+        streamObj = await netProxy.openHttpStream(url, { ...reqOpts, bypassProxy: true });
+      } else {
+        throw e;
+      }
     }
-    await new Promise((res, rej) => ws.end(e => (e ? rej(e) : res())));
-  } catch (e) {
-    try { ws.destroy(); } catch {}
-    throw e;
+    if (streamObj.status === 416 && existing > 0) {
+      streamObj.destroy();
+      streamObj = null;
+      try { fs.unlinkSync(dest); } catch {}
+      return await downloadFileOnce(url, dest, onProgress);
+    }
+    if (streamObj.status < 200 || (streamObj.status >= 300 && streamObj.status !== 206)) {
+      throw new Error(`HTTP ${streamObj.status}`);
+    }
+    const resumed = streamObj.status === 206;
+    const len = Number(streamObj.headers['content-length'] || 0);
+    const total = resumed ? existing + len : len;
+    let done = resumed ? existing : 0;
+    const ws = fs.createWriteStream(dest, { flags: resumed ? 'a' : 'w' });
+    try {
+      await new Promise((resolve, reject) => {
+        const fail = (err) => {
+          try { streamObj?.destroy(); } catch {}
+          try { ws.destroy(); } catch {}
+          reject(err);
+        };
+        streamObj.stream.on('data', (chunk) => {
+          bump();
+          done += chunk.length;
+          if (!ws.write(chunk)) {
+            streamObj.stream.pause();
+            ws.once('drain', () => { try { streamObj.stream.resume(); } catch {} });
+          }
+          if (onProgress) onProgress(done, total);
+        });
+        streamObj.stream.once('error', fail);
+        ws.once('error', fail);
+        streamObj.stream.once('end', () => {
+          ws.end((err) => (err ? reject(err) : resolve()));
+        });
+      });
+    } catch (e) {
+      try { ws.destroy(); } catch {}
+      throw e;
+    }
+  } finally {
+    clearTimeout(stallTimer);
+    if (streamObj) streamObj.destroy();
   }
 }
 
@@ -3667,7 +3746,13 @@ function candidateUrls(url) {
   if (/^https?:\/\/(github\.com|raw\.githubusercontent\.com|api\.github\.com)\//i.test(u)) {
     return [u, ...GH_MIRRORS.map(m => m + u)];
   }
-  // HuggingFace: 镜像(hf-mirror)失效时退回官方源, 反之亦然
+  // HuggingFace: 官方源与国内镜像(hf-mirror)互为兜底
+  if (u.startsWith('https://hf-mirror.com/')) {
+    return [u, u.replace('https://hf-mirror.com', 'https://huggingface.co')];
+  }
+  if (u.startsWith('https://huggingface.co/')) {
+    return [u, u.replace('https://huggingface.co', 'https://hf-mirror.com')];
+  }
   if (u.startsWith(HF_ENDPOINT + '/')) {
     const alt = HF_ENDPOINT === 'https://hf-mirror.com' ? 'https://huggingface.co' : 'https://hf-mirror.com';
     return [u, u.replace(HF_ENDPOINT, alt)];
@@ -3675,14 +3760,37 @@ function candidateUrls(url) {
   return [u];
 }
 
-/** 依次尝试多个候选源(每个源内部还有 3 次重试); 全挂才报错(附最后一个源的错误) */
+/** 根据国内镜像站模式决定 HuggingFace 首选源：auto 模式先测速，慢或超时自动切国内镜像。 */
+async function resolveHfEndpoint(onStatus) {
+  if (process.env.HF_ENDPOINT) return HF_ENDPOINT;
+  const mode = hfMirrorMode();
+  if (mode === 'mirror') {
+    if (onStatus) onStatus('使用国内镜像站（hf-mirror.com）…');
+    return netProxy.HF_MIRROR;
+  }
+  if (mode === 'official') {
+    if (onStatus) onStatus('使用 HuggingFace 官方源…');
+    return netProxy.HF_OFFICIAL;
+  }
+  if (onStatus) onStatus('正在检测 HuggingFace 连接速度…');
+  const probe = await netProxy.probeHfSpeed({ explicitProxy: explicitDownloadProxy() });
+  if (probe.useMirror) {
+    if (onStatus) onStatus(`HuggingFace ${probe.reason}，切换国内镜像站…`);
+    return netProxy.HF_MIRROR;
+  }
+  if (onStatus) onStatus(`HuggingFace ${probe.reason}，使用官方源…`);
+  return netProxy.HF_OFFICIAL;
+}
+
+/** 依次尝试多个候选源(每个源内部还有 3 次重试); 全挂才报错(汇总各源错误原因) */
 async function downloadAny(urls, dest, onProgress) {
-  let lastErr = null;
+  const errors = [];
   for (let i = 0; i < urls.length; i++) {
     try { return await downloadFile(urls[i], dest, onProgress); }
-    catch (e) { lastErr = e; }
+    catch (e) { errors.push(String((e && e.message) || e)); }
   }
-  throw lastErr || new Error('所有下载源均失败');
+  const unique = [...new Set(errors)];
+  throw new Error(unique.join('；') || '所有下载源均失败');
 }
 
 /** 下载一个识别模型到 dir; 完成后登记进 settings.models */
@@ -3693,12 +3801,14 @@ function startModelDownload(model, dir) {
   (async () => {
     try {
       fs.mkdirSync(dir, { recursive: true });
+      const hfBase = await resolveHfEndpoint((msg) => { dlState(key).msg = msg; });
+      const sourceTag = hfBase === netProxy.HF_MIRROR ? '（镜像站）' : '（官方源）';
       for (let i = 0; i < model.files.length; i++) {
         const f = model.files[i];
         // 少数模型的主权重与配套模型分属不同仓库(如 multitalker 的流式分离权重) —— 按文件覆盖仓库
         const repo = (model.fileRepos && model.fileRepos[f]) || model.repo;
         const source = (model.fileSources && model.fileSources[f]) || f;
-        const base = `${HF_ENDPOINT}/${repo}/resolve/${model.revision || 'main'}`;
+        const base = `${hfBase}/${repo}/resolve/${model.revision || 'main'}`;
         const finalFile = path.join(dir, f);
         fs.mkdirSync(path.dirname(finalFile), { recursive: true });
         const pinnedSize = model.fileSizes && model.fileSizes[f];
@@ -3715,7 +3825,7 @@ function startModelDownload(model, dir) {
           const part = total ? done / total : 0;
           const st = dlState(key);
           st.pct = Math.min(99, Math.round(((i + part) / model.files.length) * 100));
-          st.msg = `下载 ${f}：${(done / 1048576).toFixed(0)} / ${(total / 1048576).toFixed(0)} MB`;
+          st.msg = `下载 ${f}${sourceTag}：${(done / 1048576).toFixed(0)} / ${(total / 1048576).toFixed(0)} MB`;
         });
         }
         if (model.revision) {
@@ -4294,10 +4404,8 @@ function startPyEnvSetup() {
         // 注意: 必须保留 wheel 原始文件名 —— pip 靠文件名解析包名/版本, 改名直接报 Invalid wheel filename
         const whl = path.join(os.tmpdir(), decodeURIComponent(whlName));
         try { fs.unlinkSync(whl); } catch {}
-        await downloadAny([
-          `${HF_ENDPOINT}/csukuangfj2/sherpa-onnx-wheels/resolve/main/cuda/1.13.8/${whlName}`,
-          `https://huggingface.co/csukuangfj2/sherpa-onnx-wheels/resolve/main/cuda/1.13.8/${whlName}`,
-        ], whl, (done, total) => {
+        const whlBase = await resolveHfEndpoint((m) => prog(94, m));
+        await downloadAny(candidateUrls(`${whlBase}/csukuangfj2/sherpa-onnx-wheels/resolve/main/cuda/1.13.8/${whlName}`), whl, (done, total) => {
           if (done >= 0 && total) prog(94 + Math.min(4, done / total * 4), `下载 CUDA 版 sherpa-onnx… ${(done / 1048576).toFixed(0)} / ${(total / 1048576).toFixed(0)} MB`);
         });
         cudaTried = true;
@@ -12617,6 +12725,17 @@ function handleAsrRoutes(req, res, u) {
           download: ffmpegTool.state(),
         };
       })(),
+      downloadNetwork: (() => {
+        const resolved = netProxy.resolveProxyForUrl(netProxy.HF_OFFICIAL + '/', { explicitProxy: explicitDownloadProxy() });
+        return {
+          mirrorMode: hfMirrorMode(),
+          detectedProxy: {
+            active: !!resolved.proxy,
+            proxy: netProxy.sanitizeProxyDisplay(resolved.proxy),
+            source: resolved.source,
+          },
+        };
+      })(),
       // 兼容旧前端字段
       ready: models.some(m => m.ready),
       // pythonProbe 现在按引擎分键（{sherpa:{…}, openvino:{…}}）。旧前端读的是 .ok/.msg，
@@ -13015,6 +13134,49 @@ function handleAsrRoutes(req, res, u) {
       }
       startModelDownload(model, p);
       return sendJson(res, 200, { started: true, dir: p, modelId: model.id });
+    });
+  }
+
+  /** 模型下载网络与国内镜像站模式（自动测速 / 镜像站优先 / 官方源优先） */
+  if (pathname === '/api/asr/download-network' && req.method === 'GET') {
+    const resolved = netProxy.resolveProxyForUrl(netProxy.HF_OFFICIAL + '/', { explicitProxy: explicitDownloadProxy(), refreshSystemProxy: true });
+    return sendJson(res, 200, {
+      mirrorMode: hfMirrorMode(),
+      detectedProxy: {
+        active: !!resolved.proxy,
+        proxy: netProxy.sanitizeProxyDisplay(resolved.proxy),
+        source: resolved.source,
+      },
+    });
+  }
+  if (pathname === '/api/asr/download-network' && req.method === 'POST') {
+    return readBody(req, res, 64 * 1024, async (err, body) => {
+      if (err) return sendJson(res, 400, { error: String(err.message) });
+      let d = {};
+      try { d = JSON.parse(body.toString('utf8') || '{}') || {}; } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+      if (d.mirrorMode !== undefined) {
+        const mode = String(d.mirrorMode || '').trim();
+        if (!['auto', 'mirror', 'official'].includes(mode)) {
+          return sendJson(res, 400, { error: '无效的镜像模式（仅支持 auto / mirror / official）' });
+        }
+        const s = readAsrSettings();
+        s.hfMirrorMode = mode;
+        writeAsrSettings(s);
+        netProxy.clearCaches();
+      }
+      const explicitProxy = explicitDownloadProxy();
+      const resolved = netProxy.resolveProxyForUrl(netProxy.HF_OFFICIAL + '/', { explicitProxy, refreshSystemProxy: true });
+      const probe = d.test ? await netProxy.probeHfSpeed({ explicitProxy, force: true, refreshSystemProxy: true }) : null;
+      return sendJson(res, 200, {
+        ok: true,
+        mirrorMode: hfMirrorMode(),
+        detectedProxy: {
+          active: !!resolved.proxy,
+          proxy: netProxy.sanitizeProxyDisplay(resolved.proxy),
+          source: resolved.source,
+        },
+        probe,
+      });
     });
   }
 

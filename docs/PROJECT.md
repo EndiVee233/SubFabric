@@ -147,6 +147,7 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
 | `desktop/bilibili-login.cjs` | 在 Electron 独立会话中打开 bilibili 官方登录页，递交该会话的登录态并在结束时清理会话 |
 | `editor/server.js` | 后端全部逻辑的单一文件：安全守卫、薄分发器 + 9 段路由（含 Agent 模式快捷接口）、项目系统、下载/prepare/ASR/翻译流水线、识别并发队列、退出；浏览器入口保留旧托盘，Electron 模式通过 IPC 报告就绪、转接 Windows 更新状态与指令 |
 | `editor/agent-cli.js` | 零依赖 Agent 模式 CLI：自动发现数据目录 `.agent-session.json`，支持暂停运行中任务、批量导出与校验回填分句/翻译及分句收尾（未启动服务时支持离线分句读写） |
+| `editor/net-proxy.js` | 零依赖本机代理探测（配置/环境变量/Windows 系统代理）、HTTP/HTTPS/SOCKS5 流式请求与 HuggingFace 测速切国内镜像站模块，供 `server.js` 与 `ffmpeg-tool.js` 共用 |
 | `editor/studio.html` | 唯一生产界面入口，由 `tools/templates/studio.html` 经 `node tools/generate-studio.mjs` 逐字节生成 |
 | `editor/css/`、`editor/js/`、`editor/lang/`、`editor/themes/`、`editor/assets/`、`editor/vendor/` | 样式、前端 ESM 模块（含 `welcome-model.js` 首次启动可见性逻辑、`workload.js` 分段工作量纯计算及 `workload-panel.js` 稿件详情卡片和图表）、`zh-CN.json` 文案、主题包 JSON、Logo、libass 资源（vendor 不入库） |
 | `editor/js/project.js`、`editor/js/studio.js`、`editor/js/storage.js` | 桌面设置的业务表单与热词自动保存、设置分类和路由、存储扫描与清理界面 |
@@ -186,6 +187,8 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
 - **Agent 模式（2026-12-24，已完成且已验证：隔离沙箱 + CLI）**：面向本机 AI Agent 的快捷通道，不影响普通用户界面与既有浏览器 CSRF 守卫。服务启动时写入数据目录 `.agent-session.json`（含 `pid/port/origin/token`，0600，退出自动清理），仅凭 `X-SubFabric-Agent-Token`（或 `Bearer`）且在 Agent 路由上放行无 Origin 本地写请求（不解锁普通控制路由）。提供 `GET /api/agent/info`、`GET /api/agent/projects` 与 `/api/projects/:id/agent-{status,stop,export,import,finalize-reseg,continue}`：`agent-stop` 中止在途识别/分片后处理/分句/翻译并保留已完成识别结果与断点、设回可续跑状态（`agentStoppedIds` 防止异步收尾覆盖）；`agent-export` 一次导出全部待处理分句或翻译批；`agent-import` 支持 16MB 批量回填与逐批错误定位（复用 `parsePunctCore`/`punctPairsSane`/`parseTranslationReply`）；`agent-finalize-reseg` 将 `reseg.json` 物化为分段 `asr.json` 与 `subtitle.ass` 并停在翻译前，不自动触发外部 LLM 翻译。配套零依赖 `editor/agent-cli.js`（随 `desktop/stage.mjs` 打包）支持在线发现与离线分句读写。验证：`tests/agent-mode-test.mjs` 隔离服务与 CLI 全通。
 
 - **编辑器音频源（人声分离替代降噪后，2026-12-24，已完成且已验证：隔离沙箱 + 前端测试）**：编辑器设置区 `#set-audio-mode-row` 不再提供「降噪后」播放选项，改为切换「原视频 / 人声分离」（`raw` / `vocals`）。使用带 MDX 人声分离的模型（`faster-whisper` 经 `--ff_dump` 落盘、`whisperx` 复用 `prepareWhisperxMdxAudio` 产物，长片分片识别时按片合并）创建初稿后，分离人声保存为项目内 `vocals.wav`（`GET /api/projects/:id/vocals`、`metaView.hasVocals`）；项目不存在 `vocals.wav` 或仅音频播放时隐藏 `#set-audio-mode-row` 并保持视频原声。验证：`tests/vocals-audio-mode-test.mjs` 及相关 JS 回归通过。
+
+- **模型下载自动走代理与国内镜像站测速模式（2026-12-24，已完成且已验证：代理隧道 + 测速回归）**：修复 Node 22 内置 `fetch` 忽略 Windows 系统代理、环境变量代理及下载配置代理导致模型下载报 `UND_ERR_CONNECT_TIMEOUT` 的问题。`editor/net-proxy.js` 按「已填代理 > 环境变量 > Windows 注册表系统代理（尊重 `ProxyOverride`）」自动解析并走 HTTP/HTTPS `CONNECT` 或 SOCKS5 隧道下载（失效系统代理报 `ECONNREFUSED` 时自动回退直连，国内镜像经海外代理失败时自动回退直连），并同步给 `ffmpeg-tool.js` 与 `pySpawnEnv()`。新增国内镜像站模式（`hfMirrorMode`: `auto` / `mirror` / `official`，默认 `auto`）及 `/api/asr/download-network` 接口与「语音识别 → 前置」设置项：`auto` 模式通过真实 `/resolve/main/` 256 KB Range 请求测速连接 `huggingface.co`（按去首包握手后的下载速率判定），若不可达、延迟 > 3.5s 或速率 < 256 KB/s 自动切换国内镜像站（`hf-mirror.com`）优先，仍保留双源互为兜底。验证：`tests/net-proxy-test.mjs` 与 `tests/download-mirrors-test.mjs` 全通。
 
 - **Whisper large-v2 CUDA / WhisperX 识别失败（2026-11-29，已完成且已验证：定向范围）**：安装版长视频在 MDX Kim2 的
   `mdx_infer.py → ONNX Runtime.run` 首块退出，历史 WhisperX 预处理复现同一异常。原生日志未

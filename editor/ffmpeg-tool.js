@@ -24,6 +24,14 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const netProxy = require('./net-proxy.js');
+
+function readConfiguredProxy() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'asr', 'settings.json'), 'utf8'));
+    return String((raw && raw.fetch && raw.fetch.proxy) || '').trim();
+  } catch { return ''; }
+}
 
 /** 自动下载的落点：<repo>/tools/ffmpeg/（与 tools/ 下其它脚本同级，已在 .gitignore 排除产物） */
 const TOOL_DIR = path.resolve(__dirname, '..', 'tools', 'ffmpeg');
@@ -82,33 +90,45 @@ async function downloadOne(url, dest, report, via) {
       clearTimeout(stallTimer);
       stallTimer = setTimeout(() => ctl.abort(new Error('下载卡住（60 秒没有收到数据）')), STALL_MS);
     };
+    let streamObj = null;
     try {
-      const resp = await fetch(url, {
-        redirect: 'follow', headers: { 'User-Agent': 'SubFabric/1.0' },
+      streamObj = await netProxy.openHttpStream(url, {
+        explicitProxy: readConfiguredProxy(),
+        headers: { 'User-Agent': 'SubFabric/1.0' },
+        connectTimeoutMs: 20000,
         signal: ctl.signal,
+        fallbackDirectOnProxyFail: true,
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const total = Number(resp.headers.get('content-length') || 0);
+      if (streamObj.status < 200 || streamObj.status >= 300) throw new Error(`HTTP ${streamObj.status}`);
+      const total = Number(streamObj.headers['content-length'] || 0);
       const ws = fs.createWriteStream(dest);
       let done = 0;
       let lastTick = 0;
       try {
-        const reader = resp.body.getReader();
-        for (;;) {
-          const { done: fin, value } = await reader.read();
-          if (fin) break;
-          bump();
-          const buf = Buffer.from(value);
-          done += buf.length;
-          if (!ws.write(buf)) await new Promise(r => ws.once('drain', r));
-          const now = Date.now();
-          if (now - lastTick > 200) {          // 节流，别把前端刷爆
-            lastTick = now;
-            report(total ? 3 + (done / total) * 80 : 10,
-              `下载中 ${(done / 1048576).toFixed(1)}${total ? ' / ' + (total / 1048576).toFixed(1) : ''} MB`);
-          }
-        }
-        await new Promise((res, rej) => ws.end(e => (e ? rej(e) : res())));
+        await new Promise((resolve, reject) => {
+          const fail = (err) => {
+            try { streamObj?.destroy(); } catch { /* ignore */ }
+            try { ws.destroy(); } catch { /* ignore */ }
+            reject(err);
+          };
+          streamObj.stream.on('data', (chunk) => {
+            bump();
+            done += chunk.length;
+            if (!ws.write(chunk)) {
+              streamObj.stream.pause();
+              ws.once('drain', () => { try { streamObj.stream.resume(); } catch { /* ignore */ } });
+            }
+            const now = Date.now();
+            if (now - lastTick > 200) {          // 节流，别把前端刷爆
+              lastTick = now;
+              report(total ? 3 + (done / total) * 80 : 10,
+                `下载中 ${(done / 1048576).toFixed(1)}${total ? ' / ' + (total / 1048576).toFixed(1) : ''} MB`);
+            }
+          });
+          streamObj.stream.once('error', fail);
+          ws.once('error', fail);
+          streamObj.stream.once('end', () => ws.end(e => (e ? reject(e) : resolve())));
+        });
       } catch (e) {
         try { ws.destroy(); } catch { /* ignore */ }
         throw e;
@@ -116,6 +136,7 @@ async function downloadOne(url, dest, report, via) {
       return;
     } finally {
       clearTimeout(stallTimer);
+      if (streamObj) streamObj.destroy();
     }
   }
 
@@ -142,12 +163,25 @@ async function downloadOne(url, dest, report, via) {
  */
 async function fetchJson(url, timeoutMs = 15000) {
   try {
-    const r = await fetch(url, {
-      headers: { 'User-Agent': 'SubFabric/1.0', Accept: 'application/vnd.github+json' },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return await r.json();
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(new Error('请求超时')), timeoutMs);
+    let streamObj = null;
+    try {
+      streamObj = await netProxy.openHttpStream(url, {
+        explicitProxy: readConfiguredProxy(),
+        headers: { 'User-Agent': 'SubFabric/1.0', Accept: 'application/vnd.github+json' },
+        connectTimeoutMs: timeoutMs,
+        signal: ctl.signal,
+        fallbackDirectOnProxyFail: true,
+      });
+      if (streamObj.status < 200 || streamObj.status >= 300) throw new Error('HTTP ' + streamObj.status);
+      const chunks = [];
+      for await (const c of streamObj.stream) chunks.push(c);
+      return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } finally {
+      clearTimeout(timer);
+      if (streamObj) streamObj.destroy();
+    }
   } catch (e) {
     if (process.platform !== 'win32') throw e;
     const esc = (s) => String(s).replace(/'/g, "''");
