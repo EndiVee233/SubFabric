@@ -630,23 +630,23 @@ video.addEventListener('emptied', () => {
 window.__sfSeek = requestSeek;
 
 /* ─────────── 播放音频源(项目模式) ───────────
- * 音频源=降噪后: 视频静音, 用项目里降噪后的 audio.wav(即 ASR 听到的音频)同步发声,
- * 方便用户直接试听判断降噪是否过头/不够; 音频源=原视频: 视频正常出声。 */
+ * 音频源=人声分离: 视频静音, 用模型分离后的 vocals.wav 同步发声;
+ * 音频源=原视频: 视频正常出声。 */
 const altAudio = new Audio();
 altAudio.preload = 'auto';
-let altMode = null;                    // null=视频原声 | 'denoise'=audio.wav | 'online'=分离的在线音轨
+let altMode = null;                    // null=视频原声 | 'vocals'=vocals.wav | 'online'=分离的在线音轨
 let altUrl = '';                       // 当前已加载的音频地址(避免重复 reload)
 let muteVideoForAlt = false;
-function setPlaybackAudioMode(mode, hasAudio, bustCache, onlineTrack) {
-  altMode = !state.project ? null : mode === 'denoise' && hasAudio ? 'denoise' : onlineTrack ? 'online' : null;
+function setPlaybackAudioMode(mode, hasVocals, bustCache, onlineTrack) {
+  altMode = !state.project ? null : mode === 'vocals' && hasVocals ? 'vocals' : onlineTrack ? 'online' : null;
   const wasForced = muteVideoForAlt;
-  muteVideoForAlt = altMode === 'denoise' && !onlineTrack;
+  muteVideoForAlt = altMode === 'vocals' && !onlineTrack;
   if (muteVideoForAlt || wasForced) video.muted = muteVideoForAlt;
   altAudio.volume = video.volume;
   altAudio.muted = !muteVideoForAlt && video.muted;
   if (altMode) {
     const url = altMode === 'online' ? onlineTrack
-      : `/api/projects/${state.project.id}/audio` + (bustCache ? '?v=' + Date.now() : '');
+      : `/api/projects/${state.project.id}/vocals` + (bustCache ? '?v=' + Date.now() : '');
     if (altUrl !== url) {              // 重新生成后带时间戳参数强制换新音频
       altUrl = url;
       altAudio.preload = altMode === 'online' ? 'metadata' : 'auto';

@@ -97,6 +97,7 @@ function buildArgs(opts) {
     '--print_progress',
   ];
   if (o.vocalExtract) args.push(...mdxArgs(o.helpText));
+  if (o.vocalExtract && o.dumpAudio) args.push('--ff_dump');
   const prompt = String(o.prompt || '').trim();
   if (prompt) args.push('--initial_prompt', prompt.slice(0, 300));
   return args;

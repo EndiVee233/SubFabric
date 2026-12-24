@@ -145,7 +145,8 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
 | `desktop/` | 独立 npm 子包（`package.json` / 锁文件）：`main.cjs` 管理隔离窗口与关闭，`backend.cjs` 管理真实 Node 的 fork/IPC 生命周期，`security.cjs` 校验 payload/路径/导航，`migration.cjs` 只补缺继承旧版文件与浏览器状态，`installer.nsh` 复用旧安装目录，`stage.mjs` 生成白名单源码、vendor 与 Node manifest；当前 NSIS 构建入口 |
 | `desktop/update.cjs` | Windows 安装版自动更新：筛选 GitHub Release、下载与复核 SHA-256，维护自动检查开关和下载状态 |
 | `desktop/bilibili-login.cjs` | 在 Electron 独立会话中打开 bilibili 官方登录页，递交该会话的登录态并在结束时清理会话 |
-| `editor/server.js` | 后端全部逻辑的单一文件：安全守卫、薄分发器 + 8 段路由、项目系统、下载/prepare/ASR/翻译流水线、识别并发队列、退出；浏览器入口保留旧托盘，Electron 模式通过 IPC 报告就绪、转接 Windows 更新状态与指令 |
+| `editor/server.js` | 后端全部逻辑的单一文件：安全守卫、薄分发器 + 9 段路由（含 Agent 模式快捷接口）、项目系统、下载/prepare/ASR/翻译流水线、识别并发队列、退出；浏览器入口保留旧托盘，Electron 模式通过 IPC 报告就绪、转接 Windows 更新状态与指令 |
+| `editor/agent-cli.js` | 零依赖 Agent 模式 CLI：自动发现数据目录 `.agent-session.json`，支持暂停运行中任务、批量导出与校验回填分句/翻译及分句收尾（未启动服务时支持离线分句读写） |
 | `editor/studio.html` | 唯一生产界面入口，由 `tools/templates/studio.html` 经 `node tools/generate-studio.mjs` 逐字节生成 |
 | `editor/css/`、`editor/js/`、`editor/lang/`、`editor/themes/`、`editor/assets/`、`editor/vendor/` | 样式、前端 ESM 模块（含 `welcome-model.js` 首次启动可见性逻辑、`workload.js` 分段工作量纯计算及 `workload-panel.js` 稿件详情卡片和图表）、`zh-CN.json` 文案、主题包 JSON、Logo、libass 资源（vendor 不入库） |
 | `editor/js/project.js`、`editor/js/studio.js`、`editor/js/storage.js` | 桌面设置的业务表单与热词自动保存、设置分类和路由、存储扫描与清理界面 |
@@ -181,6 +182,10 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
 - **OpenAI 分块对齐的音乐/无语音幻觉（2026-12-02，已完成且已验证：定向范围）**：gpt-transcribe 对某分块的全部尝试都返回空文本、本地回退却"听"出块级文字、独立对齐器又对不出逐词时，判定为音乐/静音上的幻觉。`noSpeechChunkRanges` 读 `asr-chunks.json` 标记这些分块，`alignAsrSegments`/`alignDraftAsrJson` 将其剔除并写日志「剔除 N 个无语音分块（音乐/静音幻觉，不阻塞对齐）」后继续流水线，不再永久卡在「正在对齐逐词时间」。对齐器能补词的真实语音一律保留；OpenAI 有文本而对齐失败的块仍按原逻辑报错，不静默跳过。功能沙箱回归 `tests/music-nospeech-align-test.mjs` 10/10 通过；两份真实卡死稿件重试后各剔除 2 块并进入语义分句。未跑全量回归或整片 GPU 重对齐。
 
 - **穷人模式（手动导出提示词 / 粘贴回填，2026-12-02，已实现但未验证：真实外部工作流往返）**：付费 LLM 全部不可用（余额耗尽/限流）时的出路。`POST /api/projects/:id/manual-export {stage}` 只读导出**下一待处理批**的提示词（`stage='translate'|'reseg'`），不调用任何 API：翻译复用 `systemPromptWithGlossary` + `llmText.buildTranslateUserMessage`（绑定序号原文的 JSON 输入），分句复用 `reseg.DEFAULT_RESEG_PROMPT`（极端模式追加边界后缀）+「全局序号 原词」列表。`POST /api/projects/:id/manual-import {stage,content}` 把用户从任意外部工作流粘贴回来的结果复用既有解析校验落盘：翻译走 `parseTranslationReply` 逐行对应校验 → `saveTranslations`（沿用 sourceKey），全部完成调 `finishTranslate` 收尾、否则置 paused 续翻；分句走 `parsePunctTextReply`/`parsePunctReply` → 写 `reseg.json` 断点（指纹一致才复用）。两接口都拒绝运行中任务（`draftJobs`）与空内容，校验失败明确报错不静默。按批粒度（翻译沿用 `transBatchSize`，分句沿用 `planBatches`），与既有缓存/续跑口径一致。功能沙箱回归 `tests/budget-mode-test.mjs` 20/20 通过（真实 llm-text/reseg 解析）。
+
+- **Agent 模式（2026-12-24，已完成且已验证：隔离沙箱 + CLI）**：面向本机 AI Agent 的快捷通道，不影响普通用户界面与既有浏览器 CSRF 守卫。服务启动时写入数据目录 `.agent-session.json`（含 `pid/port/origin/token`，0600，退出自动清理），仅凭 `X-SubFabric-Agent-Token`（或 `Bearer`）且在 Agent 路由上放行无 Origin 本地写请求（不解锁普通控制路由）。提供 `GET /api/agent/info`、`GET /api/agent/projects` 与 `/api/projects/:id/agent-{status,stop,export,import,finalize-reseg,continue}`：`agent-stop` 中止在途识别/分片后处理/分句/翻译并保留已完成识别结果与断点、设回可续跑状态（`agentStoppedIds` 防止异步收尾覆盖）；`agent-export` 一次导出全部待处理分句或翻译批；`agent-import` 支持 16MB 批量回填与逐批错误定位（复用 `parsePunctCore`/`punctPairsSane`/`parseTranslationReply`）；`agent-finalize-reseg` 将 `reseg.json` 物化为分段 `asr.json` 与 `subtitle.ass` 并停在翻译前，不自动触发外部 LLM 翻译。配套零依赖 `editor/agent-cli.js`（随 `desktop/stage.mjs` 打包）支持在线发现与离线分句读写。验证：`tests/agent-mode-test.mjs` 隔离服务与 CLI 全通。
+
+- **编辑器音频源（人声分离替代降噪后，2026-12-24，已完成且已验证：隔离沙箱 + 前端测试）**：编辑器设置区 `#set-audio-mode-row` 不再提供「降噪后」播放选项，改为切换「原视频 / 人声分离」（`raw` / `vocals`）。使用带 MDX 人声分离的模型（`faster-whisper` 经 `--ff_dump` 落盘、`whisperx` 复用 `prepareWhisperxMdxAudio` 产物，长片分片识别时按片合并）创建初稿后，分离人声保存为项目内 `vocals.wav`（`GET /api/projects/:id/vocals`、`metaView.hasVocals`）；项目不存在 `vocals.wav` 或仅音频播放时隐藏 `#set-audio-mode-row` 并保持视频原声。验证：`tests/vocals-audio-mode-test.mjs` 及相关 JS 回归通过。
 
 - **Whisper large-v2 CUDA / WhisperX 识别失败（2026-11-29，已完成且已验证：定向范围）**：安装版长视频在 MDX Kim2 的
   `mdx_infer.py → ONNX Runtime.run` 首块退出，历史 WhisperX 预处理复现同一异常。原生日志未

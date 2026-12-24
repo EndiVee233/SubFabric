@@ -137,8 +137,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.5.20.10'; // 产品显示版本
-const APP_FILE_VERSION = '1.5.20.10'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.5.20.11'; // 产品显示版本
+const APP_FILE_VERSION = '1.5.20.11'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -776,6 +776,7 @@ function assertProjectWritable(id) {
 
 const subtitleCommits = new Map(); // 项目最后提交：同一窗口 PUT/beacon 有序衔接，其他窗口走版本冲突
 const deletedProjects = new Set();
+const agentStoppedIds = new Set(); // Agent 模式主动停止的项目：防止被中止的异步收尾回写覆盖暂停态
 const subtitleRevision = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 
 const ASR_DIR = path.join(ROOT, 'asr');
@@ -4676,10 +4677,16 @@ async function runFasterWhisper(wav, modelDir, onProgress, opts) {
     }
     return await fasterWhisper.retryMdx(help, async mdxOptions => {
       const outDir = fs.mkdtempSync(path.join(outRoot, '.fw-out-'));
-      const outPath = path.join(outDir, path.basename(wav, path.extname(wav)) + '.json');
+      const saveVocals = o.vocalExtract !== false && typeof o.saveVocalsPath === 'string' && !!o.saveVocalsPath;
+      const inWav = saveVocals ? path.join(outDir, 'input.wav') : wav;
+      if (saveVocals) {
+        try { fs.linkSync(wav, inWav); } catch { fs.copyFileSync(wav, inWav); }
+      }
+      const outPath = path.join(outDir, path.basename(inWav, path.extname(inWav)) + '.json');
       const args = fasterWhisper.buildArgs({
-        audio: wav, modelDir: parent, outputDir: outDir, helpText: help,
+        audio: inWav, modelDir: parent, outputDir: outDir, helpText: help,
         language: o.language || 'en', prompt: o.prompt, vocalExtract: o.vocalExtract !== false,
+        dumpAudio: saveVocals,
         vad: o.vad === true, vadThreshold: o.vadThreshold || 0.05,
         vadMethod: o.vadMethod || 'pyannote_v3', wordTimestamps: o.wordTimestamps !== false,
       }).concat(mdxOptions);
@@ -4743,6 +4750,16 @@ async function runFasterWhisper(wav, modelDir, onProgress, opts) {
               }
               const parsed = fasterWhisper.toSegments(raw);
               if (!parsed.segments.length) return reject(new Error('未识别到语音内容（Faster-Whisper 输出为空）'));
+              if (saveVocals) {
+                const dump = completedWhisperMdxDump(inWav);
+                if (dump) {
+                  try {
+                    const tmpV = o.saveVocalsPath + '.' + crypto.randomUUID() + '.tmp';
+                    fs.copyFileSync(dump, tmpV);
+                    fs.renameSync(tmpV, o.saveVocalsPath);
+                  } catch {}
+                }
+              }
               resolve(parsed);
             } catch (error) { reject(new Error('Faster-Whisper 输出解析失败：' + error.message)); }
           });
@@ -5241,14 +5258,30 @@ const SIMPLE_ROUTE_MAP = new Map(SIMPLE_ROUTES);
  *   ② 写方法若带 Origin(浏览器必带), 必须同源; 无 Origin 的非浏览器调用(tray/脚本/测试)放行。 */
 const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 const CONTROL_TOKEN = process.env.SUBFABRIC_CONTROL_TOKEN || crypto.randomBytes(32).toString('hex');
+const AGENT_TOKEN = process.env.SUBFABRIC_AGENT_TOKEN || crypto.randomBytes(32).toString('hex');
+const AGENT_SESSION_FILE = path.join(ROOT, '.agent-session.json');
 function allowedOrigin(origin) {
   const port = server.address()?.port || PORT;
   return ['127.0.0.1', 'localhost', '[::1]'].some(host => origin === `http://${host}:${port}`);
 }
+function tokenEqual(supplied, expected) {
+  const a = Buffer.from(String(supplied || '')), b = Buffer.from(String(expected || ''));
+  return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 function nativeAuthorized(req) {
-  const supplied = String(req.headers['x-subfabric-token'] || '');
-  const a = Buffer.from(supplied), b = Buffer.from(CONTROL_TOKEN);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  return tokenEqual(req.headers['x-subfabric-token'], CONTROL_TOKEN);
+}
+function isAgentRoutePath(pathname) {
+  return /^\/api\/agent(?:\/|$)/.test(pathname)
+    || /^\/api\/projects\/[A-Za-z0-9_-]{1,64}\/agent-(?:status|stop|export|import|finalize-reseg|continue)$/.test(pathname);
+}
+function agentAuthorized(req) {
+  if (nativeAuthorized(req)) return true;
+  const headerToken = req.headers['x-subfabric-agent-token'];
+  if (tokenEqual(headerToken, AGENT_TOKEN)) return true;
+  const auth = String(req.headers.authorization || '').trim();
+  if (/^Bearer\s+/i.test(auth) && tokenEqual(auth.replace(/^Bearer\s+/i, '').trim(), AGENT_TOKEN)) return true;
+  return false;
 }
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
 
@@ -5547,6 +5580,8 @@ const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
       && peaksCoversAudio(meta, pkPath));
     const auPath = (meta.audio && meta.audio.file) ? safeProjectFile(meta.id, meta.audio.file) : null;
     v.hasAudio = !!(auPath && fs.existsSync(auPath));
+    const vocPath = safeProjectFile(meta.id, (meta.vocals && meta.vocals.file) || 'vocals.wav');
+    v.hasVocals = !!(vocPath && fs.existsSync(vocPath));
     const coverSrc = coverSource(meta);
     const coverPath = projectCoverFile(meta, coverSrc);
     v.coverAvailable = canMakeProjectCover(meta, coverSrc);
@@ -6303,6 +6338,7 @@ function projectAudioInput(meta) {
 
 /** 下载 → 落 meta.video / meta.source → 交棒给 prepare（现有流水线） */
 async function startFetchJob(id, opts) {
+  agentStoppedIds.delete(id);
   const meta0 = readMeta(id);
   if (!meta0) return;
   // 必须登记进 draftJobs: metaView 把"running 但没登记"的初稿当成服务重启后的残留
@@ -6611,7 +6647,7 @@ function startPrepare(id, videoPath, mode) {
   }
 
   function setDraft(id, patch) {
-    if (deletedProjects.has(id)) return;
+    if (deletedProjects.has(id) || agentStoppedIds.has(id)) return;
     const meta = readMeta(id);
     if (!meta) return;
     meta.draft = Object.assign(
@@ -6686,7 +6722,7 @@ function startPrepare(id, videoPath, mode) {
     pendingAsr.delete(id);
     killDraftProc(id);
     releaseDraftAsrSlot(id);
-    if (deletedProjects.has(id)) return;
+    if (deletedProjects.has(id) || agentStoppedIds.has(id)) return;
     const meta = readMeta(id);
     if (!meta) return;
     const d = Object.assign({ words: 0, lines: 0 }, meta.draft || {}, extra || {});
@@ -8548,7 +8584,7 @@ function startPrepare(id, videoPath, mode) {
   }
 
   /** 识别完成后先落英文初稿；翻译模型可用时自动继续。 */
-  function buildDraftSubtitle(id, wordLevel) {
+  function buildDraftSubtitle(id, wordLevel, opts = {}) {
     setDraft(id, { stage: STAGE.asr, progress: 88, message: '写入初稿字幕 …' });
     let segs, info;
     try {
@@ -8571,6 +8607,22 @@ function startPrepare(id, videoPath, mode) {
       return finishDraft(id, null, { translated: true, needTranslate: false, pendingTranslate: 0,
         lines: segs.length, words: info.totalWords,
         message: `初稿已生成：${segs.length} 行（含中文译文）` });
+    }
+    if (opts.skipTranslate) {
+      return finishDraft(id, null, {
+        status: 'done', stage: STAGE.done, progress: 100,
+        translated: false, needTranslate: false, skippedTranslate: true, pendingTranslate: 0,
+        lines: segs.length, words: info.totalWords,
+        message: '已跳过翻译：初稿保留语音识别结果（英文），之后仍可在卡片上点「翻译」补中文',
+      });
+    }
+    if (opts.deferTranslate) {
+      return finishDraft(id, null, {
+        status: 'paused', stage: STAGE.translate, progress: 86,
+        translated: false, needTranslate: true, pendingTranslate: segs.length, retryable: true,
+        lines: segs.length, words: info.totalWords,
+        message: '语义分句已完成，等待翻译回填或手动开始翻译',
+      });
     }
     if (!llmReady(translateCfgFor(id))) {
       return finishDraft(id, null, { status: 'paused', stage: STAGE.translate, progress: 86,
@@ -8987,6 +9039,7 @@ function startPrepare(id, videoPath, mode) {
   /** 重试：按现有产物决定从哪一步续跑 —— 有识别结果就只补翻译（已有译文不重翻），
    *  识别结果都没有才重跑识别。不会重头再来，所以已有进度不会丢。 */
   function retryDraft(id, modelId) {
+    agentStoppedIds.delete(id);
     const meta = readMeta(id);
     if (!meta) return { error: '项目不存在' };
     if (!meta.draft) return { error: '该项目不是「创建初稿」项目，无法重试' };
@@ -9069,6 +9122,581 @@ function startPrepare(id, videoPath, mode) {
     setDraft(id, { status: 'running', stage: STAGE.extract, progress: 3, message: '重新提取音频与波形…', error: null, failedStage: '' });
     startPrepare(id, input, (meta.audio && meta.audio.mode) || 'raw');
     return { ok: true, from: 'extract' };
+  }
+
+  /* ═══════════ Agent 模式（自动化发现 / 暂停正在处理的任务 / 批量导出与回填）═══════════
+   * 不影响普通用户界面与既有流程；供本机外部 Agent 走捷径接管分句与翻译。 */
+  function agentIsRunning(id) {
+    return draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)
+      || draftChunkPosts.has(id) || draftProcs.has(id) || projProcs.has(id)
+      || [realignJobs, diarizeJobs, rerecogJobs].some(m => m.get(id)?.status === 'running');
+  }
+
+  function agentProjectSummary(meta) {
+    const id = meta.id;
+    const pDir = projDir(id);
+    const hasAsr = fs.existsSync(path.join(pDir, 'asr.json'));
+    const hasSubtitle = !!(meta.subtitle && meta.subtitle.file && safeProjectFile(id, meta.subtitle.file)
+      && fs.existsSync(safeProjectFile(id, meta.subtitle.file)));
+    const hasResegCk = fs.existsSync(path.join(pDir, 'reseg.json'));
+    const hasResegChunksCk = fs.existsSync(path.join(pDir, 'reseg-chunks.json'));
+    const hasTranslationCk = fs.existsSync(path.join(pDir, 'translation.json'));
+    const d = (metaView(meta) || {}).draft || null;
+    const summary = {
+      id, name: meta.name || id, modifiedAt: meta.modifiedAt || '',
+      isRunning: agentIsRunning(id),
+      format: meta.format || (hasSubtitle ? (/\.srt$/i.test(meta.subtitle.file) ? 'srt' : 'ass') : null),
+      draft: d ? {
+        status: d.status, stage: d.stage, failedStage: d.failedStage || '',
+        progress: d.progress || 0, message: d.message || '', error: d.error || null,
+        resegDone: !!d.resegDone, translated: !!d.translated, needTranslate: !!d.needTranslate,
+        pendingTranslate: d.pendingTranslate || 0, lines: d.lines || 0, words: d.words || 0,
+        extremeReseg: !!d.extremeReseg, modelId: d.modelId || '',
+      } : null,
+      files: { asr: hasAsr, subtitle: hasSubtitle, reseg: hasResegCk, resegChunks: hasResegChunksCk, translation: hasTranslationCk },
+    };
+    return summary;
+  }
+
+  function agentListProjects() {
+    let entries = [];
+    try { entries = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch { return []; }
+    const out = [];
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const meta = readMeta(ent.name);
+      if (!meta) continue;
+      out.push(agentProjectSummary(meta));
+    }
+    out.sort((a, b) => String(b.modifiedAt).localeCompare(String(a.modifiedAt)));
+    return out;
+  }
+
+  function agentProjectStatus(id) {
+    const meta = readMeta(id);
+    if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+    const base = agentProjectSummary(meta);
+    let reseg = null;
+    if (base.files.asr) {
+      try {
+        const st = manualResegState(id);
+        const doneBatches = st.usable.filter(Boolean).length;
+        const todoIndices = [];
+        st.usable.forEach((u, i) => { if (!u) todoIndices.push(i); });
+        reseg = {
+          totalWords: st.words.length, totalBatches: st.batches.length,
+          doneBatches, remainingBatches: todoIndices.length,
+          todoIndices, sig: st.sig, extreme: st.extreme,
+        };
+      } catch (e) { reseg = { error: String((e && e.message) || e) }; }
+    }
+    let resegChunks = null;
+    if (base.files.resegChunks) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(projDir(id), 'reseg-chunks.json'), 'utf8'));
+        const chunks = {};
+        for (const [k, v] of Object.entries(raw || {})) {
+          chunks[k] = {
+            words: v?.words || 0,
+            doneBatches: v?.batches ? Object.keys(v.batches).length : 0,
+            totalBatches: v?.total || 0,
+          };
+        }
+        resegChunks = chunks;
+      } catch {}
+    }
+    let translate = null;
+    if (base.files.subtitle || base.files.asr) {
+      try {
+        const st = manualTranslateState(id);
+        translate = {
+          totalLines: st.n, doneLines: st.n - st.todo.length,
+          remainingLines: st.todo.length, todoCount: st.todo.length,
+          batchSize: transBatchSize(st.cfg), totalBatches: st.jobs.length,
+          contextRows: llmText.clampContextRows(st.cfg.contextRows),
+          sourceKey: st.source.sourceKey,
+        };
+      } catch (e) { translate = { error: String((e && e.message) || e) }; }
+    }
+    let recentLog = [];
+    try {
+      const lines = fs.readFileSync(draftLogFile(id), 'utf8').split(/\r?\n/).filter(Boolean);
+      recentLog = lines.slice(-50);
+    } catch {}
+    return {
+      ...base,
+      active: {
+        draftJob: draftJobs.has(id),
+        pendingAsr: pendingAsr.has(id),
+        prepareJob: prepareJobs.has(id),
+        chunkPost: draftChunkPosts.has(id),
+        draftProc: draftProcs.has(id),
+        projProc: projProcs.has(id),
+        draftAbort: draftAborts.has(id),
+      },
+      reseg,
+      resegChunks,
+      translate,
+      recentLog,
+    };
+  }
+
+  function agentStopProject(id) {
+    assertProjectWritable(id);
+    const meta0 = readMeta(id);
+    if (!meta0) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+    const wasRunning = agentIsRunning(id);
+    agentStoppedIds.add(id);
+
+    let savedAsrFromChunks = false;
+    const chunkPost = draftChunkPosts.get(id);
+    if (chunkPost) {
+      const outJson = path.join(projDir(id), 'asr.json');
+      const raw = asrChunks.mergeChunkSegments(chunkPost.rawParts || []);
+      if (chunkPost.waitingForPost && raw.length && !fs.existsSync(outJson)) {
+        try {
+          const terms = asrTerms().terms;
+          if (terms.length) {
+            const n0 = glossaryRepair.repairSegments(raw, terms);
+            if (n0) pushDraftLog(id, `[${logTime()}] [术语] 按术语表修正 ${n0} 个词`);
+          }
+          if (asrConfidenceFor(meta0) === 'off') stripConfidence(raw);
+          fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: raw }));
+          fs.renameSync(outJson + '.tmp', outJson);
+          savedAsrFromChunks = true;
+          pushDraftLog(id, `[${logTime()}] [Agent模式] 已保存分片识别结果（${raw.length} 句），跳过外部 LLM 后处理`);
+        } catch {}
+      }
+    }
+
+    const rj = rerecogJobs.get(id);
+    if (rj && rj.status === 'running') {
+      Object.assign(rj, { status: 'error', error: '已由 Agent 模式停止', message: '已停止', finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    }
+    const dj = diarizeJobs.get(id);
+    if (dj && dj.status === 'running') {
+      Object.assign(dj, { status: 'error', canceled: true, error: '已由 Agent 模式停止', message: '已停止', finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    }
+    const aj = realignJobs.get(id);
+    if (aj && aj.status === 'running') {
+      aj.canceled = true;
+      Object.assign(aj, { status: 'error', error: '已由 Agent 模式停止', message: '已停止', finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    }
+
+    killDraftProc(id);
+    killProjProcs(id);
+    releaseDraftAsrSlot(id);
+    pendingAsr.delete(id);
+    draftJobs.delete(id);
+
+    const meta = readMeta(id);
+    if (meta && meta.draft) {
+      const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
+      const hasSub = !!(meta.subtitle && meta.subtitle.file && safeProjectFile(id, meta.subtitle.file)
+        && fs.existsSync(safeProjectFile(id, meta.subtitle.file)));
+      const now = new Date().toISOString();
+      if (hasAsr && !meta.draft.resegDone) {
+        meta.draft = Object.assign({}, meta.draft, {
+          status: 'error', stage: STAGE.reseg, failedStage: STAGE.reseg,
+          progress: Math.max(76, Number(meta.draft.progress) || 76),
+          error: '已由 Agent 模式停止，等待分句回填',
+          message: '已由 Agent 模式停止，保留已有断点',
+          finishedAt: now,
+        });
+      } else if (meta.draft.resegDone || hasSub) {
+        let pendingTranslate = meta.draft.pendingTranslate || 0;
+        let totalLines = meta.draft.lines || 0;
+        try {
+          const st = manualTranslateState(id);
+          pendingTranslate = st.todo.length;
+          totalLines = st.n;
+        } catch {}
+        meta.draft = Object.assign({}, meta.draft, {
+          status: 'paused', stage: STAGE.translate, failedStage: '',
+          progress: 86, error: null,
+          translated: pendingTranslate === 0 && totalLines > 0,
+          needTranslate: pendingTranslate > 0,
+          pendingTranslate, retryable: pendingTranslate > 0, lines: totalLines,
+          message: pendingTranslate > 0 ? '已由 Agent 模式暂停，等待翻译回填' : '初稿已完成',
+          finishedAt: now,
+        });
+      } else {
+        meta.draft = Object.assign({}, meta.draft, {
+          status: 'error', failedStage: meta.draft.stage || '',
+          error: '已由 Agent 模式停止',
+          message: '已由 Agent 模式停止',
+          finishedAt: now,
+        });
+      }
+      touchMeta(meta);
+    }
+    pushDraftLog(id, `[${logTime()}] [Agent模式] 已停止运行中的任务（保留已完成断点）`);
+    return { ok: true, wasRunning, savedAsrFromChunks, status: agentProjectStatus(id) };
+  }
+
+  function agentExport(id, opts = {}) {
+    if (draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)) {
+      throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再导出'), { statusCode: 409 });
+    }
+    const meta = readMeta(id);
+    if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+    const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
+    let stage = opts.stage || 'auto';
+    if (stage === 'auto') {
+      if (hasAsr && !(meta.draft && meta.draft.resegDone)) stage = 'reseg';
+      else stage = 'translate';
+    }
+    if (stage === 'reseg') {
+      const st = manualResegState(id);
+      if (st.words.length < 8) return { ok: true, done: true, stage: 'reseg', reason: '词数太少，无需语义分句', totalBatches: 0, remainingBatches: 0, batches: [] };
+      const filterSet = Array.isArray(opts.batchIndices) ? new Set(opts.batchIndices.map(Number)) : null;
+      const includeWords = opts.includeWords !== false;
+      const batches = [];
+      let remainingBatches = 0;
+      for (let b = 0; b < st.batches.length; b++) {
+        if (st.usable[b]) continue;
+        remainingBatches++;
+        if (filterSet && !filterSet.has(b)) continue;
+        const [lo, hi] = st.batches[b];
+        const user = resegMod.buildResegUserMessage(st.words, lo, hi);
+        const ctx = hi < st.words.length
+          ? st.words.slice(hi, hi + resegMod.RESEG_CONTEXT_WORDS)
+              .map(w => String((w && w.word) || '') + ((w && w.asrPunct) || '')).join(' ').trim()
+          : '';
+        batches.push({
+          batchIndex: b, lo, hi, count: hi - lo,
+          text: st.words.slice(lo, hi).map(w => w.word).join(' '),
+          ...(includeWords ? { words: st.words.slice(lo, hi).map((w, k) => ({ idx: lo + k, word: w.word })) } : {}),
+          context: ctx, user,
+        });
+      }
+      if (!remainingBatches) {
+        return { ok: true, done: true, stage: 'reseg', totalWords: st.words.length, totalBatches: st.batches.length, doneBatches: st.batches.length, remainingBatches: 0, sig: st.sig, extreme: st.extreme, batches: [] };
+      }
+      const system = st.prompt + (!st.prompt.includes('Context') ? ' ' + resegMod.RESEG_CONTEXT_RULES : '');
+      return {
+        ok: true, done: false, stage: 'reseg',
+        totalWords: st.words.length, totalBatches: st.batches.length,
+        doneBatches: st.batches.length - remainingBatches, remainingBatches,
+        sig: st.sig, extreme: st.extreme, system, batches,
+      };
+    }
+    if (stage !== 'translate') throw Object.assign(new Error('未知阶段: ' + stage), { statusCode: 400 });
+    const st = manualTranslateState(id);
+    if (!st.todo.length) {
+      return { ok: true, done: true, stage: 'translate', totalLines: st.n, doneLines: st.n, remainingLines: 0, totalBatches: 0, batches: [] };
+    }
+    const filterSet = Array.isArray(opts.batchIndices) ? new Set(opts.batchIndices.map(Number)) : null;
+    const batches = [];
+    for (let bi = 0; bi < st.jobs.length; bi++) {
+      if (filterSet && !filterSet.has(bi)) continue;
+      const idxs = st.jobs[bi].idxs;
+      const texts = idxs.map(i => st.segs[i].text);
+      const refs = llmText.translationRefs(st.segs, idxs[0], st.cfg.contextRows, st.lines);
+      const multi = texts.length > 1;
+      batches.push({
+        batchIndex: bi, idxs, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1, count: texts.length,
+        lines: idxs.map(i => ({ id: i + 1, index: i, text: st.segs[i].text })),
+        refs: refs || [],
+        user: llmText.buildTranslateUserMessage(texts, refs, multi),
+      });
+    }
+    return {
+      ok: true, done: false, stage: 'translate',
+      totalLines: st.n, doneLines: st.n - st.todo.length, remainingLines: st.todo.length,
+      batchSize: transBatchSize(st.cfg), contextRows: llmText.clampContextRows(st.cfg.contextRows),
+      totalBatches: st.jobs.length, sourceKey: st.source.sourceKey,
+      system: systemPromptWithGlossary(st.cfg, false, st.n > 1),
+      batches,
+    };
+  }
+
+  function agentFinalizeReseg(id, opts = {}) {
+    assertProjectWritable(id);
+    if (draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)) {
+      throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再收尾'), { statusCode: 409 });
+    }
+    const meta = readMeta(id);
+    if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+    const p = path.join(projDir(id), 'asr.json');
+    if (!fs.existsSync(p)) throw Object.assign(new Error('缺少 asr.json，无法完成分句收尾'), { statusCode: 400 });
+    const st = manualResegState(id);
+    const remainingBatches = st.usable.filter(u => !u).length;
+    if (remainingBatches > 0) {
+      const todoIndices = [];
+      st.usable.forEach((u, i) => { if (!u) todoIndices.push(i); });
+      throw Object.assign(new Error(`语义分句尚未全部完成，还剩 ${remainingBatches} 批`), { statusCode: 400, remainingBatches, todoIndices });
+    }
+    agentStoppedIds.delete(id);
+    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+    const before = (data.segments || []).length;
+    let segs2;
+    if (st.words.length < 8) {
+      segs2 = st.extreme && st.words.length
+        ? resegMod.groupsToSegments(resegMod.groupResegWords(resegMod.applyPunct(st.words, [], true), { extreme: true, splitOnComma: resegSplitOnComma() }))
+        : (data.segments || []);
+    } else {
+      const allPairs = [];
+      for (let i = 0; i < st.batches.length; i++) allPairs.push(...st.done[i]);
+      resegMod.applyPunct(st.words, allPairs, st.extreme);
+      const groups = resegMod.groupResegWords(st.words, { extreme: st.extreme, splitOnComma: resegSplitOnComma() });
+      segs2 = resegMod.groupsToSegments(st.extreme ? groups : resegMod.mergeTinyFrags(groups));
+    }
+    const carried = carryConfidence(data.segments, segs2);
+    data.segments = segs2;
+    fs.writeFileSync(p + '.tmp', JSON.stringify(data));
+    fs.renameSync(p + '.tmp', p);
+    const m2 = readMeta(id);
+    if (m2 && m2.draft) { m2.draft.resegDone = true; writeMeta(m2); }
+    pushDraftLog(id, `[${logTime()}] [Agent模式] 语义分句完成：${before} 行 → ${segs2.length} 行（置信度迁移 ${carried} 行）`);
+    const wordLevel = !!(m2 && m2.draft && m2.draft.wordLevel);
+    continueDraftAfterAsr(id, wordLevel, { deferTranslate: true, skipTranslate: !!opts.skipTranslate });
+    return { ok: true, beforeLines: before, lines: segs2.length, carriedConfidence: carried, status: agentProjectStatus(id) };
+  }
+
+  function agentImport(id, data = {}) {
+    assertProjectWritable(id);
+    if (draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)) {
+      throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再回填'), { statusCode: 409 });
+    }
+    const meta = readMeta(id);
+    if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+    const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
+    let stage = data.stage || 'auto';
+    if (stage === 'auto') {
+      if (hasAsr && !(meta.draft && meta.draft.resegDone)) stage = 'reseg';
+      else stage = 'translate';
+    }
+    if (stage === 'reseg') {
+      if (typeof data.content === 'string' && !data.items && !data.batches) {
+        const single = manualImport(id, 'reseg', data.content);
+        if (data.finalize && single.done) {
+          return { ...single, finalized: agentFinalizeReseg(id, { skipTranslate: !!data.skipTranslate }) };
+        }
+        return single;
+      }
+      const st = manualResegState(id);
+      const entries = [];
+      if (Array.isArray(data.items)) {
+        for (const it of data.items) {
+          if (it && Number.isInteger(Number(it.batchIndex))) entries.push({ batchIndex: Number(it.batchIndex), text: it.text, pairs: it.pairs });
+        }
+      } else if (data.batches && typeof data.batches === 'object') {
+        for (const [k, v] of Object.entries(data.batches)) {
+          const b = Number(k);
+          if (Array.isArray(v)) entries.push({ batchIndex: b, pairs: v });
+          else entries.push({ batchIndex: b, text: String(v == null ? '' : v) });
+        }
+      }
+      if (!entries.length) throw Object.assign(new Error('缺少分句回填数据（items / batches / content）'), { statusCode: 400 });
+
+      const parsed = new Map();
+      const failed = [];
+      for (const ent of entries) {
+        const b = ent.batchIndex;
+        if (!Number.isInteger(b) || b < 0 || b >= st.batches.length) {
+          failed.push({ batchIndex: b, error: '批号越界' });
+          continue;
+        }
+        const [lo, hi] = st.batches[b];
+        let pairs = null;
+        let mismatch = null;
+        if (Array.isArray(ent.pairs)) {
+          const validPairs = ent.pairs.every(p => Array.isArray(p) && Number.isInteger(p[0]) && p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
+          if (!validPairs || !ent.pairs.length) {
+            failed.push({ batchIndex: b, error: '标点对格式或范围不合法' });
+            continue;
+          }
+          pairs = ent.pairs;
+        } else {
+          const text = String(ent.text == null ? '' : ent.text);
+          if (!text.trim()) {
+            failed.push({ batchIndex: b, error: '内容为空' });
+            continue;
+          }
+          const exact = resegMod.parsePunctCore(text, st.words, lo, hi, st.marks);
+          mismatch = exact.mismatch;
+          pairs = exact.pairs
+            || (resegMod.parsePunctReply(text, st.words.length, st.marks) || []).filter(([i]) => i >= lo && i < hi);
+        }
+        if (!pairs || !pairs.length) {
+          const detail = mismatch && mismatch.expected
+            ? `（第 ${mismatch.index} 词应为「${mismatch.expected}」，收到「${String(mismatch.token || '无').slice(0, 40)}」）`
+            : '';
+          failed.push({ batchIndex: b, error: '未解析到本批可用的标点' + detail });
+          continue;
+        }
+        let clean = pairs.filter(p => p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
+        if (!clean.length) {
+          failed.push({ batchIndex: b, error: '解析到的标点都不在本批范围内' });
+          continue;
+        }
+        if (!st.extreme && !llmText.punctPairsSane(clean, hi - lo)) {
+          const only = clean.filter(p => p[1] !== ',');
+          if (only.length && llmText.punctPairsSane(only, hi - lo)) clean = only;
+          else {
+            failed.push({ batchIndex: b, error: `标点密度异常（${clean.length} 个标点 / ${hi - lo} 词）` });
+            continue;
+          }
+        }
+        parsed.set(b, clean);
+      }
+
+      if (data.atomic && failed.length) {
+        return { ok: false, stage: 'reseg', importedCount: 0, totalBatches: st.batches.length, doneBatches: st.usable.filter(Boolean).length, remainingBatches: st.usable.filter(u => !u).length, done: false, failed };
+      }
+
+      if (parsed.size) {
+        const ck = (st.ck && st.ck.sig === st.sig && st.ck.words === st.words.length) ? st.ck : { batches: {} };
+        ck.words = st.words.length; ck.sig = st.sig; ck.batches = ck.batches || {};
+        for (const [b, clean] of parsed.entries()) ck.batches[String(b)] = clean;
+        ck.total = st.batches.length;
+        ck.updatedAt = new Date().toISOString();
+        ck.model = String(data.model || ck.model || 'agent-mode');
+        const ckPath = path.join(projDir(id), 'reseg.json');
+        fs.writeFileSync(ckPath + '.tmp', JSON.stringify(ck));
+        fs.renameSync(ckPath + '.tmp', ckPath);
+      }
+
+      const stAfter = manualResegState(id);
+      const doneBatches = stAfter.usable.filter(Boolean).length;
+      const remainingBatches = stAfter.batches.length - doneBatches;
+      if (parsed.size) {
+        pushDraftLog(id, `[${logTime()}] [Agent模式] 语义分句批量回填：本次 ${parsed.size} 批，累计 ${doneBatches}/${stAfter.batches.length} 批`);
+      }
+      const res = {
+        ok: failed.length === 0, stage: 'reseg', importedCount: parsed.size,
+        totalBatches: stAfter.batches.length, doneBatches, remainingBatches,
+        done: remainingBatches === 0, failed,
+      };
+      if (data.finalize && remainingBatches === 0 && failed.length === 0) {
+        res.finalized = agentFinalizeReseg(id, { skipTranslate: !!data.skipTranslate });
+      }
+      return res;
+    }
+
+    if (stage !== 'translate') throw Object.assign(new Error('未知阶段: ' + stage), { statusCode: 400 });
+    if (typeof data.content === 'string' && !data.items && !data.lines && !data.batches) {
+      return manualImport(id, 'translate', data.content);
+    }
+    const st = manualTranslateState(id);
+    if (!st.todo.length) {
+      return { ok: true, stage: 'translate', importedCount: 0, totalLines: st.n, doneLines: st.n, remainingLines: 0, done: true };
+    }
+
+    let importedCount = 0;
+    const failed = [];
+    if (Array.isArray(data.items)) {
+      for (const it of data.items) {
+        const lineId = Number(it && it.id);
+        const gi = Number.isInteger(lineId) ? lineId - 1 : Number(it && it.index);
+        if (!Number.isInteger(gi) || gi < 0 || gi >= st.n) {
+          failed.push({ id: it?.id, error: '行号越界' });
+          continue;
+        }
+        if (it.source != null && String(it.source).trim() !== String(st.segs[gi].text || '').trim()) {
+          failed.push({ id: lineId || gi + 1, error: '原文不匹配' });
+          continue;
+        }
+        const zh = String(it.translation == null ? (it.zh == null ? '' : it.zh) : it.translation).trim();
+        if (!zh) {
+          failed.push({ id: lineId || gi + 1, error: '译文为空' });
+          continue;
+        }
+        if (st.lines[gi] !== zh) importedCount++;
+        st.lines[gi] = zh;
+      }
+    } else if (Array.isArray(data.lines)) {
+      if (Array.isArray(data.idxs) && data.idxs.length === data.lines.length) {
+        data.idxs.forEach((gi, k) => {
+          if (Number.isInteger(gi) && gi >= 0 && gi < st.n) {
+            const zh = String(data.lines[k] == null ? '' : data.lines[k]).trim();
+            if (zh) { st.lines[gi] = zh; importedCount++; }
+          }
+        });
+      } else if (data.lines.length === st.n) {
+        data.lines.forEach((v, gi) => {
+          const zh = String(v == null ? '' : v).trim();
+          if (zh) { st.lines[gi] = zh; importedCount++; }
+        });
+      } else {
+        throw Object.assign(new Error(`译文数组长度（${data.lines.length}）与总行数（${st.n}）不一致`), { statusCode: 400 });
+      }
+    } else if (data.lines && typeof data.lines === 'object') {
+      for (const [k, v] of Object.entries(data.lines)) {
+        const gi = Number(k);
+        if (!Number.isInteger(gi) || gi < 0 || gi >= st.n) {
+          failed.push({ index: k, error: '行号越界' });
+          continue;
+        }
+        const zh = String(v == null ? '' : v).trim();
+        if (!zh) {
+          failed.push({ index: gi, error: '译文为空' });
+          continue;
+        }
+        st.lines[gi] = zh;
+        importedCount++;
+      }
+    } else if (Array.isArray(data.batches)) {
+      for (const b of data.batches) {
+        const idxs = Array.isArray(b?.idxs) ? b.idxs
+          : (Number.isInteger(Number(b?.batchIndex)) && st.jobs[Number(b.batchIndex)] ? st.jobs[Number(b.batchIndex)].idxs : null);
+        if (!idxs || !idxs.length) {
+          failed.push({ batchIndex: b?.batchIndex, error: '找不到批索引或行列表' });
+          continue;
+        }
+        const texts = idxs.map(i => st.segs[i].text);
+        const reply = typeof b.reply === 'string' ? b.reply : (typeof b.content === 'string' ? b.content : JSON.stringify(b.items || b.translations || []));
+        const arr = parseTranslationReply(reply, texts);
+        if (!arr) {
+          failed.push({ batchIndex: b?.batchIndex, error: '译文未通过逐行对应校验' });
+          continue;
+        }
+        idxs.forEach((gi, k) => {
+          const zh = String(arr[k] == null ? '' : arr[k]).trim();
+          if (zh) { st.lines[gi] = zh; importedCount++; }
+        });
+      }
+    } else {
+      throw Object.assign(new Error('缺少翻译回填数据（items / lines / batches / content）'), { statusCode: 400 });
+    }
+
+    if (data.atomic && failed.length) {
+      return { ok: false, stage: 'translate', importedCount: 0, totalLines: st.n, doneLines: st.n - st.todo.length, remainingLines: st.todo.length, done: false, failed };
+    }
+
+    if (importedCount > 0) {
+      saveTranslations(id, String(data.model || st.cfg.model || 'agent-mode'), st.lines, st.source.sourceKey);
+    }
+    const remainingLines = st.lines.filter(x => !x).length;
+    const doneLines = st.n - remainingLines;
+    if (importedCount > 0) {
+      pushDraftLog(id, `[${logTime()}] [Agent模式] 翻译批量回填：本次 ${importedCount} 行，累计 ${doneLines}/${st.n} 行`);
+    }
+    if (remainingLines === 0 && failed.length === 0 && data.finalize !== false) {
+      agentStoppedIds.delete(id);
+      finishTranslate(id, st.segs, st.lines, st.source);
+      return { ok: true, stage: 'translate', importedCount, totalLines: st.n, doneLines, remainingLines: 0, done: true, finalized: true, failed };
+    }
+    if (importedCount > 0) {
+      agentStoppedIds.delete(id);
+      setDraft(id, {
+        status: 'paused', stage: STAGE.translate, progress: 86, translated: false, needTranslate: true,
+        pendingTranslate: remainingLines, retryable: true, lines: st.n,
+        message: `翻译完成 ${doneLines}/${st.n} 行，还有 ${remainingLines} 行未翻`,
+      });
+    }
+    return {
+      ok: failed.length === 0, stage: 'translate', importedCount,
+      totalLines: st.n, doneLines, remainingLines, done: remainingLines === 0, finalized: false, failed,
+    };
+  }
+
+  function agentContinue(id, opts = {}) {
+    agentStoppedIds.delete(id);
+    const r = retryDraft(id, opts.modelId);
+    if (r && r.error) throw Object.assign(new Error(r.error), { statusCode: 400 });
+    return r;
   }
 
   /* ═══════════ 选区重新识别（后台任务执行器） ═══════════
@@ -9644,39 +10272,48 @@ function startPrepare(id, videoPath, mode) {
     const jobs = llmText.planJobs(segs, batchSize, cfg.contextRows, todo);
 
     let failedBatches = 0;
-    for (let bi = 0; bi < jobs.length; bi++) {
-      const idxs = jobs[bi].idxs;
-      if (source.file && subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
-        return finishDraft(id, new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译'));
-      }
-      const t0 = Date.now();
-      const r = await translateBatch(cfg, segs, idxs, 0, path.join(projDir(id), 'llm-debug.jsonl'), null, lines);
-      if (source.file && subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
-        return finishDraft(id, new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译'));
-      }
-      if (r.texts) {
-        idxs.forEach((gi, k) => { lines[gi] = String(r.texts[k] == null ? '' : r.texts[k]); });
-        saveTranslations(id, cfg.model, lines, source.sourceKey);      // 每批立刻落盘, 可续翻
-        pushDraftLog(id, `第 ${bi + 1}/${jobs.length} 批完成（${idxs.length} 行，${((Date.now() - t0) / 1000).toFixed(1)}s）`);
-      } else {
-        failedBatches++;
-        pushDraftLog(id, `[错误] 第 ${bi + 1}/${jobs.length} 批失败（${idxs.length} 行）：${r.err}`);
-        /* 接口级错误（Key/模型名/地址）对每一批都一样，继续跑只是把同一个错误撞 N 遍。
-         * 内容审核不在此列：那是这一批的台词问题，别的批照常能翻。 */
-        if (r.kind === 'http') {
-          pushDraftLog(id, `[错误] 接口配置有问题，已停下整轮翻译，改好方案后再重试（已译的行不会丢）`);
-          break;
+    const ctl = new AbortController();
+    draftAborts.set(id, ctl);
+    try {
+      for (let bi = 0; bi < jobs.length; bi++) {
+        if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
+        const idxs = jobs[bi].idxs;
+        if (source.file && subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
+          return finishDraft(id, new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译'));
         }
+        const t0 = Date.now();
+        const r = await translateBatch(cfg, segs, idxs, 0, path.join(projDir(id), 'llm-debug.jsonl'), null, lines, ctl.signal);
+        if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
+        if (source.file && subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
+          return finishDraft(id, new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译'));
+        }
+        if (r.texts) {
+          idxs.forEach((gi, k) => { lines[gi] = String(r.texts[k] == null ? '' : r.texts[k]); });
+          saveTranslations(id, cfg.model, lines, source.sourceKey);      // 每批立刻落盘, 可续翻
+          pushDraftLog(id, `第 ${bi + 1}/${jobs.length} 批完成（${idxs.length} 行，${((Date.now() - t0) / 1000).toFixed(1)}s）`);
+        } else {
+          failedBatches++;
+          pushDraftLog(id, `[错误] 第 ${bi + 1}/${jobs.length} 批失败（${idxs.length} 行）：${r.err}`);
+          /* 接口级错误（Key/模型名/地址）对每一批都一样，继续跑只是把同一个错误撞 N 遍。
+           * 内容审核不在此列：那是这一批的台词问题，别的批照常能翻。 */
+          if (r.kind === 'http') {
+            pushDraftLog(id, `[错误] 接口配置有问题，已停下整轮翻译，改好方案后再重试（已译的行不会丢）`);
+            break;
+          }
+        }
+        saveTranslations(id, cfg.model, lines, source.sourceKey);
+        setDraft(id, {
+          stage: STAGE.translate, progress: 86 + Math.round(((bi + 1) / jobs.length) * 12),
+          message: `翻译中 … ${bi + 1}/${jobs.length} 批${failedBatches ? `（${failedBatches} 批失败）` : ''}`,
+        });
       }
-      saveTranslations(id, cfg.model, lines, source.sourceKey);
-      setDraft(id, {
-        stage: STAGE.translate, progress: 86 + Math.round(((bi + 1) / jobs.length) * 12),
-        message: `翻译中 … ${bi + 1}/${jobs.length} 批${failedBatches ? `（${failedBatches} 批失败）` : ''}`,
-      });
+      if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
+      if (failedBatches) pushDraftLog(id, `本轮流式结束：${failedBatches}/${jobs.length} 批未成功`);
+      pushDraftLog(id, '[用量] ' + llmUsageSince(usageBefore));
+      return finishTranslate(id, segs, lines, source);
+    } finally {
+      if (draftAborts.get(id) === ctl) draftAborts.delete(id);
     }
-    if (failedBatches) pushDraftLog(id, `本轮流式结束：${failedBatches}/${jobs.length} 批未成功`);
-    pushDraftLog(id, '[用量] ' + llmUsageSince(usageBefore));
-    return finishTranslate(id, segs, lines, source);
   }
 
   /** 在识别后续分片时顺序处理已完成分片，识别结果仍由 ASR 主链负责写盘。 */
@@ -9880,19 +10517,28 @@ function startPrepare(id, videoPath, mode) {
       } catch {}
     };
     const stats = {};
-    const segs2 = await resegMod.resegWithLLM(
-      // chat 注入: 带上诊断转储文件, 并把 llmChat 的新返回形状(content+元数据)拆成纯文本给 reseg
-      (messages, o) => llmChat(cfg, messages, Object.assign({ debugFile: path.join(projDir(id), 'llm-debug.jsonl') }, o))
-        .then(r => r.content),
-      data.segments || [],
-      (frac, msg) => setDraft(id, { stage: STAGE.reseg, progress: base + Math.round((frac || 0) * span), message: msg || '语义分句中 …' }),
-      {
-        extreme, splitOnComma: resegSplitOnComma(),
-        prompt: cfg.resegPrompt,
-        model: cfg.model,
-        stats, loadCheckpoint, saveCheckpoint,
-        onLog: (m) => pushDraftLog(id, `[${logTime()}] [分句] ${m}`),
-      });
+    const ctl = new AbortController();
+    draftAborts.set(id, ctl);
+    let segs2;
+    try {
+      segs2 = await resegMod.resegWithLLM(
+        // chat 注入: 带上诊断转储文件, 并把 llmChat 的新返回形状(content+元数据)拆成纯文本给 reseg
+        (messages, o) => llmChat(cfg, messages, Object.assign({ debugFile: path.join(projDir(id), 'llm-debug.jsonl'), signal: ctl.signal }, o))
+          .then(r => r.content),
+        data.segments || [],
+        (frac, msg) => setDraft(id, { stage: STAGE.reseg, progress: base + Math.round((frac || 0) * span), message: msg || '语义分句中 …' }),
+        {
+          extreme, splitOnComma: resegSplitOnComma(),
+          prompt: cfg.resegPrompt,
+          model: cfg.model,
+          signal: ctl.signal,
+          stats, loadCheckpoint, saveCheckpoint,
+          onLog: (m) => pushDraftLog(id, `[${logTime()}] [分句] ${m}`),
+        });
+    } finally {
+      if (draftAborts.get(id) === ctl) draftAborts.delete(id);
+    }
+    if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
     // 分句会重建句子（丢掉 confidence），这里把原句的置信度按时间重叠搬过去 ——
     // 否则 asr.json 分句后没有逐句置信度，ASS 注释写不出来，界面也看不到。
     {
@@ -9914,7 +10560,7 @@ function startPrepare(id, videoPath, mode) {
 
   /** 识别之后的两步收尾（模块级, retryDraft 也走这里）:
    *  勾了「区分说话人」且分离模型就绪（且没被跳过）→ 先分离再生成字幕; 否则直接生成。 */
-  function continueDraftAfterAsr(id, wordLevel) {
+  function continueDraftAfterAsr(id, wordLevel, opts = {}) {
     const meta0 = readMeta(id);
     const d0 = (meta0 && meta0.draft) || {};
     if (modelById(d0.modelId)?.engine === 'vibevoice') {
@@ -9923,7 +10569,7 @@ function startPrepare(id, videoPath, mode) {
       meta0.draft.resegDone = true;
       meta0.draft.diarizeDone = true;
       writeMeta(meta0);
-      return buildDraftSubtitle(id, false);
+      return buildDraftSubtitle(id, false, opts);
     }
     const wantSpk = !!d0.speakers && diarizeReady() && !d0.diarizeSkipped;
 
@@ -10001,12 +10647,12 @@ function startPrepare(id, videoPath, mode) {
             pushDraftLog(id, stamp() + '[分角色] 失败: ' + ((e && e.message) || e) + '（保留 SPK 编号）');
           }
         }
-        buildDraftSubtitle(id, wordLevel);
+        buildDraftSubtitle(id, wordLevel, opts);
       })).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
       return;
     }
     // 不做说话人分离: 没有 SPK 可分, 直接出稿（也不白花一次模型调用）
-    buildDraftSubtitle(id, wordLevel);
+    buildDraftSubtitle(id, wordLevel, opts);
   }
 
   /* ── 长音频分片（云端与本地共用）────────────────────────────────────
@@ -10526,6 +11172,7 @@ function startPrepare(id, videoPath, mode) {
   }
 
   async function startDraftAsr(id, wordLevel, align) {
+    agentStoppedIds.delete(id);
     const meta0 = readMeta(id) || {};
     const wantId = meta0.draft && meta0.draft.modelId;
     const want = wantId ? modelById(wantId) : null;
@@ -10570,6 +11217,8 @@ function startPrepare(id, videoPath, mode) {
     const outJson = path.join(projDir(id), 'asr.json');
     try { fs.unlinkSync(draftLogFile(id)); } catch {}
     try { fs.unlinkSync(outJson); } catch {}
+    try { fs.unlinkSync(path.join(projDir(id), 'vocals.wav')); } catch {}
+    try { updateMeta(id, m => { if (m.vocals) delete m.vocals; }); } catch {}
     // 换任务/重试时, 精确清掉本项目遗留的识别进程(实测重复启动会双跑抢资源)
     killDraftProc(id);
     const whisperControl = ['faster-whisper', 'whisperx'].includes(model.engine) ? new AbortController() : null;
@@ -10774,6 +11423,42 @@ function startPrepare(id, videoPath, mode) {
       return;
     }
 
+    const saveProjectVocals = (srcWav, engine) => {
+      if (!srcWav || !fs.existsSync(srcWav)) return false;
+      const dst = path.join(projDir(id), 'vocals.wav');
+      if (path.resolve(srcWav) !== path.resolve(dst)) {
+        const tmp = dst + '.' + crypto.randomUUID() + '.tmp';
+        fs.copyFileSync(srcWav, tmp);
+        fs.renameSync(tmp, dst);
+      }
+      const bytes = fs.statSync(dst).size;
+      updateMeta(id, m => { m.vocals = { file: 'vocals.wav', bytes, engine: engine || '' }; });
+      return true;
+    };
+    const concatProjectVocals = async (chunkFiles, engine) => {
+      const files = (chunkFiles || []).filter(f => f && fs.existsSync(f));
+      if (!files.length || files.length !== (chunkFiles || []).length) return false;
+      if (files.length === 1) return saveProjectVocals(files[0], engine);
+      const listPath = path.join(projDir(id), '.vocals.concat-' + crypto.randomUUID() + '.txt');
+      const outTmp = path.join(projDir(id), 'vocals.' + crypto.randomUUID() + '.tmp.wav');
+      try {
+        const body = files.map(f => "file '" + f.replace(/'/g, "'\\''") + "'").join('\n');
+        fs.writeFileSync(listPath, body, 'utf8');
+        await new Promise((resolve, reject) => {
+          const p = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0',
+            '-i', listPath, '-c:a', 'pcm_s16le', '-y', outTmp], { windowsHide: true });
+          p.on('error', reject);
+          p.on('close', code => code === 0 ? resolve() : reject(new Error('ffmpeg concat exit ' + code)));
+        });
+        return saveProjectVocals(outTmp, engine);
+      } catch {
+        return false;
+      } finally {
+        try { fs.unlinkSync(listPath); } catch {}
+        try { fs.unlinkSync(outTmp); } catch {}
+      }
+    };
+
     // ── Faster-Whisper-XXL 引擎: Whisper large-v2 + VAD + MDX 人声分离, 结果转成 asr.json ──
     if (model.engine === 'faster-whisper') {
       const fwMsg = (pct, secs) => {
@@ -10781,35 +11466,49 @@ function startPrepare(id, videoPath, mode) {
         const t = (secs != null) ? '（本片已运行 ' + Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒）' : '';
         return { p, t };
       };
+      const wantVocals = mp.vocalExtract !== false;
       if (chunkPlan) {
+        const chunkVocals = wantVocals ? new Array(chunkPlan.length).fill('') : [];
+        const cleanupChunkVocals = () => { for (const f of chunkVocals) { if (f) try { fs.unlinkSync(f); } catch {} } };
         transcribeLocalChunked({
           id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
           silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
-          runOne: (slice, c) => runFasterWhisper(slice, mdir, (pct, secs) => {
-            const { p, t } = fwMsg(pct, secs);
-            setDraft(id, {
-              stage: STAGE.asr,
-              progress: 30 + Math.round(((c.index + p / 100) / chunkPlan.length) * 45),
-              message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：Whisper large-v2·CUDA·人声分离 … ' + p + '% ' + t,
-            });
-          }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id) }),
-        }).then((r) => {
-          if (whisperOptions.signal.aborted) return;
+          runOne: (slice, c) => {
+            const vSlice = wantVocals ? path.join(projDir(id), `.vocals.chunk-${c.index}.wav`) : '';
+            if (wantVocals) chunkVocals[c.index] = vSlice;
+            return runFasterWhisper(slice, mdir, (pct, secs) => {
+              const { p, t } = fwMsg(pct, secs);
+              setDraft(id, {
+                stage: STAGE.asr,
+                progress: 30 + Math.round(((c.index + p / 100) / chunkPlan.length) * 45),
+                message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：Whisper large-v2·CUDA·人声分离 … ' + p + '% ' + t,
+              });
+            }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id), saveVocalsPath: vSlice });
+          },
+        }).then(async (r) => {
           try {
-            fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
-            fs.renameSync(outJson + '.tmp', outJson);
-          } catch (e) { return finishDraft(id, e); }
-          pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
-            + ' 行（' + chunkPlan.length + ' 片合并）');
-          finishAsr();
-        }).catch((e) => { if (!whisperOptions.signal.aborted) finishDraft(id, e); });
+            if (whisperOptions.signal.aborted) return;
+            if (wantVocals) await concatProjectVocals(chunkVocals, model.engine);
+            try {
+              fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
+              fs.renameSync(outJson + '.tmp', outJson);
+            } catch (e) { return finishDraft(id, e); }
+            pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
+              + ' 行（' + chunkPlan.length + ' 片合并）');
+            finishAsr();
+          } finally { cleanupChunkVocals(); }
+        }).catch((e) => { cleanupChunkVocals(); if (!whisperOptions.signal.aborted) finishDraft(id, e); });
         return;
       }
+      const vocalsOut = wantVocals ? path.join(projDir(id), 'vocals.wav') : '';
       runFasterWhisper(wav, mdir, (pct, secs) => {
         const { p, t } = fwMsg(pct, secs);
         setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(p * 0.45), message: `识别中（Whisper large-v2·CUDA·人声分离）… ${p}% ${t}` });
-      }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id) }).then(r => {
+      }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id), saveVocalsPath: vocalsOut }).then(r => {
         if (whisperOptions.signal.aborted) return;
+        if (vocalsOut && fs.existsSync(vocalsOut)) {
+          try { saveProjectVocals(vocalsOut, model.engine); } catch {}
+        }
         try {
           fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
           fs.renameSync(outJson + '.tmp', outJson);
@@ -11064,6 +11763,9 @@ function startPrepare(id, videoPath, mode) {
 
       if (chunkPlan) {
         // 本地 sherpa: 逐片切片 → 逐片跑 asr.py → 合并。片间不等候（本地没有限流问题）。
+        const wxVocals = model.engine === 'whisperx' && mp.vocalExtract !== false;
+        const wxChunkVocals = wxVocals ? new Array(chunkPlan.length).fill('') : [];
+        const cleanupWxChunkVocals = () => { for (const f of wxChunkVocals) { if (f) try { fs.unlinkSync(f); } catch {} } };
         const runOneSlice = (slice, c) => new Promise((resolve, reject) => {
           const outP = path.join(projDir(id), 'asr.chunk' + c.index + '.json');
           let sliceErr = '', sbuf = '';
@@ -11072,13 +11774,17 @@ function startPrepare(id, videoPath, mode) {
           let pr = null;
           const launch = async () => {
             whisperOptions.signal?.throwIfAborted();
-            if (model.engine === 'whisperx' && mp.vocalExtract !== false) {
+            if (wxVocals) {
               pushDraftLog(id, `[${ts()}] [MDX] 第 ${c.index + 1}/${chunkPlan.length} 片先做人声分离…`);
               prepared = await prepareWhisperxMdxAudio(slice, mdir, pct => {
                 setDraft(id, { stage: STAGE.asr,
                   progress: 30 + Math.round(((c.index + Math.min(100, Number(pct) || 0) / 100) / chunkPlan.length) * 45),
                   message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：MDX 人声分离…', });
               }, whisperOptions);
+              if (prepared && prepared.audio && fs.existsSync(prepared.audio)) {
+                const vSlice = path.join(projDir(id), `.vocals.chunk-${c.index}.wav`);
+                try { fs.copyFileSync(prepared.audio, vSlice); wxChunkVocals[c.index] = vSlice; } catch {}
+              }
             }
             whisperOptions.signal?.throwIfAborted();
             checkAsrOwner(id);
@@ -11137,14 +11843,17 @@ function startPrepare(id, videoPath, mode) {
           id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
           silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
           runOne: runOneSlice,
-        }).then((r) => {
-          if (whisperOptions.signal?.aborted) return;
+        }).then(async (r) => {
           try {
-            fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
-            fs.renameSync(outJson + '.tmp', outJson);
-          } catch (e) { return finishDraft(id, e); }
-          finishAsr();
-        }).catch((e) => { if (!whisperOptions.signal?.aborted) finishDraft(id, e); });
+            if (whisperOptions.signal?.aborted) return;
+            if (wxVocals) await concatProjectVocals(wxChunkVocals, model.engine);
+            try {
+              fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
+              fs.renameSync(outJson + '.tmp', outJson);
+            } catch (e) { return finishDraft(id, e); }
+            finishAsr();
+          } finally { cleanupWxChunkVocals(); }
+        }).catch((e) => { cleanupWxChunkVocals(); if (!whisperOptions.signal?.aborted) finishDraft(id, e); });
         return;
       }
       let lastErr = '', buf = '';
@@ -11158,6 +11867,9 @@ function startPrepare(id, videoPath, mode) {
           prepared = await prepareWhisperxMdxAudio(wav, mdir, pct => {
             setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round((Number(pct) || 0) * 0.2), message: 'MDX 人声分离…' });
           }, whisperOptions);
+          if (prepared && prepared.audio) {
+            try { saveProjectVocals(prepared.audio, model.engine); } catch {}
+          }
         }
         whisperOptions.signal?.throwIfAborted();
         checkAsrOwner(id);
@@ -14495,6 +15207,54 @@ function handleProjectsRoutes(req, res, u) {
       });
     }
 
+    // Agent 模式快捷接口（需本地 Agent Token；不影响普通用户操作）
+    if (action === 'agent-status' && req.method === 'GET') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      try { return sendJson(res, 200, agentProjectStatus(id)); }
+      catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+    }
+    if (action === 'agent-stop' && req.method === 'POST') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      try { return sendJson(res, 200, agentStopProject(id)); }
+      catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+    }
+    if (action === 'agent-export' && req.method === 'POST') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      return readBody(req, res, 256 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        try { return sendJson(res, 200, agentExport(id, data)); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      });
+    }
+    if (action === 'agent-import' && req.method === 'POST') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      return readBody(req, res, 16 * 1024 * 1024, (err, body) => {
+        if (err) return sendJson(res, err.statusCode || 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        try { return sendJson(res, 200, agentImport(id, data)); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      });
+    }
+    if (action === 'agent-finalize-reseg' && req.method === 'POST') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        try { return sendJson(res, 200, agentFinalizeReseg(id, data)); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      });
+    }
+    if (action === 'agent-continue' && req.method === 'POST') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        try { return sendJson(res, 200, agentContinue(id, data)); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      });
+    }
+
     // 跳过此步：重试满 SKIP_AFTER_RETRIES 次仍不成功后的出路。
     // 说话人分离跳过后继续流水线，翻译跳过则保留纯英文初稿。
     if (action === 'skip' && req.method === 'POST') {
@@ -14635,6 +15395,7 @@ function handleProjectsRoutes(req, res, u) {
           return sendJson(res, 200, { queued: true, draft: (metaView(readMeta(id)) || {}).draft || null });
         }
         if (redo) { try { fs.unlinkSync(path.join(projDir(id), 'translation.json')); } catch {} }
+        agentStoppedIds.delete(id);
         draftJobs.delete(id);   // 同上: 手动触发前先清防重入标记
         setDraft(id, {
           retries: (((meta.draft || {}).retries) || 0) + 1,   // 手动续跑计数(见 SKIP_AFTER_RETRIES)
@@ -14875,6 +15636,11 @@ function handleProjectsRoutes(req, res, u) {
       const auPath = safeProjectFile(id, (meta.audio && meta.audio.file) || 'audio.wav');
       if (!auPath) return sendJson(res, 400, { error: '音频文件路径不合法' });
       return serveFile(req, res, auPath, { media: true });   // 降噪音频也是反复 Range 流式读的大文件
+    }
+    if (action === 'vocals' && req.method === 'GET') {
+      const vocPath = safeProjectFile(id, (meta.vocals && meta.vocals.file) || 'vocals.wav');
+      if (!vocPath || !fs.existsSync(vocPath)) return sendJson(res, 404, { error: '没有可用的人声分离音频' });
+      return serveFile(req, res, vocPath, { media: true });
     }
   }
 
@@ -15174,6 +15940,7 @@ function handleDesktopUpdateRoutes(req, res, u) {
 /* 路由段表: 前缀互不相交, 顺序即原 handleRequest 的书写顺序。
  * 命中前缀即由该段全权处理(未匹配的 method/路径组合由段内兜底回 404)。 */
 const API_SECTIONS = [
+  [/^\/api\/agent\b/, handleAgentRoutes],
   [/^\/api\/collab\b/, handleCollabRoutes],
   [/^\/api\/(waveform|peaks|upload-video|image)\b/, handleWaveRoutes],
   [/^\/api\/(pick|fetch)\b/, handleFetchRoutes],
@@ -15372,18 +16139,34 @@ function handleCollabRoutes(req, res, u) {
   });
 }
 
+function handleAgentRoutes(req, res, u) {
+  if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+  if (req.method === 'GET' && u.pathname === '/api/agent/info') {
+    return sendJson(res, 200, {
+      ok: true, protocol: 1, version: APP_VERSION, pid: process.pid,
+      port: server.address()?.port || PORT, dataDir: ROOT,
+      capabilities: ['projects', 'status', 'stop', 'export', 'import', 'finalize-reseg', 'continue'],
+    });
+  }
+  if (req.method === 'GET' && u.pathname === '/api/agent/projects') {
+    return sendJson(res, 200, { ok: true, projects: agentListProjects() });
+  }
+  return sendJson(res, 404, { error: 'not found' });
+}
+
 function handleRequest(req, res) {
   if (!LOOPBACK_HOST_RE.test(String(req.headers.host || '').trim())) {
     return send(res, 403, { 'Content-Type': 'text/plain; charset=utf-8' }, 'forbidden: host');
   }
+  const u = new URL(req.url, `http://${req.headers.host || HOST}`);
+  const pathname = u.pathname;
   {
     const origin = String(req.headers.origin || '').trim();
-    if ((origin && !allowedOrigin(origin)) || (!origin && UNSAFE_METHODS.has(req.method) && !nativeAuthorized(req))) {
+    const agentAllowed = !origin && UNSAFE_METHODS.has(req.method) && isAgentRoutePath(pathname) && agentAuthorized(req);
+    if ((origin && !allowedOrigin(origin)) || (!origin && UNSAFE_METHODS.has(req.method) && !nativeAuthorized(req) && !agentAllowed)) {
       return send(res, 403, { 'Content-Type': 'text/plain; charset=utf-8' }, 'forbidden: origin');
     }
   }
-  const u = new URL(req.url, `http://${req.headers.host || HOST}`);
-  const pathname = u.pathname;
   if (!guardProjectWrites(req, res, pathname)) return;
 
   /* 本 fork 专属：tests/*.html 的验证页必须从 http:// 打开才能 fetch /api/*（file:// 是跨源，
@@ -15429,6 +16212,17 @@ process.on('unhandledRejection', (e) => {
 });
 
 server.listen(PORT, HOST, () => {
+  const actualPort = server.address().port;
+  try {
+    const session = {
+      pid: process.pid, port: actualPort, origin: `http://${HOST}:${actualPort}`,
+      token: AGENT_TOKEN, version: APP_VERSION, dataDir: ROOT, startedAt: new Date().toISOString(),
+    };
+    const tmpSession = AGENT_SESSION_FILE + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmpSession, JSON.stringify(session, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpSession, AGENT_SESSION_FILE);
+    if (process.platform !== 'win32') fs.chmodSync(AGENT_SESSION_FILE, 0o600);
+  } catch {}
   console.log(`[subtitle-editor] node ${process.version}`);
   console.log(`[subtitle-editor] serving ${ROOT}`);
   console.log(`[subtitle-editor] open  http://${HOST}:${server.address().port}/`);
@@ -15468,6 +16262,10 @@ let shuttingDown = false;
 function shutdown(reason) {
   if (shuttingDown) return;
   shuttingDown = true;
+  try {
+    const cur = JSON.parse(fs.readFileSync(AGENT_SESSION_FILE, 'utf8'));
+    if (cur && cur.pid === process.pid) fs.unlinkSync(AGENT_SESSION_FILE);
+  } catch {}
   for (const job of draftChunkPosts.values()) job.controller.abort();
   collabRoom?.listener?.close();
   cancelAsrWaiters();

@@ -1,7 +1,7 @@
 /** 主逻辑: 状态管理 + 视频/字幕加载 + 各模块联动 */
 import { fmtTime, parseTime, escapeHtml } from './util.js';
 import { parseSRT, serializeSRT, splitBilingual, editSrtCue } from './srt.js';
-import { AssDoc, assPlainText, isAssSubtitle, assStylePresetOf, parseAssStylePreset, applyAssStylePreset, findStyleForLang } from './ass.js';
+import { AssDoc, assPlainText, isAssSubtitle, ASS_STYLE_PRESET_KIND, assStylePresetOf, parseAssStylePreset, applyAssStylePreset, findStyleForLang } from './ass.js';
 import { overlappingSentences, analyzeKaraoke, pairRows, recalcWords, allocateWordTimes, buildWordSpecs, buildCleanAss, buildSpeakerAss, buildLangAss, sameTime, sentenceFromEvent, assColorToHex, speakerColorOf, speakerTagOf, speakerTextTagOf, HIGHLIGHT_COLORS, replaceWordHighlightColor, replaceKaraokeTag, normalizeKaraokeBaseColor, normalizeRoleGap, splitEnglishWords, kLineTokens, eligibleForWordConversion, mergeRowParts, setSpeakerTagInText, UNASSIGNED_ROLE, isUnassignedRole, stripSpeakerTag, ghostZhRows,
   // ── 上游 2.1.13 新增的导出（角色换色串色修复 / 中文标点归一 / 中文行预览 / 角色排序）──
   // 这些纯函数放在 karaoke.js 里以便单测；main.js 必须**显式导入**，
@@ -460,6 +460,7 @@ async function uploadWaveform(file) {
 /* ═══════════ 视频加载 ═══════════ */
 function loadVideoUrl(url, name, streaming = false) {
   ++waveLoadGen;
+  if (!streaming) setPlaybackAudioMode(null, false);
   // 换视频源前, 释放上一个已确定不再使用的 blob URL(本地文件用完后防泄漏); 同一 URL 不重复 revoke
   const old = state.videoUrl;
   if (old && old !== url && String(old).startsWith('blob:')) URL.revokeObjectURL(old);
@@ -476,6 +477,10 @@ function loadVideoUrl(url, name, streaming = false) {
 }
 
 function loadVideoFile(file) {
+  if (state.project && typeof Projects?.bindVideoFile === 'function') {
+    void Projects.bindVideoFile(file);
+    return;
+  }
   loadVideoUrl(URL.createObjectURL(file), file.name);
   // 本地文件: 流式上传到服务端临时文件提取波形, 用完立即删除(服务端不保存视频)
   uploadWaveform(file);
@@ -625,23 +630,23 @@ video.addEventListener('emptied', () => {
 window.__sfSeek = requestSeek;
 
 /* ─────────── 播放音频源(项目模式) ───────────
- * 音频源=降噪后: 视频静音, 用项目里降噪后的 audio.wav(即 ASR 听到的音频)同步发声,
- * 方便用户直接试听判断降噪是否过头/不够; 音频源=原视频: 视频正常出声。 */
+ * 音频源=人声分离: 视频静音, 用模型分离后的 vocals.wav 同步发声;
+ * 音频源=原视频: 视频正常出声。 */
 const altAudio = new Audio();
 altAudio.preload = 'auto';
-let altMode = null;                    // null=视频原声 | 'denoise'=audio.wav | 'online'=分离的在线音轨
+let altMode = null;                    // null=视频原声 | 'vocals'=vocals.wav | 'online'=分离的在线音轨
 let altUrl = '';                       // 当前已加载的音频地址(避免重复 reload)
 let muteVideoForAlt = false;
-function setPlaybackAudioMode(mode, hasAudio, bustCache, onlineTrack) {
-  altMode = !state.project ? null : mode === 'denoise' && hasAudio ? 'denoise' : onlineTrack ? 'online' : null;
+function setPlaybackAudioMode(mode, hasVocals, bustCache, onlineTrack) {
+  altMode = !state.project ? null : mode === 'vocals' && hasVocals ? 'vocals' : onlineTrack ? 'online' : null;
   const wasForced = muteVideoForAlt;
-  muteVideoForAlt = altMode === 'denoise' && !onlineTrack;
+  muteVideoForAlt = altMode === 'vocals' && !onlineTrack;
   if (muteVideoForAlt || wasForced) video.muted = muteVideoForAlt;
   altAudio.volume = video.volume;
   altAudio.muted = !muteVideoForAlt && video.muted;
   if (altMode) {
     const url = altMode === 'online' ? onlineTrack
-      : `/api/projects/${state.project.id}/audio` + (bustCache ? '?v=' + Date.now() : '');
+      : `/api/projects/${state.project.id}/vocals` + (bustCache ? '?v=' + Date.now() : '');
     if (altUrl !== url) {              // 重新生成后带时间戳参数强制换新音频
       altUrl = url;
       altAudio.preload = altMode === 'online' ? 'metadata' : 'auto';
@@ -1549,37 +1554,38 @@ function saveCurrentStylePreset() {
 }
 
 /** 初稿默认样式：切回「关闭特效」时恢复中英字体、字号、颜色、高亮色与距底部距离，仅保留逐词。 */
+const DEFAULT_ASS_STYLE_FORMAT = [
+  'Name', 'Fontname', 'Fontsize', 'PrimaryColour', 'SecondaryColour', 'OutlineColour', 'BackColour',
+  'Bold', 'Italic', 'Underline', 'StrikeOut', 'ScaleX', 'ScaleY', 'Spacing', 'Angle',
+  'BorderStyle', 'Outline', 'Shadow', 'Alignment', 'MarginL', 'MarginR', 'MarginV', 'Encoding',
+];
 const DEFAULT_DRAFT_STYLE_PRESET = {
   style: {
-    format: 1,
+    kind: ASS_STYLE_PRESET_KIND,
+    version: 1,
     tracks: {
       zh: {
+        track: 'zh',
         styleName: '中文字幕',
-        fields: {
-          fontname: 'Comic Sans MS', fontsize: '65',
-          primarycolour: '&H00FFFFFF', secondarycolour: '&H00FFFFFF',
-          outlinecolour: '&H00000000', backcolour: '&H00000000',
-          bold: '-1', italic: '0', underline: '0', strikeout: '0',
-          scalex: '100', scaley: '100', spacing: '0', angle: '0',
-          borderstyle: '1', outline: '3', shadow: '2', alignment: '2',
-          marginl: '10', marginr: '10', marginv: '125', encoding: '1',
-        },
+        format: DEFAULT_ASS_STYLE_FORMAT,
+        values: [
+          '中文字幕', 'Comic Sans MS', '65', '&H00FFFFFF', '&H00FFFFFF', '&H00000000', '&H00000000',
+          '-1', '0', '0', '0', '100', '100', '0', '0', '1', '3', '2', '2', '10', '10', '125', '1',
+        ],
       },
       en: {
+        track: 'en',
         styleName: 'Default',
-        fields: {
-          fontname: 'Comic Sans MS', fontsize: '65',
-          primarycolour: '&H00FFFFFF', secondarycolour: '&H0000FFFF',
-          outlinecolour: '&H00000000', backcolour: '&H00000000',
-          bold: '-1', italic: '0', underline: '0', strikeout: '0',
-          scalex: '100', scaley: '100', spacing: '0', angle: '0',
-          borderstyle: '1', outline: '3', shadow: '3', alignment: '2',
-          marginl: '20', marginr: '20', marginv: '120', encoding: '1',
-        },
+        format: DEFAULT_ASS_STYLE_FORMAT,
+        values: [
+          'Default', 'Comic Sans MS', '65', '&H00FFFFFF', '&H0000FFFF', '&H00000000', '&H00000000',
+          '-1', '0', '0', '0', '100', '100', '0', '0', '1', '3', '3', '2', '20', '20', '120', '1',
+        ],
       },
     },
     wordColor: '#00ff00',
     kBase: '#ffffff',
+    kSweep: false,
   },
   order: 'zh-top',
 };
@@ -2399,10 +2405,13 @@ function setAss(text, name, options = {}) {
    * 这里只**报**不自动改：怎么修取决于内容，猜着改比报出来更危险。
    * 提示里给出条数，用户就知道该不该用导出包/备份回退。 */
   {
-    const blankWordRows = state.kar.rows.filter(r =>
-      r.en && !r.en.words.length && !String(r.en.text || '').trim());
+    const isEmptyEn = r => r.en && !r.en.words.length && !String(r.en.text || '').trim();
+    const blankWordRows = state.kar.rows.filter(isEmptyEn);
+    const blankTimes = new Set(blankWordRows.map(r =>
+      `${Number(r.en.start).toFixed(3)}|${Number(r.en.end).toFixed(3)}`));
     const enInZhRows = state.kar.rows.filter(r =>
       r.zh && !r.zh.words.length
+      && (isEmptyEn(r) || blankTimes.has(`${Number(r.zh.start).toFixed(3)}|${Number(r.zh.end).toFixed(3)}`))
       && /^[A-Za-z]/.test(String(r.zh.text || '').trim())
       && !/[\u3400-\u9fff]/.test(String(r.zh.text || '')));
     if (blankWordRows.length || enInZhRows.length) {

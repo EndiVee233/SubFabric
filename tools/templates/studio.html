@@ -746,14 +746,14 @@
             <button class="btn btn-mini" id="btn-open-sub" data-ico="file">打开字幕</button>
           </div>
           <div class="setting-row" id="set-audio-mode-row" hidden>
-            <span class="setting-name" title="播放用哪条音轨，切换立即生效。降噪后=项目里降噪过的音轨；原视频=视频自带原声。识别和波形用哪一版，由下面「重新生成音频」决定">音频源（播放）</span>
+            <span class="setting-name" title="播放用哪条音轨，切换立即生效。人声分离=使用模型分离后的人声音轨；原视频=视频自带原声">音频源（播放）</span>
             <select class="btn btn-mini" id="audio-mode">
-              <option value="denoise">音频：降噪后</option>
+              <option value="vocals">音频：人声分离</option>
               <option value="raw">音频：原视频</option>
             </select>
           </div>
           <div class="setting-row" id="set-regen-audio-row" hidden>
-            <span class="setting-name" title="按当前音频源从视频重新提取 audio.wav 和波形，识别与波形都用这一版。字幕内容不动，要更新字幕用「重新识别」">重新生成音频</span>
+            <span class="setting-name" title="从视频重新提取 audio.wav 和波形，识别与波形都用这一版。字幕内容不动，要更新字幕用「重新识别」">重新生成音频</span>
             <button class="btn btn-mini" id="btn-regen-audio" data-ico="refresh">重新生成音频</button>
           </div>
         </div>

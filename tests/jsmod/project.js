@@ -499,6 +499,7 @@ export function initProjects(ctx) {
     }
     detailName.value = project.name || '';
     $('#detail-video').textContent = project.fetching ? '正在下载…'
+      : project.videoExists && project.video?.name ? project.video.name
       : project.playbackSource?.title || (project.playbackSource && '在线播放') || project.video?.name || '未关联视频';
     $('#detail-subtitle').textContent = (project.subtitle && project.subtitle.name) || '尚无字幕';
     $('#detail-format').textContent = String((project.subtitle && project.subtitle.format) || (project.draft ? '初稿' : '—')).toUpperCase();
@@ -844,30 +845,36 @@ export function initProjects(ctx) {
     }, 1500);
   }
 
-  /* ─────────── 音频源(原视频 / 降噪后)与重新生成 ───────────
-   * meta.audio.mode 记录当前 audio.wav 的来源; 播放音轨跟随它:
-   * 降噪后 → 视频静音, 播 audio.wav(ASR 听到的就是它, 方便判断降噪过头/不够); 原视频 → 正常视频出声。 */
+  /* ─────────── 音频源(原视频 / 人声分离)与重新生成 ───────────
+   * hasVocals 为真时显示切换器，否则隐藏并播放原视频音频。 */
   function syncAudioModeUI(m, bustCache) {
     const sel = $('#audio-mode');
-    // 默认未降噪(原视频); 用户显式切换过则记住其偏好(跨会话)
-    const saved = localStorage.getItem('sf-audio-mode');
-    const mode = saved || (m.audio && m.audio.mode) || 'raw';
-    if (sel) sel.value = mode;
+    const row = $('#set-audio-mode-row');
     const media = state.project?.media;
-    setPlaybackAudioMode(media?.audioOnly ? null : mode, !!m.hasAudio, bustCache, media?.onlineTrack);
+    const hasVocals = !!(m && m.hasVocals);
+    const canSwitch = hasVocals && !(media && media.audioOnly);
+    if (row) row.hidden = !canSwitch;
+    if (!canSwitch) {
+      if (sel) sel.value = 'raw';
+      setPlaybackAudioMode(null, false, bustCache, media?.onlineTrack);
+      return;
+    }
+    const saved = localStorage.getItem('sf-audio-mode');
+    const mode = saved === 'vocals' ? 'vocals' : 'raw';
+    if (sel) sel.value = mode;
+    setPlaybackAudioMode(mode, true, bustCache, media?.onlineTrack);
   }
   async function regenAudio() {
     if (!state.project) return;
     const project = state.project;
     const btn = $('#btn-regen-audio');
-    const mode = ($('#audio-mode') && $('#audio-mode').value) || 'raw';
     btn.disabled = true;
     const old = btn.textContent;
     btn.textContent = '提取中…';
     try {
       const r = await fetch(`/api/projects/${project.id}/prepare`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, force: true })
+        body: JSON.stringify({ mode: 'raw', force: true })
       });
       const m2 = await r.json();
       if (state.project !== project) return;
@@ -879,20 +886,13 @@ export function initProjects(ctx) {
   }
   const audioModeSel = $('#audio-mode');
   if (audioModeSel) audioModeSel.addEventListener('change', () => {
-    // 「音频源」= 播放用哪条音轨, 与"重建 audio.wav"是两回事:
-    //   原视频 → 直接放视频自带原声(不必等提取); 降噪后 → 播放项目里降噪过的 audio.wav。
-    // 以前这里只弹提示、播放音轨要等点了「↻ 重新生成音频」才变, 于是"切不回原声"。
-    const want = audioModeSel.value;
-    const cur = (state.project && state.project.meta && state.project.meta.audio && state.project.meta.audio.mode) || 'raw';
-    const hasAudio = !!(state.project && state.project.meta && state.project.meta.hasAudio);
-    // 播放音轨立刻切: 未提取过的那一侧只能先退回视频原声(无法凭空变出降噪音频)
-    const playable = want === 'raw' ? null : (want === cur ? want : null);
+    const want = audioModeSel.value === 'vocals' ? 'vocals' : 'raw';
+    const hasVocals = !!(state.project?.meta?.hasVocals);
+    const playable = want === 'vocals' && hasVocals ? 'vocals' : null;
     const media = state.project?.media;
-    setPlaybackAudioMode(media?.audioOnly ? null : playable, hasAudio, false, media?.onlineTrack);
-    localStorage.setItem('sf-audio-mode', want);   // 记住用户显式选择(默认未降噪)
-    if (want === cur) toast(t(want === 'denoise' ? '已切换为降噪后音频播放' : '已切换为原视频音频播放'), 3200);
-    else toast(t('已切换播放音轨；识别与波形仍是「' + (cur === 'raw' ? '原视频' : '降噪后')
-      + '」版本。想按新选择重做识别，点「↻ 重新生成音频」'), 4000);
+    setPlaybackAudioMode(media?.audioOnly ? null : playable, hasVocals, false, media?.onlineTrack);
+    localStorage.setItem('sf-audio-mode', want);
+    toast(t(want === 'vocals' ? '已切换为人声分离音频播放' : '已切换为原视频音频播放'), 3200);
   });
   const regenBtn = $('#btn-regen-audio');
   if (regenBtn) regenBtn.addEventListener('click', regenAudio);
@@ -1181,6 +1181,40 @@ export function initProjects(ctx) {
       `项目「${m.name}」没有本地视频，也没有可用的在线播放源。\n请导入视频，或在右侧「设置 → 导入与音频 → 在线播放源」中输入链接。\n\n字幕和波形不受影响。`,
       '导入视频', '暂不', () => pickVideoForProject());
   }
+  async function bindVideoFile(file) {
+    const project = state.project;
+    if (!project || !file) return false;
+    toast('正在上传视频…', 6000);
+    try {
+      const up = await fetch('/api/upload-video?name=' + encodeURIComponent(file.name), {
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file
+      });
+      const um = await up.json().catch(() => ({}));
+      if (!up.ok || !um.path) { toast('视频上传失败: ' + (um.error || up.status), 5000); return false; }
+      if (state.project !== project) return false;
+      const r = await fetch(`/api/projects/${project.id}/relink`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoPath: um.path })
+      });
+      const m2 = await r.json().catch(() => ({}));
+      if (state.project !== project) return false;
+      if (!r.ok) { toast(m2.error || '重新关联失败', 3600); return false; }
+      project.meta = m2;
+      project.media = { onlineTrack: '', audioOnly: false };
+      video.pause();
+      setPlaybackAudioMode(null, false);
+      stopVideoDownloadPolling();
+      syncPlaybackSourceField(m2);
+      loadVideoUrl('/api/media?path=' + encodeURIComponent(um.path), um.name || file.name || 'video');
+      syncAudioModeUI(m2);
+      handlePrepare(m2);
+      toast('视频已重新关联: ' + (um.name || file.name || ''), 3000);
+      return true;
+    } catch (e) {
+      if (state.project === project) toast('视频关联失败: ' + ((e && e.message) || e), 5000);
+      return false;
+    }
+  }
   async function pickVideoForProject() {
     const project = state.project;
     if (!project) return;
@@ -1189,25 +1223,7 @@ export function initProjects(ctx) {
        层级也不属于浏览器。代价是视频要复制一份进程序目录（下面的 upload-video）。 */
     const f = await browserPickVideo();
     if (!f) return;
-    toast('正在上传视频…', 6000);
-    const up = await fetch('/api/upload-video?name=' + encodeURIComponent(f.name), {
-      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f
-    });
-    const um = await up.json().catch(() => ({}));
-    if (!up.ok || !um.path) { toast('视频上传失败: ' + (um.error || up.status), 5000); return; }
-    const pick = { path: um.path, name: um.name };
-    if (state.project !== project) return;
-    const r = await fetch(`/api/projects/${project.id}/relink`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ videoPath: pick.path })
-    });
-    const m2 = await r.json();
-    if (state.project !== project) return;
-    if (!r.ok) { toast(m2.error || '重新关联失败', 3600); return; }
-    state.project.meta = m2;
-    loadVideoUrl('/api/media?path=' + encodeURIComponent(pick.path), pick.name || 'video');
-    handlePrepare(m2);
-    toast('视频已重新关联: ' + (pick.name || ''), 3000);
+    await bindVideoFile(f);
   }
 
   /* ─────────── 主界面(项目列表) ─────────── */
@@ -1545,7 +1561,7 @@ export function initProjects(ctx) {
   /** 当前步骤的一句话细进度：从服务端 message 里取「下载 4% / 第 3/10 片 / 72%」这类片段。 */
   function dpStepSub(d) {
     const msg = String((d && d.message) || '');
-    const m = /(下载中?\s*\d+%|第\s*\d+\s*\/\s*\d+\s*[片段]|\d+%)/.exec(msg);
+    const m = /(下载中?\s*\d+%|已完成\s*\d+\s*\/\s*\d+\s*片|第\s*\d+\s*\/\s*\d+\s*[片段]|(?:分句|翻译)(?:第\s*)?\d+\s*\/\s*\d+\s*批|\d+%)/.exec(msg);
     return m ? m[1].replace(/\s+/g, ' ') : '';
   }
   /** 秒 → 1:23 / 1:02:03 */
@@ -1592,6 +1608,8 @@ export function initProjects(ctx) {
     // The 82–85% draft stage is weighted, so it cannot predict diarization ETA.
     // Model callback counts and worker freshness are shown in the detailed message.
     if (running && d.stage === '区分说话人中' && d.diarizeProgress) eta = null;
+    // 分片并行的语义分句/翻译等待期间百分比不反映真实耗时，避免显示失真的线性剩余时间。
+    if (running && /等待分片分句和翻译|(?:分句|翻译)第\s*\d+\/\d+\s*批/.test(String(d.message || ''))) eta = null;
     if (map.stage) map.stage.textContent = d.status === 'done' ? '阶段：完成'
       : `阶段：${dpStepName(d.failedStage || d.stage)}${d.status === 'error' ? '（失败）' : ''}`;
     if (map.elapsed) map.elapsed.textContent = elapsed > 0 ? `已用 ${dpClock(elapsed)}` : '';
@@ -1661,7 +1679,7 @@ export function initProjects(ctx) {
       });
       const m = await r.json();
       if (!r.ok) { toast(m.error || '重试失败', 4600); return; }
-      const from = m.from === 'translate' ? '翻译' : (m.from === 'asr' ? '语音识别' : (m.from === 'reseg' ? '语义分句' : '音频提取'));
+      const from = m.from === 'translate' ? '翻译' : (m.from === 'asr' ? '语音识别' : (m.from === 'reseg' ? '语义分句' : (m.from === 'fetch' ? '下载' : '音频提取')));
       toast('已从「' + from + '」继续，已完成的进度不会丢', 4200);
       startDp();
     } catch (e) { toast('重试失败: ' + e.message, 3600); }
@@ -1712,10 +1730,11 @@ export function initProjects(ctx) {
 
     const logEl = $('#dp-log');
     if (typeof m.log === 'string' && logEl.textContent !== m.log) {
+      const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 48;
       // 日志是多行文本：逐行剥掉时间戳前缀后过词典（服务端文案也能改）
       logEl.textContent = m.log.split('\n').map(l =>
         l.replace(/^(\[\d{2}:\d{2}:\d{2}\]\s*)([\s\S]*)$/, (all, pre, rest) => pre + t(rest))).join('\n');
-      logEl.scrollTop = logEl.scrollHeight;
+      if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
     }
     /* 任务结束收尾时才刷新主页列表 —— 而且**只在主页真的可见时**刷。
      * 这个 tick 每 1.2 秒跑一次（详情页/进度浮层在用），原来无条件调 renderList()：
@@ -6585,7 +6604,8 @@ async function renderAsrModels(providedStatus = null) {
   function setAudioControlsVisible(on) {
     const r1 = $('#set-audio-mode-row');
     const r2 = $('#set-regen-audio-row');
-    if (r1) r1.hidden = !on;
+    const canSwitch = !!(on && state.project?.meta?.hasVocals && !state.project?.media?.audioOnly);
+    if (r1) r1.hidden = !canSwitch;
     if (r2) r2.hidden = !on;
     const playbackSourceRow = $('#set-playback-source-row');
     if (playbackSourceRow) playbackSourceRow.hidden = !on;
@@ -7315,6 +7335,7 @@ async function renderAsrModels(providedStatus = null) {
     openProject, detachProject, flushSave, saveNow,
     flushHotwordSettings,
     applyHash,
+    bindVideoFile,
     scheduleSave,                                    // main.js 在数据变化后调
     getProject: () => state.project
   };

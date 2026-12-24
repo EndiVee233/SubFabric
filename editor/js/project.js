@@ -845,30 +845,36 @@ export function initProjects(ctx) {
     }, 1500);
   }
 
-  /* ─────────── 音频源(原视频 / 降噪后)与重新生成 ───────────
-   * meta.audio.mode 记录当前 audio.wav 的来源; 播放音轨跟随它:
-   * 降噪后 → 视频静音, 播 audio.wav(ASR 听到的就是它, 方便判断降噪过头/不够); 原视频 → 正常视频出声。 */
+  /* ─────────── 音频源(原视频 / 人声分离)与重新生成 ───────────
+   * hasVocals 为真时显示切换器，否则隐藏并播放原视频音频。 */
   function syncAudioModeUI(m, bustCache) {
     const sel = $('#audio-mode');
-    // 默认未降噪(原视频); 用户显式切换过则记住其偏好(跨会话)
-    const saved = localStorage.getItem('sf-audio-mode');
-    const mode = saved || (m.audio && m.audio.mode) || 'raw';
-    if (sel) sel.value = mode;
+    const row = $('#set-audio-mode-row');
     const media = state.project?.media;
-    setPlaybackAudioMode(media?.audioOnly ? null : mode, !!m.hasAudio, bustCache, media?.onlineTrack);
+    const hasVocals = !!(m && m.hasVocals);
+    const canSwitch = hasVocals && !(media && media.audioOnly);
+    if (row) row.hidden = !canSwitch;
+    if (!canSwitch) {
+      if (sel) sel.value = 'raw';
+      setPlaybackAudioMode(null, false, bustCache, media?.onlineTrack);
+      return;
+    }
+    const saved = localStorage.getItem('sf-audio-mode');
+    const mode = saved === 'vocals' ? 'vocals' : 'raw';
+    if (sel) sel.value = mode;
+    setPlaybackAudioMode(mode, true, bustCache, media?.onlineTrack);
   }
   async function regenAudio() {
     if (!state.project) return;
     const project = state.project;
     const btn = $('#btn-regen-audio');
-    const mode = ($('#audio-mode') && $('#audio-mode').value) || 'raw';
     btn.disabled = true;
     const old = btn.textContent;
     btn.textContent = '提取中…';
     try {
       const r = await fetch(`/api/projects/${project.id}/prepare`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, force: true })
+        body: JSON.stringify({ mode: 'raw', force: true })
       });
       const m2 = await r.json();
       if (state.project !== project) return;
@@ -880,20 +886,13 @@ export function initProjects(ctx) {
   }
   const audioModeSel = $('#audio-mode');
   if (audioModeSel) audioModeSel.addEventListener('change', () => {
-    // 「音频源」= 播放用哪条音轨, 与"重建 audio.wav"是两回事:
-    //   原视频 → 直接放视频自带原声(不必等提取); 降噪后 → 播放项目里降噪过的 audio.wav。
-    // 以前这里只弹提示、播放音轨要等点了「↻ 重新生成音频」才变, 于是"切不回原声"。
-    const want = audioModeSel.value;
-    const cur = (state.project && state.project.meta && state.project.meta.audio && state.project.meta.audio.mode) || 'raw';
-    const hasAudio = !!(state.project && state.project.meta && state.project.meta.hasAudio);
-    // 播放音轨立刻切: 未提取过的那一侧只能先退回视频原声(无法凭空变出降噪音频)
-    const playable = want === 'raw' ? null : (want === cur ? want : null);
+    const want = audioModeSel.value === 'vocals' ? 'vocals' : 'raw';
+    const hasVocals = !!(state.project?.meta?.hasVocals);
+    const playable = want === 'vocals' && hasVocals ? 'vocals' : null;
     const media = state.project?.media;
-    setPlaybackAudioMode(media?.audioOnly ? null : playable, hasAudio, false, media?.onlineTrack);
-    localStorage.setItem('sf-audio-mode', want);   // 记住用户显式选择(默认未降噪)
-    if (want === cur) toast(t(want === 'denoise' ? '已切换为降噪后音频播放' : '已切换为原视频音频播放'), 3200);
-    else toast(t('已切换播放音轨；识别与波形仍是「' + (cur === 'raw' ? '原视频' : '降噪后')
-      + '」版本。想按新选择重做识别，点「↻ 重新生成音频」'), 4000);
+    setPlaybackAudioMode(media?.audioOnly ? null : playable, hasVocals, false, media?.onlineTrack);
+    localStorage.setItem('sf-audio-mode', want);
+    toast(t(want === 'vocals' ? '已切换为人声分离音频播放' : '已切换为原视频音频播放'), 3200);
   });
   const regenBtn = $('#btn-regen-audio');
   if (regenBtn) regenBtn.addEventListener('click', regenAudio);
@@ -6605,7 +6604,8 @@ async function renderAsrModels(providedStatus = null) {
   function setAudioControlsVisible(on) {
     const r1 = $('#set-audio-mode-row');
     const r2 = $('#set-regen-audio-row');
-    if (r1) r1.hidden = !on;
+    const canSwitch = !!(on && state.project?.meta?.hasVocals && !state.project?.media?.audioOnly);
+    if (r1) r1.hidden = !canSwitch;
     if (r2) r2.hidden = !on;
     const playbackSourceRow = $('#set-playback-source-row');
     if (playbackSourceRow) playbackSourceRow.hidden = !on;
