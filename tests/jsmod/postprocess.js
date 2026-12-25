@@ -75,6 +75,8 @@ import { orderOverlappingBilingualCues } from './karaoke.js';
 
 export const DEFAULT_POSTPROCESS_CONFIG = {
   enabled: false,             // 总开关
+  compactOverlap: false,      // true: 同时出现 ≥3 句重叠时统一按 80% 缩小字号（字体方案开关，默认关）
+  wordColorFollowRole: false, // true: 英文逐词高亮色/卡拉OK已唱色跟随中文字幕角色色（字体方案开关，默认关）
   glow: {
     enabled: true,            // 微光分开关
     target: 'active_word',    // 生效范围: 'zh' | 'en' | 'all' | 'active_word'
@@ -191,6 +193,8 @@ export function cloneConfig(cfg) {
   const en = normBlock(g.en, hasFlat ? flat : DEFAULT_POSTPROCESS_CONFIG.glow.en);
   return {
     enabled: !!cfg.enabled,
+    compactOverlap: cfg.compactOverlap === true,
+    wordColorFollowRole: cfg.wordColorFollowRole === true,
     glow: {
       enabled: g.enabled !== false,
       target: GLOW_TARGETS.includes(g.target) ? g.target : (g.target === 'all' ? 'all' : 'active_word'),
@@ -483,6 +487,43 @@ function buildFadeInCommands(block, evMs, elapsed = 0) {
 }
 
 /**
+ * 逐词高亮色 / 卡拉OK已唱色跟随角色色：
+ *   - 卡拉OK行（\k/\kf/\ko/\K）：改写头部 \1c（或无 \1c 时补入），并插入 {sfRole1:...} 注释以便再导入时无损还原；
+ *   - 单词高亮切片行（{\c&H...&}word{\c}）：替换开标签颜色，并插入 {sfRole1:...} 注释。
+ * 已与目标色一致时原样返回，避免多余标签。
+ */
+function applyWordRoleColor(text, roleColor, isK) {
+  const bgr = hexToAssBgr(roleColor);
+  if (isK) {
+    const lead = LEADING_TAGS_RE.exec(text);
+    const leadStr = lead ? lead[0] : '';
+    const blockRe = /\{[^{}]*\}/g;
+    let m;
+    while ((m = blockRe.exec(leadStr)) !== null) {
+      const cm = /(\\1?c&H)([0-9A-Fa-f]{6,8})(&)/.exec(m[0]);
+      if (cm) {
+        const oldHex = cm[2];
+        if (oldHex.slice(-6).toUpperCase() === bgr) return text;
+        const patched = m[0].slice(0, cm.index) + cm[1] + bgr + cm[3] + m[0].slice(cm.index + cm[0].length);
+        return text.slice(0, m.index) + '{sfRole1:' + oldHex + '}' + patched + text.slice(m.index + m[0].length);
+      }
+    }
+    return '{sfRole1:add}{\\1c&H' + bgr + '&}' + text;
+  }
+  if (!HL_SPAN_TEST.test(text)) return text;
+  HL_SPAN_ALL.lastIndex = 0;
+  return text.replace(HL_SPAN_ALL, (full, openInner, word) => {
+    const cm = /(\\1?c&H)([0-9A-Fa-f]{6,8})(&)/.exec(openInner);
+    if (!cm) return full;
+    const oldHex = cm[2];
+    if (oldHex.slice(-6).toUpperCase() === bgr) return full;
+    const patchedInner = openInner.replace(/(\\1?c&H)[0-9A-Fa-f]{6,8}(&)/g, `$1${bgr}$2`);
+    const closeTag = full.slice(full.lastIndexOf('{'));
+    return `{sfRole1:${oldHex}}{${patchedInner}}${word}${closeTag}`;
+  });
+}
+
+/**
  * 只给逐词高亮词加特效：把命令并进原有的开/闭标签里。
  * 闭标签保留前导 `\c`（无参复位回样式色），与微光收尾拼接后依然逐像素一致。
  */
@@ -640,12 +681,13 @@ function renderKGroup(parts, startIdx, endIdx, textIdx, open, close, lineCmd, fa
 export function applyPostProcess(assText, config, styleTargets, overlapWords) {
   if (typeof assText !== 'string' || !assText) return '';
   const hasLayout = overlapWords?.size > 0;
-  if (!config?.enabled && !hasLayout) return assText;
+  const wordFollowRole = config?.wordColorFollowRole === true;
+  if (!config?.enabled && !hasLayout && !wordFollowRole) return assText;
   const { glow, grow, fadein } = config?.enabled ? config : {};
   const glowOn = !!glow && glow.enabled !== false;
   const growOn = !!grow && grow.enabled === true;
   const fadeOn = !!fadein && fadein.enabled === true;
-  if (!glowOn && !growOn && !fadeOn && !hasLayout) return assText;
+  if (!glowOn && !growOn && !fadeOn && !hasLayout && !wordFollowRole) return assText;
   if (assText.includes('{sfK1:')) {
     const restored = restoreKGroups(assText);
     if (restored == null) return assText;
@@ -653,6 +695,7 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
   }
 
   const glowTarget = glowOn ? normTarget(glow.target, 'active_word') : null;
+  const glowFollowRole = glowOn && glow.followRole === true;
   const zhBlock = (glow && glow.zh) || DEFAULT_POSTPROCESS_CONFIG.glow.zh;
   const enBlock = (glow && glow.en) || DEFAULT_POSTPROCESS_CONFIG.glow.en;
   const glowTags = {
@@ -661,10 +704,10 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
   };
   const growTags = growOn ? buildGrowTags(grow) : null;
   const targets = styleTargets || resolveStyleTargets(assText);
-  const roleInfo = glowOn && glow.followRole === true ? collectRoleInfo(assText, targets) : null;
+  const roleInfo = (glowFollowRole || wordFollowRole) ? collectRoleInfo(assText, targets) : null;
 
   // 只有微光生效时，若它自己无事可做才能整体直通（保住要点1 的零改动语义）
-  if (glowOn && !growOn && !fadeOn && !hasLayout) {
+  if (glowOn && !growOn && !fadeOn && !hasLayout && !wordFollowRole) {
     if (glowTarget !== 'active_word' && zhBlock.enabled === false && enBlock.enabled === false) return assText;
     if (glowTarget === 'active_word' && !glowTags.en) return assText;
   }
@@ -732,8 +775,8 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
         ? roleInfo.kColor(startMs, assTimeToMs(parts[endIdx]), parts[formatCols.indexOf('name')], paired?.color)
         : paired?.color || roleInfo.colorFor(startMs, isZh(style) ? roleLabelOf(rawText) : '');
     }
-    const zhTags = roleColor && glowTags.zh ? buildGlowTags({ ...zhBlock, color: roleColor }) : glowTags.zh;
-    const enTags = roleColor && glowTags.en ? buildGlowTags({ ...enBlock, color: roleColor }) : glowTags.en;
+    const zhTags = glowFollowRole && roleColor && glowTags.zh ? buildGlowTags({ ...zhBlock, color: roleColor }) : glowTags.zh;
+    const enTags = glowFollowRole && roleColor && glowTags.en ? buildGlowTags({ ...enBlock, color: roleColor }) : glowTags.en;
 
     // 淡入时长要按事件自身长度钳制。只在需要时才解析时间，省掉纯微光时的开销。
     let evMs = null;
@@ -744,6 +787,11 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
     }
 
     let text = rawText;
+
+    // ── ⓪ 逐词高亮色 / 卡拉OK已唱色跟随角色色（不依赖特效总开关）──
+    if (wordFollowRole && roleColor && !isZh(style)) {
+      text = applyWordRoleColor(text, roleColor, isK);
+    }
 
     // ── ① 逐词 pass：微光(仅活动词) + 词生长，命令合并进同一个覆盖块 ──
     const wordOpens = [];
@@ -777,7 +825,8 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
     const fade = fadeOn && lineScopeHit(fadein.target, isZh(style), isEn(style), !!targets);
     if (isK && wordOpens.length && startIdx >= 0 && endIdx >= 0 && !parts[formatCols.indexOf('effect')]) {
       if (paired) text = glowOverlap(text, wordOpens.join(''), wordCloses.join(''));
-      const group = !paired && renderKGroup(parts, startIdx, endIdx, textIdx, wordOpens.join(''),
+      const kParts = text === rawText ? parts : Object.assign(parts.slice(), { [textIdx]: text });
+      const group = !paired && renderKGroup(kParts, startIdx, endIdx, textIdx, wordOpens.join(''),
         wordCloses.join(''), lineCmds.join(''), fade && fadein);
       if (group) {
         outputLines[i] = group;
@@ -813,26 +862,42 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
 // pair one stable lane for its lifetime, reusing lanes only after both lines end.
 const COMPACT_OVERLAP_SCALE = 0.8;
 
-function placeOverlap(map, doc, group, positions, compact, active) {
-  if (!active && !compact) return;
+function placeOverlap(map, doc, group, positions, compact, active, wordFollowRole, zhBelow) {
+  if (!active && !compact) {
+    if (wordFollowRole) {
+      for (const { zh, en } of group) {
+        if (!zh) continue;
+        const color = leadingRoleColor(zh.events[0].text);
+        if (!color) continue;
+        for (const ev of en.events) {
+          const slot = positions.get(ev);
+          if (slot != null) map.set(slot, { color });
+        }
+      }
+    }
+    return;
+  }
   const fontSizes = new Map();
   if (compact) {
     for (const { zh, en } of group) {
+      const zhColor = zh ? leadingRoleColor(zh.events[0].text) : null;
       for (const ev of [...(zh?.events ?? []), ...en.events]) {
         const slot = positions.get(ev);
         const size = Number(doc.getStyle(ev.style)?.fontsize);
         if (slot != null && size > 0) {
           const fontSize = Math.max(1, Math.round(size * COMPACT_OVERLAP_SCALE));
           fontSizes.set(ev, fontSize);
-          map.set(slot, { fontSize });
+          map.set(slot, { fontSize, ...(en.events.includes(ev) && zhColor ? { color: zhColor } : {}) });
         }
       }
     }
   }
   // Even if custom styles preclude fixed lanes, never split overlapping k lines.
-  for (const { en } of group) {
+  for (const { zh, en } of group) {
     const slot = positions.get(en.events[0]);
-    if (!map.has(slot)) map.set(slot, {});
+    const zhColor = zh ? leadingRoleColor(zh.events[0].text) : null;
+    if (!map.has(slot)) map.set(slot, zhColor ? { color: zhColor } : {});
+    else if (zhColor && !map.get(slot).color) map.get(slot).color = zhColor;
   }
   if (!group.some(({ en }) => /\\[kK][fo]?\d/.test(en.events[0].text))) return;
   const lanes = [];
@@ -862,7 +927,8 @@ function placeOverlap(map, doc, group, positions, compact, active) {
   for (const lane of lanes.sort((a, b) => b.longest - a.longest)) {
     for (const { z, e, zs, es, eh, zhHeight } of lane.pairs) {
       const top = +es.alignment === 8;
-      const edge = (+es.marginv || 0) + offset;
+      const baseMarginV = zhBelow ? (+zs.marginv || +es.marginv || 0) : (+es.marginv || 0);
+      const edge = baseMarginV + offset;
       const place = (ev, style, y, color) => {
         // Keep long lines in their allotted band. Latin widths are estimated in em.
         let width = 0;
@@ -875,8 +941,15 @@ function placeOverlap(map, doc, group, positions, compact, active) {
         const pos = '{sfPos1}{\\pos(' + Math.round(doc.playResX / 2) + ',' + y + ')\\q2' + fit + '}';
         map.set(positions.get(ev), { color, pos, fontSize });
       };
-      place(z, zs, top ? edge : doc.playResY - edge - eh);
-      place(e, es, top ? edge + zhHeight : doc.playResY - edge, leadingRoleColor(z.text));
+      if (zhBelow) {
+        // 中文在下、英文在上（en-top）
+        place(z, zs, top ? edge + eh : doc.playResY - edge);
+        place(e, es, top ? edge : doc.playResY - edge - zhHeight, leadingRoleColor(z.text));
+      } else {
+        // 中文在上、英文在下（zh-top）
+        place(z, zs, top ? edge : doc.playResY - edge - eh);
+        place(e, es, top ? edge + zhHeight : doc.playResY - edge, leadingRoleColor(z.text));
+      }
     }
     offset += lane.height;
   }
@@ -902,16 +975,18 @@ function glowOverlap(text, open, close) {
 /** Apply the same ASS layout and effects for preview and export. */
 export function prepareAssPresentation(text, config, styleTargets, order) {
   // 带特效的旧导出需要先还原成整句，才能按中英配对重排。
-  if (typeof text === 'string' && /\{sf(?:K1:|Lit1\}|Pos1\}|Glow1\}|Size1\})/.test(text)) {
+  if (typeof text === 'string' && /\{sf(?:K1:|Lit1\}|Pos1\}|Glow1\}|Size1\}|Role1:)/.test(text)) {
     const restored = restoreKGroups(text);
     if (restored == null) return text;
     text = stripEffectTags(restored);
   }
   const active = config?.enabled && (config.grow?.enabled || (config.glow && config.glow.enabled !== false
     && config.glow.en?.enabled !== false && normTarget(config.glow.target, 'active_word') === 'active_word'));
+  const compactEnabled = config?.compactOverlap === true;
+  const wordFollowRole = config?.wordColorFollowRole === true;
   const overlapWords = new Map();
   const ordered = orderOverlappingBilingualCues(text,
-    (doc, group, positions, compact) => placeOverlap(overlapWords, doc, group, positions, compact, active), order);
+    (doc, group, positions, compact, zhBelow) => placeOverlap(overlapWords, doc, group, positions, compact && compactEnabled, active, wordFollowRole, !!zhBelow), order);
   return applyPostProcess(ordered, config, styleTargets, overlapWords);
 }
 
@@ -948,7 +1023,9 @@ export function stripEffectTags(assText) {
     if (s === inner) return m;                                // 没剥到东西 → 原样（零改动）
     const t = s.trim();
     return t ? '{' + t + '}' : '';                            // 剥空的覆盖块直接删除
-  });
+  })
+    .replace(/\{sfRole1:add\}\{\\1c&H[0-9A-Fa-f]{6,8}&\}/g, '')
+    .replace(/\{sfRole1:([0-9A-Fa-f]{6,8})\}(\{[^{}]*\\1?c&H)[0-9A-Fa-f]{6,8}(&)/g, '$2$1$3');
   return clean.includes('{sfLit1}') ? clean.replace(new RegExp('\\{sfLit1\\}' + HL_SPAN_SRC, 'g'), '$2') : clean;
 }
 

@@ -110,21 +110,25 @@ const multi = (count, chain = false) => makeAss(Array.from({ length: count }, (_
     event(from, to, 'Chinese', 'cue' + i, '中文字幕'),
   ];
 }).flat());
+const compactConfig = cloneConfig(config);
+compactConfig.compactOverlap = true;
 for (const count of [2, 3, 4]) {
   const src = multi(count);
   const plain = prepareAssPresentation(src, { enabled: false }, targets);
-  const events = new AssDoc(plain).events;
+  assert.doesNotMatch(plain, /sfSize1/, 'default compactOverlap=false keeps original font size');
+  const compactPlain = prepareAssPresentation(src, { enabled: false, compactOverlap: true }, targets);
+  const events = new AssDoc(compactPlain).events;
   assert.equal(events.length, 2 * count);
   assert.equal(events.filter(ev => ev.text.includes('{sfSize1}{\\fs24}')).length, count >= 3 ? 2 * count : 0);
   assert.ok(events.filter(ev => ev.style === 'English').every(ev => ev.text.includes('{\\k100}First {\\k100}word')));
-  assert.doesNotMatch(plain, /sfGlow1/);
-  const lit = prepareAssPresentation(src, config, targets);
+  assert.doesNotMatch(compactPlain, /sfGlow1/);
+  const lit = prepareAssPresentation(src, compactConfig, targets);
   assert.equal(new AssDoc(lit).events.filter(ev => ev.text.includes('{sfGlow1}')).length, count);
-  assert.equal(prepareAssPresentation(lit, config, targets), lit);
-  assert.equal(prepareAssPresentation(lit, { enabled: false }, targets), plain);
+  assert.equal(prepareAssPresentation(lit, compactConfig, targets), lit);
+  assert.equal(prepareAssPresentation(lit, { enabled: false, compactOverlap: true }, targets), compactPlain);
   assert.equal(stripEffectTagsSafe(lit).text, orderOverlappingBilingualCues(src));
 }
-assert.doesNotMatch(prepareAssPresentation(multi(3, true), config, targets), /sfSize1/,
+assert.doesNotMatch(prepareAssPresentation(multi(3, true), compactConfig, targets), /sfSize1/,
   'three chained cues with only two simultaneous rows keep their font sizes');
 const soloSweep = makeAss([event('00.00', '03.00', 'English', 'solo', '{\\kf100}One {\\K200}cue')]);
 assert.equal(prepareAssPresentation(soloSweep, { enabled: false }, targets), soloSweep);

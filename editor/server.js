@@ -138,8 +138,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.5.20.12'; // 产品显示版本
-const APP_FILE_VERSION = '1.5.20.12'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.5.20.13'; // 产品显示版本
+const APP_FILE_VERSION = '1.5.20.13'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -14482,7 +14482,15 @@ function handleProjectsRoutes(req, res, u) {
               let text = inlineText.trim() ? inlineText : null;
               if (text === null && (subExt === '.ass' || subExt === '.ssa')) {
                 const raw = fs.readFileSync(subPath, 'utf8');
-                const ordered = prepareAssPresentation(raw);
+                let schemeCfg = null;
+                const sm = /^;\s*SubFabricSubtitleScheme\s*:\s*(.+)$/m.exec(raw);
+                if (sm) {
+                  try { schemeCfg = normalizeEffectScheme(JSON.parse(sm[1]))?.config || null; } catch {}
+                }
+                if (!schemeCfg && meta?.effectScheme) {
+                  schemeCfg = normalizeEffectScheme(meta.effectScheme)?.config || null;
+                }
+                const ordered = prepareAssPresentation(raw, schemeCfg);
                 if (ordered !== raw) text = ordered;
               }
               if (text !== null) {

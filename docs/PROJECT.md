@@ -190,6 +190,8 @@ whisper-mdx-retry 通过。报告位于 `_test/maintenance/takeover-sync-2026120
 
 - **模型下载自动走代理与国内镜像站测速模式（2026-12-24，已完成且已验证：代理隧道 + 测速回归）**：修复 Node 22 内置 `fetch` 忽略 Windows 系统代理、环境变量代理及下载配置代理导致模型下载报 `UND_ERR_CONNECT_TIMEOUT` 的问题。`editor/net-proxy.js` 按「已填代理 > 环境变量 > Windows 注册表系统代理（尊重 `ProxyOverride`）」自动解析并走 HTTP/HTTPS `CONNECT` 或 SOCKS5 隧道下载（失效系统代理报 `ECONNREFUSED` 时自动回退直连，国内镜像经海外代理失败时自动回退直连），并同步给 `ffmpeg-tool.js` 与 `pySpawnEnv()`。新增国内镜像站模式（`hfMirrorMode`: `auto` / `mirror` / `official`，默认 `auto`）及 `/api/asr/download-network` 接口与「语音识别 → 前置」设置项：`auto` 模式通过真实 `/resolve/main/` 256 KB Range 请求测速连接 `huggingface.co`（按去首包握手后的下载速率判定），若不可达、延迟 > 3.5s 或速率 < 256 KB/s 自动切换国内镜像站（`hf-mirror.com`）优先，仍保留双源互为兜底。验证：`tests/net-proxy-test.mjs` 与 `tests/download-mirrors-test.mjs` 全通。
 
+- **字体方案重叠缩字开关、逐词高亮/已唱色跟随角色与行内字号清理（2026-12-25，已完成且已验证：预览/导出/再导入回归）**：在字幕方案「字幕样式」卡片（`#st-subtitle-style`）新增两项独立于特效总开关的方案配置项：① **重叠字幕自动缩小字号**（`compactOverlap`，默认关闭）：关闭时同方案下所有重叠句均保持原字号，开启后同时出现 ≥3 句重叠时按 80% 缩小并固定双语位置；② **逐词高亮/已唱色跟随角色**（`wordColorFollowRole`，默认关闭）：开启后英文单词高亮（`{\c&H...&}word{\c}`）与卡拉 OK 已唱色（`\1c`）在预览与导出时动态跟随对应中文字幕行首角色色（未识别角色时回退方案逐词高亮色），与微光 `glow.followRole` 互相独立，并通过 `{sfRole1:...}` 支持 `stripEffectTags` 逐字节无损再导入。同时在套用字幕方案 / 修改样式字号或中英顺序时，通过 `stripInlineFontSizeOverrides` 与 `resetEventMarginV` 自动清理非手工排版行（不含 `\pos`/`\move`/`\org`/`\an`/`\p`）上残留的外部行内 `\fs`、`{sfSize1}` 与逐行非零 `MarginV`，修复 `placeOverlap` 固定 `\pos` 忽略「中文在下（`en-top`）」以及 `applyZhEnOrder` 同序未刷新预览/切换方案未清空 `state.zhEnOrder` 的问题；服务端回退读取磁盘 ASS 导出时同步解析内嵌 `; SubFabricSubtitleScheme:` / `meta.effectScheme` 配置传给 `prepareAssPresentation`。验证：`tests/scheme-font-options-test.mjs`、`tests/bilingual-overlap-order-test.mjs`、`tests/glow-role-test.mjs`、`tests/style-preset-test.mjs`、`tests/effect-reimport-test.mjs` 等全通。
+
 - **Whisper large-v2 CUDA / WhisperX 识别失败（2026-11-29，已完成且已验证：定向范围）**：安装版长视频在 MDX Kim2 的
   `mdx_infer.py → ONNX Runtime.run` 首块退出，历史 WhisperX 预处理复现同一异常。原生日志未
   给出明确 OOM，归因到 MDX 的 CUDA 执行阶段。XXL 还可能在分离失败后继续转写原声。
@@ -3120,8 +3122,9 @@ Bilibili 公共样本播放 1080p25。测试覆盖入房前拒绝访问、批准
   已唱段时长归零，所有已亮词持续带特效，词间及句尾空档也保留。当前词按词首加入特效，保留瞬切或扫过，未唱段保持原色。整行淡入按句首计时，切词不重启。角色光色优先匹配同跨度中文行，重叠同跨度时用 Name 区分。
   保持原图层与碰撞避让，不叠画、不用 `\t`。含外部动画、移动、绘图、非空 Effect、逆向时间，或超过 128 个时段、8192 字符的行不展开。
 - `orderOverlappingBilingualCues` 在展示副本中将重叠双语组内可无损合并的英文颜色切片转为每句一个逐词 `\k` 事件，保留空档和重复词，已有 k 行不再分片。带角色标签的中文轨允许纯拉丁人名。非重叠颜色行保留单词高亮。
-- 同时出现至少三句时，重叠组的中英字号统一为各自原字号的 80%，更多句重叠仍使用这一档。双语对白按一条计算，只有两句同时出现的连续重叠组保留原字号。展示副本将重叠句的扫光标签转为 `\k`，从词首整词累计亮起。
-- 居中置底或置顶的重叠组在缩小字号或应用逐词特效时使用固定双语位置，长句优先靠近边缘，长行按估算宽度横向缩放。词级特效用 `\t` 在词首切换微光，整行效果仍按当前配置应用。再导入时移除 `sfSize1`、`sfPos1`、`sfGlow1` 及对应展示标签，保留整句 k 时间。仍能清理旧版 `sfLit1`。无配对译文或其他对齐方式沿用原有碰撞避让，同样按词触发特效。
+- 在字体方案中启用「重叠字幕自动缩小字号」（`compactOverlap: true`，默认关闭）且同时出现至少三句时，重叠组的中英字号统一为各自原字号的 80%，更多句重叠仍使用这一档；未开启时保持方案原字号。双语对白按一条计算，只有两句同时出现的连续重叠组保留原字号。展示副本将重叠句的扫光标签转为 `\k`，从词首整词累计亮起。
+- 字体方案另提供「逐词高亮/已唱色跟随角色」（`wordColorFollowRole`，默认关闭，不依赖特效总开关）：开启后英文单词高亮色与卡拉 OK 已唱色（`\1c`）动态跟随配对中文字幕行首角色色，无角色时回退手动逐词高亮色，并写入 `{sfRole1:...}` 以便再导入时无损恢复原色。
+- 居中置底或置顶的重叠组在缩小字号或应用逐词特效时使用固定双语位置，长句优先靠近边缘，长行按估算宽度横向缩放。词级特效用 `\t` 在词首切换微光，整行效果仍按当前配置应用。再导入时移除 `sfSize1`、`sfPos1`、`sfGlow1`、`sfRole1` 及对应展示标签，保留整句 k 时间与原高亮色。仍能清理旧版 `sfLit1`。无配对译文或其他对齐方式沿用原有碰撞避让，同样按词触发特效。
 - **Grow（词生长）已暂停**：模板中整段控件注释、生成产物同步注释、初始化强制 `grow.enabled=false`，
   旧 localStorage/项目配置也不会再生效；生长引擎与旧存档解析保留，生产 UI/运行时不可达。Glow/Fade 仍在。
 - 首片保留原词时，末片保留原句尾。`stripEffectTagsSafe` 用首片末尾的 `{sfK1:片数:校验值}` 注释验证连续片组，合并后再剥特效并核对行数。缺片或校验不符时保留输入，避免覆盖外部编辑。

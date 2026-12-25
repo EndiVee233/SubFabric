@@ -193,6 +193,56 @@ export function replaceKaraokeTag(doc, style, tag, eventScope = null) {
   return changed;
 }
 
+/** 清除指定样式轨非手工排版行（不含 \pos/\move/\org/\p 绘图）上残留的行内 \fs 字号覆盖与 {sfSize1} 标记，
+ *  避免外部导入的 ASS 自带 {\fs54}/{\fs49} 导致同一字幕方案下重叠句与普通句字号不一致。 */
+export function stripInlineFontSizeOverrides(doc, styles) {
+  if (!doc || !Array.isArray(doc.events)) return 0;
+  const allow = new Set((Array.isArray(styles) ? styles : [styles]).map(s => String(s || '').toLowerCase()).filter(Boolean));
+  if (!allow.size) return 0;
+  let changed = 0;
+  for (const ev of doc.events) {
+    if (!allow.has(String(ev.style || '').toLowerCase())) continue;
+    const text = String(ev.text || '');
+    if (!text.includes('\\fs') && !text.includes('{sfSize1}')) continue;
+    if (/\\(?:pos\s*\(|move\s*\(|org\s*\(|p[1-9]\b)/i.test(text)) continue;
+    const next = text.replace(/\{sfSize1\}/g, '').replace(/\{([^{}]*)\}/g, (m, inner) => {
+      if (inner.indexOf('\\') === -1) return m;
+      const s = inner.replace(/\\fs\d+(?:\.\d+)?/g, '');
+      if (s === inner) return m;
+      const t = s.trim();
+      return t ? '{' + t + '}' : '';
+    });
+    if (next !== text) { doc.setEventText(ev, next); changed++; }
+  }
+  return changed;
+}
+
+/** 将指定样式轨非手工排版行（不含 \pos/\move/\org/\an/\p 绘图）的行级非零 MarginV 归零，
+ *  使其继承 Style 表头的 MarginV；避免外部导入 ASS 的逐行 MarginV（如中文 188/354、英文 120/286）
+ *  强行把中文钉在英文上方，导致方案的「中文在下」在重叠句上失效。 */
+export function resetEventMarginV(doc, styles) {
+  if (!doc || !Array.isArray(doc.events)) return 0;
+  const mvCol = Array.isArray(doc.format) ? doc.format.indexOf('marginv') : -1;
+  if (mvCol < 0) return 0;
+  const allow = new Set((Array.isArray(styles) ? styles : [styles]).map(s => String(s || '').toLowerCase()).filter(Boolean));
+  if (!allow.size) return 0;
+  let changed = 0;
+  for (const ev of doc.events) {
+    if (!allow.has(String(ev.style || '').toLowerCase())) continue;
+    const parts = ev._rawParts;
+    if (!parts || mvCol >= parts.length) continue;
+    const cur = String(parts[mvCol] || '').trim();
+    if (!cur || cur === '0') continue;
+    if (/\\(?:pos\s*\(|move\s*\(|org\s*\(|an?\d|p[1-9]\b)/i.test(String(ev.text || ''))) continue;
+    parts[mvCol] = '0';
+    if (ev.lineIdx >= 0 && ev.lineIdx < doc.lines.length) {
+      doc.lines[ev.lineIdx] = 'Dialogue: ' + parts.join(',');
+    }
+    changed++;
+  }
+  return changed;
+}
+
 /**
  * 说话人颜色: 取句子首个事件行首 {\c&H......&} 的颜色(如 [Spoke] → 红 #e50b0b)。
  * 按逐词 span 结构排除高亮；明确标注角色的整句可使用绿色。
@@ -1123,7 +1173,7 @@ export function orderOverlappingBilingualCues(text, onOverlap, order) {
       const slots = events.map(ev => ev.lineIdx).sort((a, b) => a - b);
       for (const { en } of group) collapseOverlap(doc, en.events);
       if (onOverlap) onOverlap(doc, group, new Map(events.map((ev, i) => [ev, slots[i]])),
-        group.some(({ en }) => compact.has(en)));
+        group.some(({ en }) => compact.has(en)), zhBelow);
       slots.forEach((slot, i) => {
         replacements.set(slot, doc.lines[events[i].lineIdx]);
       });
@@ -1136,7 +1186,7 @@ export function orderOverlappingBilingualCues(text, onOverlap, order) {
       if (replacements.has(en.events[0].lineIdx)) continue;
       collapseOverlap(doc, en.events);
       for (const ev of en.events) replacements.set(ev.lineIdx, doc.lines[ev.lineIdx]);
-      if (onOverlap) onOverlap(doc, [{ en }], new Map(en.events.map(ev => [ev, ev.lineIdx])), compact.has(en));
+      if (onOverlap) onOverlap(doc, [{ en }], new Map(en.events.map(ev => [ev, ev.lineIdx])), compact.has(en), zhBelow);
     }
   }
 

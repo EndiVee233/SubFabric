@@ -161,6 +161,8 @@ export function presetSummary(preset) {
     parts.push('仅特效');
   }
   const fx = preset.fx || {};
+  if (fx.wordColorFollowRole) parts.push('角色高亮');
+  if (fx.compactOverlap) parts.push('重叠缩字');
   if (fx.enabled) {
     const on = [];
     if (fx.glow && fx.glow.enabled !== false) on.push('微光');

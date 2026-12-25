@@ -2,7 +2,7 @@
 import { fmtTime, parseTime, escapeHtml } from './util.js';
 import { parseSRT, serializeSRT, splitBilingual, editSrtCue } from './srt.js';
 import { AssDoc, assPlainText, isAssSubtitle, ASS_STYLE_PRESET_KIND, assStylePresetOf, parseAssStylePreset, applyAssStylePreset, findStyleForLang } from './ass.js';
-import { overlappingSentences, analyzeKaraoke, pairRows, recalcWords, allocateWordTimes, buildWordSpecs, buildCleanAss, buildSpeakerAss, buildLangAss, sameTime, sentenceFromEvent, assColorToHex, speakerColorOf, speakerTagOf, speakerTextTagOf, HIGHLIGHT_COLORS, replaceWordHighlightColor, replaceKaraokeTag, normalizeKaraokeBaseColor, normalizeRoleGap, splitEnglishWords, kLineTokens, eligibleForWordConversion, mergeRowParts, setSpeakerTagInText, UNASSIGNED_ROLE, isUnassignedRole, stripSpeakerTag, ghostZhRows,
+import { overlappingSentences, analyzeKaraoke, pairRows, recalcWords, allocateWordTimes, buildWordSpecs, buildCleanAss, buildSpeakerAss, buildLangAss, sameTime, sentenceFromEvent, assColorToHex, speakerColorOf, speakerTagOf, speakerTextTagOf, HIGHLIGHT_COLORS, replaceWordHighlightColor, replaceKaraokeTag, normalizeKaraokeBaseColor, stripInlineFontSizeOverrides, resetEventMarginV, normalizeRoleGap, splitEnglishWords, kLineTokens, eligibleForWordConversion, mergeRowParts, setSpeakerTagInText, UNASSIGNED_ROLE, isUnassignedRole, stripSpeakerTag, ghostZhRows,
   // ── 上游 2.1.13 新增的导出（角色换色串色修复 / 中文标点归一 / 中文行预览 / 角色排序）──
   // 这些纯函数放在 karaoke.js 里以便单测；main.js 必须**显式导入**，
   // 否则下面的调用会在运行时 ReferenceError（fork 一直没导入 → 上游改动无从生效）。
@@ -906,22 +906,25 @@ function currentOrderInfo() {
   return null;
 }
 
-/** 按「谁在上」重排 Dialogue 行序。@returns 是否改动过 */
+/** 按「谁在上」重排 Dialogue 行序，并清理非排版行的行级 MarginV 覆盖。@returns 是否改动过 */
 function applyZhEnOrder(order) {
   if (state.format !== 'ass' || !state.assDoc || !state.assStyleTargets) return false;
+  const prevOrder = state.zhEnOrder;
   state.zhEnOrder = order === 'en-top' ? 'en-top' : 'zh-top';
   const t = state.assStyleTargets;
+  // 清理外部导入 ASS 残留的逐行 MarginV（如 188/354 vs 120/286），避免其压过行序把重叠字幕钉反
+  const marginCleared = resetEventMarginV(state.assDoc, [t.zh, t.en]) > 0;
   // 要显示在下面的是谁：'zh-top' → 英文在下面 → 英文事件排前面
-  const bottomStyle = order === 'zh-top' ? t.en : t.zh;
-  const changed = state.assDoc.orderDialoguesByStyle(bottomStyle);
-  if (!changed) return false;
-  /* 顺序变了必须自己把新文本推给预览 —— 不能只靠调用方随后调 applyAssStyleSettings()：
-   * 那个函数开头有 `if (!anyChanged && !forceFontReload) return false;`，
-   * 此处样式字段都没变，它会直接返回、根本不通知 assPlayer 重绘。 */
+  const bottomStyle = state.zhEnOrder === 'zh-top' ? t.en : t.zh;
+  const orderChanged = state.assDoc.orderDialoguesByStyle(bottomStyle);
+  const changed = marginCleared || orderChanged;
+  if (!changed && prevOrder === state.zhEnOrder) return false;
+  /* 顺序或 state.zhEnOrder 变了必须自己把新文本推给预览 —— 即使 Dialogue 原先已同序，
+   * 也要刷新重叠排版的展示顺序。 */
   assPlayer.updateNow(state.assDoc.serialize());
-  if (timeline && timeline.touch) timeline.touch();
-  if (state.project && Projects && Projects.scheduleSave) Projects.scheduleSave();
-  return true;
+  if (changed && timeline && timeline.touch) timeline.touch();
+  if (changed && state.project && Projects && Projects.scheduleSave) Projects.scheduleSave();
+  return changed;
 }
 
 /** 把「中英上下顺序」下拉同步成**当前稿件实际的样子**（读两条样式的 MarginV 反推），
@@ -1244,12 +1247,18 @@ function applyAssStyleSettings(forceFontReload = false) {
   if (!Number.isFinite(zhSize) || zhSize < 1 || zhSize > 200 || !Number.isFinite(enSize) || enSize < 1 || enSize > 200) {
     toast('字号请设置为 1–200'); return false;
   }
+  const oldZhSize = Number(state.assDoc.getStyle(targets.zh)?.fontsize);
+  const oldEnSize = Number(state.assDoc.getStyle(targets.en)?.fontsize);
   let changed = state.assDoc.setStyleFields(targets.zh, {
     fontname: zhFont, fontsize: Math.round(zhSize), bold: el.zhBold.checked ? -1 : 0, italic: el.zhItalic.checked ? -1 : 0
   });
   changed = state.assDoc.setStyleFields(targets.en, {
     fontname: enFont, fontsize: Math.round(enSize), bold: el.enBold.checked ? -1 : 0, italic: el.enItalic.checked ? -1 : 0
   }) || changed;
+  const fsStyles = [];
+  if (Math.round(zhSize) !== oldZhSize) fsStyles.push(targets.zh);
+  if (Math.round(enSize) !== oldEnSize) fsStyles.push(targets.en);
+  if (fsStyles.length && stripInlineFontSizeOverrides(state.assDoc, fsStyles) > 0) changed = true;
   // 只改样式轨的 Primary/SecondaryColour 默认色, 不动行内\1c/\c 等覆盖标签 ——
   // 逐词高亮色与角色色是行内标签, 会在下面单独处理。
   const colorFields = [
@@ -1363,6 +1372,9 @@ function applyAssStylePresetObject(preset) {
   }
   const res = applyAssStylePreset(state.assDoc, preset, { zh: zhDest, en: enDest });
   if (!res.ok) return { ok: false, error: res.error };
+  // 清理外部导入 ASS 里残留在非排版行上的行内 {\fs...} / {sfSize1} 及逐行 MarginV，确保同方案下重叠行与普通行字号和上下顺序一致
+  stripInlineFontSizeOverrides(state.assDoc, [zhDest, enDest]);
+  resetEventMarginV(state.assDoc, [zhDest, enDest]);
   // 元数据：与面板那条路径同一套常量与语义。
   // ⚠ 未唱默认色只在稿件**确实有 k 卡拉OK行**时才写（面板那边也是这个条件，见
   //   applyAssStyleSettings 的 `kSents.length ? setScriptInfoComment(...) : false`）——
@@ -1600,6 +1612,7 @@ function applySubtitleSchemeStyle(preset) {
     const lang = hasChinese ? 'zh' : 'en';
     const result = applyAssStylePreset(doc, target.style, { [lang]: styleName }, [lang]);
     if (result.ok) {
+      stripInlineFontSizeOverrides(doc, [styleName]);
       const font = doc.getStyle(styleName)?.fontname;
       ensureSystemFont(font).then(() => {
         if (state.assDoc === doc && doc.getStyle(styleName)?.fontname === font) assPlayer.load(doc.serialize(), [font]);
@@ -1607,6 +1620,8 @@ function applySubtitleSchemeStyle(preset) {
     }
     return result;
   }
+  // 先更新方案指定的上下方向（或清空以沿用稿件顺序），避免首次 assPlayer.load 用到上一个方案的旧方向
+  state.zhEnOrder = target.order === 'en-top' || target.order === 'zh-top' ? target.order : null;
   const result = applyAssStylePresetObject(target.style);
   if (result.ok) {
     if (target.order) applyZhEnOrder(target.order);

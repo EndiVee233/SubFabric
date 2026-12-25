@@ -13504,7 +13504,15 @@ function handleProjectsRoutes(req, res, u) {
               let text = inlineText.trim() ? inlineText : null;
               if (text === null && (subExt === '.ass' || subExt === '.ssa')) {
                 const raw = fs.readFileSync(subPath, 'utf8');
-                const ordered = prepareAssPresentation(raw);
+                let schemeCfg = null;
+                const sm = /^;\s*SubFabricSubtitleScheme\s*:\s*(.+)$/m.exec(raw);
+                if (sm) {
+                  try { schemeCfg = normalizeEffectScheme(JSON.parse(sm[1]))?.config || null; } catch {}
+                }
+                if (!schemeCfg && meta?.effectScheme) {
+                  schemeCfg = normalizeEffectScheme(meta.effectScheme)?.config || null;
+                }
+                const ordered = prepareAssPresentation(raw, schemeCfg);
                 if (ordered !== raw) text = ordered;
               }
               if (text !== null) {

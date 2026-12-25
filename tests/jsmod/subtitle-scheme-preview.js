@@ -1,6 +1,6 @@
 import { AssDoc, applyAssStylePreset, assStylePresetOf } from './ass.js';
 import { AssPlayer } from './assplayer.js';
-import { assBgrToHex, hexToAssBgr, applyPostProcess } from './postprocess.js';
+import { assBgrToHex, hexToAssBgr, prepareAssPresentation } from './postprocess.js';
 import { t } from './i18n.js';
 
 const LANGS = ['zh', 'en'];
@@ -26,22 +26,27 @@ const defaults = assStylePresetOf(new AssDoc(EXAMPLE), TARGETS, {
 });
 
 function sampleAss(style, order, fx) {
-  const highlight = `{\\c&H${hexToAssBgr(style.wordColor)}&}`;
+  const wordBgr = hexToAssBgr(style.wordColor);
+  const highlight = `{\\c&H${wordBgr}&}`;
   const k = style.kSweep ? '\\kf' : '\\k';
+  const showRole = !!(fx?.wordColorFollowRole || (fx?.enabled && fx.glow?.enabled !== false && fx.glow?.followRole));
   const cues = [
     ['0:00:00.00', '0:00:01.00', `${highlight}Every{\\c} word matters.`],
     ['0:00:01.00', '0:00:01.65', `Every ${highlight}word{\\c} matters.`],
     ['0:00:01.65', '0:00:02.40', `Every word ${highlight}matters.{\\c}`],
-    ['0:00:02.40', '0:00:04.80', `{\\2c&H${hexToAssBgr(style.kBase)}&${k}55}A {${k}70}new {${k}115}scene.`],
+    ['0:00:02.40', '0:00:04.80', `{\\1c&H${wordBgr}&\\2c&H${hexToAssBgr(style.kBase)}&${k}55}A {${k}70}new {${k}115}scene.`],
   ].map(([start, end, line]) => `Dialogue: 0,${start},${end},English,,0,0,0,,${line}`);
-  const zh = [
+  const zh = showRole ? [
+    'Dialogue: 0,0:00:00.00,0:00:02.40,Chinese,,0,0,0,,{\\c&H8484FF&}[角色A] 每个词都很重要。',
+    'Dialogue: 0,0:00:02.40,0:00:04.80,Chinese,,0,0,0,,{\\c&HFFE190&}[角色B] 切换到下一幕。',
+  ] : [
     'Dialogue: 0,0:00:00.00,0:00:02.40,Chinese,,0,0,0,,每个词都很重要。',
     'Dialogue: 0,0:00:02.40,0:00:04.80,Chinese,,0,0,0,,切换到下一幕。',
   ];
   const events = order === 'en-top' ? zh.concat(cues) : cues.concat(zh);
   const doc = new AssDoc(EXAMPLE + events.join('\n') + '\n');
   applyAssStylePreset(doc, style, TARGETS);
-  return applyPostProcess(doc.serialize(), fx, TARGETS);
+  return prepareAssPresentation(doc.serialize(), fx, TARGETS, order || undefined);
 }
 
 function toHex(value) {
@@ -67,12 +72,13 @@ function writeField(track, input, value) {
     : key.endsWith('colour') ? '&H00' + hexToAssBgr(value) : value;
 }
 
-export function initSubtitleSchemePreview({ ensureFont, enhanceFontInput, rememberFont, toast }) {
+export function initSubtitleSchemePreview({ ensureFont, enhanceFontInput, rememberFont, toast, onFxOption }) {
   const el = id => document.getElementById(id);
   const form = el('st-effect-form'), panel = el('st-panel-effects'), settings = el('st-view');
   const container = el('st-subtitle-style'), apply = el('st-subtitle-apply-style');
   const order = el('st-subtitle-order'), scale = el('st-subtitle-scale');
   const highlight = el('st-subtitle-highlight'), kBase = el('st-subtitle-k-base'), kSweep = el('st-subtitle-k-sweep');
+  const wordRole = el('st-subtitle-word-role'), compactOverlap = el('st-subtitle-compact-overlap');
   const video = el('st-subtitle-video'), status = el('st-subtitle-preview-status');
   const play = el('st-subtitle-play');
   const sample = video.closest('.sf-subtitle-sample');
@@ -177,12 +183,20 @@ export function initSubtitleSchemePreview({ ensureFont, enhanceFontInput, rememb
     highlight.value = base.wordColor || defaults.wordColor;
     kBase.value = base.kBase || defaults.kBase;
     kSweep.checked = base.kSweep === true;
+    if (wordRole) wordRole.checked = preset.fx?.wordColorFollowRole === true;
+    if (compactOverlap) compactOverlap.checked = preset.fx?.compactOverlap === true;
     order.value = preset.order || '';
     scale.value = preset.overlayFontScale ?? '';
     queue(preset.fx);
   }
 
   apply.addEventListener('change', () => { container.disabled = !apply.checked; });
+  if (wordRole) wordRole.addEventListener('change', () => {
+    if (typeof onFxOption === 'function') onFxOption({ wordColorFollowRole: wordRole.checked });
+  });
+  if (compactOverlap) compactOverlap.addEventListener('change', () => {
+    if (typeof onFxOption === 'function') onFxOption({ compactOverlap: compactOverlap.checked });
+  });
   form.addEventListener('input', () => queue());
   form.addEventListener('change', () => queue());
   play.addEventListener('click', () => {

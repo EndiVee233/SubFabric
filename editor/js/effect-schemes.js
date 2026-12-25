@@ -48,7 +48,14 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
   const list = el('st-effect-list'), form = el('st-effect-form'), name = el('st-effect-name');
   const add = el('st-effect-new'), status = el('sf-effect-status'), listStatus = el('st-effect-status');
   const file = el('st-effect-file'), exportButton = el('st-effect-export');
-  const preview = initSubtitleSchemePreview({ ensureFont, enhanceFontInput, rememberFont, toast });
+  const preview = initSubtitleSchemePreview({
+    ensureFont, enhanceFontInput, rememberFont, toast,
+    onFxOption(patch) {
+      if (!draftConfig) return;
+      Object.assign(draftConfig, patch);
+      preview.queue(draftConfig);
+    },
+  });
   let selection = null;
   let pending = null;
   let editId = '';
