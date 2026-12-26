@@ -414,8 +414,9 @@ export class EditorPanel {
 
   /* ─────────── Tab 切换(字幕 / 角色 / 设置) ─────────── */
   /** SRT 等格式没有角色概念 → 隐藏角色 Tab 与搜索框旁的角色筛选 */
-  setWorkspaceSplit(active) {
-    if (!!this.workspaceSplit === active) return;
+  setWorkspaceSplit(active, dual = false) {
+    if (!!this.workspaceSplit === active && !!this.dualWorkspace === dual) return;
+    this.dualWorkspace = dual;
     this.workspaceSplit = active;
     this.setRolesEnabled(!!this._rolesEnabled);
   }
@@ -427,7 +428,6 @@ export class EditorPanel {
     if (this.roleFilterSel) this.roleFilterSel.hidden = !on;
     if (this.splitBtn) this.splitBtn.hidden = !on;
     /* 并排模式只在有角色(ASS)时成立；换到 SRT/无角色稿件时收起，偏好本身保留。 */
-    this._splitRoles = !!on && (this.workspaceSplit || this._splitPref) && this._tab === 'subs';
     this._applySplit();
     if (this._splitRoles) this._renderSplitRoles();
     if (!on && this._tab === 'roles') this.showTab('subs');
@@ -435,6 +435,10 @@ export class EditorPanel {
 
   /** 同步「字幕 + 角色」并排的 DOM 状态（面板 grid 布局 + 按钮 aria/高亮）。 */
   _applySplit() {
+    // 双屏设置沿用字幕页分栏，避免调整时间轴高度时人物栏消失。
+    this._splitRoles = !!this._rolesEnabled && (this._tab === 'subs'
+      ? !!(this.workspaceSplit || this._splitPref)
+      : !!(this.workspaceSplit && this.dualWorkspace && this._tab === 'settings'));
     if (this.panelEl) this.panelEl.classList.toggle('is-split-roles', !!this._splitRoles);
     if (this.splitBtn) {
       this.splitBtn.setAttribute('aria-pressed', String(!!this._splitRoles));
@@ -518,7 +522,6 @@ export class EditorPanel {
     this._splitPref = on;
     try { localStorage.setItem('sf-editor-split-roles', on ? '1' : '0'); } catch {}
     if (on && this._tab !== 'subs') this.showTab('subs');
-    this._splitRoles = !!((this.workspaceSplit || on) && this._rolesEnabled && this._tab === 'subs');
     this._applySplit();
     if (this._splitRoles) this._renderSplitRoles();
   }
@@ -583,9 +586,6 @@ export class EditorPanel {
     if (name === 'roles' && !this._rolesEnabled) name = 'subs';
     const prevTab = this._tab;
     this._tab = name;
-    /* 并排只在字幕页成立：切到角色/设置/日志先收起（偏好保留，回字幕页自动恢复）。
-       点「角色」标签 = 看完整角色列表，不会和并排打架。 */
-    this._splitRoles = !!((this.workspaceSplit || this._splitPref) && this._rolesEnabled && name === 'subs');
     this._applySplit();
     const bodies = { subs: 'tab-subs', roles: 'tab-roles', settings: 'tab-settings', logs: 'tab-logs' };
     /* 新建字幕必须立刻看到输入框：跳过 .tab-body 的 260ms 入场，
@@ -622,6 +622,7 @@ export class EditorPanel {
       this._renderRoles(animate);
     }
     else if (name === 'settings') {
+      if (this._splitRoles && prevTab !== 'subs') this._renderSplitRoles();
       const animate = !this._settingsEnterPlayed;
       this._settingsEnterPlayed = true;
       if (animate) this._animateSettings();

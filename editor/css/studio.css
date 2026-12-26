@@ -8761,9 +8761,10 @@ body.sf-studio #stage-wrap {
 #app[data-layout] #vsplit { display:none; }
 #app[data-layout] #editor-panel.is-split-roles { display:contents; }
 #app[data-layout] #editor-panel.is-split-roles > #panel-tabs { grid-area:3 / 3 / 4 / 4; overflow-x:auto; }
-#app[data-layout] #editor-panel.is-split-roles > #tab-subs { grid-area:4 / 3 / 7 / 4; }
+#app[data-layout] #editor-panel.is-split-roles > :is(#tab-subs,#tab-settings) { grid-area:4 / 3 / 7 / 4; }
+#app[data-layout=dual] #editor-panel.is-split-roles > #tab-subs:not(.active) { display:none; }
 #app[data-layout] #editor-panel.is-split-roles > #tab-roles { grid-area:3 / 1 / 5 / 2; border:0; }
-#app[data-layout] #editor-panel.is-split-roles > :is(#panel-tabs,#tab-subs,#tab-roles) {
+#app[data-layout] #editor-panel.is-split-roles > :is(#panel-tabs,#tab-subs,#tab-settings,#tab-roles) {
   background:var(--surface); min-width:0; overflow:hidden;
 }
 #app[data-layout] #editor-panel.is-split-roles #role-list {

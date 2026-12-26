@@ -86,7 +86,7 @@ export function initDisplayLayout(panel, video, t, assPlayer, toast) {
     const stacked = session?.ready || portrait;
     if (stacked) app.dataset.layout = session?.ready ? 'dual' : 'portrait';
     else delete app.dataset.layout;
-    panel.setWorkspaceSplit(!!stacked && innerWidth >= 600);
+    panel.setWorkspaceSplit(!!stacked && innerWidth >= 600, app.dataset.layout === 'dual');
   }
   function options() {
     menu.replaceChildren();

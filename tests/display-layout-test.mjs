@@ -1,5 +1,22 @@
 // No desktop, user profile or project required. Drive the real renderer with a slow receiver.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { EditorPanel } from '../editor/js/editor.js';
+
+const editor = Object.assign(Object.create(EditorPanel.prototype), {
+  _tab:'settings', _rolesEnabled:true, _tabBtns:[], _applySplitPane(){}, _renderSplitRoles(){},
+});
+editor.setWorkspaceSplit(true, false);
+assert.equal(editor._splitRoles,false);
+editor.setWorkspaceSplit(true, true);
+assert.equal(editor._splitRoles,true, 'keep the left pane on dual settings');
+editor.setRolesEnabled(false);
+assert.equal(editor._splitRoles,false);
+editor.setRolesEnabled(true);
+assert.equal(editor._splitRoles,true);
+editor.setWorkspaceSplit(true, false);
+assert.equal(editor._splitRoles,false, 'exit dual to portrait without resizing');
+assert.doesNotMatch(readFileSync(new URL('../editor/preview.html', import.meta.url),'utf8'),/cursor\s*:\s*none/);
 import { initDisplayLayout, timelineLimit } from '../editor/js/display-layout.js';
 
 assert.equal(timelineLimit(802, 86, 40), 716, 'dual screen can exceed 420px');
@@ -14,7 +31,7 @@ const video = Object.assign(new EventTarget(), {
   getBoundingClientRect:() => ({width:960,height:540}),
 });
 const worker = new EventTarget();
-const panel = {setWorkspaceSplit(value){ this.split = value; }};
+const panel = {setWorkspaceSplit(value,dual){ this.split = value; this.dual = dual; }};
 const frames = new Map(), sent = [], calls = [];
 let channel, next = 0, pixels = 'initial';
 Object.assign(globalThis, {
@@ -58,6 +75,7 @@ assert.equal(panel.split,false);
 choose('9');
 assert.match(calls[0],/^\/editor\/preview.html#9:/);
 channel.onmessage({data:'ready'});
+assert.equal(panel.dual,true);
 assert.equal(app.dataset.layout,'dual');
 tick(10);
 for (let i=0;i<60;i++) {

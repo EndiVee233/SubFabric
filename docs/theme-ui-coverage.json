@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "e16a3a977e3249a42980c5d777438c3e4f4338ba23e3753ca2c8ee37a19ed79a",
+      "sha256": "99966d3ea6cdbf02355c6b62299c495786ae5c7a37ec4ddd2937f3adaaca7259",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -699,7 +699,7 @@
     },
     {
       "file": "editor/js/display-layout.js",
-      "sha256": "ac55de17c3f454ba5f03847193bbe509ee20046c8481f0486b94cd77ec7257f0",
+      "sha256": "f99fc23161bfa60d1a0af37fce3906abfe91539d2e9d0e9798037ea304541a0e",
       "ids": [],
       "dynamicIds": [
         "sf-layout"
@@ -718,7 +718,7 @@
     },
     {
       "file": "editor/js/editor.js",
-      "sha256": "ed4a4091f08b51152b8533885849e2da2c576205bddefc63d59d2d4b23a7a5e8",
+      "sha256": "0027d7d3624950c5048397c4c14f61a8d029320fedbe350c28d751a890fc2a99",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
@@ -727,59 +727,59 @@
           "method": "innerHTML"
         },
         {
-          "line": 639,
+          "line": 640,
           "method": "innerHTML"
         },
         {
-          "line": 642,
+          "line": 643,
           "method": "insertAdjacentHTML"
         },
         {
-          "line": 714,
+          "line": 715,
           "method": "innerHTML"
         },
         {
-          "line": 798,
+          "line": 799,
           "method": "innerHTML"
         },
         {
-          "line": 838,
+          "line": 839,
           "method": "innerHTML"
         },
         {
-          "line": 850,
+          "line": 851,
           "method": "innerHTML"
         },
         {
-          "line": 884,
+          "line": 885,
           "method": "innerHTML"
         },
         {
-          "line": 1208,
+          "line": 1209,
           "method": "createElement"
         },
         {
-          "line": 1211,
+          "line": 1212,
           "method": "innerHTML"
         },
         {
-          "line": 1319,
+          "line": 1320,
           "method": "innerHTML"
         },
         {
-          "line": 1407,
+          "line": 1408,
           "method": "innerHTML"
         },
         {
-          "line": 1426,
+          "line": 1427,
           "method": "innerHTML"
         },
         {
-          "line": 1576,
+          "line": 1577,
           "method": "createElement"
         },
         {
-          "line": 1583,
+          "line": 1584,
           "method": "innerHTML"
         }
       ],
