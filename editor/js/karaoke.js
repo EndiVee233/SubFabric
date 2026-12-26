@@ -1428,7 +1428,20 @@ export function recalcWords(sentence, newText, newStart, newEnd) {
  *  karStyle='k' → 单事件 \k 卡拉OK形态(buildWordSpecsK); 其余 → 逐词颜色切片形态(原实现)。
  *  所有调用点(拖词重计时/改文本/去逐词还原/导出…)无需关心形态差异。 */
 export function buildWordSpecs(sentence) {
-  return sentence.karStyle === 'k' ? buildWordSpecsK(sentence) : buildWordSpecsColor(sentence);
+  const specs = sentence.karStyle === 'k' ? buildWordSpecsK(sentence) : buildWordSpecsColor(sentence);
+  // 逐词切片从纯文本重建，kHead 可能缓存旧位置。以编辑后的事件为准。
+  const source = sentence.events?.[0]?.text;
+  if (source != null && /\\pos\s*\(/i.test(source + (sentence.kHead || '')) && !/\\move\s*\(/i.test(source)) {
+    const pos = source.match(/\{[^{}]*?(\\pos\s*\([^)]+\))/i)?.[1];
+    for (const spec of specs) {
+      spec.text = spec.text.replace(/\{[^{}]*\\pos\s*\([^{}]*\}/ig, block => {
+        const rest = block.replace(/\\pos\s*\([^)]+\)/ig, '');
+        return rest === '{}' ? '' : rest;
+      });
+      if (pos) spec.text = '{' + pos + '}' + spec.text;
+    }
+  }
+  return specs;
 }
 
 /** 只延长词间高亮空档；起点、末词、原文位置及样式元信息保持原样。异常时间不参与转换。 */

@@ -25,6 +25,7 @@ import { analyzeDamage, planRepair as planWordRepair, repairSummary } from '../r
 // 逐词 ASS 里一句英文是"每词一条 Dialogue"，一条当一行会把它拆成上千行
 // （用户实测：226 句的稿件被读成「区间内 43 行」、逐词高亮全丢）。
 import { groupAssRows } from '../ass-group.js';
+import { openPosition } from './subtitle-position.js';
 import { initDisplayLayout, timelineLimit } from './display-layout.js';
 import { AssPlayer } from './assplayer.js';
 import { loadPostProcessConfig, savePostProcessConfig, prepareAssPresentation, stripEffectTagsSafe, cloneConfig } from './postprocess.js';
@@ -4848,6 +4849,7 @@ videoEditor = new VideoCueEditor(
     pictureRect, itemsAt: cueEditItemsAt,
     assCanvas: assCanvasEl,
     styleOf: (name) => (state.assDoc ? state.assDoc.getStyle(name) : null),
+    playResX: () => state.assDoc?.playResX,
     playResY: () => (state.assDoc ? state.assDoc.playResY : 1080),
     commit: commitCueSegment,
     commitWhole: commitCueWhole,
@@ -7532,6 +7534,20 @@ function convertWordContinuity(row = null) {
 if (btnWordContinuity) btnWordContinuity.addEventListener('click', () => convertWordContinuity());
 timeline.onWordContinuity = convertWordContinuity;
 panel.onWordContinuity = convertWordContinuity;
+panel.onPosition = timeline.onPosition = row => {
+  const doc = state.assDoc;
+  if (state.format !== 'ass' || !doc || !(row?.zh || row?.en)) return toast(t('位置调整需要 ASS 字幕'));
+  clearEditPreview(false);
+  clearWordPreview(false);
+  openPosition({
+    doc, row, order: state.zhEnOrder, video, player: assPlayer, seek: requestSeek, t, toast,
+    current: () => state.assDoc === doc && state.kar?.rows.includes(row),
+    save: () => {
+      rebuildItemsAndLanes(true, true);
+      logOp('adjust', t('字幕位置'), '#' + row.no);
+    }
+  });
+};
 
 /* ═══════════ 全片逐词重校对 ═══════════
  *
@@ -8854,6 +8870,7 @@ function togglePlaybackFromKey(e) {
   actions.playPause();
 }
 function isEditorSpace(e) {
+  if (document.getElementById('sf-position')) return false;
   return document.body.dataset.workspace === 'editor' && (e.key === ' ' || e.code === 'Space')
     && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && !e.isComposing && !isTypingTarget(e.target);
 }
@@ -9613,7 +9630,15 @@ requestAnimationFrame(tick);
 
 /* ═══════════ 示例自动加载(仅 #/editor 直开时; 正常入口是项目主界面 #/home) ═══════════ */
 (async function boot() {
-  await initI18n();                      // 载入 lang/zh-CN.json(用户可改措辞的词典) + 应用到静态 DOM
+  await initI18n();
+  for (const menu of document.querySelectorAll('#card-menu, #tl-menu')) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tl-menu-item';
+    button.dataset.act = 'position';
+    button.textContent = t('字幕位置');
+    menu.querySelector('[data-act="word-continuity"]').before(button);
+  }                      // 载入 lang/zh-CN.json(用户可改措辞的词典) + 应用到静态 DOM
   applyIcons();                          // 把 data-ico 声明的地方插成内联 SVG 图标
   initDisplayLayout(panel, video, t, assPlayer, toast);
   panel.setBadge('还没打开');

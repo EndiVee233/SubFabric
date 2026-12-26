@@ -930,6 +930,7 @@ export class EditorPanel {
         else if (btn.dataset.act === 'fix' && item && this.onFixCard) this.onFixCard(item);
         else if (btn.dataset.act === 'retranslate' && item && this.onRetranslateCard) this.onRetranslateCard(item);
         else if (btn.dataset.act === 'realign' && item && this.onRealignCard) this.onRealignCard(item);
+        else if (btn.dataset.act === 'position' && item) this.onPosition?.(item.ref);
         else if (btn.dataset.act === 'word-continuity' && item && this.onWordContinuity) this.onWordContinuity(item.ref);
       });
     }

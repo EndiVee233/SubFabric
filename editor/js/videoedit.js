@@ -365,7 +365,7 @@ export class VideoCueEditor {
     const allReal = this._applyInk(out, pic);
     if (allReal) return this._sortRows(out);
     // SRT 行的矩形来自真实 DOM，本来就不重叠，不该被这里的排开逻辑挪位置
-    const assRows = out.filter(it => it.kind !== 'srt');
+    const assRows = out.filter(it => it.kind !== 'srt' && !it.positioned);
     if (!assRows.length) return this._sortRows(out);
     // 同名重叠时按 libass 的真实摆放规则自下而上排开（见 _eventLineIdx 注释）
     // —— 这一支是"拿不到墨迹"时的回退，顺序必须和墨迹那一支**同一口径**，否则两路结果互斥，
@@ -489,7 +489,8 @@ export class VideoCueEditor {
      * 也不能按"声明顺序"（= 中文在前），两行重叠时画面上的实际顺序由文件顺序决定，与谁先声明无关。 */
     const lineSeq = _eventLineIdx;
     let pairs;
-    if (bands.length === ass.length && ass.every(it => Number.isFinite(lineSeq(it)))) {
+    ass.sort((a,b) => Number(!!b.positioned) - Number(!!a.positioned));
+    if (!ass[0].positioned && bands.length === ass.length && ass.every(it => Number.isFinite(lineSeq(it)))) {
       const bottomUp = ass.slice().sort((a, b) => lineSeq(a) - lineSeq(b));
       pairs = bottomUp.map((it, i) => [it, bands[bands.length - 1 - i]]);
     } else {
@@ -593,7 +594,9 @@ export class VideoCueEditor {
     const playY = Number(this.api.playResY()) || 1080;
     const scale = pic.height / playY;
     const fontPx = (Number(st.fontsize) || 48) * scale;
-    const align = Number(st.alignment) || 2;
+    const tags = (it.sent?.events?.[0]?.text?.match(/\{[^{}]*\}/g) || []).join('');
+    const pos = tags.match(/\\pos\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/i);
+    const align = Number(tags.match(/\\an([1-9])/)?.[1] || st.alignment) || 2;
     const mv = (Number(st.marginv) || 0) * scale;
     const ml = (Number(st.marginl) || 0) * scale;
     const mr = (Number(st.marginr) || 0) * scale;
@@ -611,6 +614,12 @@ export class VideoCueEditor {
     const w = this._measure(it.plain, fontCss, scaleX, spacing);
     const left = pic.left + ml, right = pic.left + pic.width - mr;
     const col = align % 3;                              // 1=左 2=中 0=右（小键盘对齐）
+    if (pos) {
+      const playX = Number(this.api.playResX?.()) || playY * pic.width / pic.height;
+      const x0 = pic.left + Number(pos[1]) * pic.width / playX - (col === 1 ? 0 : col === 0 ? w : w / 2);
+      const bottom = pic.top + Number(pos[2]) * scale + (align >= 7 ? lineH : align >= 4 ? lineH / 2 : 0);
+      return { positioned: true, fontPx, lineH, x0, bottom, adv: this._advances(it.plain, x0, fontCss, scaleX, spacing) };
+    }
     const x0 = col === 1 ? left : col === 0 ? right - w : (left + right) / 2 - w / 2;
     const bottom = align >= 7 ? pic.top + mv + lineH
       : align >= 4 ? pic.top + pic.height / 2 + lineH / 2

@@ -8783,3 +8783,28 @@ body.sf-studio #stage-wrap {
   #app[data-layout] #sf-player { gap:5px; }
   #app[data-layout] #sf-volume { max-width:64px; }
 }
+
+/* ASS 单句定位 */
+#sf-position {
+  margin: auto; padding: 16px; width: min(930px, 96vw); max-height: 95dvh;
+  border: 1px solid var(--line); border-radius: 16px; overflow: auto;
+  color: var(--text); background: var(--bg-1);
+}
+#sf-position::backdrop { background: color-mix(in srgb, var(--bg-0) 72%, transparent); }
+#sf-position .sp-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+#sf-position span { margin-left: auto; color: var(--muted); font-size: 13px; }
+#sf-position .sp-area { display: flex; justify-content: center; margin: 12px 0; background: var(--bg-0); }
+#sf-position canvas {
+  width: auto; height: auto; max-width: 100%; max-height: clamp(140px, 100dvh - 290px, 52dvh);
+  touch-action: none; cursor: move;
+}
+#sf-position [aria-pressed="true"] { color: var(--accent-text); border-color: var(--accent); background: var(--accent-a14); }
+#sf-position .sp-fields { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); margin: 14px 0; }
+#sf-position label { font-size: 13px; color: var(--muted); }
+#sf-position input {
+  display: block; width: 100%; margin-top: 4px; padding: 7px 10px; font: inherit;
+  color: var(--text); background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px;
+}
+#sf-position .sp-actions button:nth-last-child(2) { margin-left: auto; }
+#sf-position .btn-accent { background: var(--accent); color: var(--on-accent); }
+

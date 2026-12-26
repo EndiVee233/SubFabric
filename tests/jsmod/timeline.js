@@ -1039,6 +1039,7 @@ export class Timeline {
       else if (act === 'retranslate' && cue && this.onRetranslate) this.onRetranslate(cue.ref);
       // 逐词时间重对齐：只改时间不动文本，所以传整个 cue（要拿它的 row/ref 定位那条字幕）
       else if (act === 'realign' && cue && this.onRealign) this.onRealign(cue);
+      else if (act === 'position' && cue) this.onPosition?.(cue.ref);
       else if (act === 'word-continuity' && cue && this.onWordContinuity) this.onWordContinuity(cue.ref);
       });
     }

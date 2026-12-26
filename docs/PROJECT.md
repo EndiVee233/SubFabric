@@ -84,6 +84,7 @@
 | `editor/server.js` | 后端全部逻辑的单一文件：安全守卫、薄分发器 + 9 段路由（含 Agent 模式快捷接口）、项目系统、下载/prepare/ASR/翻译流水线、识别并发队列、退出；浏览器入口保留旧托盘，Electron 模式通过 IPC 报告就绪、转接 Windows 更新状态与指令 |
 | `editor/agent-cli.js` | 零依赖 Agent 模式 CLI：自动发现数据目录 `.agent-session.json`，支持暂停运行中任务、批量导出与校验回填分句/翻译及分句收尾（未启动服务时支持离线分句读写） |
 | `editor/net-proxy.js` | 零依赖本机代理探测（配置/环境变量/Windows 系统代理）、HTTP/HTTPS/SOCKS5 流式请求与 HuggingFace 测速切国内镜像站模块，供 `server.js` 与 `ffmpeg-tool.js` 共用 |
+| `editor/js/subtitle-position.js` | 单句 ASS 坐标、双语联动、位置预览与应用 |
 | `editor/preview.html`、`editor/js/display-layout.js` | 桌面只读预览页、单屏纵向布局和双屏画面同步，显示器和窗口由 `desktop/main.cjs` 管理 |
 | `editor/studio.html` | 主编辑器入口，由 `tools/templates/studio.html` 经 `node tools/generate-studio.mjs` 逐字节生成 |
 | `editor/css/`、`editor/js/`、`editor/lang/`、`editor/themes/`、`editor/assets/`、`editor/vendor/` | 样式、前端 ESM 模块（含 `welcome-model.js` 首次启动可见性逻辑、`workload.js` 分段工作量纯计算及 `workload-panel.js` 稿件详情卡片和图表）、`zh-CN.json` 文案、主题包 JSON、Logo、libass 资源（vendor 不入库） |
@@ -107,6 +108,8 @@
 | `eslint.config.js` | ESLint 9 flat config，仅开发/CI 期使用，不是运行时依赖 |
 
 ## 3. 后端与数据流
+
+- 字幕位置面板使用现有播放器和同源静态模块。拖动仅替换临时预览轨，应用时校验事件并修改相关切片的 Text，沿用原稿保存与导出链路。
 
 - 双屏使用同源静态预览页，复用 Studio CSP。主进程拒绝网页弹窗，仅将主编辑器的固定预览路径请求
   映射到另一台已枚举的显示器，自己创建沙箱窗口。预览页没有项目、音源、保存者或 Node 接口。
@@ -886,6 +889,8 @@
   选区重识别使用同一规则，让字幕渲染器在这些空格处断行。网址、域名和带点的英文缩写保留原文。
 
 ## 4. 前端与主题
+
+- 字幕卡片或时间轴字幕块右键「字幕位置」。拖动画面或输入 ASS PlayRes 锚点坐标、距四边的距离，中英联动时以中文为基准并保留相对距离。可以分语言或分轴恢复。两轴恢复后去掉手工 `\pos`，重新使用原样式和事件边距。同边距双语在固定前按字号估算行距。含移动、绘图或多组位置的语言保留原排版。
 
 - 编辑器工具栏「自动布局」按窗口高大于宽切换竖屏，可手选横屏、竖屏并记住单屏偏好。
   桌面版将编辑窗口放在工作屏后，选择「双屏预览」目标屏，Esc 或「退出双屏」恢复。
@@ -1930,8 +1935,8 @@
 - 公共 CSS 使用这些角色；批量队列和高级导出沿用 `--sf-radius`，增强后的批量下拉宽度同时约束
   `.sf-choice-shell`，不再只约束已隐藏的原生 select。新建页动态警告用 `--warning`。
   字幕卡辅助字使用可读次要色，Classic 的辅助字不再落到过暗的 `--dim`。
-- [theme-ui-coverage.json](theme-ui-coverage.json) 是**静态发现清单**：54 个生产模板/JS/CSS/主题/文案文件，
-  模板 1044 个 DOM id、91 个动态 id/模式、348 个动态 DOM 调用位置、内容哈希与令牌引用。目录递归枚举，新增文件也进入检查；
+- [theme-ui-coverage.json](theme-ui-coverage.json) 是**静态发现清单**：55 个生产模板/JS/CSS/主题/文案文件，
+  模板 1044 个 DOM id、92 个动态 id/模式、351 个动态 DOM 调用位置、内容哈希与令牌引用。目录递归枚举，新增文件也进入检查；
   `editor/studio.html` 另与模板逐字节核对。动态位置含辅助调用和注释线索，需要按上下文理解。
   未引用候选保留用于核实；例如玻璃偏好在 JS 中读取、动态令牌不能仅凭 CSS 引用数认定为废代码。
 
@@ -1979,6 +1984,8 @@
 普通文字自动对比度断言；这些限制写入每份矩阵，不能据此宣称全量视觉通过。
 
 ## 5. 测试与验证
+
+- `tests/subtitle-position-test.mjs` 覆盖双语定位、逐词切片、分轴恢复、重开与原稿变动保护。
 
 - `node tests/run-all.mjs display-layout-test.mjs` 模拟慢副屏、暂停改字、过期会话与断屏回退。
   真实双屏验收需在隔离桌面数据目录打开测试 ASS，核对两屏独立全屏、暂停首帧、倍速播放、
