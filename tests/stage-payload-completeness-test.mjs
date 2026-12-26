@@ -38,7 +38,7 @@ assert.throws(() => desktopVersion(next, nextSource, { ...nextLock, packages: {}
 assert.throws(() => desktopVersion(next, nextSource, { ...nextLock, version: '1.0.0' }));
 
 const all = payloadSources(root);
-const omitted = /whisper(?:x_asr|_npu)\.py|\/(?:collab[^/]*|poor-mode|effect-schemes|subtitle-scheme-preview|workload(?:-panel)?|log-import|style-preset)\.(?:js|css|html)$/;
+const omitted = /whisper(?:x_asr|_npu)\.py|\/(?:collab[^/]*|preview|display-layout|poor-mode|effect-schemes|subtitle-scheme-preview|workload(?:-panel)?|log-import|style-preset)\.(?:js|css|html)$/;
 const stale = payloadSources(root, all.filter(f => !omitted.test(f)));
 assert.deepEqual(stale, all, '旧索引按运行时引用补齐依赖');
 assert.ok(all.includes('editor/assets/app-logo.png') && all.includes('editor/scripts/7z.exe'));
@@ -56,12 +56,14 @@ try {
     'editor/themes/sf.theme.json', 'editor/css/studio.css', 'asr/fetch/README.md', 'asr/settings.json',
     'asr/runtime-python/secret.py', 'asr/models/secret.py', 'editor/.session', 'editor/scripts/tray.ps1']) put(name, '');
   put('editor/server.js', "require('./new-module.js'); path.join(ASR_DIR, 'new_worker.py');");
+  put('editor/preview.html', '<script type="module" src="js/display-layout.js"></script>');
+  put('editor/js/display-layout.js', 'export const preview = true;');
   put('editor/new-module.js', "require('./js/new-view.js');");
   put('editor/js/new-view.js', "import './next.js';");
   put('editor/js/next.js', 'export const value = 42;');
   put('asr/new_worker.py', 'print(42)');
   const fresh = payloadSources(temp, []);
-  for (const name of ['editor/new-module.js','editor/js/next.js','asr/new_worker.py']) assert.ok(fresh.includes(name), name);
+  for (const name of ['editor/preview.html','editor/js/display-layout.js','editor/new-module.js','editor/js/next.js','asr/new_worker.py']) assert.ok(fresh.includes(name), name);
   assert.ok(!fresh.includes('editor/js/unused.js'), '旧索引不盲收未引用的脚本');
   const archive = payloadSources(temp);
   assert.ok(archive.every(p => sourcePath(p) === p));
