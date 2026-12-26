@@ -7540,11 +7540,11 @@ panel.onPosition = timeline.onPosition = row => {
   clearEditPreview(false);
   clearWordPreview(false);
   openPosition({
-    doc, row, order: state.zhEnOrder, video, player: assPlayer, seek: requestSeek, t, toast,
+    doc, row, rows: state.kar.rows, order: state.zhEnOrder, video, player: assPlayer, seek: requestSeek, t, toast,
     current: () => state.assDoc === doc && state.kar?.rows.includes(row),
-    save: () => {
+    save: all => {
       rebuildItemsAndLanes(true, true);
-      logOp('adjust', t('字幕位置'), '#' + row.no);
+      logOp('adjust', t('字幕位置'), all ? t('应用于全部字幕') : '#' + row.no);
     }
   });
 };

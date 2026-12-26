@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { AssDoc } from '../editor/js/ass.js';
 import { buildWordSpecs } from '../editor/js/karaoke.js';
-import { positionLines, moveLines, resetLines, positionChanges, commitPositions, positionText } from '../editor/js/subtitle-position.js';
+import { batchPositionLines, positionLines, moveLines, resetLines, positionChanges, commitPositions, positionText } from '../editor/js/subtitle-position.js';
 
 const sample = String.raw`[Script Info]
 PlayResX: 1280
@@ -49,4 +49,41 @@ moveLines(next,'x',12,1280);
 row.en.events[0].text='changed';
 assert.throws(()=>commitPositions(doc,next));
 assert.equal(doc.serialize(),original);
+// 两行双语、独立中文及锁定行。批量处理不能改变未选语言或未改动的轴。
+const batchDoc = new AssDoc(sample + String.raw`
+Dialogue: 1,0:00:02.00,0:00:04.00,Default,B,0,0,150,,{\pos(100,240)\b1}第二行
+Dialogue: 0,0:00:02.00,0:00:04.00,Default,B,0,0,0,,Second
+Dialogue: 0,0:00:04.00,0:00:06.00,Default,B,0,0,0,,{\move(1,2,3,4)}动画
+Dialogue: 0,0:00:06.00,0:00:08.00,Default,B,0,0,0,,独立中文`);
+const sentence = (...ids) => ({events:ids.map(i=>batchDoc.events[i])});
+const rows = [{zh:sentence(0),en:sentence(1,2)}, {zh:sentence(3),en:sentence(4)}, {zh:sentence(5)}, {zh:sentence(6)}];
+const source = () => positionLines(batchDoc,rows[0]);
+const batch = selected => batchPositionLines(batchDoc,rows,null,selected);
+const clean = batchDoc.serialize();
+let selected = source().slice(0,1);
+moveLines(selected,'x',40,1280);
+const pending = batch(selected);
+assert.equal(positionChanges(pending).size,3);
+assert.equal(batchDoc.serialize(),clean);
+assert.ok(commitPositions(batchDoc,pending));
+assert.equal(batchDoc.events[3].text,'{\\pos(680,240)\\b1}第二行');
+assert.equal(batchDoc.events[4].text,'Second');
+assert.equal(batchDoc.events[5].text,'{\\move(1,2,3,4)}动画');
+assert.equal(batchDoc.events[6].text,'{\\pos(680,680)}独立中文');
+assert.ok(commitPositions(batchDoc,batch(source())));
+assert.equal(batchDoc.events[3].text,'{\\pos(680,620)\\b1}第二行');
+selected = source();
+moveLines(selected,'y',-100,720);
+assert.ok(commitPositions(batchDoc,batch(selected)));
+assert.equal(batchDoc.events[3].text,'{\\pos(680,520)\\b1}第二行');
+for (const i of [1,2,4]) assert.ok(batchDoc.events[i].text.startsWith('{\\pos(640,580)}'));
+selected = source();
+resetLines(selected,'y');
+commitPositions(batchDoc,batch(selected));
+assert.equal(batchDoc.events[3].text,'{\\pos(680,570)\\b1}第二行');
+selected = source();
+resetLines(selected,'x');
+resetLines(selected,'y');
+assert.ok(commitPositions(batchDoc,batch(selected)));
+assert.equal(batchDoc.serialize(),clean.replace('\\pos(100,240)',''));
 console.log('PASS subtitle position');

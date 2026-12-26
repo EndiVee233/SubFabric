@@ -56,6 +56,7 @@ export function positionLines(doc, row, order) {
   for (const line of lines) {
     line.point ||= {...line.base};
     line.original = {...line.point};
+    line.actions = {};
     line.auto = {x:line.point.x === line.base.x, y:line.point.y === line.base.y};
     line.before = line.sentence.events.map(ev => ({ev, text:ev.text}));
   }
@@ -68,6 +69,7 @@ export function moveLines(lines, axis, amount, limit) {
     Math.min(amount, limit - Math.max(...lines.map(l => l.point[axis]))));
   if (!delta) return;
   for (const line of lines) {
+    line.actions[axis] = 'set';
     line.point[axis] = round(line.point[axis] + delta);
     line.auto[axis] = line.point[axis] === line.base[axis];
   }
@@ -77,7 +79,7 @@ export function resetLines(lines, axis) {
   for (const line of lines) {
     line.point[axis] = line.base[axis];
     line.auto[axis] = true;
-    line.reset = true;
+    line.actions[axis] = 'reset';
   }
 }
 
@@ -87,10 +89,39 @@ export function positionChanges(lines) {
     if (line.locked) continue;
     const {x,y} = line.point;
     const clear = line.auto.x && line.auto.y;
-    if (x === line.original.x && y === line.original.y && !(clear && line.explicit && line.reset)) continue;
+    if (x === line.original.x && y === line.original.y && !(clear && line.explicit && Object.values(line.actions).includes('reset'))) continue;
     for (const {ev,text} of line.before) {
       const next = positionText(text, clear ? null : line.point);
       if (text !== next) result.set(ev, next);
+    }
+  }
+  return result;
+}
+
+// 只传播当前所选语言、实际操作的轴。直接套用已有位置时才复制两轴。
+export function batchPositionLines(doc, rows, order, selected) {
+  const sources = new Map(selected.filter(l => !l.locked).map(l => [l.side,l]));
+  const result = [];
+  for (const row of rows) {
+    for (const line of positionLines(doc,row,order)) {
+      const source = sources.get(line.side);
+      if (!source) continue;
+      if (source.sentence === line.sentence) {
+        result.push(source);
+        continue;
+      }
+      if (!line.locked) {
+        const copyBoth = !source.actions.x && !source.actions.y;
+        for (const axis of ['x','y']) {
+          const action = source.actions[axis];
+          if (action === 'reset') resetLines([line],axis);
+          else if (copyBoth || action === 'set') {
+            line.point[axis] = source.point[axis];
+            line.auto[axis] = line.point[axis] === line.base[axis];
+          }
+        }
+      }
+      result.push(line);
     }
   }
   return result;
@@ -131,7 +162,7 @@ function previewTrack(doc, time) {
   }).join('\n');
 }
 
-export function openPosition({doc,row,order,video,player,seek,t,toast,current,save}) {
+export function openPosition({doc,row,rows,order,video,player,seek,t,toast,current,save}) {
   if (document.getElementById('sf-position')) return;
   const lines = positionLines(doc,row,order);
   const movable = lines.filter(l => !l.locked);
@@ -200,6 +231,18 @@ export function openPosition({doc,row,order,video,player,seek,t,toast,current,sa
     };
     input.onchange = input.onblur = () => refresh();
   }
+  const scope = add(dialog,'div',null,'sp-row sp-scope');
+  const label = add(scope,'label');
+  const all = add(label,'input');
+  all.type = 'checkbox';
+  all.name = 'all';
+  label.append(t('应用于全部字幕'));
+  const hint = add(scope,'span');
+  let nearby = [], snapshot;
+  all.onchange = () => {
+    snapshot = all.checked ? doc.events.map(ev => ev.text) : null;
+    refresh();
+  };
   const footer = add(dialog,'div',null,'sp-row sp-actions');
   for (const [axis,label] of [['x','恢复水平位置'],['y','恢复垂直位置'],['both','恢复默认位置']]) {
     button(footer,label,() => {
@@ -208,16 +251,31 @@ export function openPosition({doc,row,order,video,player,seek,t,toast,current,sa
     });
   }
   button(footer,'取消',() => dialog.close());
-  button(footer,'应用',() => {
+  const apply = button(footer,'应用',() => {
     if (!current()) return dialog.close();
-    let changed;
-    try { changed = commitPositions(doc,lines); }
+    let changed, skipped = 0;
+    try {
+      if (all.checked && (snapshot.length !== doc.events.length || doc.events.some((ev,i) => ev.text !== snapshot[i]))) {
+        throw Error('stale batch');
+      }
+      const targets = all.checked ? batchPositionLines(doc,rows,order,selected) : lines;
+      if (all.checked) skipped = targets.filter(l => l.locked).length;
+      changed = commitPositions(doc,targets);
+    }
     catch { toast(t('字幕已变化，请重新打开位置调整')); return dialog.close(); }
     dialog.close();
-    if (changed) save();
+    if (changed) save(all.checked);
+    if (all.checked) toast((changed ? t('已应用到全部可调整字幕') : t('字幕位置未变化'))
+      + (skipped ? ' · ' + t('跳过特殊排版') + ' ' + skipped : ''));
   },'btn-accent');
   function refresh(skip) {
     const {x,y} = selected[0].point;
+    apply.textContent = t(all.checked ? '应用全部' : '应用');
+    hint.hidden = !all.checked;
+    if (all.checked) {
+      const lang = selected.length > 1 ? '中英联动' : selected[0].side === 'zh' ? '中文' : '英文';
+      hint.textContent = t(lang) + ' · ' + t('仅同步调整过的方向，未调整时复制两轴。多轨字幕可能重叠。');
+    }
     for (const [name,n] of Object.entries({x,y,right:width-x,bottom:height-y})) {
       if (inputs[name] !== skip) inputs[name].value = String(round(n));
     }
@@ -226,12 +284,15 @@ export function openPosition({doc,row,order,video,player,seek,t,toast,current,sa
   }
   function update() {
     if (!dialog.open || !current() || !render) return;
-    const track = render(positionChanges(lines));
+    const preview = all.checked ? batchPositionLines(doc,nearby,order,selected) : lines;
+    const track = render(positionChanges(preview));
     if (track !== lastTrack) { player.updateNow(track); lastTrack = track; }
     dirty = true;
   }
   function sync() {
-    render = previewTrack(doc,video.currentTime);
+    const time = video.currentTime;
+    nearby = rows.filter(r => r === row || [r.zh,r.en].some(s => s && s.start <= time + 0.1 && s.end >= time - 0.1));
+    render = previewTrack(doc,time);
     update();
   }
   canvas.onpointerdown = e => {

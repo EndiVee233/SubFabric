@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "7e2f25910fd0bff8353c5ff7e4ae582e8f5efee01ab4adb272c8d6577cf7a8b3",
+      "sha256": "d97b8995a52efc5b3cae3095d368762ecfdb298d31b109775a95d0d70f2f95e6",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -1038,7 +1038,7 @@
     },
     {
       "file": "editor/js/main.js",
-      "sha256": "5ed63bd991c35923db9e0823583f816f369e319f78f77ed180eae2c6a0423c76",
+      "sha256": "39a2521713dd8c4fa59aa7b2863d8655e7a0fe5cf43659f457441f0b7bc060ee",
       "ids": [],
       "dynamicIds": [
         "${escapeHtml(n.id)}",
@@ -2290,18 +2290,18 @@
     },
     {
       "file": "editor/js/subtitle-position.js",
-      "sha256": "152be1eda8483c675bacc4e27621915f0ba7dd42bf7da8852a29dbaf47307b4e",
+      "sha256": "1d34ad625843485d0f72e968ed32cf4823aeab027a7d2333d47a6b6927aa3c4b",
       "ids": [],
       "dynamicIds": [
         "sf-position"
       ],
       "dynamic": [
         {
-          "line": 140,
+          "line": 171,
           "method": "createElement"
         },
         {
-          "line": 144,
+          "line": 175,
           "method": "createElement"
         }
       ],
@@ -2440,7 +2440,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "290abd7867d443bac99a170081dc9465aed078d7115af8d7ddb4cc0da85cc05f",
+      "sha256": "49ed547c42d27e3ec7ec41756bc2239055c5e10814ac476ada3a9363d75703c2",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
