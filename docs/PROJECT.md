@@ -85,7 +85,7 @@
 | `editor/agent-cli.js` | 零依赖 Agent 模式 CLI：自动发现数据目录 `.agent-session.json`，支持暂停运行中任务、批量导出与校验回填分句/翻译及分句收尾（未启动服务时支持离线分句读写） |
 | `editor/net-proxy.js` | 零依赖本机代理探测（配置/环境变量/Windows 系统代理）、HTTP/HTTPS/SOCKS5 流式请求与 HuggingFace 测速切国内镜像站模块，供 `server.js` 与 `ffmpeg-tool.js` 共用 |
 | `editor/js/subtitle-position.js` | 单句 ASS 坐标、双语联动、位置预览与应用 |
-| `editor/preview.html`、`editor/js/display-layout.js` | 桌面只读预览页、单屏纵向布局和双屏画面同步，显示器和窗口由 `desktop/main.cjs` 管理 |
+| `editor/preview.html`、`editor/js/display-layout.js` | 桌面只读预览页、单屏纵向布局和双屏画面同步，显示器、编辑屏工作区和全屏恢复由 `desktop/main.cjs` 管理 |
 | `editor/studio.html` | 主编辑器入口，由 `tools/templates/studio.html` 经 `node tools/generate-studio.mjs` 逐字节生成 |
 | `editor/css/`、`editor/js/`、`editor/lang/`、`editor/themes/`、`editor/assets/`、`editor/vendor/` | 样式、前端 ESM 模块（含 `welcome-model.js` 首次启动可见性逻辑、`workload.js` 分段工作量纯计算及 `workload-panel.js` 稿件详情卡片和图表）、`zh-CN.json` 文案、主题包 JSON、Logo、libass 资源（vendor 不入库） |
 | `editor/js/project.js`、`editor/js/studio.js`、`editor/js/storage.js` | 桌面设置的业务表单与热词自动保存、设置分类和路由、存储扫描与清理界面 |
@@ -112,7 +112,7 @@
 - 字幕位置面板使用现有播放器和同源静态模块。拖动仅替换临时预览轨，应用时校验事件并修改相关切片的 Text，沿用原稿保存与导出链路。
 
 - 双屏使用同源静态预览页，复用 Studio CSP。主进程拒绝网页弹窗，仅将主编辑器的固定预览路径请求
-  映射到另一台已枚举的显示器，自己创建沙箱窗口。预览页没有项目、音源、保存者或 Node 接口。
+  映射到另一台已枚举的显示器，自己创建沙箱窗口。编辑屏任务栏开关随请求传入，运行中切换校验预览会话键。预览页没有项目、音源、保存者或 Node 接口。
   主编辑器保持原播放器和 libass，合成画面后经每次打开独立的 BroadcastChannel 传送 ImageBitmap，
   长边上限 1920 像素，上一帧确认后再取最新帧。暂停时跟踪 worker 消息和界面变化，保留低频补帧。
   关闭预览、离开编辑器、主窗口隐藏或目标显示器断开时回到单屏，保留原有全屏状态。
@@ -894,6 +894,10 @@
 
 - 编辑器工具栏「自动布局」按窗口高大于宽切换竖屏，可手选横屏、竖屏并记住单屏偏好。
   桌面版将编辑窗口放在工作屏后，选择「双屏预览」目标屏，Esc 或「退出双屏」恢复。
+  「设置 → 外观与体验 → 双屏模式保留编辑屏任务栏」仅桌面端可见，默认开启，偏好保存在本地。
+  编辑中可在「双屏预览」菜单直接切换同一偏好，不重开预览窗口。
+  Windows 按编辑屏 workArea 定位客户区并裁去窗口边框，无法精确贴合时回退最大化。关闭开关恢复双屏全屏。
+  预览屏始终全屏，退出时恢复编辑窗口原有大小、菜单和最大化或全屏状态。不改系统的任务栏自动隐藏设置。
   自动竖屏和双屏复用原有播放控件、时间轴与角色面板。可用宽度至少 600 CSS px 且启用 ASS 角色时，
   字幕页临时开启人物并排，双屏切换到设置时仍在右栏显示，保留左侧人物或备注及时间轴尺寸。
   上屏预览显示系统箭头。切回横屏恢复原偏好。SRT、无角色或其余标签页使用通栏面板和底部时间轴。
@@ -1937,7 +1941,7 @@
   `.sf-choice-shell`，不再只约束已隐藏的原生 select。新建页动态警告用 `--warning`。
   字幕卡辅助字使用可读次要色，Classic 的辅助字不再落到过暗的 `--dim`。
 - [theme-ui-coverage.json](theme-ui-coverage.json) 是**静态发现清单**：55 个生产模板/JS/CSS/主题/文案文件，
-  模板 1044 个 DOM id、92 个动态 id/模式、351 个动态 DOM 调用位置、内容哈希与令牌引用。目录递归枚举，新增文件也进入检查；
+  模板 1046 个 DOM id、92 个动态 id/模式、351 个动态 DOM 调用位置、内容哈希与令牌引用。目录递归枚举，新增文件也进入检查；
   `editor/studio.html` 另与模板逐字节核对。动态位置含辅助调用和注释线索，需要按上下文理解。
   未引用候选保留用于核实；例如玻璃偏好在 JS 中读取、动态令牌不能仅凭 CSS 引用数认定为废代码。
 
@@ -1989,7 +1993,7 @@
 - `tests/subtitle-position-test.mjs` 覆盖双语定位、逐词切片、分轴恢复、重开与原稿变动保护。
 
 - `node tests/run-all.mjs display-layout-test.mjs` 模拟慢副屏、暂停改字、过期会话与断屏回退。
-  真实双屏验收需在隔离桌面数据目录打开测试 ASS，核对两屏独立全屏、暂停首帧、倍速播放、
+  真实双屏验收需在隔离桌面数据目录打开测试 ASS，核对编辑屏保留任务栏与两屏独立全屏、暂停首帧、倍速播放、
   连续跳转落点、改字与换人物、关闭预览和 Esc 恢复后播放位置。模拟检查不能代替双屏验收。
 
 - **视频区单击、分句失败与重识别排队**（已完成且已验证，桌面源码）：隔离浏览器实测单击字幕播放/暂停，

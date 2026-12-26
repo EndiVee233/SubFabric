@@ -81,6 +81,18 @@ export function initDisplayLayout(panel, video, t, assPlayer, toast) {
   const saved = localStorage.getItem('sf-layout');
   let mode = Object.hasOwn(modes, saved) ? saved : 'auto';
   let session = null;
+  const taskbar = document.getElementById('sf-dual-taskbar');
+  const taskbarRow = document.getElementById('sf-dual-taskbar-row');
+  taskbar.checked = localStorage.getItem(taskbar.id) !== '0';
+  taskbarRow.hidden = !window.__sfScreens;
+  taskbar.onchange = () => {
+    const value = taskbar.checked ? '1' : '0';
+    localStorage.setItem(taskbar.id, value);
+    if (session) {
+      window.open(previewPath + '#taskbar:' + session.key + ':' + value);
+      options();
+    }
+  };
   function layout() {
     const portrait = mode === 'portrait' || (mode === 'auto' && innerHeight > innerWidth);
     const stacked = session?.ready || portrait;
@@ -91,6 +103,7 @@ export function initDisplayLayout(panel, video, t, assPlayer, toast) {
   function options() {
     menu.replaceChildren();
     if (session) menu.add(new globalThis.Option(t('双屏预览'), 'active'));
+    if (session) menu.add(new globalThis.Option(t(taskbar.checked ? '编辑屏全屏' : '保留编辑屏任务栏'), 'taskbar'));
     if (session) menu.add(new globalThis.Option(t('退出双屏'), 'stop'));
     for (const [key, label] of Object.entries(modes)) menu.add(new globalThis.Option(t(label), key));
     if (!session) for (const d of window.__sfScreens?.displays || []) {
@@ -170,10 +183,15 @@ export function initDisplayLayout(panel, video, t, assPlayer, toast) {
     };
     watchdog();
     options();
-    window.open(previewPath + '#' + display.id + ':' + key);
+    window.open(previewPath + '#' + display.id + ':' + key + ':' + (taskbar.checked ? '1' : '0'));
   }
   menu.onchange = () => {
     const value = menu.value;
+    if (value === 'taskbar' && session) {
+      taskbar.checked = !taskbar.checked;
+      taskbar.onchange();
+      return;
+    }
     const display = window.__sfScreens?.displays.find(d => String(d.id) === value);
     if (display && !session) return start(display);
     if (Object.hasOwn(modes, value)) {
@@ -185,6 +203,7 @@ export function initDisplayLayout(panel, video, t, assPlayer, toast) {
     options();
   };
   window.addEventListener('sf-screens', () => {
+    taskbarRow.hidden = false;
     if (session && window.__sfScreens.key !== session.key) stop(false);
     options();
   });

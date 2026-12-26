@@ -372,12 +372,65 @@ function installDisplayLayout(owner) {
     const state = JSON.stringify({ displays, key: active?.key || '' });
     wc.executeJavaScript(`window.__sfScreens = ${state}; window.dispatchEvent(new Event('sf-screens'))`).catch(() => {});
   }
+  // 保留原窗口和渲染进程。Windows 的原生全屏忽略 setBounds，改为只显示工作区内的客户区。
+  function fitEditor(session, retry = true) {
+    const display = screen.getAllDisplays().find(d => d.id === session.home);
+    if (!display || session !== active || !session.keepTaskbar || owner.isDestroyed()) return;
+    if (owner.isFullScreen()) owner.setFullScreen(false);
+    if (!session.normal) {
+      session.normal = owner.getNormalBounds();
+      session.maximized = owner.isMaximized();
+      session.menu = owner.isMenuBarVisible();
+    }
+    if (owner.isMaximized()) owner.unmaximize();
+    owner.setMenuBarVisibility(false);
+    const area = display.workArea;
+    if (process.platform === 'win32') {
+      owner.setContentBounds(area);
+      const frame = owner.getBounds(), content = owner.getContentBounds();
+      // 混合 DPI 时外框和内容的取整可能相差一个 DIP。
+      if (Math.abs(content.x - area.x) <= 1 && Math.abs(content.y - area.y) <= 1
+        && Math.abs(content.width - area.width) <= 1 && Math.abs(content.height - area.height) <= 1) {
+        owner.setShape([{ x: area.x - frame.x, y: area.y - frame.y, width: area.width, height: area.height }]);
+        return;
+      }
+      // Windows 从全屏回到最大化时，需等还原窗口的尺寸事件完成。
+      if (retry) {
+        setTimeout(() => fitEditor(session, false), 120);
+        return;
+      }
+      owner.setShape([]);
+    }
+    owner.maximize();
+  }
+  function restoreEditor(session) {
+    if (!session.normal) return;
+    if (process.platform === 'win32') owner.setShape([]);
+    if (owner.isMaximized()) owner.unmaximize();
+    owner.setMenuBarVisibility(session.menu);
+    if (current() === session.home) {
+      owner.setBounds(session.normal);
+      if (session.maximized) owner.maximize();
+    }
+    session.normal = null;
+  }
+  function applyMode(session) {
+    if (session.keepTaskbar) fitEditor(session);
+    else {
+      restoreEditor(session);
+      owner.setFullScreen(true);
+    }
+  }
   function stop() {
     if (!active) return;
-    const { child, fullscreen } = active;
+    const session = active;
+    const { child, fullscreen } = session;
     active = null;
     if (!child.isDestroyed()) child.destroy();
-    if (!owner.isDestroyed() && !fullscreen && owner.isFullScreen()) owner.setFullScreen(false);
+    if (!owner.isDestroyed()) {
+      restoreEditor(session);
+      if (owner.isFullScreen() !== fullscreen) owner.setFullScreen(fullscreen);
+    }
     publish();
   }
   function inspect() {
@@ -388,6 +441,7 @@ function installDisplayLayout(owner) {
   const changed = (_event, display, metrics) => {
     if (active && [active.id, active.home].includes(display.id)
       && metrics.some(key => ['bounds', 'scaleFactor', 'rotation'].includes(key))) stop();
+    if (active?.started && active.keepTaskbar && display.id === active.home && metrics.includes('workArea')) fitEditor(active);
     inspect();
   };
   screen.on('display-added', inspect);
@@ -400,7 +454,9 @@ function installDisplayLayout(owner) {
     stop();
   });
   owner.on('moved', inspect);
-  for (const name of ['hide','minimize','leave-full-screen']) owner.on(name, stop);
+  for (const name of ['hide','minimize']) owner.on(name, stop);
+  owner.on('leave-full-screen', () => { if (active && !active.keepTaskbar) stop(); });
+  owner.on('enter-full-screen', () => { if (active?.keepTaskbar) stop(); });
   wc.on('did-finish-load', publish);
   wc.on('did-start-navigation', (_event, _url, inPlace, main) => { if (main && !inPlace) stop(); });
   const escape = (event, input) => {
@@ -413,14 +469,22 @@ function installDisplayLayout(owner) {
     const request = url.slice(path.length + 1);
     if (request === 'stop') { stop(); return true; }
     if (!/^#\/(editor$|project\/)/.test(new URL(wc.getURL()).hash)) return true;
-    const match = /^(-?\d+):([a-f0-9-]{36})$/.exec(request);
+    const toggle = /^taskbar:([a-f0-9-]{36}):([01])$/.exec(request);
+    if (toggle) {
+      if (active && toggle[1] === active.key && active.keepTaskbar !== (toggle[2] === '1')) {
+        active.keepTaskbar = toggle[2] === '1';
+        if (active.started) applyMode(active);
+      }
+      return true;
+    }
+    const match = /^(-?\d+):([a-f0-9-]{36}):([01])$/.exec(request);
     const target = match && screen.getAllDisplays().find(d => d.id === Number(match[1]) && d.id !== current());
     if (!target || active || !owner.isVisible()) { publish(); return true; }
     const child = new BrowserWindow({
       ...target.bounds, show: false, frame: false, backgroundColor: '#000000',
       webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true }
     });
-    const session = active = { child, id: target.id, home: current(), key: match[2], fullscreen: owner.isFullScreen() };
+    const session = active = { child, id: target.id, home: current(), key: match[2], keepTaskbar: match[3] === '1', fullscreen: owner.isFullScreen() };
     const finish = () => { if (active === session) stop(); };
     for (const event of ['closed','minimize','leave-full-screen']) child.on(event, finish);
     const preview = child.webContents;
@@ -435,7 +499,8 @@ function installDisplayLayout(owner) {
       if (active !== session) return;
       child.setFullScreen(true);
       child.showInactive();
-      owner.setFullScreen(true);
+      session.started = true;
+      applyMode(session);
       owner.focus();
       publish();
     }).catch(finish);

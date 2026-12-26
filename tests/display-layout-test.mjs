@@ -25,6 +25,8 @@ assert.equal(timelineLimit(420, 84, 96), 324, 'reserve a taller tab strip');
 assert.equal(timelineLimit(190, 92, 40), 132, 'preserve the timeline minimum');
 
 const app = {dataset:{}, style:{setProperty(){}}};
+const taskbar = {id:'sf-dual-taskbar'}, taskbarRow = {};
+const prefs = new Map();
 const menu = {setAttribute(){}, add(){}, replaceChildren(){}};
 const video = Object.assign(new EventTarget(), {
   currentTime:2.3, paused:true, readyState:4, videoWidth:1280, videoHeight:720,
@@ -41,10 +43,10 @@ Object.assign(globalThis, {
   }),
   innerWidth:780, innerHeight:1300, devicePixelRatio:2,
   document:{
-    getElementById:id => id === 'app' ? app : {after(){}},
+    getElementById:id => ({'app':app,'sf-dual-taskbar':taskbar,'sf-dual-taskbar-row':taskbarRow})[id] || {after(){}},
     createElement:() => menu, querySelectorAll:() => [],
   },
-  localStorage:{getItem:()=>null, setItem(){}},
+  localStorage:{getItem:key=>prefs.get(key), setItem:(k,v)=>prefs.set(k,v)},
   Option:class {}, MutationObserver:class {observe(){} disconnect(){}},
   requestAnimationFrame:fn => { frames.set(++next, fn); return next; },
   cancelAnimationFrame:id => frames.delete(id),
@@ -73,9 +75,18 @@ window.dispatchEvent(new Event('resize'));
 assert.equal(app.dataset.layout,undefined);
 assert.equal(panel.split,false);
 choose('9');
-assert.match(calls[0],/^\/editor\/preview.html#9:/);
+assert.equal(taskbarRow.hidden,false);
+assert.equal(taskbar.checked,true);
+assert.match(calls[0],/^\/editor\/preview.html#9:[a-f0-9-]{36}:1$/);
+const key = calls[0].split(':')[1];
 channel.onmessage({data:'ready'});
 assert.equal(panel.dual,true);
+choose('taskbar');
+assert.equal(taskbar.checked,false);
+assert.equal(menu.value,'active');
+assert.equal(prefs.get(taskbar.id),'0');
+assert.equal(calls.at(-1),'/editor/preview.html#taskbar:' + key + ':0');
+assert.equal(channel.closed,undefined);
 assert.equal(app.dataset.layout,'dual');
 tick(10);
 for (let i=0;i<60;i++) {
@@ -102,6 +113,7 @@ assert.equal(stale.closed,true);
 assert.equal(calls.at(-1),'/editor/preview.html#stop');
 assert.equal(app.dataset.layout,undefined);
 choose('9');
+assert.match(calls.at(-1),/:0$/);
 channel.onmessage({data:'ready'});
 stale.onmessage({data:'closed'});
 assert.equal(app.dataset.layout,'dual');

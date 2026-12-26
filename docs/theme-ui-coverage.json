@@ -699,7 +699,7 @@
     },
     {
       "file": "editor/js/display-layout.js",
-      "sha256": "f99fc23161bfa60d1a0af37fce3906abfe91539d2e9d0e9798037ea304541a0e",
+      "sha256": "ebb4f148ed93778fa349512f2bd0f9effb1aec67b1fbe8d200214e361be9a986",
       "ids": [],
       "dynamicIds": [
         "sf-layout"
@@ -710,7 +710,7 @@
           "method": "createElement"
         },
         {
-          "line": 92,
+          "line": 104,
           "method": "replaceChildren"
         }
       ],
@@ -2440,7 +2440,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "95019f15716ec31ff449167b6ebf060316e4ec2d8e2c43b199f350aaf051a493",
+      "sha256": "290abd7867d443bac99a170081dc9465aed078d7115af8d7ddb4cc0da85cc05f",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -2480,7 +2480,7 @@
     },
     {
       "file": "tools/templates/studio.html",
-      "sha256": "94a5af7bce543b5c2dc5a18d2435892c16a1efd3e654c581d83d78aed3f150e5",
+      "sha256": "32c74db4da6f81c3defbd3551de8465ce917b12b8063352d2bf0b0c343847d49",
       "ids": [
         "adv-export-all",
         "adv-export-cancel",
@@ -3146,6 +3146,8 @@
         "sf-clear-filter",
         "sf-color",
         "sf-color-from-image",
+        "sf-dual-taskbar",
+        "sf-dual-taskbar-row",
         "sf-editor-display",
         "sf-editor-export",
         "sf-editor-media",
