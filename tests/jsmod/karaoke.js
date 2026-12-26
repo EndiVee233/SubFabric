@@ -931,7 +931,7 @@ export function buildAnchorText(prevEventText, textWithTag) {
     // 注意正则里的 `\\[^}]` = 字面反斜杠 + 非 `}` 字符类。旧实现写成 `\\[[^}]`(多一个 `[`,
     // 于是那个 `[` 变成字符类的成员), 匹配永远失败 —— 编辑中文行文本时行首 {\c..&} 色标
     // 会被**丢掉**(角色色消失)。这里一并修好。
-    const m = /^\s*(\{\\[^}]*\})/.exec(String(prevEventText == null ? '' : prevEventText));
+    const m = /^\s*((?:\{\\[^}]*\})+)/.exec(String(prevEventText == null ? '' : prevEventText));
     if (m) t = m[1] + t;
   }
   return t.replace(/\r\n?|\n/g, '\\N');
@@ -1896,6 +1896,81 @@ export function leadIsWordSpan(text) {
   return /^\s*\{\\c&H[0-9A-Fa-f]{6}&\}[^{}]+?\{\\c\}/.test(String(text == null ? '' : text));
 }
 
+// 仅处理行首覆盖块中直接生效的主色。跳过动画参数、描边色、未唱色和正文高亮。
+function rolePrimary(head) {
+  let last = null;
+  for (const block of head.matchAll(/\{[^}]*\}/g)) {
+    for (const token of block[0].matchAll(/\([^)]*\)|\\1?c&H[0-9a-f]{1,8}&?(?=\\|\s|\})/gi)) {
+      if (token[0].startsWith('\\')) last = { at: block.index + token.index, text: token[0] };
+    }
+  }
+  return last;
+}
+
+// 初次分配时把原色留在角色色之前。改色只替换最末一层，保存后重开仍能恢复底色。
+export function withRoleColor(text, bgr, first = false) {
+  const head = /^(?:\s*\{[^}]*\})*/.exec(text)[0];
+  const color = rolePrimary(head);
+  if (!first && color) {
+    return text.slice(0, color.at) + color.text.replace(/&H[0-9a-f]+&?/i, '&H' + bgr + '&') + text.slice(color.at + color.text.length);
+  }
+  return head + '{\\c&H' + bgr + '&}' + text.slice(head.length);
+}
+
+function withoutRoleColor(text) {
+  const head = /^(?:\s*\{[^}]*\})*/.exec(text)[0];
+  const color = rolePrimary(head);
+  if (!color) return text;
+  let start = color.at, end = start + color.text.length;
+  if (text[start - 1] === '{' && text[end] === '}') { start--; end++; }
+  return text.slice(0, start) + text.slice(end);
+}
+
+// 在原事件上清理角色，绝不重建逐词切片。只在整句轨撤掉与可见角色前缀一起写入的主色。
+export function clearRoleAnnotations(doc, rows, name = null) {
+  const key = name?.trim().toLowerCase();
+  const matches = value => name === null || value.trim().toLowerCase() === key;
+  let count = 0;
+  for (const row of rows) {
+    const roles = speakerNames(row.speaker);
+    if (name !== null && !roles.some(matches)) continue;
+    let changed = false;
+    for (const sent of [row.zh, row.en]) {
+      if (!sent) continue;
+      const remainingName = raw => {
+        const names = speakerNames(raw);
+        if (!names.some(matches)) return raw || '';
+        return names.filter(n => !matches(n)).map(n => '[' + n + ']').join('');
+      };
+      let textChanged = false;
+      for (const ev of sent.events) {
+        const next = remainingName(ev.name);
+        if (next !== (ev.name || '')) { doc.setEventName(ev, next); changed = true; }
+        const tag = speakerTextTagOf({ events: [ev] });
+        if (!tag || !matches(tag)) continue;
+        // 英文里的 [Music] 等音效提示可能与中文角色并存，只移除与角色对应的前缀。
+        if (sent === row.en && row.zh && !roles.some(n => n.toLowerCase() === tag.toLowerCase())) continue;
+        const anchor = sent === row.zh && !sent.words?.length && sent.karStyle !== 'k' && !leadIsWordSpan(ev.text);
+        // 在剥前缀之前移除主色，角色名之后的色标属于正文。
+        doc.setEventText(ev, stripSpeakerTag(anchor ? withoutRoleColor(ev.text) : ev.text).text);
+        textChanged = changed = true;
+      }
+      if (sent.proto) sent.proto.name = remainingName(sent.proto.name);
+      if (textChanged) {
+        if (sent.words?.length) sent.text = stripSpeakerTag(sent.text).text;
+        else sent.text = assPlainText(sent.events[0].text, true);
+      }
+      sent.speaker = speakerTagOf(sent);
+      sent.color = speakerColorOf(sent);
+    }
+    if (!changed) continue;
+    row.speaker = row.zh?.speaker || row.en?.speaker || '';
+    row.color = row.zh?.color || row.en?.color || null;
+    count++;
+  }
+  return count;
+}
+
 /**
  * 把某角色**名下所有中文字幕行**的行首色标改成 newHex(原本没色标的补上)。
  * 纯函数: 只读 rows/doc, 通过 doc.setEventText 写回; 同时把 row.color / zh.color 同步成新色。
@@ -1920,8 +1995,6 @@ export function recolorRoleInRows(doc, rows, roleNames, newHex) {
   const names = new Set((roleNames || []).map(x => String(x == null ? '' : x).trim().toLowerCase()).filter(Boolean));
   if (!names.size) return 0;
   const hit = (raw) => speakerNames(raw).some(x => names.has(x.toLowerCase()));
-  const leadRe = /^(\s*\{[^}]*?\\c&H)([0-9A-Fa-f]{6})(&)/;
-  const tag = '{\\c&H' + newAss + '&}';
   let n = 0;
   for (const row of rows || []) {
     if (!hit(row.speaker)) continue;
@@ -1930,13 +2003,7 @@ export function recolorRoleInRows(doc, rows, roleNames, newHex) {
       for (const ev of zh.events || []) {
         const t = String(ev.text || '');
         if (leadIsWordSpan(t)) continue;                       // 逐词 span ≠ 说话人色, 不动
-        if (leadRe.test(t)) {
-          doc.setEventText(ev, t.replace(leadRe, (all, a, b, c) => a + newAss + c));
-        } else {
-          // 行首没有 \c 色标 → 插到行首标签块之后(或最前面)
-          const head = /^(?:\s*\{[^}]*\})*/.exec(t)[0];
-          doc.setEventText(ev, head + tag + t.slice(head.length));
-        }
+        doc.setEventText(ev, withRoleColor(t, newAss));
         n++;
       }
       zh.color = hexNorm;

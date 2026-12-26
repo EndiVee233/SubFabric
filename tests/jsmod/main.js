@@ -7,7 +7,7 @@ import { overlappingSentences, analyzeKaraoke, pairRows, recalcWords, allocateWo
   // 这些纯函数放在 karaoke.js 里以便单测；main.js 必须**显式导入**，
   // 否则下面的调用会在运行时 ReferenceError（fork 一直没导入 → 上游改动无从生效）。
   speakerNames, sortRoles, normalizeZhPunctuation, normalizeZhPunctuationInSentences,
-  buildAnchorText, recolorRoleInRows, setWordHighlightColor, getWordHighlightColor,
+  buildAnchorText, clearRoleAnnotations, withRoleColor, recolorRoleInRows, setWordHighlightColor, getWordHighlightColor,
   highlightTagForRebuild, applyRealignItems, realignTargetKey, ROLE_PALETTE, speakerSpansForRows,
   sentenceSpeakerNames, filterSentencesBySpeakers, continuousWordTimes, restoreDraftSpeakerLabels } from './karaoke.js';
 import { editAnchorSentence, editWordSentence, editAssRow, retimeAssRow,
@@ -2286,6 +2286,7 @@ function setAss(text, name, options = {}) {
   state.fileName = name;
   state.zhEnOrder = null;
   state.srtCues = [];
+  state.extraRoles = [];
   state.assDoc = new AssDoc(text);
   effectSchemes?.loadSelection(state.assDoc);
   /* ★ 载入即自愈：先修"逐词行被清空/文本错位"再往下分析。
@@ -2831,6 +2832,9 @@ function buildTimelineLanes(rows, cues, label) {
 function rebuildItemsAndLanes(rebuildItems, keepView = false) {
   if (rebuildItems) refreshOverlapStyle();
   const keepRef = state.selected ? state.selected.ref : null;
+  const clearRoles = document.getElementById('set-clear-roles');
+  if (clearRoles) clearRoles.disabled = state.format !== 'ass' || !state.kar ||
+    (!state.extraRoles.length && !state.kar.rows.some(row => row.speaker || row.zh?.speaker || row.en?.speaker));
   if (btnWordContinuity) btnWordContinuity.disabled = state.format !== 'ass'
     || !state.kar || !state.kar.sentences.some(s => s.words.length > 1);
 
@@ -3738,6 +3742,33 @@ function computeRoles() {
   return sortRoles([...map.values()]);
 }
 
+function confirmRoleRemoval(name = null) {
+  if (state.format !== 'ass' || !state.kar) return;
+  const doc = state.assDoc, kar = state.kar;
+  const all = name === null;
+  const matches = n => all || n.toLowerCase() === name.toLowerCase();
+  const count = kar.rows.filter(row => all ? row.zh?.speaker || row.en?.speaker :
+    speakerNames(row.speaker).some(matches)).length;
+  const title = all ? '清空所有角色标注' : '删除角色';
+  const label = all ? '当前字幕的所有角色' : '角色「' + name + '」';
+  panel.showConfirm(title, '确定移除' + label + '吗？将清除 ' + count +
+    ' 条字幕的角色前缀、角色名和角色色，保留正文、分词、时间和逐词高亮。此操作无法撤销。',
+    all ? '全部清空' : '删除角色', '取消', () => {
+      if (state.assDoc !== doc || state.kar !== kar) return;
+      const changed = clearRoleAnnotations(doc, kar.rows, name);
+      state.extraRoles = state.extraRoles.filter(role => !matches(role.name));
+      if (matches(panel.getSpeakerFilter())) panel.setSpeakerFilter('');
+      if (fr.tab === 'role') {
+        fr.matches = []; fr.cur = -1; fr.srcRole = '';
+        if (fr.el['fr-src']) fr.el['fr-src'].value = '';
+      }
+      frCommit();
+      toast(changed ? '已清除 ' + changed + ' 条字幕的角色标注' : '已删除未使用的角色');
+    });
+}
+panel.onDeleteRole = confirmRoleRemoval;
+document.getElementById('set-clear-roles')?.addEventListener('click', () => confirmRoleRemoval());
+
 /** 角色栏“＋ 添加角色”: 登记一个新角色, 之后单击它即可应用到播放头所在字幕 */
 panel.onAddRole = () => {
   if (state.format !== 'ass' || !state.kar) { toast('角色仅支持 ASS 字幕'); return; }
@@ -3767,7 +3798,6 @@ function applyRoleToRowWith(hit, name, colorHex) {
   const tag = '[' + name + ']';
   const newAss = colorHex ? hexToAss(colorHex) : null;
   const hexNorm = colorHex ? ('#' + String(colorHex).replace(/^#/, '').toLowerCase()) : null;
-  const leadRe = /^(\s*\{[^}]*?\\c&H)([0-9A-Fa-f]{6})(&)/;
   for (const s of [hit.zh, hit.en]) {
     if (!s) continue;
     if (s.proto) s.proto.name = name;     // 重建逐词切片时沿用新 Name
@@ -3778,16 +3808,9 @@ function applyRoleToRowWith(hit, name, colorHex) {
   // 颜色即身份: 行首没有内联色标时(会渲染成样式默认色)要**补上**目标角色的颜色
   if (hit.zh) {
     for (const ev of hit.zh.events) {
+      const first = !speakerTextTagOf({ events: [ev] });
       setEventSpeakerTag(ev, tag);
-      if (!newAss) continue;
-      const t = ev.text || '';
-      if (leadRe.test(t)) {
-        state.assDoc.setEventText(ev, t.replace(leadRe, (all, a, b, c) => a + newAss + c));
-      } else {
-        // 行首没有 \c 色标 → 插到行首标签块之后(或最前面)
-        const head = /^(?:\s*\{[^}]*\})*/.exec(t)[0];
-        state.assDoc.setEventText(ev, head + '{\\c&H' + newAss + '&}' + t.slice(head.length));
-      }
+      if (newAss) state.assDoc.setEventText(ev, withRoleColor(ev.text, newAss, first));
     }
     hit.zh.text = assPlainText(hit.zh.events[0].text, true);
     if (hexNorm) hit.zh.color = hexNorm;

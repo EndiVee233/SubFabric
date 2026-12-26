@@ -110,6 +110,7 @@ export class EditorPanel {
     this._speaker = '';       // 角色(说话人)筛选: 非空时只显示该角色字幕
     this._tabBtns = [];
     this.onAssignRole = null; // 单击角色 → 设为播放头所在字幕块的说话人
+    this.onDeleteRole = null;
     this.onRenameRole = null; // 右键菜单·修改名称 → (oldName, newName) 全局
     this.onRecolorRole = null;// 右键菜单·修改颜色 → (name, '#rrggbb') 全局
     this.onDeleteCard = null; // 字幕卡片右键 → 删除该条(与时间轴右键删除同一套逻辑)
@@ -696,10 +697,11 @@ export class EditorPanel {
     const cards = this._roles.map((r, i) => {
       const c = r.color ? hexRgb(r.color) : null;
       const dot = c ? `style="background:rgb(${c.r},${c.g},${c.b})"` : 'style="background:#5b6472"';
-      return `<div class="role-card${r.name === activeRole ? ' is-speaking' : ''}" style="--role-i:${i}" data-name="${escapeHtml(r.name)}" title="点一下=设为播放头所在块的角色 · 右键=重命名 / 改色">
+      return `<div class="role-card${r.name === activeRole ? ' is-speaking' : ''}" style="--role-i:${i}" data-name="${escapeHtml(r.name)}" title="点击分配角色，右键重命名、改色或删除">
         <span class="role-dot" ${dot}></span>
         <span class="role-name">${escapeHtml(r.name)}</span>
         <span class="role-count">${r.count} 条</span>
+        <button type="button" class="role-delete" title="删除角色" aria-label="删除角色 ${escapeHtml(r.name)}">×</button>
       </div>`;
     });
     cards.push(`<div class="role-card role-add" style="--role-i:${this._roles.length}" data-act="add" title="添加一个新角色(如 译者注)">＋ 添加角色</div>`);
@@ -709,6 +711,10 @@ export class EditorPanel {
         card.addEventListener('click', () => { if (this.onAddRole) this.onAddRole(); });
         return;
       }
+      card.querySelector('.role-delete').addEventListener('click', e => {
+        e.stopPropagation();
+        this.onDeleteRole?.(card.dataset.name);
+      });
       card.addEventListener('click', () => {
         if (this.onAssignRole) this.onAssignRole(card.dataset.name);
       });
@@ -978,7 +984,8 @@ export class EditorPanel {
         const pos = { x: this._menuPos.x, y: this._menuPos.y };
         this._hideRoleMenu();
         if (!role) return;
-        if (act === 'rename') this._showRenameBox(role, pos.x, pos.y);
+        if (act === 'delete-role') this.onDeleteRole?.(role.name);
+        else if (act === 'rename') this._showRenameBox(role, pos.x, pos.y);
         else if (act === 'recolor') this._openColorPicker(role, { x: e.clientX, y: e.clientY });
       });
     }
