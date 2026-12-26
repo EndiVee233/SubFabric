@@ -8761,7 +8761,7 @@ body.sf-studio #stage-wrap {
 }
 .sf-studio #app[data-layout=dual] { --stage-height:72px; }
 /* 切到设置等通栏面板时留出可操作空间，回字幕页自动恢复多轨高度。 */
-.sf-studio #app[data-layout]:not(:has(.is-split-roles)) {
+.sf-studio #app[data-layout]:not(:has(.is-split-roles, .is-dual-columns #set-tracks:checked)) {
   grid-template-rows:54px var(--stage-height) 0 minmax(0,1fr) 8px
     min(var(--tl-h),max(132px,calc(100dvh - var(--stage-height) - 320px)));
 }
@@ -8787,6 +8787,18 @@ body.sf-studio #stage-wrap {
 #editor-panel.is-dual-columns > #tab-settings { grid-column:2; border-inline-start:1px solid var(--line); }
 #editor-panel.is-dual-columns > #tab-settings > .tab-head { display:none; }
 #editor-panel.is-dual-columns > #tab-logs { grid-column:3; border-inline-start:1px solid var(--line); }
+/* 多行轨只占左侧两栏。字幕与时间轴共享底边，不受轨道高度影响。 */
+.sf-studio #app[data-layout=dual]:has(.is-dual-columns #set-tracks:checked) {
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  & #editor-panel.is-dual-columns { display:contents; }
+  & #panel-tabs { grid-row:3; }
+  & #panel-tabs [data-tab=subs] { order:1; }
+  & .is-dual-columns > .tab-body { background:var(--surface); }
+  & #tab-settings { grid-area:4 / 1 / 5 / 2; border-inline-start:0; }
+  & #tab-logs { grid-area:4 / 2 / 5 / 3; }
+  & #tab-subs { grid-area:4 / 3 / 7 / 4; border-inline-start:1px solid var(--line); }
+  & :is(#hsplit,#timeline-panel) { grid-column-end:3; }
+}
 #app[data-layout] #editor-panel.is-split-roles { display:contents; }
 #app[data-layout] #editor-panel.is-split-roles > #panel-tabs { grid-area:3 / 3 / 4 / 4; overflow-x:auto; }
 #app[data-layout] #editor-panel.is-split-roles > :is(#tab-subs,#tab-settings,#tab-logs) { grid-area:4 / 3 / 7 / 4; }

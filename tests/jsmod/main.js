@@ -9022,6 +9022,10 @@ function TLH_MAX() {
     return parseFloat(css.paddingTop) + parseFloat(css.paddingBottom);
   };
   const available = tlApp.clientHeight - padding(tlApp) - height('toolbar') - height('stage-wrap') - height('hsplit');
+  // 多行轨的右栏通高，左上只需保留标题和可滚动的设置、日志区。
+  if (panel.dualColumns && setTracks?.checked) {
+    return timelineLimit(available, height('panel-tabs') + 160, 0);
+  }
   const card = tlRoleList.querySelector('.role-card:not(.role-add)') || tlRoleList.firstElementChild;
   if (card?.offsetHeight && document.getElementById('editor-panel').classList.contains('is-split-roles')) {
     reservedRoleHeight = height('split-pane-head') + padding(tlRoleList) + Math.ceil(parseFloat(getComputedStyle(card).height));
@@ -9055,6 +9059,8 @@ function scheduleTimelineFit() {
   cancelAnimationFrame(tlFrame);
   tlFrame = requestAnimationFrame(applyTlHeight);
 }
+setTracks?.addEventListener('change', scheduleTimelineFit);
+new MutationObserver(scheduleTimelineFit).observe(panel.panelEl, {attributes:true, attributeFilter:['class']});
 const tlSizer = new ResizeObserver(scheduleTimelineFit);
 for (const id of ['app','stage-wrap','split-pane-head','panel-tabs']) tlSizer.observe(document.getElementById(id));
 new MutationObserver(scheduleTimelineFit).observe(tlApp, {attributes:true, attributeFilter:['data-layout']});
