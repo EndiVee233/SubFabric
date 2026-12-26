@@ -3,8 +3,13 @@ import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
 import {createRequire} from 'node:module';import {execFileSync} from 'node:child_process';
 import {serverFunctions} from './helpers/server-functions.mjs';
 import vm from 'node:vm';
-const require=createRequire(import.meta.url),secretStore=require('../editor/secret-store.js');
-const root=fs.mkdtempSync(path.join(os.tmpdir(),'sf-cookie-fixture-'));
+const require=createRequire(import.meta.url);
+const fixture=fs.mkdtempSync(path.join(os.tmpdir(),'sf-cookie-fixture-'));
+const root=path.join(fixture,'tmp'), store=path.join(fixture,'editor','secret-store.js');
+fs.mkdirSync(root);
+fs.mkdirSync(path.dirname(store));
+fs.copyFileSync(new URL('../editor/secret-store.js',import.meta.url),store);
+const secretStore=require(store);
 let settings={fetch:{}},requests=[],throwCli=false;
 const youtube='# Netscape HTTP Cookie File\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tFAKE_YOUTUBE_FIXTURE\n.other.invalid\tTRUE\t/\tFALSE\t0\tignored\tFAKE_OTHER_SITE\n';
 const globals={fs,path,os:{tmpdir:()=>root},secretStore,normalizeBiliCookie:s=>s,
@@ -33,7 +38,7 @@ try {
   assert.equal(JSON.stringify(settings),before,'bad import preserves old login');
   assert.equal((await api('/api/fetch/settings','POST',{youtubeCookies:'x'.repeat(256*1024+1)})).status,400);
   // Existing bilibili credentials must not override the separately imported YouTube login.
-  settings.fetch.biliCookieEnc=secretStore.encrypt('SESSDATA=FAKE_BILI_FIXTURE');
+  settings.fetch.biliCookieEnc=await secretStore.encrypt('SESSDATA=FAKE_BILI_FIXTURE');
   const result=await api('/api/fetch/probe','POST',{url:'https://youtu.be/fixture'});assert.equal(result.status,200);
   assert.equal(result.value.warning,'fixture fallback warning');assert.ok(requests.at(-1).text.includes('FAKE_YOUTUBE_FIXTURE'));
   assert.ok(!requests.at(-1).args.includes('--cookies-from-browser'));assert.ok(!requests.at(-1).text.includes('FAKE_BILI_FIXTURE'));
@@ -47,7 +52,7 @@ try {
   assert.ok(requests.at(-1).args.includes('chrome'),'browser selection works even while bilibili Cookie exists');
   assert.equal(requests.at(-1).text,'');
   assert.ok(!JSON.stringify(requests.map(r=>r.args)).includes('FAKE_'),'credential values never enter argv');
-} finally { fs.rmSync(root,{recursive:true,force:true}); }
+} finally { fs.rmSync(fixture,{recursive:true,force:true}); }
 // Run the actual import/clear event registrations with browser File-shaped fixtures.
 {
   const source=fs.readFileSync(new URL('../editor/js/project.js',import.meta.url),'utf8');

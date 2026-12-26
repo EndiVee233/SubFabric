@@ -20,8 +20,14 @@ function safePath(root, relative) {
   const full = path.resolve(root, relative);
   const rel = path.relative(root, full);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw Error('Path outside payload root');
+  // 某些 Windows 文件系统将 junction 报为目录。对最近存在的路径另核对系统解析结果。
+  let resolved = false;
   for (let p = full; ; p = path.dirname(p)) {
-    if (fs.existsSync(p) && fs.lstatSync(p).isSymbolicLink()) throw Error('Links are not allowed: ' + p);
+    const st = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (st && (st.isSymbolicLink() || (!resolved && process.platform === 'win32' && path.relative(p, fs.realpathSync.native(p))))) {
+      throw Error('Links are not allowed: ' + p);
+    }
+    if (st) resolved = true;
     if (p === path.dirname(p)) break;
   }
   return full;

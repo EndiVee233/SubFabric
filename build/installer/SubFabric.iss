@@ -1,4 +1,4 @@
-; SubFabric 安装包脚本（Inno Setup 6）
+; 历史 SEA / Inno Setup 6 安装脚本，冻结于 1.5.12.1。当前 Electron + NSIS 入口见 desktop/package.json。
 ;
 ; 本文件入库（build/ 其余内容是 .gitignore 的），构建步骤见 docs/PROJECT.md §6「打包与发版」：
 ;   1) node editor/scripts/fetch-vendor.js      ; 拉 editor/vendor（约 19MB，缺了安装包会小一截）

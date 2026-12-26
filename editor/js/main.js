@@ -9353,7 +9353,7 @@ function tick() {
 }
 requestAnimationFrame(tick);
 
-/* ── 诊断上报: 页面状态快照回传服务端 → .diag.json(排查渲染问题用, 无副作用) ──
+/* ── 诊断上报: 页面状态快照回传服务端 → logs/diag.json(排查渲染问题用, 无副作用) ──
  * 沙箱里没法直连 localhost 跑浏览器, 于是让用户浏览器把真实数据交回来:
  * 刷新页面 6s/12s 后自动上报; 控制台也可手动 window.__diag()。 */
 (function initDiag() {

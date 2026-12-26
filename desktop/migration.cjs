@@ -27,7 +27,7 @@ function inside(root, target) {
 }
 function assertRealFile(file) {
   const stat = fs.lstatSync(file);
-  if (stat.isSymbolicLink()) throw Error('Migration links are not allowed: ' + file);
+  if (stat.isSymbolicLink() || (process.platform === 'win32' && path.relative(file, fs.realpathSync.native(file)))) throw Error('Migration links are not allowed: ' + file);
   return stat;
 }
 async function copyMissing(source, destination, options = {}) {

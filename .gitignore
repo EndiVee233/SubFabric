@@ -12,6 +12,21 @@
 # 其它
 # 发行版产物: 只发安装包(SubFabric-<版本>-setup.exe), 不再出便携版 zip
 # 工程数据 / 本地测试脚本 / 截图
+# 本地工作目录、一次性脚本和诊断快照，仅限仓库根目录
+/cache/
+/output/
+/tmp/
+/_*.ps1
+/_*.py
+/_*.mjs
+/_*.js
+/_*.png
+/_*.xlsx
+/_*.ndjson
+/_*.json
+/subtables_values.json
+/.agent-session.json
+/.agent-session.json.*
 # 探针/诊断产物: tools/ 下的脚本会往这里写中间文件与对比截图(体积大、可随时重建, 不入库)
 # 服务端诊断快照(/api/diag 由前端上报时写, 不入库)
 # 本地渲染依赖(由 node editor/scripts/fetch-vendor.js 下载, 约 19MB)
@@ -53,6 +68,7 @@ asr/runtime-vibevoice/
 asr/runtime-whisperx/
 asr/runtime-whisper-npu/
 asr/settings.json
+/asr/.secret-key
 asr/whisper.cpp/
 asr/crispasr/
 asr/faster-whisper-xxl/
@@ -91,7 +107,6 @@ _tts_probe/
 
 # 测试临时文件（不该进仓库）
 .staging-testid.txt
-.diag.json
 
 # 测试运行时生成的临时模块（不该进仓库）
 tests/_carry.mjs

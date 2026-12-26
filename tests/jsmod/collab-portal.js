@@ -52,7 +52,10 @@ export function initCollabPortal() {
         if (!url) continue;
         const row = document.createElement('li');
         const label = document.createElement('span');
-        label.textContent = room.name + ' · ' + url.host;
+        const name = document.createElement('bdi');
+        name.textContent = room.name;
+        label.dir = 'ltr';
+        label.append(url.host + ' · ', name);
         const link = document.createElement('a');
         link.className = 'btn';
         link.target = '_blank';
@@ -63,7 +66,7 @@ export function initCollabPortal() {
         nodes.push(row);
       }
       results.replaceChildren(...nodes);
-      setNotice('collab-search-status', nodes.length ? '找到 ' + nodes.length + ' 个房间。' :
+      setNotice('collab-search-status', nodes.length ? '找到 ' + nodes.length + ' 个房间。房间身份未经验证，请先向房主核对地址。' :
         '未发现房间。如管理员已开房，可输入邀请地址。');
     }).catch(err => {
       results.replaceChildren();

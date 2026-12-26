@@ -80,7 +80,7 @@ for (const order of ['zh-top', 'en-top']) {
 const mixed=new AssDoc(header); mixed.orderDialoguesByStyle('Default');
 const latter=mixed.events.filter(e=>e.start===4); const a=latter[0].lineIdx,b=latter[1].lineIdx;
 [mixed.lines[a],mixed.lines[b]]=[mixed.lines[b],mixed.lines[a]];
-const context=vm.createContext({state:{format:'ass',assDoc:new AssDoc(mixed.serialize()),assStyleTargets:{zh:'中文字幕',en:'Default'}},assPlayer:{updateNow(){}},timeline:null,Projects:null});
+const context=vm.createContext({resetEventMarginV:karaoke.resetEventMarginV,state:{format:'ass',assDoc:new AssDoc(mixed.serialize()),assStyleTargets:{zh:'中文字幕',en:'Default'}},assPlayer:{updateNow(){}},timeline:null,Projects:null});
 vm.runInContext(fn('currentOrderInfo')+'\n'+fn('applyZhEnOrder'),context);
 assert.equal(vm.runInContext("applyZhEnOrder('zh-top')",context),true);
 console.log('subtitle-split-order: real font/order/split/reorder/edit/reload, word times and stale-write protection passed');

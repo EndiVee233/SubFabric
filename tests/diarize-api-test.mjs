@@ -37,7 +37,11 @@ const server = await isolatedServer({
     fs.writeFileSync(path.join(asr, 'settings.json'), JSON.stringify({ pythonExe: PYTHON }));
     const dz = path.join(asr, 'models', 'diarize');
     fs.mkdirSync(dz, { recursive: true });
-    for (const f of ['model.onnx', 'speaker-embedding.onnx']) fs.writeFileSync(path.join(dz, f), Buffer.alloc(2048));
+    for (const [f, bytes] of [['model.onnx', 5992913], ['speaker-embedding.onnx', 26485263]]) {
+      const file = path.join(dz, f);
+      fs.writeFileSync(file, '');
+      fs.truncateSync(file, bytes); // 只模拟旧版模型文件尺寸，不加载权重
+    }
     /* 假分离器：记录参数、发两条进度，输出 2 人 / 2 段。不读音频、不加载模型。 */
     fs.writeFileSync(path.join(asr, 'diarize.py'), [
       'import argparse, json, os, sys, time',

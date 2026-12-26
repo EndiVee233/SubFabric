@@ -168,7 +168,7 @@ function hideToTray() {
 
 async function external(url) {
   if (!externalURL(url)) return;
-  const result = await dialog.showMessageBox(window, { type: 'question', message: 'Open this link in your browser?', detail: url, buttons: ['Cancel', 'Open'], defaultId: 0, cancelId: 0 });
+  const result = await dialog.showMessageBox(window, { type: 'question', message: '要在默认浏览器中打开此链接吗？', detail: url, buttons: ['取消', '打开链接'], defaultId: 0, cancelId: 0 });
   if (result.response === 1) await shell.openExternal(url);
 }
 function legacyPorts() {
@@ -193,11 +193,11 @@ async function flush(freeze = false) {
   try {
     await Promise.race([
       window.webContents.executeJavaScript(`(async () => {
-        if (typeof window.__subfabricFlushSave !== "function") throw new Error("Editor is not ready to save");
+        if (typeof window.__subfabricFlushSave !== "function") throw new Error("编辑器尚未准备好，暂时无法保存。");
         if (${freeze}) document.documentElement.inert = true;
         await window.__subfabricFlushSave();
       })()`),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(Error('Saving timed out; the window was kept open')), 10000); })
+      new Promise((_, reject) => { timer = setTimeout(() => reject(Error('保存超时，编辑窗口已保留。')), 10000); })
     ]);
   } finally { clearTimeout(timer); }
 }
@@ -214,7 +214,7 @@ async function requestQuit(source) {
     console.log('[quit] 完全退出（来源：' + (source || '未注明') + '）');
     await quitApp(0);
   } catch (error) {
-    const result = await dialog.showMessageBox(window, { type: 'warning', message: 'Your latest edits could not be saved', detail: error.message, buttons: ['Keep editing', 'Exit without saving'], defaultId: 0, cancelId: 0 });
+    const result = await dialog.showMessageBox(window, { type: 'warning', message: '未能保存最近的修改', detail: error.message, buttons: ['继续编辑', '不保存退出'], defaultId: 0, cancelId: 0 });
     if (result.response === 1) await quitApp(0);
   } finally {
     if (!quitting && window && !window.isDestroyed()) {
@@ -242,9 +242,9 @@ app.on('before-quit', event => { if (!quitting) { event.preventDefault(); reques
 app.on('window-all-closed', () => { if (!quitting) quitApp(0); });
 
 async function installUpdate(installer, version) {
-  if (!ready || quitPending || quitting || !window || window.isDestroyed()) throw Error('SubFabric is not ready to restart');
+  if (!ready || quitPending || quitting || !window || window.isDestroyed()) throw Error('SubFabric 暂时无法重启。');
   const relative = path.relative(programRoot, installer);
-  if (!relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) throw Error('Installer must run outside the installation directory');
+  if (!relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) throw Error('请从安装目录以外的位置运行安装程序。');
   quitPending = true;
   let stopping = false;
   try {

@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
-const server=fs.readFileSync(new URL('../editor/server.js',import.meta.url),'utf8').replace(/\r\n/g,'\n');
+import { serverFunctions } from './helpers/server-functions.mjs';
 const project=fs.readFileSync(new URL('../editor/js/project.js',import.meta.url),'utf8').replace(/\r\n/g,'\n');
 const extract=(source,name)=>{const start=source.indexOf('function '+name+'(');assert.ok(start>=0);return source.slice(start,source.indexOf('\n  }\n',start)+4);};
-const context=vm.createContext({});vm.runInContext(extract(server,'diarizeProgressView'),context);
+const context=serverFunctions(['diarizeProgressView']);
 const detail={phase:'inference',pct:63,msg:'声纹提取与聚类…',provider:'cpu',durationSec:3780,
   startedAt:1000,phaseStartedAt:2000,lastProgressAt:4000,lastWorkerAt:9000,done:60,total:100};
 const recent=context.diarizeProgressView(detail,10000),waiting=context.diarizeProgressView(detail,45000);

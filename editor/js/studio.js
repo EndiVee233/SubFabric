@@ -1316,7 +1316,7 @@ function folderSnapshotSignature() {
 function renderFolders() {
   if (folder && folder !== ARCHIVE && !prefs.folders.some(f => f.id === folder)) folder = '';
   archiveRow.querySelector('small').textContent = projectIndex.size - projects.length;
-  $('sf-folders').innerHTML = prefs.folders.map(f => `<div class="sf-folder" draggable="true"><button type="button" class="${folder === f.id ? 'active' : ''}" data-folder="${f.id}">${ico('folder')}<span>${esc(f.name)}</span><small>${projects.filter(p => prefs.assignments[p.id] === f.id).length}</small></button><button type="button" data-remove-folder="${f.id}" aria-label="移除文件夹">×</button></div>`).join('');
+  $('sf-folders').innerHTML = prefs.folders.map(f => `<div class="sf-folder" draggable="true"><button type="button" class="${folder === f.id ? 'active' : ''}" data-folder="${esc(f.id)}">${ico('folder')}<span>${esc(f.name)}</span><small>${projects.filter(p => prefs.assignments[p.id] === f.id).length}</small></button><button type="button" data-remove-folder="${esc(f.id)}" aria-label="移除文件夹">×</button></div>`).join('');
   folderSnapshotSig = folderSnapshotSignature();
   animateMaterialPage($('sf-folders'));
 }
@@ -1865,6 +1865,14 @@ const ytCoverSeeds = new Map();
    磁贴本身仍是中性 --surface，不改变主题语言。 */
 const YT_CHANNEL_TONES = { wemmbu: '#B18CFF', parrot: '#6CCB5F', spoke: '#FF7A7A', flame: '#FFB86B' };
 const YT_REFRESH_MS = 5 * 60 * 1000;
+// 频道卡片也会从本地缓存恢复，跳转目标与服务端生成的 YouTube 观看地址保持一致。
+function ytWatchUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.origin === 'https://www.youtube.com' && !url.username && !url.password &&
+      url.pathname === '/watch' && url.searchParams.get('v') ? url.href : '';
+  } catch { return ''; }
+}
 function fmtYtDuration(seconds) {
   const s = Math.max(0, Math.round(Number(seconds) || 0));
   if (!s) return '—';
@@ -1951,10 +1959,11 @@ function renderMuYoutube() {
   grid.replaceChildren();
   for (const channel of channels) {
     const video = channel.video || null;
-    const card = document.createElement(video && video.url ? 'a' : 'div');
+    const href = ytWatchUrl(video?.url);
+    const card = document.createElement(href ? 'a' : 'div');
     card.className = 'sf-mu-yt-card';
-    if (video && video.url) {
-      card.href = video.url;
+    if (href) {
+      card.href = href;
       card.target = '_blank';
       card.rel = 'noopener noreferrer';
     }
@@ -2018,14 +2027,15 @@ function renderUwpYoutube() {
   channels.forEach((channel, index) => {
     const video = channel.video || null;
     const relative = video ? ytRelativeLabel(video.published) : null;
-    const card = document.createElement(video && video.url ? 'a' : 'div');
+    const href = ytWatchUrl(video?.url);
+    const card = document.createElement(href ? 'a' : 'div');
     card.className = 'sf-widget sf-uwp-yt-card uwp-tile';
     card.setAttribute('data-uwp-enter', '');
     card.dataset.channel = channel.id;
     card.style.setProperty('--uwp-enter-delay', (index * 55) + 'ms');
     card.style.setProperty('--ch', YT_CHANNEL_TONES[channel.id] || 'var(--accent)');
-    if (video && video.url) {
-      card.href = video.url;
+    if (href) {
+      card.href = href;
       card.target = '_blank';
       card.rel = 'noopener noreferrer';
     } else {

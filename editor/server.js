@@ -215,10 +215,7 @@ console.warn = (...a) => { try { _cWarn(...a); } catch {} pushLog('warn', a); };
  *
  * 为什么不放 settings.js：那是全局配置（会被提交/备份），操作日志是项目数据。
  */
-/* 注意：操作日志的读写辅助必须定义在 handleRequest **内部**（见 projDir 附近），
- * 因为它们要用 projDir() —— 那是 handleRequest 里的局部函数。
- * 早期放在模块作用域，于是每次调用都 `ReferenceError: projDir is not defined`，
- * 而被 catch 吞掉、只表现为"写不进去"（written: 0），排查了好一阵。 */
+/* 项目目录、操作日志和跨请求进程表都在模块作用域。 */
 
 
 /* ── libass 渲染依赖自检 ──
@@ -276,6 +273,19 @@ function stampHtml(html) {
     .replace(/(href\s*=\s*["'])([^"']+?)(["'])/gi, (m, p1, url, p2) => p1 + stampUrl(url) + p2);
   const inject = '<meta name="build-stamp" content="' + BUILD_STAMP + '"><script>window.__BUILD_STAMP="' + BUILD_STAMP + '";</script>';
   return out.includes('</head>') ? out.replace('</head>', inject + '</head>') : (inject + out);
+}
+// 只对内置 Studio 模板（没有运行时用户内容）中现有的内联脚本授权。
+// 版本戳和错误上报由浏览器按 LF 计算摘要，Windows 检出可能使用 CRLF。
+function studioPolicy(html) {
+  // libass 在主页面探测 WebAssembly 能力；只开放 WASM 编译，仍禁止 JS 字符串求值。
+  const hashes = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/gi), ([, code]) =>
+    "'sha256-" + crypto.createHash('sha256').update(code.replace(/\r\n?/g, '\n')).digest('base64') + "'");
+  return [
+    "default-src 'self'", "base-uri 'none'", "object-src 'none'", "frame-ancestors 'none'",
+    "frame-src 'none'", "form-action 'self'", "script-src 'self' 'wasm-unsafe-eval' " + hashes.join(' '), "script-src-attr 'none'",
+    "worker-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob: https:",
+    "font-src 'self' data: blob:", "media-src 'self' data: blob:", "connect-src 'self' blob: data:",
+  ].join('; ');
 }
 function stampJs(code) {
   // 仅给相对路径的 import/export 规范符加戳(裸模块名不动)
@@ -355,15 +365,20 @@ const STATIC_RESOURCES = new Set([
   '/editor/vendor/subtitles-octopus.js', '/editor/vendor/subtitles-octopus-worker.js',
   '/editor/vendor/subtitles-octopus-worker.wasm', '/editor/vendor/fonts/NotoSansCJKsc-Regular.otf',
 ]);
+// lstat 在部分 Windows 文件系统会把 junction 当成普通目录。用系统最终路径复核，
+// POSIX 仍逐层拒绝链接，避免仅比较最终路径漏掉指向同目录的链接。
+function linkedPath(file, boundary = path.parse(file).root) {
+  for (let p = file; ; p = path.dirname(p)) {
+    if (fs.lstatSync(p).isSymbolicLink()) return true;
+    if (p === boundary || p === path.dirname(p)) break;
+  }
+  return process.platform === 'win32' && path.relative(file, fs.realpathSync.native(file)) !== '';
+}
 function publicResource(urlPath) {
   const file = safeJoin(ROOT, urlPath);
   if (!file) return null;
-  // 拒绝文件链接及祖先 junction，即使目标仍在 ROOT 内也不能把敏感文件挂到允许路径。
-  for (let p = file; ; p = path.dirname(p)) {
-    try { if (fs.lstatSync(p).isSymbolicLink()) return null; }
-    catch (e) { if (e.code !== 'ENOENT') return null; }
-    if (p === ROOT) break;
-  }
+  try { if (linkedPath(file, ROOT)) return null; }
+  catch (e) { if (e.code !== 'ENOENT') return null; } // 资源缺失沿用 serveFile 的 404
   return file;
 }
 function staticResource(pathname) {
@@ -673,7 +688,7 @@ function fileByteRange(range, total) {
  * 普通静态资源仍走 no-cache，保证改了文件刷新就能拿到新版。 */
 function serveFile(req, res, filePath, opts) {
   let stat;
-  try { stat = fs.statSync(filePath); } catch { return send(res, 404, { 'Content-Type': 'text/plain; charset=utf-8' }, '404 Not Found'); }
+  try { stat = opts?.verifiedStat || fs.statSync(filePath); } catch { return send(res, 404, { 'Content-Type': 'text/plain; charset=utf-8' }, '404 Not Found'); }
   if (stat.isDirectory()) return send(res, 403, { 'Content-Type': 'text/plain; charset=utf-8' }, '403 Forbidden');
 
   const ext = path.extname(filePath).toLowerCase();
@@ -683,7 +698,13 @@ function serveFile(req, res, filePath, opts) {
   if (ext === '.html') {
     let html;
     try { html = fs.readFileSync(filePath, 'utf8'); } catch { return send(res, 500, { 'Content-Type': 'text/plain; charset=utf-8' }, 'read error'); }
-    return send(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }, stampHtml(html));
+    const body = stampHtml(html);
+    if (filePath === path.join(ROOT, 'editor', 'studio.html')) {
+      res.setHeader('Content-Security-Policy', studioPolicy(body));
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
+    return send(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }, body);
   }
   const jsDir = path.join(ROOT, 'editor', 'js');
   if (ext === '.js' && (filePath === jsDir || filePath.startsWith(jsDir + path.sep))) {
@@ -711,6 +732,26 @@ function serveFile(req, res, filePath, opts) {
     noCache['Cache-Control'] = 'private, max-age=600';
   }
   const readOpts = media ? { highWaterMark: 512 * 1024 } : {};
+  // 路径校验与打开之间若文件被替换，拒绝发送新目标；后续读取复用同一文件描述符。
+  function streamFile(options) {
+    let fd;
+    try {
+      if (opts?.verifiedStat) {
+        fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+        const opened = fs.fstatSync(fd);
+        if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || linkedPath(filePath)) {
+          throw Error('媒体文件已改变');
+        }
+      }
+      const stream = fs.createReadStream(filePath, { ...options, fd });
+      stream.once('error', () => res.destroy());
+      res.once('close', () => stream.destroy());
+      stream.pipe(res);
+    } catch {
+      if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+      res.destroy();
+    }
+  }
 
   if (range) {
     const bytes = fileByteRange(range, total);
@@ -726,14 +767,14 @@ function serveFile(req, res, filePath, opts) {
         'Content-Length': chunkSize
       }, noCache));
       if (req.method === 'HEAD') return res.end();
-      fs.createReadStream(filePath, Object.assign({ start, end }, readOpts)).pipe(res);
+      streamFile({ ...readOpts, start, end });
       return;
     }
   }
 
   res.writeHead(200, Object.assign({ 'Content-Type': type, 'Content-Length': total }, noCache));
   if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(filePath, readOpts).pipe(res);
+  streamFile(readOpts);
 }
 
 const coverJobs = new Map();
@@ -1237,17 +1278,27 @@ const DIARIZE_MODELS = [
   {
     id: 'pyannote-segmentation-3-0', name: '说话人分段模型',
     url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2',
-    file: 'model.onnx', sizeMB: 7, archive: true,
+    file: 'model.onnx', sizeMB: 7, archive: true, bytes: 5992913,
+    sha256: '220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079',
+    archiveBytes: 6958444, archiveSha256: '24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488',
     inner: 'sherpa-onnx-pyannote-segmentation-3-0/model.onnx',
   },
   {
     id: 'eres2net-sv-en-voxceleb', name: '说话人嵌入模型（英语）',
     url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx',
-    file: 'speaker-embedding.onnx', sizeMB: 26,
+    file: 'speaker-embedding.onnx', sizeMB: 26, bytes: 26485264, legacyBytes: 26485263,
+    sha256: 'c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee',
   },
 ];
 const DIARIZE_DIR = () => path.join(ASR_DIR, 'models', 'diarize');
-const diarizeReady = () => DIARIZE_MODELS.every(m => { try { return fs.statSync(path.join(DIARIZE_DIR(), m.file)).isFile(); } catch { return false; } });
+// 高频状态查询只检查文件类型和长度。已安装的旧版嵌入模型比当前发布文件少一个字节。
+function diarizeFileOk(model) {
+  try {
+    const stat = fs.lstatSync(path.join(DIARIZE_DIR(), model.file));
+    return stat.isFile() && (stat.size === model.bytes || stat.size === model.legacyBytes);
+  } catch { return false; }
+}
+const diarizeReady = () => DIARIZE_MODELS.every(diarizeFileOk);
 
 /* whisper.cpp 运行时: 用 ggml 模型才需要。
  * 用第三方预编译的 **Vulkan 版**(ggml-vulkan.dll, 55MB) —— 官方 release 无 GPU 包,
@@ -1941,21 +1992,9 @@ function withGlossary(raw, next) {
   return updated;
 }
 
-/** 旧版明文凭证读完即迁成密文；对外配置只回传 hasKey。 */
+// 旧配置在路由入口异步迁移。迁移失败时保留原值，不能覆盖为空。
 function readLlmKey(section, raw) {
-  const legacyKey = String(raw.apiKey || '');
-  if (legacyKey) {
-    try {
-      const apiKeyEnc = secretStore.encrypt(legacyKey);
-      if (apiKeyEnc) {
-        const settings = readAsrSettings();
-        settings[section] = { ...settings[section], apiKeyEnc };
-        delete settings[section].apiKey;
-        writeAsrSettings(settings);
-      }
-    } catch { console.error('[' + section + '] API Key 迁移失败'); }
-    return legacyKey;
-  }
+  if (raw.apiKey) return String(raw.apiKey);
   if (raw.apiKeyEnc) {
     try { return secretStore.decrypt(String(raw.apiKeyEnc)); }
     catch { console.error('[' + section + '] API Key 无法解密，请重新填写'); }
@@ -2515,16 +2554,22 @@ function systemPromptWithGlossary(cfg, strict, bindSources = false) {
   return sys + '\n\n【术语表】下面的词必须按给定译法翻译，不要音译、不要另译（未列出的按常规翻译）：\n'
     + g.map(([a, b]) => `${a} = ${b}`).join('\n');
 }
-function updateLlmKey(current, patch) {
+async function protectLlmKey(input) {
+  const value = String(input.apiKey || '').trim();
+  if (value.length > 8192) throw Error('API Key 过长');
+  return value && !input.apiKeyClear ? secretStore.encrypt(value) : '';
+}
+function updateLlmKey(current, patch, encrypted) {
   const key = String(patch.apiKey || '').trim();
   if (key || patch.apiKeyClear) {
-    current.apiKeyEnc = patch.apiKeyClear ? '' : secretStore.encrypt(key);
+    current.apiKeyEnc = patch.apiKeyClear ? '' : encrypted;
     delete current.apiKey;
   }
   delete patch.apiKey;
   delete patch.apiKeyClear;
 }
-function saveTranslateCfg(patch) {
+async function saveTranslateCfg(patch) {
+  const encrypted = await protectLlmKey(patch);
   const s = readAsrSettings();
   const cur = Object.assign({}, s.translate || {});
   const active = (s.translateSchemes || []).find(item => item.id === s.translateSchemeId);
@@ -2539,7 +2584,7 @@ function saveTranslateCfg(patch) {
     if (preset) { cur.baseUrl = preset.baseUrl; cur.model = preset.model; }
   }
   const p = Object.assign({}, patch);
-  updateLlmKey(cur, p);
+  updateLlmKey(cur, p, encrypted);
   /* 数值项**在入口夹范围**，不信任前端：越界的温度会让服务商直接 400，
    * 负的上下文行数会让切片逻辑算出怪数组。夹取规则与 llm-text.js 的纯函数同一份，
    * 有单测钉住（tests/llm-params-test.mjs）。 */
@@ -2579,7 +2624,7 @@ function schemesPublic(settings = readAsrSettings()) {
     })),
   };
 }
-function schemePatch(input, previous = {}, requireName = true) {
+function schemePatch(input, previous = {}, requireName = true, encrypted = '') {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('方案格式无效');
   const name = String(input.name ?? previous.name ?? '').trim();
   if (requireName && (!name || name.length > 80)) throw Error('请填写 1–80 字的方案名称');
@@ -2610,7 +2655,7 @@ function schemePatch(input, previous = {}, requireName = true) {
   if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
     if (input.apiKey.length > 8192) throw Error('API Key 过长');
     // 加密失败则整个保存失败，绝不退回明文落盘。
-    apiKeyEnc = secretStore.encrypt(input.apiKey.trim());
+    apiKeyEnc = encrypted;
     if (!apiKeyEnc) throw Error('凭证加密失败，方案未保存');
   }
   return { id: previous.id || crypto.randomUUID(), name, ...cfg, apiKeyEnc,
@@ -2668,11 +2713,18 @@ function handleSchemeRoutes(req, res, pathname) {
   }
   if (!(req.method === 'POST' && (!id || id === 'test' || models || action === 'activate')
         || req.method === 'PUT' && id && !models && !action)) return sendJson(res, 405, { error: 'method not allowed' });
-  return readBody(req, res, 256 * 1024, (err, body) => {
+  return readBody(req, res, 256 * 1024, async (err, body) => {
     if (err) return sendJson(res, 400, { error: '方案内容过大或读取失败' });
     let input;
     try { input = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
     if (!input || typeof input !== 'object' || Array.isArray(input)) return sendJson(res, 400, { error: '方案格式无效' });
+    let encrypted = '';
+    if (!models && !action && typeof input.apiKey === 'string' && input.apiKey.trim()) {
+      if (input.apiKey.length > 8192) return sendJson(res, 400, { error: 'API Key 过长' });
+      try { encrypted = await secretStore.encrypt(input.apiKey.trim()); }
+      catch { return sendJson(res, 500, { error: '凭证加密失败，方案未保存' }); }
+    }
+    // 异步操作结束后才取最新配置，避免并发写其他设置时丢字段。
     const settings = readAsrSettings(), items = settings.translateSchemes || [];
     if (models) {
       const existing = items.find(item => item.id === input.id);
@@ -2688,7 +2740,7 @@ function handleSchemeRoutes(req, res, pathname) {
         activateScheme(settings, previous); writeAsrSettings(settings);
         return sendJson(res, 200, schemesPublic(settings));
       }
-      item = schemePatch(input, previous, id !== 'test');
+      item = schemePatch(input, previous, id !== 'test', encrypted);
     } catch (e) { return sendJson(res, 400, { error: e.message }); }
     if (id === 'test') {
       let apiKey = '';
@@ -3275,6 +3327,53 @@ function probePython(engine) {
 function readAsrSettings() {
   try { return JSON.parse(fs.readFileSync(ASR_SETTINGS, 'utf8')); } catch { return {}; }
 }
+// 只有配置路径的版本发生变化才读取凭据。并发请求共用一次批量解锁，不阻塞媒体或版本握手。
+let credentialRevision = '';
+let credentialLoad = null;
+function settingsRevision() {
+  try {
+    const st = fs.statSync(ASR_SETTINGS, { bigint: true });
+    return [st.ino, st.size, st.mtimeNs, st.ctimeNs].join(':');
+  } catch { return 'missing'; }
+}
+async function loadCredentials(revision) {
+  const settings = readAsrSettings();
+  const fields = [
+    [settings, 'openAiAsrKeyEnc'], [settings.fetch, 'biliCookieEnc', 'biliCookie'],
+    [settings.fetch, 'youtubeCookiesEnc'], [settings.translate, 'apiKeyEnc', 'apiKey'],
+    [settings.correct, 'apiKeyEnc', 'apiKey'], [settings.analyze, 'apiKeyEnc', 'apiKey'],
+    ...(Array.isArray(settings.translateSchemes) ? settings.translateSchemes.map(item => [item, 'apiKeyEnc']) : []),
+  ].filter(([obj]) => obj && typeof obj === 'object');
+  await secretStore.preload(fields.map(([obj, key]) => obj[key]));
+  let changed = false;
+  for (const [obj, key, legacy] of fields) {
+    let plain = legacy && obj[legacy];
+    if (!plain && secretStore.isLegacy(obj[key])) {
+      try { plain = secretStore.decrypt(obj[key]); } catch { continue; }
+    }
+    if (!plain) continue;
+    if (legacy === 'biliCookie') plain = normalizeBiliCookie(String(plain));
+    if (!plain) continue;
+    obj[key] = await secretStore.encrypt(plain);
+    if (legacy) delete obj[legacy];
+    changed = true;
+  }
+  // 旧配置迁移是可选操作。读取期间有别的设置写入就放弃这份快照，下一次读取再迁移。
+  if (revision !== settingsRevision()) return;
+  if (changed) writeAsrSettings(settings);
+  credentialRevision = settingsRevision();
+}
+async function prepareCredentials() {
+  if (credentialLoad) await credentialLoad;
+  const revision = settingsRevision();
+  if (revision === credentialRevision) return;
+  if (!credentialLoad) {
+    credentialLoad = loadCredentials(revision)
+      .catch(() => console.error('[settings] 凭据暂时无法解锁或迁移，已保留原配置'))
+      .finally(() => { credentialLoad = null; });
+  }
+  await credentialLoad;
+}
 function writeAsrSettings(obj) {
   fs.mkdirSync(ASR_DIR, { recursive: true });
   const tmp = ASR_SETTINGS + '.tmp';
@@ -3415,20 +3514,13 @@ function deleteModelFiles(model) {
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !same(dir, expected)) return detached('custom-directory');
   if (!fs.existsSync(dir)) return detached('missing');
   // 检查包括根目录在内的每一级，禁止 junction/symlink 把删除引向另一个目录。
-  for (let p = dir;; p = path.dirname(p)) {
-    if (fs.lstatSync(p).isSymbolicLink()) return detached('linked-directory');
-    if (path.dirname(p) === p) break;
-  }
+  if (linkedPath(dir)) return detached('linked-directory');
   const realRoot = fs.realpathSync(root), realDir = fs.realpathSync(dir);
   const realRel = path.relative(realRoot, realDir);
   if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) return detached('outside-root');
-  // 子目录（Qwen 的 aligner/）也属于模型本身；只删 allowlist 里的名字，拒绝链接。
-  for (const sub of (model.ownedDirs || [])) {
-    const p = path.join(dir, sub);
-    if (!fs.existsSync(p)) continue;
-    if (fs.lstatSync(p).isSymbolicLink()) return detached('linked-directory');
-    fs.rmSync(p, { recursive: true, force: true });
-  }
+  // 先检查共享目录、所有链接与清单，再动任何文件（含 Qwen 的 aligner/）。
+  const subdirs = (model.ownedDirs || []).map(sub => path.join(dir, sub)).filter(p => fs.existsSync(p));
+  if (subdirs.some(p => linkedPath(p, dir) || !fs.statSync(p).isDirectory())) return detached('linked-directory');
   const settings = readAsrSettings();
   if (Object.entries(settings.models || {}).some(([id, p]) => id !== model.id && same(path.resolve(String(p)), dir))) {
     return detached('shared-directory');
@@ -3437,10 +3529,11 @@ function deleteModelFiles(model) {
   const owned = entries.filter(e => modelOwnsName(model, e.name));
   // 文件也不能是链接或子目录。先完整预检，再删除清单内的普通文件。
   if (owned.some(e => !e.isFile() || fs.lstatSync(path.join(dir, e.name)).isSymbolicLink())) return detached('linked-file');
+  for (const p of subdirs) fs.rmSync(p, { recursive: true, force: true });
   for (const e of owned) fs.unlinkSync(path.join(dir, e.name));
   const empty = fs.readdirSync(dir).length === 0;
   if (empty) fs.rmdirSync(dir);
-  return { deleted: owned.length > 0, detached: true, removedFiles: owned.length, directoryRemoved: empty };
+  return { deleted: owned.length > 0 || subdirs.length > 0, detached: true, removedFiles: owned.length, directoryRemoved: empty };
 }
 const selectedModelId = () => {
   const s = readAsrSettings();
@@ -3850,6 +3943,39 @@ function startModelDownload(model, dir) {
   })();
 }
 
+// 每个来源使用本次任务自己的临时目录。先校验压缩包，只提取指定成员，再校验模型并原子替换。
+async function installDiarizeModel(model, onProgress) {
+  const dir = DIARIZE_DIR();
+  let failure;
+  for (const url of candidateUrls(model.url)) {
+    const temp = await fs.promises.mkdtemp(path.join(dir, '.diarize-'));
+    try {
+      const file = model.archive ? 'model.tar.bz2' : model.file;
+      const incoming = path.join(temp, file);
+      await downloadFile(url, incoming, onProgress);
+      if (model.archive) {
+        await verifyDownloadedModelFiles(temp, {
+          fileSizes: { [file]: model.archiveBytes }, fileHashes: { [file]: model.archiveSha256 },
+        });
+        const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+        await new Promise((resolve, reject) => {
+          const proc = spawn(tar, ['-xf', incoming, '-C', temp, model.inner], { windowsHide: true, timeout: 60000, stdio: 'ignore' });
+          proc.once('error', reject);
+          proc.once('close', code => code === 0 ? resolve() : reject(Error('分离模型解压失败')));
+        });
+      }
+      const member = model.archive ? model.inner : file;
+      await verifyDownloadedModelFiles(temp, {
+        fileSizes: { [member]: model.bytes }, fileHashes: { [member]: model.sha256 },
+      });
+      await fs.promises.rename(path.join(temp, member), path.join(dir, model.file));
+      return;
+    } catch (error) { failure = error; }
+    finally { await fs.promises.rm(temp, { recursive: true, force: true, maxRetries: 3 }); }
+  }
+  throw failure || Error('所有下载源均失败');
+}
+
 /** 下载说话人分离模型(两个文件)到 DIARIZE_DIR() */
 function startDiarizeDownload() {
   const key = 'diarize';
@@ -3860,32 +3986,13 @@ function startDiarizeDownload() {
       fs.mkdirSync(DIARIZE_DIR(), { recursive: true });
       for (let i = 0; i < DIARIZE_MODELS.length; i++) {
         const m = DIARIZE_MODELS[i];
-        const dest = path.join(DIARIZE_DIR(), m.file);
-        if (fs.existsSync(dest) && fs.statSync(dest).size > 1024) continue;
-        const tmp = dest + '.dl';
-        await downloadAny(candidateUrls(m.url), tmp, (done, total) => {
+        if (diarizeFileOk(m)) continue;
+        await installDiarizeModel(m, (done, total) => {
           if (done < 0) return;
           const st = dlState(key);
           st.pct = total ? Math.min(99, Math.round((i + done / total) / DIARIZE_MODELS.length * 100)) : 0;
           st.msg = `下载 ${m.name}：${(done / 1048576).toFixed(1)} MB`;
         });
-        if (m.archive) {
-          // 分段模型是 tar.bz2 归档: 解包取出里面的 model.onnx
-          const sysTar = path.join(process.env.SystemRoot || 'C:' + path.sep + 'Windows', 'System32', 'tar.exe');
-          const exDir = path.join(DIARIZE_DIR(), '_ex_' + i);
-          fs.mkdirSync(exDir, { recursive: true });
-          const rr = spawn(sysTar, ['-xf', tmp, '-C', exDir], { windowsHide: true });
-          rr.stdout.on('data', () => {});    // 消费输出: 管道缓冲写满会让子进程阻塞在写上
-          rr.stderr.on('data', () => {});
-          await new Promise((res) => { rr.on('close', res); rr.on('error', res); });
-          const inner = m.inner ? path.join(exDir, m.inner) : path.join(exDir, path.basename(m.file));
-          if (!fs.existsSync(inner)) throw new Error('归档里未找到 ' + m.file);
-          fs.renameSync(inner, dest);
-          fs.rmSync(exDir, { recursive: true, force: true });
-          fs.unlinkSync(tmp);
-        } else {
-          fs.renameSync(tmp, dest);
-        }
       }
       if (!diarizeReady()) throw new Error('下载后分离模型仍不完整');
       dlState(key, { running: false, kind: 'diarize', pct: 100, msg: '下载完成', error: null, modelId: 'diarize', dir: DIARIZE_DIR() });
@@ -5338,23 +5445,21 @@ const SIMPLE_ROUTES = [
 ];
 
 function sendFavicon(req, res) {
-  // 运行时直接读托盘用的那份多尺寸 .ico(editor/scripts/tray.ico 随程序一起安装),
-  // 保证「页签/窗口图标」与「托盘/任务栏/快捷方式」永远是同一张图, 不再单独维护一份 SVG。
-  try {
-    const buf = fs.readFileSync(path.join(__dirname, 'scripts', 'tray.ico'));
-    send(res, 200, {
-      'Content-Type': 'image/x-icon',
-      'Cache-Control': 'no-cache',
-      'Content-Length': buf.length
-    }, buf);
-    return true;
-  } catch (e) {
-    // 兜底: 图标文件缺失也不能让页签请求 404 污染控制台, 退回一块同色底
-    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
-      + '<rect width="32" height="32" rx="7" fill="#b79b7d"/></svg>';
-    send(res, 200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'no-cache' }, svg);
-    return true;
+  // 旧托盘有独立 ICO，Electron 载荷使用和主窗口相同的应用 Logo。
+  for (const [relative, type] of [['/editor/scripts/tray.ico', 'image/x-icon'], ['/editor/assets/app-logo.png', 'image/png']]) {
+    const file = publicResource(relative);
+    if (!file) continue;
+    try {
+      const buf = fs.readFileSync(file);
+      if (!buf.length) continue;
+      send(res, 200, { 'Content-Type': type, 'Cache-Control': 'no-cache', 'Content-Length': buf.length }, buf);
+      return true;
+    } catch { /* 图标缺失时继续尝试下一种格式 */ }
   }
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    + '<rect width="32" height="32" rx="7" fill="#b79b7d"/></svg>';
+  send(res, 200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'no-cache' }, svg);
+  return true;
 }
 
 const SIMPLE_ROUTE_MAP = new Map(SIMPLE_ROUTES);
@@ -5393,352 +5498,336 @@ function agentAuthorized(req) {
 }
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
 
-/* ⚠ 合并上游 2.3.0 时这里取的是**上游那侧**（本 fork 的旧 handleRequest 整个删掉）：
- *   上游把 handleRequest 从"一个 90 行的大函数"重构成**薄分发器**（约 25 行），
- *   路由按段拆进文件末尾的 API_SECTIONS / handleXxxRoutes。留旧的会把重构整个退回去。
- *
- *   旧实现里内联的路由已逐个核过，**没有丢功能**（都由上游的段函数覆盖）：
- *     /api/waveform · /api/waveform-upload · /api/peaks · /api/peaks-upload · /api/upload-video
- *     → handleWaveRoutes 全部处理（含 -upload 变体与上传落盘后的 MEDIA_ALLOW 登记）
- *   静态回落现走 staticResource 白名单与 publicResource 链接检查，再调用 serveFile。
- *
- *   但上游那份**漏掉了本 fork 的 `/__test/` 测试页服务**（serveTestPage 在上游 0 次出现），
- *   而 tests/*.html 的验证页必须从 http:// 打开才能 fetch /api/*（file:// 是跨源拿不到）——
- *   所以下一段用一处小补丁把它接回上游的薄分发器里（见 handleRequest 内的 serveTestPage 调用）。
- */
-  /* ═══════════ 项目系统 ═══════════
-   * 每个项目一个目录: projects/<id>/project.json + subtitle.{ass,srt} + audio.wav(16k单声道, 给后续 ASR) + peaks.bin(波形包络缓存)
-   * 视频不复制: 元数据里记用户选择的本地路径, 播放走 /api/media 按路径 Range 流式; 文件消失 → 客户端要求重选 */
-  const PROJECTS_DIR = path.join(ROOT, 'projects');
-  const AUDIO_SR = 16000;      // ASR 友好: 16kHz 单声道 s16
-  // prepareJobs 定义在模块作用域(跨请求共享), 见 server 创建之前的说明
+/* ═══════════ 项目系统 ═══════════
+ * 每个项目一个目录: projects/<id>/project.json + subtitle.{ass,srt} + audio.wav(16k单声道, 给后续 ASR) + peaks.bin(波形包络缓存)
+ * 视频不复制: 元数据里记用户选择的本地路径, 播放走 /api/media 按路径 Range 流式; 文件消失 → 客户端要求重选 */
+const PROJECTS_DIR = path.join(ROOT, 'projects');
+const AUDIO_SR = 16000;      // ASR 友好: 16kHz 单声道 s16
+// prepareJobs 定义在模块作用域(跨请求共享), 见 server 创建之前的说明
 
-  function projDir(id) { return path.join(PROJECTS_DIR, id); }
-  function metaPath(id) { return path.join(projDir(id), 'project.json'); }
-  const validId = (id) => /^[A-Za-z0-9_-]{1,64}$/.test(id);
+function projDir(id) { return path.join(PROJECTS_DIR, id); }
+function metaPath(id) { return path.join(projDir(id), 'project.json'); }
+const validId = (id) => /^[A-Za-z0-9_-]{1,64}$/.test(id);
 
-  /* 把**项目内**的文件名安全解析成绝对路径；越界（.. / 绝对路径 / 逃出项目目录）返回 null。
-   * ⚠ 所有 `path.join(projDir(id), <来自 meta 的文件名>)` 都必须走这里 ——
-   *   meta 可能来自**别人给的项目包**（project.json 的 subtitle.file / audio.file /
-   *   peaks.file 都会被直接拼路径）。2026-10-11 实测：导入一个 file="../../x" 的包、
-   *   再触发一次字幕保存，内容就被写到了项目目录之外（任意文件写入）。
-   *   project-pack.js 的 remapMeta 已从入口做白名单，这里是**第二道**（纵深防御）：
-   *   即使 meta 被别的途径写坏，读写也出不了项目目录。 */
-  function safeProjectFile(id, name) {
-    const root = path.resolve(projDir(id));
-    const p = path.resolve(root, String(name == null ? '' : name));
-    return (p !== root && p.startsWith(root + path.sep)) ? p : null;
-  }
+/* 把**项目内**的文件名安全解析成绝对路径；越界（.. / 绝对路径 / 逃出项目目录）返回 null。
+ * ⚠ 所有 `path.join(projDir(id), <来自 meta 的文件名>)` 都必须走这里 ——
+ *   meta 可能来自**别人给的项目包**（project.json 的 subtitle.file / audio.file /
+ *   peaks.file 都会被直接拼路径）。2026-10-11 实测：导入一个 file="../../x" 的包、
+ *   再触发一次字幕保存，内容就被写到了项目目录之外（任意文件写入）。
+ *   project-pack.js 的 remapMeta 已从入口做白名单，这里是**第二道**（纵深防御）：
+ *   即使 meta 被别的途径写坏，读写也出不了项目目录。 */
+function safeProjectFile(id, name) {
+  const root = path.resolve(projDir(id));
+  const p = path.resolve(root, String(name == null ? '' : name));
+  return (p !== root && p.startsWith(root + path.sep)) ? p : null;
+}
 
-  /* ── 用户操作日志的读写 ────────────────────────────────────────────
-   * 必须放在这里（handleRequest 内部），因为它要用上面的 projDir()。
-   * ⚠ 早期放在模块作用域 → 每次调用都 `ReferenceError: projDir is not defined`，
-   *   又被 catch 吞掉，只表现为"写不进去"（written: 0），排查了好一阵。
-   * 落盘到 projects/<id>/oplog.json：跟着项目走、跨重启留存
-   * （服务运行日志是 console 镜像、只留内存、重启即清，两者用途不同）。 */
-  const opLogPath = (id) => path.join(projDir(id), 'oplog.json');
-  function readOpLog(id, strict = false) {
-    try {
-      const a = JSON.parse(fs.readFileSync(opLogPath(id), 'utf8'));
-      if (!Array.isArray(a) && strict) throw new Error('操作日志文件格式无效');
-      return Array.isArray(a) ? a : [];
-    } catch (e) { if (strict && e.code !== 'ENOENT') throw e; return []; }
-  }
-  /** 追加一条：action 机器可读，detail 给用户看，why 说明原因/依据。
-   *  返回 { ok } 或 { ok:false, err } —— 把原因带出来，否则只能靠猜。 */
-  function appendOpLog(id, entry) {
-    return appendOpLogs(id, [entry]);
-  }
-  function appendOpLogs(id, entries) {
-    try {
-      const list = readOpLog(id, true);
-      const ids = new Set(list.map(e => e && e.id).filter(Boolean));
-      let written = 0;
-      for (const entry of entries) {
-        const eid = String((entry && entry.id) || '').slice(0, 80);
-        if (eid && ids.has(eid)) continue; // 请求重试 / 关闭页面补发不重复计数
-        const rawScope = entry && entry.scope;
-        let scope;
-        if (rawScope && rawScope.version === 1) {
-          const ranges = Array.isArray(rawScope.ranges) ? rawScope.ranges : [];
-          const valid = ranges.filter(r => r && typeof r.start === 'number' && typeof r.end === 'number'
-            && Number.isFinite(r.start) && Number.isFinite(r.end) && r.start >= 0 && r.end > r.start);
-          const global = rawScope.global === true || !valid.length || ranges.length > 32 || valid.length !== ranges.length;
-          scope = { version: 1, global, ranges: global ? [] : valid.map(r => ({ start: r.start, end: r.end })) };
-        }
-        list.push({
-          ...(eid ? { id: eid } : {}), t: new Date().toISOString(),
-          ...(scope ? { scope } : {}),
-          action: String((entry && entry.action) || '').slice(0, 60),
-          target: String((entry && entry.target) || '').slice(0, 120),
-          detail: String((entry && entry.detail) || '').slice(0, 400),
-          text: String((entry && entry.text) || '').slice(0, 1000),
-          why: String((entry && entry.why) || '').slice(0, 400),
-        });
-        if (eid) ids.add(eid);
-        written++;
-      }
-      if (!written) return { ok: true, written: 0 };
-      const p = opLogPath(id);
-      fs.writeFileSync(p + '.tmp', JSON.stringify(list));
-      fs.renameSync(p + '.tmp', p);          // 原子替换，别留半截
-      return { ok: true, written };
-    } catch (e) {
-      const err = String((e && e.message) || e);
-      console.warn('[oplog] 写入失败：' + err);
-      return { ok: false, err };
-    }
-  }
-
-  function opLogStats(entries) {
-    const byAction = Object.create(null);
+/* ── 用户操作日志的读写 ────────────────────────────────────────────
+ * 落盘到 projects/<id>/oplog.json：跟着项目走、跨重启留存
+ * （服务运行日志是 console 镜像、只留内存、重启即清，两者用途不同）。 */
+const opLogPath = (id) => path.join(projDir(id), 'oplog.json');
+function readOpLog(id, strict = false) {
+  try {
+    const a = JSON.parse(fs.readFileSync(opLogPath(id), 'utf8'));
+    if (!Array.isArray(a) && strict) throw new Error('操作日志文件格式无效');
+    return Array.isArray(a) ? a : [];
+  } catch (e) { if (strict && e.code !== 'ENOENT') throw e; return []; }
+}
+/** 追加一条：action 机器可读，detail 给用户看，why 说明原因/依据。
+ *  返回 { ok } 或 { ok:false, err } —— 把原因带出来，否则只能靠猜。 */
+function appendOpLog(id, entry) {
+  return appendOpLogs(id, [entry]);
+}
+function appendOpLogs(id, entries) {
+  try {
+    const list = readOpLog(id, true);
+    const ids = new Set(list.map(e => e && e.id).filter(Boolean));
+    let written = 0;
     for (const entry of entries) {
-      const action = String((entry && entry.action) || 'other');
-      byAction[action] = (byAction[action] || 0) + 1;
-    }
-    return { total: entries.length, byAction };
-  }
-
-  const metaSnapshots = new WeakMap();
-  function readMeta(id) {
-    // 并发写(如 sendBeacon 保存与打开同时发生)可能读到写了一半的文件: 重试几次
-    for (let i = 0; i < 3; i++) {
-      try {
-        const meta = JSON.parse(fs.readFileSync(metaPath(id), 'utf8'));
-        metaSnapshots.set(meta, JSON.parse(JSON.stringify(meta)));
-        return meta;
+      const eid = String((entry && entry.id) || '').slice(0, 80);
+      if (eid && ids.has(eid)) continue; // 请求重试 / 关闭页面补发不重复计数
+      const rawScope = entry && entry.scope;
+      let scope;
+      if (rawScope && rawScope.version === 1) {
+        const ranges = Array.isArray(rawScope.ranges) ? rawScope.ranges : [];
+        const valid = ranges.filter(r => r && typeof r.start === 'number' && typeof r.end === 'number'
+          && Number.isFinite(r.start) && Number.isFinite(r.end) && r.start >= 0 && r.end > r.start);
+        const global = rawScope.global === true || !valid.length || ranges.length > 32 || valid.length !== ranges.length;
+        scope = { version: 1, global, ranges: global ? [] : valid.map(r => ({ start: r.start, end: r.end })) };
       }
-      catch { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30); } catch {} }
-    }
-    return null;
-  }
-  function writeMeta(meta) {
-    if (deletedProjects.has(meta.id)) throw Object.assign(new Error('项目已删除'), { name: 'AbortError' });
-    const before = metaSnapshots.get(meta);
-    if (before) {
-      const merged = updateMeta(meta.id, latest => mergeMetaChanges(latest, before, meta));
-      for (const key of Object.keys(meta)) delete meta[key];
-      Object.assign(meta, merged);
-    } else {
-      if (fs.existsSync(metaPath(meta.id))) throw new Error('拒绝无来源快照覆盖已有项目');
-      fs.mkdirSync(projDir(meta.id), { recursive: true });
-      persistMeta(meta);
-    }
-    metaSnapshots.set(meta, JSON.parse(JSON.stringify(meta)));
-    // 项目记录过的视频路径登记进 /api/media 白名单(meta 是本进程内唯一可信来源;
-    // 新建/重连/下载完成后都会途经这里, 保证创建后立刻可播, 不用等 meta 扫描缓存过期)
-    if (meta.video && meta.video.path) MEDIA_ALLOW.add(mediaKey(meta.video.path));
-  }
-  function mergeMetaChanges(latest, before, after) {
-    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
-      if (JSON.stringify(before[key]) === JSON.stringify(after[key])) continue;
-      if (!Object.hasOwn(after, key)) { delete latest[key]; continue; }
-      if (before[key] && after[key] && latest[key] && typeof after[key] === 'object'
-          && !Array.isArray(after[key]) && !Array.isArray(before[key])) {
-        mergeMetaChanges(latest[key], before[key], after[key]);
-      } else latest[key] = after[key];
-    }
-  }
-  function persistMeta(meta) {
-    const tmp = metaPath(meta.id) + '.' + crypto.randomUUID() + '.tmp';
-    try { fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), { flag: 'wx' }); fs.renameSync(tmp, metaPath(meta.id)); }
-    finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
-  }
-  // 同步读取最新状态并提交字段变更，无 await，因而在本服务中具备串行原子语义。
-  function updateMeta(id, change) {
-    const latest = readMeta(id);
-    if (!latest) throw new Error('项目不存在');
-    const result = change(latest);
-    if (result && typeof result.then === 'function') throw new Error('元数据更新不能跨异步等待');
-    persistMeta(latest);
-    return latest;
-  }
-  function touchMeta(meta) { meta.modifiedAt = new Date().toISOString(); writeMeta(meta); }
-
-  function coverSource(meta) {
-    const thumbnail = projectThumbnailUrl(meta.source?.thumbnail);
-    const video = meta.video?.path || '';
-    return { thumbnail, video, key: thumbnail || video };
-  }
-
-  function projectCoverFile(meta, source = coverSource(meta)) {
-    const cover = meta.cover;
-    if (!cover || !['cover.png', 'cover.jpg'].includes(cover.file)) return null;
-    if ((cover.thumbnail || '') !== source.thumbnail || (cover.video && cover.video !== source.video)) return null;
-    const file = safeProjectFile(meta.id, cover.file);
-    try { return file && fs.lstatSync(file).isFile() ? file : null; }
-    catch { return null; }
-  }
-
-  function canMakeProjectCover(meta, source = coverSource(meta)) {
-    if (source.thumbnail || projectCoverFile(meta, source)) return true;
-    try {
-      return VIDEO_EXTS.includes(path.extname(source.video).toLowerCase()) && fs.statSync(source.video).isFile();
-    } catch { return false; }
-  }
-
-  /* 同一稿件的预览与导出共享一次转换，只有有效结果才更新封面元数据。 */
-  async function ensureProjectCover(meta) {
-    const { id } = meta;
-    const source = coverSource(meta);
-    const cached = projectCoverFile(meta, source);
-    if (cached && path.extname(cached) === '.png') return cached;
-    if (!canMakeProjectCover(meta, source)) return null;
-    const active = coverJobs.get(id);
-    if (active) {
-      if (active.key === source.key) return active.task;
-      await active.task.catch(() => {});
-      const latest = readMeta(id);
-      return latest ? ensureProjectCover(latest) : null;
-    }
-    const task = (async () => {
-      const tmp = path.join(projDir(id), 'cover-' + crypto.randomUUID() + '.tmp');
-      const out = path.join(projDir(id), 'cover.png');
-      const remote = source.thumbnail ? await fetchProjectThumbnail(source.thumbnail) : null;
-      checkAsrOwner(id);
-      const fromVideo = !remote && !cached;
-      const input = remote ? ['-f', remote.format, '-i', 'pipe:0'] :
-        fromVideo ? ['-ss', '0', '-i', source.video] : ['-f', 'jpeg_pipe', '-i', cached];
-      try {
-        await new Promise((resolve, reject) => {
-          const proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe',
-            '-max_pixels', '20000000', '-threads', '1', ...input, '-map', '0:v:0',
-            ...(fromVideo ? ['-filter_threads', '1', '-vf', 'scale=640:-2'] : []),
-            '-frames:v', '1', '-threads', '1', '-c:v', 'png', '-f', 'image2', '-update', '1', '-y', tmp],
-          { windowsHide: true, stdio: [remote ? 'pipe' : 'ignore', 'ignore', 'ignore'] });
-          trackProjProc(id, proc);
-          const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 30000);
-          proc.once('error', () => { clearTimeout(timer); reject(new Error('无法启动 FFmpeg 生成封面')); });
-          proc.once('close', code => {
-            clearTimeout(timer);
-            if (code === 0 && fs.existsSync(tmp)) resolve();
-            else reject(new Error('生成 PNG 封面失败'));
-          });
-          if (remote) { proc.stdin.on('error', () => {}); proc.stdin.end(remote.bytes); }
-        });
-        checkAsrOwner(id);
-        const latest = readMeta(id);
-        if (!latest || coverSource(latest).key !== source.key) return null;
-        fs.renameSync(tmp, out);
-        updateMeta(id, current => {
-          current.cover = { file: 'cover.png', generatedAt: new Date().toISOString(),
-            ...(source.thumbnail ? { thumbnail: source.thumbnail } : { video: source.video }) };
-        });
-        return out;
-      } finally {
-        try { fs.unlinkSync(tmp); } catch {}
-      }
-    })().finally(() => coverJobs.delete(id));
-    coverJobs.set(id, { key: source.key, task });
-    return task;
-  }
-
-  /** 峰值包络是否覆盖了整段音频。
-   *
-   *  2026-10-26 修：旧分桶把 `inSr/rate` 用浮点除法算成 160.00000000000003，实际每桶
-   *  取了 161 个采样，包络整体短 1/161。前端按 `rate` 换算时间，于是波形越往后越提前、
-   *  片尾约 1/161 的时长没有波形（45 分钟 ≈ 17 秒）。`peaks.bin` 本身没有时长字段，
-   *  这里用同一项目 `audio.wav` 的采样数校验；短了就不算就绪，让打开项目时自动重提取。
-   *
-   *  只和 audio.wav 比，不和视频时长比：音轨本来就比视频短时，包络只覆盖音轨是正确的，
-   *  不能因此反复重算。没有 audio.bytes 时按 audio.file 实际大小兜底；连文件都读不到
-   *  的旧项目无法判断，按就绪处理（避免误触发）。 */
-  function peaksCoversAudio(meta, pkPath) {
-    if (!meta.peaks || !pkPath) return false;
-    const rate = Number(meta.peaks.rate) || 100;
-    const ch = Number(meta.peaks.ch) === 1 ? 1 : 2;
-    let peakBytes = Number(meta.peaks.bytes) || 0;
-    if (!peakBytes) { try { peakBytes = fs.statSync(pkPath).size; } catch { return false; } }
-    let audioBytes = Number(meta.audio && meta.audio.bytes) || 0;
-    if (!audioBytes && meta.audio && meta.audio.file) {
-      const auPath = safeProjectFile(meta.id, meta.audio.file);
-      if (auPath) { try { audioBytes = fs.statSync(auPath).size; } catch {} }
-    }
-    if (!(audioBytes > 0)) return true;                      // 无 audio.wav 字节数：不做判断
-    const audioSec = audioBytes / (AUDIO_SR * 2);            // 16k / 16bit / 单声道（WAV 头误差可忽略）
-    const covered = (peakBytes / ch) / rate;
-    // 允许 0.3% 误差：WAV 头 + 末尾不满一桶远小于它；旧 bug 固定短 0.62%。
-    const tol = Math.max(0.02, audioSec * 0.003);
-    return covered >= audioSec - tol;
-  }
-
-  /** 对外视图: 元数据 + 派生状态(视频是否还在/资产是否就绪/中断修正) */
-  function metaView(meta) {
-    const v = Object.assign({}, meta);
-    v.playbackSource = onlinePlaybackSource(meta.playbackSource);
-    v.videoExists = !!(meta.video && meta.video.path && fs.existsSync(meta.video.path));
-    const mediaJob = videoDownloadJobs.get(meta.id);
-    if (meta.mediaFetch) v.mediaFetch = Object.assign({}, meta.mediaFetch, mediaJob ? {
-      progress: mediaJob.progress, message: mediaJob.message,
-    } : {});
-    if (v.mediaFetch && v.mediaFetch.status === 'running' && !mediaJob) {
-      v.mediaFetch = Object.assign({}, v.mediaFetch, {
-        status: 'error', error: '服务已重启，媒体下载被中断', message: '下载已中断，可重试',
+      list.push({
+        ...(eid ? { id: eid } : {}), t: new Date().toISOString(),
+        ...(scope ? { scope } : {}),
+        action: String((entry && entry.action) || '').slice(0, 60),
+        target: String((entry && entry.target) || '').slice(0, 120),
+        detail: String((entry && entry.detail) || '').slice(0, 400),
+        text: String((entry && entry.text) || '').slice(0, 1000),
+        why: String((entry && entry.why) || '').slice(0, 400),
       });
+      if (eid) ids.add(eid);
+      written++;
     }
+    if (!written) return { ok: true, written: 0 };
+    const p = opLogPath(id);
+    fs.writeFileSync(p + '.tmp', JSON.stringify(list));
+    fs.renameSync(p + '.tmp', p);          // 原子替换，别留半截
+    return { ok: true, written };
+  } catch (e) {
+    const err = String((e && e.message) || e);
+    console.warn('[oplog] 写入失败：' + err);
+    return { ok: false, err };
+  }
+}
+
+function opLogStats(entries) {
+  const byAction = Object.create(null);
+  for (const entry of entries) {
+    const action = String((entry && entry.action) || 'other');
+    byAction[action] = (byAction[action] || 0) + 1;
+  }
+  return { total: entries.length, byAction };
+}
+
+const metaSnapshots = new WeakMap();
+function readMeta(id) {
+  // 并发写(如 sendBeacon 保存与打开同时发生)可能读到写了一半的文件: 重试几次
+  for (let i = 0; i < 3; i++) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath(id), 'utf8'));
+      metaSnapshots.set(meta, JSON.parse(JSON.stringify(meta)));
+      return meta;
+    }
+    catch { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30); } catch {} }
+  }
+  return null;
+}
+function writeMeta(meta) {
+  if (deletedProjects.has(meta.id)) throw Object.assign(new Error('项目已删除'), { name: 'AbortError' });
+  const before = metaSnapshots.get(meta);
+  if (before) {
+    const merged = updateMeta(meta.id, latest => mergeMetaChanges(latest, before, meta));
+    for (const key of Object.keys(meta)) delete meta[key];
+    Object.assign(meta, merged);
+  } else {
+    if (fs.existsSync(metaPath(meta.id))) throw new Error('拒绝无来源快照覆盖已有项目');
+    fs.mkdirSync(projDir(meta.id), { recursive: true });
+    persistMeta(meta);
+  }
+  metaSnapshots.set(meta, JSON.parse(JSON.stringify(meta)));
+  // 项目记录过的视频路径登记进 /api/media 白名单(meta 是本进程内唯一可信来源;
+  // 新建/重连/下载完成后都会途经这里, 保证创建后立刻可播, 不用等 meta 扫描缓存过期)
+  if (meta.video && meta.video.path) MEDIA_ALLOW.add(mediaKey(meta.video.path));
+}
+function mergeMetaChanges(latest, before, after) {
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (JSON.stringify(before[key]) === JSON.stringify(after[key])) continue;
+    if (!Object.hasOwn(after, key)) { delete latest[key]; continue; }
+    if (before[key] && after[key] && latest[key] && typeof after[key] === 'object'
+        && !Array.isArray(after[key]) && !Array.isArray(before[key])) {
+      mergeMetaChanges(latest[key], before[key], after[key]);
+    } else latest[key] = after[key];
+  }
+}
+function persistMeta(meta) {
+  const tmp = metaPath(meta.id) + '.' + crypto.randomUUID() + '.tmp';
+  try { fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), { flag: 'wx' }); fs.renameSync(tmp, metaPath(meta.id)); }
+  finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
+}
+// 同步读取最新状态并提交字段变更，无 await，因而在本服务中具备串行原子语义。
+function updateMeta(id, change) {
+  const latest = readMeta(id);
+  if (!latest) throw new Error('项目不存在');
+  const result = change(latest);
+  if (result && typeof result.then === 'function') throw new Error('元数据更新不能跨异步等待');
+  persistMeta(latest);
+  return latest;
+}
+function touchMeta(meta) { meta.modifiedAt = new Date().toISOString(); writeMeta(meta); }
+
+function coverSource(meta) {
+  const thumbnail = projectThumbnailUrl(meta.source?.thumbnail);
+  const video = meta.video?.path || '';
+  return { thumbnail, video, key: thumbnail || video };
+}
+
+function projectCoverFile(meta, source = coverSource(meta)) {
+  const cover = meta.cover;
+  if (!cover || !['cover.png', 'cover.jpg'].includes(cover.file)) return null;
+  if ((cover.thumbnail || '') !== source.thumbnail || (cover.video && cover.video !== source.video)) return null;
+  const file = safeProjectFile(meta.id, cover.file);
+  try { return file && fs.lstatSync(file).isFile() ? file : null; }
+  catch { return null; }
+}
+
+function canMakeProjectCover(meta, source = coverSource(meta)) {
+  if (source.thumbnail || projectCoverFile(meta, source)) return true;
+  try {
+    return VIDEO_EXTS.includes(path.extname(source.video).toLowerCase()) && fs.statSync(source.video).isFile();
+  } catch { return false; }
+}
+
+/* 同一稿件的预览与导出共享一次转换，只有有效结果才更新封面元数据。 */
+async function ensureProjectCover(meta) {
+  const { id } = meta;
+  const source = coverSource(meta);
+  const cached = projectCoverFile(meta, source);
+  if (cached && path.extname(cached) === '.png') return cached;
+  if (!canMakeProjectCover(meta, source)) return null;
+  const active = coverJobs.get(id);
+  if (active) {
+    if (active.key === source.key) return active.task;
+    await active.task.catch(() => {});
+    const latest = readMeta(id);
+    return latest ? ensureProjectCover(latest) : null;
+  }
+  const task = (async () => {
+    const tmp = path.join(projDir(id), 'cover-' + crypto.randomUUID() + '.tmp');
+    const out = path.join(projDir(id), 'cover.png');
+    const remote = source.thumbnail ? await fetchProjectThumbnail(source.thumbnail) : null;
+    checkAsrOwner(id);
+    const fromVideo = !remote && !cached;
+    const input = remote ? ['-f', remote.format, '-i', 'pipe:0'] :
+      fromVideo ? ['-ss', '0', '-i', source.video] : ['-f', 'jpeg_pipe', '-i', cached];
+    try {
+      await new Promise((resolve, reject) => {
+        const proc = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe',
+          '-max_pixels', '20000000', '-threads', '1', ...input, '-map', '0:v:0',
+          ...(fromVideo ? ['-filter_threads', '1', '-vf', 'scale=640:-2'] : []),
+          '-frames:v', '1', '-threads', '1', '-c:v', 'png', '-f', 'image2', '-update', '1', '-y', tmp],
+        { windowsHide: true, stdio: [remote ? 'pipe' : 'ignore', 'ignore', 'ignore'] });
+        trackProjProc(id, proc);
+        const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 30000);
+        proc.once('error', () => { clearTimeout(timer); reject(new Error('无法启动 FFmpeg 生成封面')); });
+        proc.once('close', code => {
+          clearTimeout(timer);
+          if (code === 0 && fs.existsSync(tmp)) resolve();
+          else reject(new Error('生成 PNG 封面失败'));
+        });
+        if (remote) { proc.stdin.on('error', () => {}); proc.stdin.end(remote.bytes); }
+      });
+      checkAsrOwner(id);
+      const latest = readMeta(id);
+      if (!latest || coverSource(latest).key !== source.key) return null;
+      fs.renameSync(tmp, out);
+      updateMeta(id, current => {
+        current.cover = { file: 'cover.png', generatedAt: new Date().toISOString(),
+          ...(source.thumbnail ? { thumbnail: source.thumbnail } : { video: source.video }) };
+      });
+      return out;
+    } finally {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
+  })().finally(() => coverJobs.delete(id));
+  coverJobs.set(id, { key: source.key, task });
+  return task;
+}
+
+/** 峰值包络是否覆盖了整段音频。
+ *
+ *  2026-10-26 修：旧分桶把 `inSr/rate` 用浮点除法算成 160.00000000000003，实际每桶
+ *  取了 161 个采样，包络整体短 1/161。前端按 `rate` 换算时间，于是波形越往后越提前、
+ *  片尾约 1/161 的时长没有波形（45 分钟 ≈ 17 秒）。`peaks.bin` 本身没有时长字段，
+ *  这里用同一项目 `audio.wav` 的采样数校验；短了就不算就绪，让打开项目时自动重提取。
+ *
+ *  只和 audio.wav 比，不和视频时长比：音轨本来就比视频短时，包络只覆盖音轨是正确的，
+ *  不能因此反复重算。没有 audio.bytes 时按 audio.file 实际大小兜底；连文件都读不到
+ *  的旧项目无法判断，按就绪处理（避免误触发）。 */
+function peaksCoversAudio(meta, pkPath) {
+  if (!meta.peaks || !pkPath) return false;
+  const rate = Number(meta.peaks.rate) || 100;
+  const ch = Number(meta.peaks.ch) === 1 ? 1 : 2;
+  let peakBytes = Number(meta.peaks.bytes) || 0;
+  if (!peakBytes) { try { peakBytes = fs.statSync(pkPath).size; } catch { return false; } }
+  let audioBytes = Number(meta.audio && meta.audio.bytes) || 0;
+  if (!audioBytes && meta.audio && meta.audio.file) {
+    const auPath = safeProjectFile(meta.id, meta.audio.file);
+    if (auPath) { try { audioBytes = fs.statSync(auPath).size; } catch {} }
+  }
+  if (!(audioBytes > 0)) return true;                      // 无 audio.wav 字节数：不做判断
+  const audioSec = audioBytes / (AUDIO_SR * 2);            // 16k / 16bit / 单声道（WAV 头误差可忽略）
+  const covered = (peakBytes / ch) / rate;
+  // 允许 0.3% 误差：WAV 头 + 末尾不满一桶远小于它；旧 bug 固定短 0.62%。
+  const tol = Math.max(0.02, audioSec * 0.003);
+  return covered >= audioSec - tol;
+}
+
+/** 对外视图: 元数据 + 派生状态(视频是否还在/资产是否就绪/中断修正) */
+function metaView(meta) {
+  const v = Object.assign({}, meta);
+  v.playbackSource = onlinePlaybackSource(meta.playbackSource);
+  v.videoExists = !!(meta.video && meta.video.path && fs.existsSync(meta.video.path));
+  const mediaJob = videoDownloadJobs.get(meta.id);
+  if (meta.mediaFetch) v.mediaFetch = Object.assign({}, meta.mediaFetch, mediaJob ? {
+    progress: mediaJob.progress, message: mediaJob.message,
+  } : {});
+  if (v.mediaFetch && v.mediaFetch.status === 'running' && !mediaJob) {
+    v.mediaFetch = Object.assign({}, v.mediaFetch, {
+      status: 'error', error: '服务已重启，媒体下载被中断', message: '下载已中断，可重试',
+    });
+  }
   // 正在下载的项目: 视频文件还不存在, 但卡片不该显示"找不到视频"
   v.fetching = !!(meta.draft && meta.draft.status === 'running' && meta.draft.fetch && !meta.draft.sourceFetched && !v.videoExists)
     || !!(v.mediaFetch && v.mediaFetch.status === 'running');
-    // hasPeaks 必须**校验格式版本**: PEAK_VER 升级后老项目的 peaks.bin 是旧格式
-    // (单通道 abs 峰值 + 固定增益削顶), 直接拿来画还是一坨实心带。
-    // 判为 false → 走 prepare 兜底补跑重算(见 POST /api/projects/:id/prepare)。
-    // 路径一律过 safeProjectFile：meta 可能来自导入的项目包，不能直接拼
-    const pkPath = (meta.peaks && meta.peaks.file) ? safeProjectFile(meta.id, meta.peaks.file) : null;
-    v.hasPeaks = !!(pkPath && (meta.peaks.ver || 1) === PEAK_VER && fs.existsSync(pkPath)
-      && peaksCoversAudio(meta, pkPath));
-    const auPath = (meta.audio && meta.audio.file) ? safeProjectFile(meta.id, meta.audio.file) : null;
-    v.hasAudio = !!(auPath && fs.existsSync(auPath));
-    const vocPath = safeProjectFile(meta.id, (meta.vocals && meta.vocals.file) || 'vocals.wav');
-    v.hasVocals = !!(vocPath && fs.existsSync(vocPath));
-    const coverSrc = coverSource(meta);
-    const coverPath = projectCoverFile(meta, coverSrc);
-    v.coverAvailable = canMakeProjectCover(meta, coverSrc);
-    if (!coverSrc.thumbnail && !coverPath && v.coverAvailable && coverJobs.size < 2) ensureProjectCover(meta).catch(() => {});
-    v.cover = coverPath
-      ? `/api/projects/${encodeURIComponent(meta.id)}/cover?v=${encodeURIComponent(String(meta.cover.generatedAt || ''))}` : '';
-    if (v.prepare && v.prepare.status === 'running' && !prepareJobs.has(meta.id)) {
-      v.prepare.status = 'error';
-      v.prepare.error = '服务已重启，提取被中断';
-    }
-    // 初稿: 处于 prepare 阶段时记在 pendingAsr, 之后的阶段记在 draftJobs —— 两者都没有才算意外中断
-    if (v.draft && v.draft.status === 'running' && !draftJobs.has(meta.id) && !pendingAsr.has(meta.id)) {
-      v.draft = Object.assign({}, v.draft, { status: 'error', error: '服务已重启，处理被中断' });
-    }
-    return v;
+  // hasPeaks 必须**校验格式版本**: PEAK_VER 升级后老项目的 peaks.bin 是旧格式
+  // (单通道 abs 峰值 + 固定增益削顶), 直接拿来画还是一坨实心带。
+  // 判为 false → 走 prepare 兜底补跑重算(见 POST /api/projects/:id/prepare)。
+  // 路径一律过 safeProjectFile：meta 可能来自导入的项目包，不能直接拼
+  const pkPath = (meta.peaks && meta.peaks.file) ? safeProjectFile(meta.id, meta.peaks.file) : null;
+  v.hasPeaks = !!(pkPath && (meta.peaks.ver || 1) === PEAK_VER && fs.existsSync(pkPath)
+    && peaksCoversAudio(meta, pkPath));
+  const auPath = (meta.audio && meta.audio.file) ? safeProjectFile(meta.id, meta.audio.file) : null;
+  v.hasAudio = !!(auPath && fs.existsSync(auPath));
+  const vocPath = safeProjectFile(meta.id, (meta.vocals && meta.vocals.file) || 'vocals.wav');
+  v.hasVocals = !!(vocPath && fs.existsSync(vocPath));
+  const coverSrc = coverSource(meta);
+  const coverPath = projectCoverFile(meta, coverSrc);
+  v.coverAvailable = canMakeProjectCover(meta, coverSrc);
+  if (!coverSrc.thumbnail && !coverPath && v.coverAvailable && coverJobs.size < 2) ensureProjectCover(meta).catch(() => {});
+  v.cover = coverPath
+    ? `/api/projects/${encodeURIComponent(meta.id)}/cover?v=${encodeURIComponent(String(meta.cover.generatedAt || ''))}` : '';
+  if (v.prepare && v.prepare.status === 'running' && !prepareJobs.has(meta.id)) {
+    v.prepare.status = 'error';
+    v.prepare.error = '服务已重启，提取被中断';
   }
+  // 初稿: 处于 prepare 阶段时记在 pendingAsr, 之后的阶段记在 draftJobs —— 两者都没有才算意外中断
+  if (v.draft && v.draft.status === 'running' && !draftJobs.has(meta.id) && !pendingAsr.has(meta.id)) {
+    v.draft = Object.assign({}, v.draft, { status: 'error', error: '服务已重启，处理被中断' });
+  }
+  return v;
+}
 
-  /** 读满请求体后调用 cb。回调在 **http 请求异步阶段**执行, createServer 的 try/catch 管不到它 ——
-   *  回调里一抛异常, 请求就会永久悬着(前端 fetch 永不 settle, 表现成"按钮点了没反应"),
-   *  只有全局 uncaughtException 记一条日志。实测踩过: resolveRerecogModel 里一个 ReferenceError
-   *  让「选区重新识别」按钮 100% 点不动、连报错提示都没有。
-   *  所以这里就地兜住: 抛了就回 500(带原因), 已发过响应则收尾, 绝不让请求悬着。 */
-  function readBody(req, res, limit, cb) {
-    const chunks = []; let size = 0, dead = false;
-    const done = (err, body) => {
-      if (dead) return;
-      dead = true;
-      chunks.length = 0;
-      if (req.aborted || res.destroyed || res.writableEnded) return;
-      if (err) return sendJson(res, err.statusCode || 400, { error: err.message });
-      return invokeRequest(req, res, () => cb(null, body));
-    };
-    req.on('data', c => {
-      if (dead) return;
-      size += c.length;
-      if (size > limit) { done(Object.assign(new Error('请求体超过上限'), { statusCode: 413 })); req.resume(); return; }
-      chunks.push(c);
-    });
-    req.on('error', () => done(new Error('request body 读取失败')));
-    req.on('aborted', () => { dead = true; chunks.length = 0; });
-    res.on('close', () => { if (!res.writableEnded) { dead = true; chunks.length = 0; } });
-    req.on('end', () => done(null, Buffer.concat(chunks)));
-  }
-  /** 后台提取: 一次 ffmpeg 同时产出 audio.wav 与 peaks 原始 PCM(asplit), 全部临时文件成功后原子改名
-   *  mode='denoise'(默认): 音频走 afftdn 降噪(内置滤镜, 无需外部模型)后再保存;
-   *  mode='raw': 直接抽视频原声, 不做任何处理。
-   *  audio.wav 是 ASR(初稿/whisper.cpp/重新识别)与"降噪模式播放"的唯一输入,
-   *  模式记录在 meta.audio.mode, 可在编辑器工具栏切换后「重新生成音频」重建。 */
-  /* ─────────── 下载初稿流水线（bilibili / YouTube → 下载进项目目录 → 接着跑初稿） ───────────
+/** 读满请求体后调用 cb。回调在 **http 请求异步阶段**执行, createServer 的 try/catch 管不到它 ——
+ *  回调里一抛异常, 请求就会永久悬着(前端 fetch 永不 settle, 表现成"按钮点了没反应"),
+ *  只有全局 uncaughtException 记一条日志。实测踩过: resolveRerecogModel 里一个 ReferenceError
+ *  让「选区重新识别」按钮 100% 点不动、连报错提示都没有。
+ *  所以这里就地兜住: 抛了就回 500(带原因), 已发过响应则收尾, 绝不让请求悬着。 */
+function readBody(req, res, limit, cb) {
+  const chunks = []; let size = 0, dead = false;
+  const done = (err, body) => {
+    if (dead) return;
+    dead = true;
+    chunks.length = 0;
+    if (req.aborted || res.destroyed || res.writableEnded) return;
+    if (err) return sendJson(res, err.statusCode || 400, { error: err.message });
+    return invokeRequest(req, res, () => cb(null, body));
+  };
+  req.on('data', c => {
+    if (dead) return;
+    size += c.length;
+    if (size > limit) { done(Object.assign(new Error('请求体超过上限'), { statusCode: 413 })); req.resume(); return; }
+    chunks.push(c);
+  });
+  req.on('error', () => done(new Error('request body 读取失败')));
+  req.on('aborted', () => { dead = true; chunks.length = 0; });
+  res.on('close', () => { if (!res.writableEnded) { dead = true; chunks.length = 0; } });
+  req.on('end', () => done(null, Buffer.concat(chunks)));
+}
+/** 后台提取: 一次 ffmpeg 同时产出 audio.wav 与 peaks 原始 PCM(asplit), 全部临时文件成功后原子改名
+ *  mode='denoise'(默认): 音频走 afftdn 降噪(内置滤镜, 无需外部模型)后再保存;
+ *  mode='raw': 直接抽视频原声, 不做任何处理。
+ *  audio.wav 是 ASR(初稿/whisper.cpp/重新识别)与"降噪模式播放"的唯一输入,
+ *  模式记录在 meta.audio.mode, 可在编辑器工具栏切换后「重新生成音频」重建。 */
+/* ─────────── 下载初稿流水线（bilibili / YouTube → 下载进项目目录 → 接着跑初稿） ───────────
  * 设计: 用户在"新建项目"里填链接 → 服务端先建项目(卡片立刻可见, 阶段=下载中) →
  *       后台跑 asr/fetch/fetch_cli.py（逐行 JSON 进度, 与 asr/*.py 同一协议）→
  *       下完把 meta.video 指向项目内 video/ 里的文件 + 写 meta.source(给 LLM 分角色用) →
@@ -5753,25 +5842,12 @@ let desktopBiliLoginState;
  *  后来确实出现了"按项目反查下载进程"的需求: 删除项目时必须先杀掉它 —— 那份登记
  *  现在由 projProcs 承担(见其定义处注释), 这里不再另设。) */
 
-/** 读 fetch 设置。顺带做两件事：
- *  ① 旧版的**明文** Cookie（fetch.biliCookie）迁成密文（fetch.biliCookieEnc）并清掉明文字段；
- *  ② 解密后的明文只放在内存（__biliCookiePlain），**不回传前端、不进日志**。 */
+/** 解密后的 Cookie 只在内存使用，不回传前端、不进日志。 */
 function fetchSettings() {
   let f = {};
   try { f = readAsrSettings().fetch || {}; } catch { return {}; }
   // 只贴了值的（没有 `SESSDATA=` 前缀）在**读的时候就补上**：这样键名回显、下载、登录检测三处口径一致
   const plainLegacy = normalizeBiliCookie(String(f.biliCookie || ''));
-  if (plainLegacy) {
-    let enc = '';
-    try { enc = secretStore.encrypt(plainLegacy); } catch (e) { console.error('[fetch] Cookie 加密失败:', e && e.message); }
-    if (enc) {
-      try {
-        patchFetchSettings({ biliCookie: '', biliCookieEnc: enc, biliCookieSavedAt: f.biliCookieSavedAt || new Date().toISOString() });
-        f = Object.assign({}, f, { biliCookie: '', biliCookieEnc: enc });
-        console.log('[fetch] bilibili Cookie 已从明文迁移为密文（' + secretStore.backend() + '）');
-      } catch (e) { console.error('[fetch] Cookie 迁移写盘失败:', e && e.message); }
-    }
-  }
   let plain = plainLegacy;
   if (!plain && f.biliCookieEnc) {
     try { plain = normalizeBiliCookie(secretStore.decrypt(String(f.biliCookieEnc))); }
@@ -5812,7 +5888,7 @@ function fetchPublicSettings() {
     biliCookieKeys: keys.slice(0, 12),
     biliCookieSavedAt: f.biliCookieSavedAt || '',
     biliCookieEnc: !!f.biliCookieEnc,                 // 磁盘上是密文（不是明文躺着）
-    cookieBackend: secretStore.backend(),             // dpapi = 系统级加密 / aes = 本机混淆
+    cookieBackend: secretStore.backend(),
     ready: fetchReady(),
   };
 }
@@ -6526,5690 +6602,5690 @@ async function startFetchJob(id, opts) {
  * 改档位时要同时改 HTML —— 以前这里还有一份 FETCH_QUALITY_CHOICES 数组, 无人引用已删。 */
 
 function startPrepare(id, videoPath, mode) {
-    const denoise = mode !== 'raw';
-    if (prepareJobs.has(id)) return;
-    const meta = readMeta(id);
-    if (!meta) return;
-    prepareJobs.add(id);
-    meta.prepare = { status: 'running', startedAt: new Date().toISOString(), error: null };
-    writeMeta(meta);
-    console.log('[project] prepare 开始:', id, videoPath, denoise ? '(降噪)' : '(原声)');
+  const denoise = mode !== 'raw';
+  if (prepareJobs.has(id)) return;
+  const meta = readMeta(id);
+  if (!meta) return;
+  prepareJobs.add(id);
+  meta.prepare = { status: 'running', startedAt: new Date().toISOString(), error: null };
+  writeMeta(meta);
+  console.log('[project] prepare 开始:', id, videoPath, denoise ? '(降噪)' : '(原声)');
 
-    probeDuration(videoPath, (duration) => {
-      if (!(duration > 0)) return finishPrepare(id, new Error('无法探测视频时长(ffprobe 失败或文件不可读)'));
-      const wavTmp = path.join(projDir(id), 'audio.wav.tmp');
-      const pcmTmp = path.join(projDir(id), 'peaks.pcm.tmp');
-      const wavOut = path.join(projDir(id), 'audio.wav');
-      const peaksOut = path.join(projDir(id), 'peaks.bin');
-      const args = ['-hide_banner', '-vn', '-i', videoPath,
-        // afftdn: nr=降噪量(dB) nf=噪声底(dB) tn=自适应噪声跟踪 —— 参数温和, 压底噪而不伤语音清晰度
-        '-filter_complex', denoise
-          ? `[0:a]aformat=sample_rates=${AUDIO_SR}:channel_layouts=mono,afftdn=nr=12:nf=-25:tn=1,asplit=2[a1][a2]`
-          : `[0:a]aformat=sample_rates=${AUDIO_SR}:channel_layouts=mono,asplit=2[a1][a2]`,
-        '-map', '[a1]', '-c:a', 'pcm_s16le', '-f', 'wav', '-y', wavTmp,
-        '-map', '[a2]', '-f', 's16le', pcmTmp];
-      const proc = spawn(FFMPEG, args, { windowsHide: true });
-      trackProjProc(id, proc);   // 提取音频/波形要往项目目录写 tmp 文件, 删除项目前必须能停掉它
-      let stderr = '';
-      proc.stderr.on('data', d => { if (stderr.length < 4000) stderr += d; });
-      const cleanup = () => { for (const f of [wavTmp, pcmTmp]) fs.unlink(f, () => {}); };
-      const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 30 * 60 * 1000);
-      proc.on('error', (e) => { clearTimeout(timer); cleanup(); finishPrepare(id, new Error('ffmpeg 不可用: ' + e.message)); });
-      proc.on('close', (code) => {
-        clearTimeout(timer);
-        if (code !== 0) {
-          cleanup();
-          const noAudio = /matches no streams|does not contain any stream|Output file #0 does not contain any stream|Output file is empty/i.test(stderr);
-          return finishPrepare(id, new Error(noAudio ? '该视频没有音轨，无法提取音频与波形' : ('ffmpeg 失败: ' + stderr.slice(-200))));
-        }
-        // peaks.pcm.tmp (s16le mono AUDIO_SR) → min/max 分桶包络
-        // 复用 attachPeakCollector(与 /api/peaks 同一份实现): 旧代码在这里另抄了一份
-        // 分桶逻辑, 两处各自演化 → 固定增益/sqrt 的削顶 bug 要改两遍, 极易漏。
-        const rate = 100;
-        const rs = fs.createReadStream(pcmTmp);
-        const collect = attachPeakCollector(rs, duration, rate, AUDIO_SR);
-        rs.on('error', () => { cleanup(); finishPrepare(id, new Error('波形数据读取失败')); });
-        rs.on('end', () => {
-          const r = collect(0, '');
-          const bytes = r.buf.length;
-          try {
-            fs.writeFileSync(path.join(projDir(id), 'peaks.bin.tmp'), r.buf);
-            fs.renameSync(path.join(projDir(id), 'peaks.bin.tmp'), peaksOut);
-            fs.renameSync(wavTmp, wavOut);
-          } catch (e) { return finishPrepare(id, new Error('保存音频/波形失败: ' + e.message)); }
-          cleanup();   // 成功分支也要清: peaks.pcm.tmp 是原始 PCM(≈32KB/秒音频),
-                       // 漏删会让每个项目长期白占一份与音频等大的临时文件
-          // statSync 单独兜底: 它若抛错(磁盘瞬断等), prepareJobs 会永久留着 id →
-          // 之后所有 prepare 请求全被 409 挡住。宁可 audioBytes 记 0, 也要让状态收尾。
-          let audioBytes = 0;
-          try { audioBytes = fs.statSync(wavOut).size; } catch {}
-          finishPrepare(id, null, { duration, peaksBytes: bytes, audioBytes, rate, mode: denoise ? 'denoise' : 'raw' });
-        });
+  probeDuration(videoPath, (duration) => {
+    if (!(duration > 0)) return finishPrepare(id, new Error('无法探测视频时长(ffprobe 失败或文件不可读)'));
+    const wavTmp = path.join(projDir(id), 'audio.wav.tmp');
+    const pcmTmp = path.join(projDir(id), 'peaks.pcm.tmp');
+    const wavOut = path.join(projDir(id), 'audio.wav');
+    const peaksOut = path.join(projDir(id), 'peaks.bin');
+    const args = ['-hide_banner', '-vn', '-i', videoPath,
+      // afftdn: nr=降噪量(dB) nf=噪声底(dB) tn=自适应噪声跟踪 —— 参数温和, 压底噪而不伤语音清晰度
+      '-filter_complex', denoise
+        ? `[0:a]aformat=sample_rates=${AUDIO_SR}:channel_layouts=mono,afftdn=nr=12:nf=-25:tn=1,asplit=2[a1][a2]`
+        : `[0:a]aformat=sample_rates=${AUDIO_SR}:channel_layouts=mono,asplit=2[a1][a2]`,
+      '-map', '[a1]', '-c:a', 'pcm_s16le', '-f', 'wav', '-y', wavTmp,
+      '-map', '[a2]', '-f', 's16le', pcmTmp];
+    const proc = spawn(FFMPEG, args, { windowsHide: true });
+    trackProjProc(id, proc);   // 提取音频/波形要往项目目录写 tmp 文件, 删除项目前必须能停掉它
+    let stderr = '';
+    proc.stderr.on('data', d => { if (stderr.length < 4000) stderr += d; });
+    const cleanup = () => { for (const f of [wavTmp, pcmTmp]) fs.unlink(f, () => {}); };
+    const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 30 * 60 * 1000);
+    proc.on('error', (e) => { clearTimeout(timer); cleanup(); finishPrepare(id, new Error('ffmpeg 不可用: ' + e.message)); });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        cleanup();
+        const noAudio = /matches no streams|does not contain any stream|Output file #0 does not contain any stream|Output file is empty/i.test(stderr);
+        return finishPrepare(id, new Error(noAudio ? '该视频没有音轨，无法提取音频与波形' : ('ffmpeg 失败: ' + stderr.slice(-200))));
+      }
+      // peaks.pcm.tmp (s16le mono AUDIO_SR) → min/max 分桶包络
+      // 复用 attachPeakCollector(与 /api/peaks 同一份实现): 旧代码在这里另抄了一份
+      // 分桶逻辑, 两处各自演化 → 固定增益/sqrt 的削顶 bug 要改两遍, 极易漏。
+      const rate = 100;
+      const rs = fs.createReadStream(pcmTmp);
+      const collect = attachPeakCollector(rs, duration, rate, AUDIO_SR);
+      rs.on('error', () => { cleanup(); finishPrepare(id, new Error('波形数据读取失败')); });
+      rs.on('end', () => {
+        const r = collect(0, '');
+        const bytes = r.buf.length;
+        try {
+          fs.writeFileSync(path.join(projDir(id), 'peaks.bin.tmp'), r.buf);
+          fs.renameSync(path.join(projDir(id), 'peaks.bin.tmp'), peaksOut);
+          fs.renameSync(wavTmp, wavOut);
+        } catch (e) { return finishPrepare(id, new Error('保存音频/波形失败: ' + e.message)); }
+        cleanup();   // 成功分支也要清: peaks.pcm.tmp 是原始 PCM(≈32KB/秒音频),
+                     // 漏删会让每个项目长期白占一份与音频等大的临时文件
+        // statSync 单独兜底: 它若抛错(磁盘瞬断等), prepareJobs 会永久留着 id →
+        // 之后所有 prepare 请求全被 409 挡住。宁可 audioBytes 记 0, 也要让状态收尾。
+        let audioBytes = 0;
+        try { audioBytes = fs.statSync(wavOut).size; } catch {}
+        finishPrepare(id, null, { duration, peaksBytes: bytes, audioBytes, rate, mode: denoise ? 'denoise' : 'raw' });
       });
     });
+  });
+}
+function finishPrepare(id, err, info) {
+  prepareJobs.delete(id);
+  const meta = readMeta(id);
+  if (!meta) return;
+  meta.prepare = Object.assign({ status: err ? 'error' : 'done', finishedAt: new Date().toISOString(), error: err ? String(err.message || err) : null }, info || {});
+  if (!err && info) {
+    if (info.audioBytes) meta.audio = { file: 'audio.wav', bytes: info.audioBytes, mode: info.mode || 'denoise' };
+    if (info.peaksBytes) meta.peaks = { file: 'peaks.bin', rate: info.rate || 100, bytes: info.peaksBytes, ver: PEAK_VER, ch: 2 };
+    if (info.duration) meta.duration = info.duration;
   }
-  function finishPrepare(id, err, info) {
-    prepareJobs.delete(id);
-    const meta = readMeta(id);
-    if (!meta) return;
-    meta.prepare = Object.assign({ status: err ? 'error' : 'done', finishedAt: new Date().toISOString(), error: err ? String(err.message || err) : null }, info || {});
-    if (!err && info) {
-      if (info.audioBytes) meta.audio = { file: 'audio.wav', bytes: info.audioBytes, mode: info.mode || 'denoise' };
-      if (info.peaksBytes) meta.peaks = { file: 'peaks.bin', rate: info.rate || 100, bytes: info.peaksBytes, ver: PEAK_VER, ch: 2 };
-      if (info.duration) meta.duration = info.duration;
-    }
-    touchMeta(meta);
-    console.log('[project] prepare', err ? ('失败: ' + err.message) : ('完成: ' + id), info || '');
+  touchMeta(meta);
+  console.log('[project] prepare', err ? ('失败: ' + err.message) : ('完成: ' + id), info || '');
 
-    // 初稿流水线: 音频/波形就绪后接着跑语音识别
-    if (pendingAsr.has(id)) {
-      const w = pendingAsr.get(id);
-      pendingAsr.delete(id);
-      if (err) finishDraft(id, new Error('音频提取失败: ' + String(err.message || err)));
-      else safeDraftStep(id, () => startDraftAsr(id, !!w.wordLevel, !!w.align));
-    }
-  }
-
-  /** Heartbeats prove communication, not model advancement; never synthesize percent. */
-  function diarizeProgressView(detail, now = Date.now()) {
-    const clock = sec => {
-      const n = Math.max(0, Math.floor(sec));
-      return Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0');
-    };
-    const elapsedSec = Math.max(0, Math.floor((now - detail.startedAt) / 1000));
-    const progressAgeSec = Math.max(0, Math.floor((now - detail.lastProgressAt) / 1000));
-    const reportAgeSec = detail.lastWorkerAt ? Math.max(0, Math.floor((now - detail.lastWorkerAt) / 1000)) : null;
-    const parts = [detail.msg || '等待分离进程启动…'];
-    if (detail.provider) parts.push('推理配置 ' + detail.provider.toUpperCase());
-    if (detail.durationSec > 0) parts.push('音频 ' + clock(detail.durationSec));
-    if (detail.total > 0) parts.push('模型分块 ' + detail.done + '/' + detail.total
-      + '（' + Math.floor(detail.done * 100 / detail.total) + '%）');
-    parts.push('分离已用 ' + clock(elapsedSec));
-    if (detail.phase === 'inference') parts.push('上次模型推进 ' + clock(progressAgeSec) + ' 前');
-    parts.push(reportAgeSec == null ? '等待工作进程首次上报' : '工作进程上报 ' + clock(reportAgeSec) + ' 前');
-    if (reportAgeSec != null && reportAgeSec >= 30) parts.push('暂未收到新状态；不能据此确认卡死');
-    return { ...detail, elapsedSec, progressAgeSec, reportAgeSec,
-      phaseElapsedSec: Math.max(0, Math.floor((now - detail.phaseStartedAt) / 1000)), message: parts.join(' · ') };
-  }
-
-  /* ═══════════ 说话人分离（后台, 跑在音频上与引擎无关） ═══════════ */
-  function runDiarize(id, wav, onProgress, speakerCount, log, ctl) {
-    const segModel = path.join(DIARIZE_DIR(), DIARIZE_MODELS[0].file);
-    const embModel = path.join(DIARIZE_DIR(), DIARIZE_MODELS[1].file);
-    const outJson = wav + '.diarize.json';
-    // 音频时长: 项目里的 audio.wav 固定是 16kHz / 16bit / 单声道 → 字节数 ÷ (16000×2)。
-    // 说话人分离**不做分片**（与识别的 25 分钟分片不同），整段一次性喂给模型，耗时随时长线性上升。
-    // 原先超时写死 30 分钟 —— 长音频（尤其 CUDA 初始化失败回退 CPU 时）会被这条定时器直接杀掉，
-    // 报出来的却是"退出码 1"，看起来像偶发故障。现在上限跟着时长走：至少 30 分钟，按 4 倍时长给，封顶 4 小时。
-    let durSec = 0;
-    try { durSec = fs.statSync(wav).size / (16000 * 2); } catch {}
-    const budgetMs = Math.max(30 * 60 * 1000, Math.min(4 * 3600 * 1000, durSec * 1000 * 4));
-    const budgetMin = Math.round(budgetMs / 60000);
-    if (log && durSec >= 1800) {
-      log('音频约 ' + Math.round(durSec / 60) + ' 分钟：说话人分离整段一次处理，超时上限 ' + budgetMin + ' 分钟');
-    }
-    return new Promise((resolve, reject) => {
-      const p = spawn(ASR_PY, [path.join(ASR_DIR, 'diarize.py'),
-        '--segmentation', segModel, '--embedding', embModel, '--audio', wav, '--out', outJson,
-      // 0 = 让聚类自己定人数（threshold 生效）; 正数 = 强制聚类数
-      '--speakers', String(Number.isFinite(speakerCount) ? Math.max(0, Math.min(20, Math.round(speakerCount))) : 0)],
-        { windowsHide: true, cwd: ASR_DIR, env: Object.assign({}, pySpawnEnv(), { SUBFABRIC_PARENT_WATCH: '1' }) });
-      trackProjProc(id, p);   // 分离进程读项目 audio.wav 且可能跑很久, 删除项目前必须能停掉它
-      if (ctl) ctl.child = p;
-      if (ctl && ctl.canceled) { try { killProc(p); } catch {} }
-      let pyErr = '', pending = '', workerError = '', timedOut = false, settled = false, lastLogs = [];
-      const startedAt = Date.now();
-      const detail = { phase: 'starting', pct: 0, msg: '等待分离进程启动…', provider: '',
-        startedAt, phaseStartedAt: startedAt, lastProgressAt: startedAt, lastWorkerAt: 0,
-        durationSec: durSec, done: null, total: null };
-      const publish = () => {
-        if (settled || (ctl && ctl.canceled)) return;
-        const view = diarizeProgressView(detail);
-        if (onProgress) onProgress(view.pct, view.message, view);
-      };
-      const heartbeat = setInterval(publish, 5000);
-      publish();
-      const timer = setTimeout(() => { timedOut = true; killProc(p); }, budgetMs);
-      const done = (fn) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        clearInterval(heartbeat);
-        if (ctl && ctl.child === p) ctl.child = null;
-        try { fs.unlinkSync(outJson); } catch {}
-        fn();
-      };
-      const consume = (line) => {
-          const tt = line.trim();
-          if (!tt.startsWith('{')) return;
-          let o; try { o = JSON.parse(tt); } catch { return; }
-          if (o.type === 'error' && o.msg) workerError = String(o.msg).slice(0, 2000);
-          if (o.type === 'progress') {
-            const now = Date.now(), phase = String(o.phase || detail.phase).slice(0, 40);
-            const pct = Number.isFinite(o.pct) ? Math.max(0, Math.min(99, o.pct)) : detail.pct;
-            const hasCount = Number.isInteger(o.done) && Number.isInteger(o.total) && o.total > 0 && o.done >= 0 && o.done <= o.total;
-            if (phase !== detail.phase || pct > detail.pct || (hasCount && o.done > (detail.done || 0))) detail.lastProgressAt = now;
-            if (phase !== detail.phase) {
-              detail.phaseStartedAt = now; detail.done = null; detail.total = null;
-              if (log) log(String(o.msg || phase));
-            }
-            Object.assign(detail, { phase, pct: Math.max(detail.pct, pct), lastWorkerAt: now, msg: String(o.msg || detail.msg).slice(0, 240) });
-            if (['cpu', 'cuda'].includes(o.provider)) detail.provider = o.provider;
-            if (Number.isFinite(o.durationSec) && o.durationSec > 0) detail.durationSec = o.durationSec;
-            if (hasCount) { detail.done = o.done; detail.total = o.total; }
-            publish();
-          }
-          // 留几行普通日志: 用的 provider(CUDA/CPU)、音频多长、内存多大 —— 出问题时靠它们定位,
-          // 而不只是拿到一个干巴巴的"退出码 1"。
-          if (o.type === 'log' && o.msg) {
-            lastLogs.push(String(o.msg));
-            if (lastLogs.length > 6) lastLogs.shift();
-            if (log) log(String(o.msg));
-          }
-      };
-      p.stderr.setEncoding('utf8');
-      p.stderr.on('data', d => {
-        const s = String(d);
-        pyErr = (pyErr + s).slice(-4000);
-        pending += s;
-        let end;
-        while ((end = pending.indexOf('\n')) >= 0) {
-          consume(pending.slice(0, end)); pending = pending.slice(end + 1);
-        }
-        if (pending.length > 65536) pending = ''; // Bound malformed native log output.
-      });
-      p.on('error', e => done(() => reject(new Error('无法启动分离进程: ' + e.message))));
-      p.on('close', c => {
-        if (settled) return;
-        if (pending.trim()) consume(pending);
-        if (ctl && ctl.canceled) {
-          return done(() => reject(Object.assign(new Error('已停止'), { name: 'AbortError' })));
-        }
-        let data = null;
-        try { data = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
-        if (c !== 0 || !data || !Array.isArray(data.regions)) {
-          const mins = Math.round((Date.now() - startedAt) / 60000);
-          const tail = lastLogs.length ? '；最后日志：' + lastLogs.slice(-3).join(' / ') : '';
-          if (timedOut) {
-            return done(() => reject(new Error('区分说话人超时：已跑 ' + mins + ' 分钟（上限 ' + budgetMin
-              + ' 分钟）—— 长音频 + CPU 推理最容易触发。看上面日志确认是否回退了 CPU，'
-              + '或在设置里关掉「区分说话人」先出稿' + tail)));
-          }
-          return done(() => reject(new Error(workerError || ('分离失败（' + asrExitHint(c)
-            + (pyErrTail(pyErr) ? '｜' + pyErrTail(pyErr) : '') + '）'))
-            + '（已跑 ' + mins + ' 分钟' + tail + '）'));
-        }
-        done(() => resolve(data));
-      });
-    });
-  }
-
-  /* ═══════════ 初稿流水线 ═══════════
-   * stage 划分: 提取音频+波形(0~28, 由 startPrepare 负责) → 语音识别(28~85)
-   *             → 生成字幕(85~100)。状态落在 meta.draft, 前端轮询进度。 */
-
-  const draftLogFile = (id) => path.join(projDir(id), 'draft.log');
-
-  function pushDraftLog(id, msg) {
-    try { fs.appendFileSync(draftLogFile(id), msg + '\n', 'utf8'); } catch {}
-  }
-
-  function setDraft(id, patch) {
-    if (deletedProjects.has(id) || agentStoppedIds.has(id)) return;
-    const meta = readMeta(id);
-    if (!meta) return;
-    meta.draft = Object.assign(
-      { status: 'running', stage: '', progress: 0, message: '', error: null },
-      meta.draft || {}, patch);
-    touchMeta(meta);
-  }
-
-  /** 杀掉某项目正在跑的识别子进程(精确跟踪, 不会误伤无关 python/whisper)。
-   *  用途: 删除项目 / 重新开始初稿时, 防止旧进程变孤儿继续烧 CPU 半小时。
-   *  云端识别没有子进程, 它是靠 AbortSignal 收手的 —— 这里一并 abort。 */
-  function killDraftProc(id) {
-    draftChunkPosts.get(id)?.controller.abort();
-    draftChunkPosts.delete(id);
-    const a = draftAborts.get(id);
-    if (a) { try { a.abort(); } catch {} draftAborts.delete(id); }
-    const p = draftProcs.get(id);
-    if (p) {
-      if (process.platform === 'win32') {
-        if (p.exitCode == null && p.signalCode == null) killProc(p);
-      } else {
-        try { if (p.pid) process.kill(-p.pid); } catch {}
-        try { p.kill('SIGKILL'); } catch {}
-      }
-      draftProcs.delete(id);
-    }
-  }
-
-  /* 项目目录里的长任务进程登记表(下载的 python、prepare 的 ffmpeg、说话人分离/选区重识别的进程)。
-   * 删除项目前必须按 id 把它们全部杀掉 —— 它们正握着项目目录里文件的写句柄, Windows 上
-   * 文件被占用时 unlink 直接 EBUSY, 整个删除会失败(实测: 下载中删项目 → 500 + 目录残留)。
-   * 与 draftProcs/draftAborts 分开: 识别链有自己的收尾语义(要往 draft 状态写结果、走 abort 信号)。 */
-  const projProcs = new Map();            // 项目 id -> Set<proc>
-  /** 杀掉一个子进程及其子孙。Windows 必须用 taskkill /T —— 只 p.kill() 会留下
-   *  下载时的 ffmpeg、对齐器内部的子进程等孤儿；用户实测退出应用后 Python 还在跑。 */
-  function killProc(proc) {
-    if (!proc) return;
-    try {
-      if (process.platform === 'win32' && proc.pid) {
-        // 刻意用原生 childProcess.spawn：kill 本身不要再进 CHILDREN，否则退出时的
-        // CHILDREN 遍历会把刚启动的 taskkill 一起杀掉，worker 反而留成孤儿。
-        childProcess.spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      } else if (proc.pid) {
-        proc.kill('SIGKILL');
-      }
-    } catch {}
-  }
-  function trackProjProc(id, proc) {
-    let set = projProcs.get(id);
-    if (!set) { set = new Set(); projProcs.set(id, set); }
-    set.add(proc);
-    const forget = () => { set.delete(proc); if (!set.size) projProcs.delete(id); };
-    proc.once('close', forget);
-    proc.once('exit', forget);
-  }
-  function killProjProcs(id) {
-    asrSvc.cancelOwner(id);
-    const set = projProcs.get(id);
-    if (!set) return;
-    projProcs.delete(id);
-    for (const p of set) killProc(p);
-  }
-  /** 应用退出时收掉**所有**项目的长任务（不只是 CHILDREN）。
-   *  对齐/说话人分离/下载/重识别都可能跑很久，退出后不能留孤儿烧 GPU。 */
-  function killAllProjProcs() {
-    for (const id of [...projProcs.keys()]) {
-      try { killProjProcs(id); } catch {}
-    }
-  }
-  function finishDraft(id, err, extra) {
-    draftJobs.delete(id);
+  // 初稿流水线: 音频/波形就绪后接着跑语音识别
+  if (pendingAsr.has(id)) {
+    const w = pendingAsr.get(id);
     pendingAsr.delete(id);
-    killDraftProc(id);
-    releaseDraftAsrSlot(id);
-    if (deletedProjects.has(id) || agentStoppedIds.has(id)) return;
-    const meta = readMeta(id);
-    if (!meta) return;
-    const d = Object.assign({ words: 0, lines: 0 }, meta.draft || {}, extra || {});
-    d.finishedAt = new Date().toISOString();
-    if (err) {
-      d.status = 'error';
-      // 保留失败时所在阶段, 不要覆盖成"失败" —— 否则卡片上的徽标会显示成「失败 · 失败」
-      d.failedStage = d.stage || '';
-      d.error = String(err.message || err);
-    } else {
-      // paused = 初稿已生成、但翻译还没做/没做完 —— **不是完毕**:
-      // 步骤条要停在「LLM翻译」、进度停在 86%，让用户一眼看出还差一步
-      d.status = (extra && extra.status) || 'done';
-      d.error = null; d.failedStage = '';
-      if (d.status === 'done') {
-        d.stage = STAGE.done; d.progress = 100;
-        if (!d.message) d.message = '初稿已生成';
-      }
-      // paused 的 stage/progress/message 由 extra 带入
-    }
-    meta.draft = d;
-    touchMeta(meta);
-    console.log('[project] draft', err ? ('失败: ' + err.message) : ('完成: ' + id));
+    if (err) finishDraft(id, new Error('音频提取失败: ' + String(err.message || err)));
+    else safeDraftStep(id, () => startDraftAsr(id, !!w.wordLevel, !!w.align));
+  }
+}
 
-    /* 初稿成功 → 若项目建的时候勾了"创建后自动处理"，接着跑
-     * 反思纠错 + 全片逐词重校对。
-     *
-     * ⚠ 必须在这里而不是流水线中间：这两步都读**已落盘**的字幕与 asr.json。
-     * ⚠ 也不能 await：finishDraft 在子进程回调链里被调用，await 会把整条链挂住。
-     *   所以丢给 runAutoPost 自己跑，失败只记日志（初稿已经好了，不该因此判失败）。 */
-    if (!err && d.status === 'done' && meta.autoPost) {
-      runAutoPost(id).catch(e => {
-        const msg = String((e && e.message) || e);
-        console.error('[autopost] ' + id + ' 失败：' + msg);
-        pushDraftLog(id, apStamp() + '[自动后处理] 失败：' + msg + '（初稿不受影响）');
-        const m2 = readMeta(id);
-        if (m2 && m2.draft) {
-          m2.draft.autoPost = { status: 'error', error: msg, finishedAt: new Date().toISOString() };
-          writeMeta(m2);
+/** Heartbeats prove communication, not model advancement; never synthesize percent. */
+function diarizeProgressView(detail, now = Date.now()) {
+  const clock = sec => {
+    const n = Math.max(0, Math.floor(sec));
+    return Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0');
+  };
+  const elapsedSec = Math.max(0, Math.floor((now - detail.startedAt) / 1000));
+  const progressAgeSec = Math.max(0, Math.floor((now - detail.lastProgressAt) / 1000));
+  const reportAgeSec = detail.lastWorkerAt ? Math.max(0, Math.floor((now - detail.lastWorkerAt) / 1000)) : null;
+  const parts = [detail.msg || '等待分离进程启动…'];
+  if (detail.provider) parts.push('推理配置 ' + detail.provider.toUpperCase());
+  if (detail.durationSec > 0) parts.push('音频 ' + clock(detail.durationSec));
+  if (detail.total > 0) parts.push('模型分块 ' + detail.done + '/' + detail.total
+    + '（' + Math.floor(detail.done * 100 / detail.total) + '%）');
+  parts.push('分离已用 ' + clock(elapsedSec));
+  if (detail.phase === 'inference') parts.push('上次模型推进 ' + clock(progressAgeSec) + ' 前');
+  parts.push(reportAgeSec == null ? '等待工作进程首次上报' : '工作进程上报 ' + clock(reportAgeSec) + ' 前');
+  if (reportAgeSec != null && reportAgeSec >= 30) parts.push('暂未收到新状态；不能据此确认卡死');
+  return { ...detail, elapsedSec, progressAgeSec, reportAgeSec,
+    phaseElapsedSec: Math.max(0, Math.floor((now - detail.phaseStartedAt) / 1000)), message: parts.join(' · ') };
+}
+
+/* ═══════════ 说话人分离（后台, 跑在音频上与引擎无关） ═══════════ */
+function runDiarize(id, wav, onProgress, speakerCount, log, ctl) {
+  const segModel = path.join(DIARIZE_DIR(), DIARIZE_MODELS[0].file);
+  const embModel = path.join(DIARIZE_DIR(), DIARIZE_MODELS[1].file);
+  const outJson = wav + '.diarize.json';
+  // 音频时长: 项目里的 audio.wav 固定是 16kHz / 16bit / 单声道 → 字节数 ÷ (16000×2)。
+  // 说话人分离**不做分片**（与识别的 25 分钟分片不同），整段一次性喂给模型，耗时随时长线性上升。
+  // 原先超时写死 30 分钟 —— 长音频（尤其 CUDA 初始化失败回退 CPU 时）会被这条定时器直接杀掉，
+  // 报出来的却是"退出码 1"，看起来像偶发故障。现在上限跟着时长走：至少 30 分钟，按 4 倍时长给，封顶 4 小时。
+  let durSec = 0;
+  try { durSec = fs.statSync(wav).size / (16000 * 2); } catch {}
+  const budgetMs = Math.max(30 * 60 * 1000, Math.min(4 * 3600 * 1000, durSec * 1000 * 4));
+  const budgetMin = Math.round(budgetMs / 60000);
+  if (log && durSec >= 1800) {
+    log('音频约 ' + Math.round(durSec / 60) + ' 分钟：说话人分离整段一次处理，超时上限 ' + budgetMin + ' 分钟');
+  }
+  return new Promise((resolve, reject) => {
+    const p = spawn(ASR_PY, [path.join(ASR_DIR, 'diarize.py'),
+      '--segmentation', segModel, '--embedding', embModel, '--audio', wav, '--out', outJson,
+    // 0 = 让聚类自己定人数（threshold 生效）; 正数 = 强制聚类数
+    '--speakers', String(Number.isFinite(speakerCount) ? Math.max(0, Math.min(20, Math.round(speakerCount))) : 0)],
+      { windowsHide: true, cwd: ASR_DIR, env: Object.assign({}, pySpawnEnv(), { SUBFABRIC_PARENT_WATCH: '1' }) });
+    trackProjProc(id, p);   // 分离进程读项目 audio.wav 且可能跑很久, 删除项目前必须能停掉它
+    if (ctl) ctl.child = p;
+    if (ctl && ctl.canceled) { try { killProc(p); } catch {} }
+    let pyErr = '', pending = '', workerError = '', timedOut = false, settled = false, lastLogs = [];
+    const startedAt = Date.now();
+    const detail = { phase: 'starting', pct: 0, msg: '等待分离进程启动…', provider: '',
+      startedAt, phaseStartedAt: startedAt, lastProgressAt: startedAt, lastWorkerAt: 0,
+      durationSec: durSec, done: null, total: null };
+    const publish = () => {
+      if (settled || (ctl && ctl.canceled)) return;
+      const view = diarizeProgressView(detail);
+      if (onProgress) onProgress(view.pct, view.message, view);
+    };
+    const heartbeat = setInterval(publish, 5000);
+    publish();
+    const timer = setTimeout(() => { timedOut = true; killProc(p); }, budgetMs);
+    const done = (fn) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(heartbeat);
+      if (ctl && ctl.child === p) ctl.child = null;
+      try { fs.unlinkSync(outJson); } catch {}
+      fn();
+    };
+    const consume = (line) => {
+        const tt = line.trim();
+        if (!tt.startsWith('{')) return;
+        let o; try { o = JSON.parse(tt); } catch { return; }
+        if (o.type === 'error' && o.msg) workerError = String(o.msg).slice(0, 2000);
+        if (o.type === 'progress') {
+          const now = Date.now(), phase = String(o.phase || detail.phase).slice(0, 40);
+          const pct = Number.isFinite(o.pct) ? Math.max(0, Math.min(99, o.pct)) : detail.pct;
+          const hasCount = Number.isInteger(o.done) && Number.isInteger(o.total) && o.total > 0 && o.done >= 0 && o.done <= o.total;
+          if (phase !== detail.phase || pct > detail.pct || (hasCount && o.done > (detail.done || 0))) detail.lastProgressAt = now;
+          if (phase !== detail.phase) {
+            detail.phaseStartedAt = now; detail.done = null; detail.total = null;
+            if (log) log(String(o.msg || phase));
+          }
+          Object.assign(detail, { phase, pct: Math.max(detail.pct, pct), lastWorkerAt: now, msg: String(o.msg || detail.msg).slice(0, 240) });
+          if (['cpu', 'cuda'].includes(o.provider)) detail.provider = o.provider;
+          if (Number.isFinite(o.durationSec) && o.durationSec > 0) detail.durationSec = o.durationSec;
+          if (hasCount) { detail.done = o.done; detail.total = o.total; }
+          publish();
         }
-      });
-    }
-  }
-
-  /** 秒 → ASS 时间 H:MM:SS.cc。
-   *  必须与 main.py 的 format_time 一致: 先整体 round 到厘秒再拆分。
-   *  若先拆分再对小数位 round, 0.995~0.999 会进位溢出成 3 位小数 → ASS 解析失败。 */
-  function fmtAssTime(sec) {
-    let cs = Math.round(Math.max(0, sec) * 100);
-    const h = Math.floor(cs / 360000); cs -= h * 360000;
-    const m = Math.floor(cs / 6000); cs -= m * 6000;
-    const s = Math.floor(cs / 100); cs -= s * 100;
-    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
-  }
-
-  /** ASS 时间 'H:MM:SS.cc' → 秒。解析不出来返回 NaN（调用方必须判，别把 NaN 当 0） */
-  function assTimeToSec(s) {
-    const m = /^(\d+):(\d+):([\d.]+)$/.exec(String(s == null ? '' : s).trim());
-    return m ? (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]) : NaN;
-  }
-
-  function fmtSrtTime(sec) {
-    const t = Math.max(0, sec);
-    const h = Math.floor(t / 3600);
-    const m = Math.floor((t % 3600) / 60);
-    const s = Math.floor(t % 60);
-    const ms = Math.round((t - Math.floor(t)) * 1000);
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(Math.min(999, ms)).padStart(3, '0')}`;
-  }
-
-  /** '#RRGGBB' → ASS 的 '&HAABBGGRR'(BGR 顺序), 认不出来时返回 default。
-   *  与 main.py 的 hex_to_ass_bgr 保持一致, 两边生成的样式头必须同色。 */
-  function hexToAssBgr(color, def) {
-    const s = String(color == null ? '' : color).trim().replace(/^#/, '');
-    if (!/^[0-9A-Fa-f]{6}$/.test(s)) return def;
-    const r = s.slice(0, 2), g = s.slice(2, 4), b = s.slice(4, 6);
-    return `&H00${b.toUpperCase()}${g.toUpperCase()}${r.toUpperCase()}`;
-  }
-
-  /** ASR 置信度 → ASS 的 Script Info 注释（编辑器据此在列表里标"需复核"）。
-   *  与逐词高亮色同一套元数据约定（见 ass.js 的 getScriptInfoComment），
-   *  其它 ASS 播放器会忽略 `;` 开头的注释，所以对成品字幕没有任何影响。
-   *  格式: `行号:分数:最差词下标` 逗号分隔；没有置信度数据（其它识别引擎）就返回空串。 */
-  /** 把「分句前」每个 segment 的 confidence 搬到「分句后」的 segment 上。
-   *
-   *  为什么需要：语义分句（reseg）是"给同一串词补标点 → 重新切句"，
-   *  reseg.js 的 groupsToSegments() 只产出 start/end/text/words，会丢掉 confidence，
-   *  于是 asr.json 分句后就没有逐句置信度、ASS 注释也写不出来（实测踩过）。
-   *
-   *  按**时间重叠加权**而不是词序号：实测 reseg 会在句间挪词（27/11 → 28/10），
-   *  按序号会错位；时间区间是稳的，重叠多少就贡献多少。
-   *  句被切开 → 两边各拿一部分；被合并 → 按区间长短加权。
-   */
-  function carryConfidence(oldSegs, newSegs) {
-    const src = (oldSegs || []).filter(s => s && s.confidence
-      && typeof s.confidence.score === 'number' && Number.isFinite(s.confidence.score));
-    if (!src.length) return 0;
-    let n = 0;
-    for (const seg of (newSegs || [])) {
-      if (!seg || !(seg.end > seg.start)) continue;
-      let wsum = 0, ssum = 0, best = null, bestOv = 0;
-      for (const o of src) {
-        const ov = Math.min(seg.end, o.end) - Math.max(seg.start, o.start);
-        if (ov <= 0) continue;
-        wsum += ov;
-        ssum += ov * o.confidence.score;
-        if (ov > bestOv) { bestOv = ov; best = o; }
+        // 留几行普通日志: 用的 provider(CUDA/CPU)、音频多长、内存多大 —— 出问题时靠它们定位,
+        // 而不只是拿到一个干巴巴的"退出码 1"。
+        if (o.type === 'log' && o.msg) {
+          lastLogs.push(String(o.msg));
+          if (lastLogs.length > 6) lastLogs.shift();
+          if (log) log(String(o.msg));
+        }
+    };
+    p.stderr.setEncoding('utf8');
+    p.stderr.on('data', d => {
+      const s = String(d);
+      pyErr = (pyErr + s).slice(-4000);
+      pending += s;
+      let end;
+      while ((end = pending.indexOf('\n')) >= 0) {
+        consume(pending.slice(0, end)); pending = pending.slice(end + 1);
       }
-      if (!best) continue;                       // 完全没重叠（理论上不该发生）
-      const score = wsum > 0 ? ssum / wsum : best.confidence.score;
-      seg.confidence = {
-        score: Math.round(Math.max(0, Math.min(1, score)) * 1000) / 1000,
-        // 0.60 与 asr/confidence.py 的 LOW_CONFIDENCE、前端 LOW_CONFIDENCE_UI 同一口径
-        low: score < 0.60,
-        // 最可疑词的下标只在**整句直接沿用**时才有意义；被切/并过的句子不编造
-        worstWord: (bestOv >= (seg.end - seg.start) - 0.02) ? (best.confidence.worstWord ?? null) : null,
-        from: 'carry',                            // 标记来源，便于排查
-        parts: best.confidence.parts || null,
-      };
-      n++;
-    }
-    return n;
-  }
+      if (pending.length > 65536) pending = ''; // Bound malformed native log output.
+    });
+    p.on('error', e => done(() => reject(new Error('无法启动分离进程: ' + e.message))));
+    p.on('close', c => {
+      if (settled) return;
+      if (pending.trim()) consume(pending);
+      if (ctl && ctl.canceled) {
+        return done(() => reject(Object.assign(new Error('已停止'), { name: 'AbortError' })));
+      }
+      let data = null;
+      try { data = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
+      if (c !== 0 || !data || !Array.isArray(data.regions)) {
+        const mins = Math.round((Date.now() - startedAt) / 60000);
+        const tail = lastLogs.length ? '；最后日志：' + lastLogs.slice(-3).join(' / ') : '';
+        if (timedOut) {
+          return done(() => reject(new Error('区分说话人超时：已跑 ' + mins + ' 分钟（上限 ' + budgetMin
+            + ' 分钟）—— 长音频 + CPU 推理最容易触发。看上面日志确认是否回退了 CPU，'
+            + '或在设置里关掉「区分说话人」先出稿' + tail)));
+        }
+        return done(() => reject(new Error(workerError || ('分离失败（' + asrExitHint(c)
+          + (pyErrTail(pyErr) ? '｜' + pyErrTail(pyErr) : '') + '）'))
+          + '（已跑 ' + mins + ' 分钟' + tail + '）'));
+      }
+      done(() => resolve(data));
+    });
+  });
+}
 
-  function confidenceMeta(segs) {
-    const parts = [];
-    for (let i = 0; i < segs.length; i++) {
-      const c = segs[i] && segs[i].confidence;
-      if (!c || typeof c.score !== 'number' || !Number.isFinite(c.score)) continue;
-      const w = Number.isInteger(c.worstWord) && c.worstWord >= 0 ? c.worstWord : '';
-      parts.push(i + ':' + Math.max(0, Math.min(1, c.score)).toFixed(2) + ':' + w);
-    }
-    return parts.length ? parts.join(',') : '';
-  }
+/* ═══════════ 初稿流水线 ═══════════
+ * stage 划分: 提取音频+波形(0~28, 由 startPrepare 负责) → 语音识别(28~85)
+ *             → 生成字幕(85~100)。状态落在 meta.draft, 前端轮询进度。 */
 
-  /** 把置信度注释插进 ASS 头部（Script Info 段里）。没有数据就原样返回。 */
-  function withConfidence(assText, segs) {
-    const meta = confidenceMeta(segs);
-    if (!meta) return assText;
-    const line = '; SubFabricConfidence: ' + meta + '\n';
-    // 插在最后一个 Script Info 行之后（即第一个以 [ 开头的小节之前）
-    const idx = assText.search(/\n\[/);
-    if (idx < 0) return assText + line;
-    return assText.slice(0, idx + 1) + line + assText.slice(idx + 1);
-  }
+const draftLogFile = (id) => path.join(projDir(id), 'draft.log');
 
-  /** ASS 头: 与 main.py generate_ass_header 一致, 保留 Default / 中文字幕 两个样式轨。
-   *  label = 识别引擎名(必剪云端 / Parakeet / whisper…), 导出文件里能看出这份初稿是谁识别的。
-   *  colors = { zhColor, zhColor2, enColor, enColor2, wordColor }, 缺省时**中英都是白** ——
-   *  深色画面下白字最好认, 也避免与 main.py 生成的对白颜色不一致(那边过去硬编码白、样式表却是黄)。
-   *  wordColor 会写成 SubFabricWordHighlightColor 元数据, 编辑器据此恢复用户选的逐词高亮色
-   *  —— 重新识别/重跑初稿不再把它丢回绿色（上游 2.1.13 修复）。 */
-  function assHeader(label, colors, kMeta) {
-    const c = colors || {};
-    const enPrimary = hexToAssBgr(c.enColor, '&H00FFFFFF');
-    const enSecondary = hexToAssBgr(c.enColor2, '&H0000FFFF');
-    const zhPrimary = hexToAssBgr(c.zhColor, '&H00FFFFFF');
-    const zhSecondary = hexToAssBgr(c.zhColor2, '&H00FFFFFF');
-    const wordColor = /^#[0-9a-f]{6}$/i.test(String(c.wordColor || '')) ? String(c.wordColor).toLowerCase() : '#00ff00';
-    // \k 初稿额外写 SubFabric 元数据: 词太少达不到分析器的切片阈值时, 编辑器靠它认出逐词样式/形态
-    const kMetaLines = kMeta
-      ? '; SubFabricWordStyle: Default\n; SubFabricKaraokeStyle: k\n; SubFabricKaraokeBaseColor: ' + kMeta + '\n'
-      : '';
-    return '[Script Info]\n'
-      + '; Generated by K-ASS-Editor draft (' + (label || 'Parakeet TDT 0.6B v2') + ')\n'
-      + '; SubFabricWordHighlightColor: ' + wordColor + '\n'
-      + kMetaLines
-      + 'ScriptType: v4.00+\nPlayDepth: 0\nScaledBorderAndShadow: Yes\n'
-      + 'PlayResX: 1920\nPlayResY: 1080\nWrapStyle: 3\n\n'
-      + '[V4+ Styles]\n'
-      + 'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n'
-      + 'Style: Default,Comic Sans MS,65,' + enPrimary + ',' + enSecondary + ',&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,3,2,20,20,120,1\n'
-      + 'Style: 中文字幕,Comic Sans MS,65,' + zhPrimary + ',' + zhSecondary + ',&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,3.0,2,2,10,10,125,1\n\n'
-      + '[Events]\n'
-      + 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n';
-  }
+function pushDraftLog(id, msg) {
+  try { fs.appendFileSync(draftLogFile(id), msg + '\n', 'utf8'); } catch {}
+}
 
-  /** 一个逐词切片: 文本是**整句全文**, 只有当前词用 {\c&H......&}词{\c} 内联高亮。
-   *  这是本编辑器判定逐词特效的格式(karaoke.js 的 HL_RE), 不是 \k 系列标签。
-   *  name = 说话人(写进 Name 栏, 编辑器据此显示角色); 角色色只上中文行, 英文行保持高亮色。
-   *  wordAss = 逐词高亮色的 ASS BGR 串(如 'FFFFFF'); 缺省绿 —— 以前写死绿, 用户改成白色
-   *  高亮后重新识别出来的仍是绿的（用户报的 bug）。高亮色存在 ASS 头元数据里, 见 assHeader。
-   *  **颜色一律大写**: 上游工具(Subforges)解析 ASS 颜色标签时只认大写十六进制,
-   *  小写(&H00ff00&)会被当成不认得 → 逐词高亮在那边直接失效。历史稿件里的小写
-   *  值由编辑器加载时 normalizeAssColorTags() 归一化, 不必手工重导。 */
-  /** 用户文本 → ASS 安全文本: 花括号会被 libass 当覆盖标签解析, 必须转义(与 karaoke-scribe 同款做法) */
-  const escAss = (s) => String(s == null ? '' : s)
-    .replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\r?\n/g, '\\N');
+function setDraft(id, patch) {
+  if (deletedProjects.has(id) || agentStoppedIds.has(id)) return;
+  const meta = readMeta(id);
+  if (!meta) return;
+  meta.draft = Object.assign(
+    { status: 'running', stage: '', progress: 0, message: '', error: null },
+    meta.draft || {}, patch);
+  touchMeta(meta);
+}
 
-  function wordSliceLine(words, idx, start, end, name, wordAss) {
-    const hl = wordAss || '00FF00';
-    const text = words.map((w, i) => (i === idx ? `{\\c&H${hl}&}${escAss(w.word)}{\\c}` : escAss(w.word))).join(' ');
-    return `Dialogue: 0,${fmtAssTime(start)},${fmtAssTime(end)},Default,${name || ''},0,0,0,,${text}\n`;
-  }
-
-  /** \k 卡拉OK行（整行单事件）: 每词一段 `{\k<厘秒>}`，头部自带颜色 `{\1c已唱&\2c未唱&}`。
-   *  与编辑器 karaoke.js 的 buildWordSpecsK 是**同一格式**（那边管"打开后重建"，这里只管初稿生成，
-   *  所以这边简单得多 —— 生成词表没有空档：每词亮到下一词起点、末词收在句尾，与颜色切片同规则，
-   *  段时长总和严格 = 行时长）。baseBgr 为空表示不写 \2c，由样式 SecondaryColour 接管；非空统一使用未唱默认色。
-   *  注意 \k 时长单位是**厘秒**，high 亮前显示 \2c、唱到时切 \1c（Aegisub 文档语义）。 */
-  function wordKLine(words, start, end, name, sungBgr, baseBgr, sweep = false) {
-    // 行文本构造提取在 ./k-line.js（CJS 可单测）；与编辑器 karaoke.js buildWordSpecsK 同一格式
-    const txt = kLine.wordKText(words, start, end, sungBgr, baseBgr, sweep ? '\\kf' : '\\k');
-    return `Dialogue: 0,${fmtAssTime(start)},${fmtAssTime(end)},Default,${name || ''},0,0,0,,${txt}\n`;
-  }
-
-  /** 读项目现有字幕里的逐词高亮色('#rrggbb'), 没有/读不出时返回 null。
-   *  重新识别/重跑初稿会整体覆写字幕文件 —— 覆写前先把用户选过的高亮色读出来, 免得丢回默认绿。 */
-  function readSavedWordColor(meta) {
-    try {
-      const file = meta && meta.subtitle && meta.subtitle.file;
-      if (!file) return null;
-      const fp = safeProjectFile(meta.id, file);
-      if (!fp) return null;                       // 路径越界：当作读不到（不抛）
-      const txt = fs.readFileSync(fp, 'utf8');
-      const m = /^;\s*SubFabricWordHighlightColor\s*:\s*(#[0-9a-f]{6})\s*$/im.exec(txt);
-      return m ? m[1].toLowerCase() : null;
-    } catch { return null; }
-  }
-
-  /* ── 识别结果 / 译文 读写 ── */
-  function readSegments(id) {
-    let data;
-    try { data = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr.json'), 'utf8')); }
-    catch (e) { throw new Error('读取识别结果失败: ' + e.message); }
-    const segs = (data.segments || []).filter(s => s && s.end > s.start);
-    if (!segs.length) throw new Error('识别结果为空');
-    return segs;
-  }
-  const hasAlignedWords = segment => Array.isArray(segment.words) && segment.words.length > 0;
-  function asrHasAlignedSegments(id) {
-    try { return readSegments(id).every(hasAlignedWords); }
-    catch { return false; }
-  }
-  /** 已有译文(行数对得上才算数, 否则视为无译文) */
-  function readTranslations(id, n, sourceKey) {
-    try {
-      if (!sourceKey) sourceKey = subtitleSource(id).sourceKey;
-      const t = JSON.parse(fs.readFileSync(path.join(projDir(id), 'translation.json'), 'utf8'));
-      if (t.sourceKey === sourceKey && Array.isArray(t.lines) && t.lines.length === n) return t.lines;
-    } catch {}
-    return null;
-  }
-
-  /* ── 全片术语表校对 ──────────────────────────────────────────────
-   * 用「字幕翻译」那套模型通读全片中文行，挑出中英文专有名词；术语表里已有的词带出
-   * 原译法，其余由模型生成。只读不写：确认后的词条由 /glossary-apply 合并进方案术语表。
-   */
-  const glossaryBusy = new Set();
-  const GLOSSARY_SYS_PROMPT = '你是字幕术语校对助手。只输出 JSON 数组，不要解释、不要 markdown 代码块。';
-  function schemeInfo() {
-    const s = readAsrSettings();
-    const item = (s.translateSchemes || []).find(it => it.id === s.translateSchemeId);
-    return item ? { id: item.id, name: String(item.name || '') } : null;
-  }
-  /** 模型返回的 JSON 数组 → [{src,dst}]；容忍代码块围栏、前后说明、以及逐行 "原文=译法"。 */
-  function parseGlossaryJsonList(raw) {
-    const s = String(raw || '').trim();
-    const a = s.indexOf('['), b = s.lastIndexOf(']');
-    const body = a >= 0 && b > a ? s.slice(a, b + 1) : s;
-    try {
-      const v = JSON.parse(body);
-      if (Array.isArray(v)) return v;
-    } catch {}
-    const out = [];
-    for (const line of s.split(/\r?\n/)) {
-      const m = /^\s*(?:[-*]|\d+[.、])?\s*["']?(.{1,120}?)["']?\s*(?:=|->|→|：|:)\s*["']?(.{1,120}?)["']?\s*,?\s*$/.exec(line);
-      if (m) out.push({ src: m[1], dst: m[2] });
-    }
-    return out;
-  }
-  /** 备注/术语校对要用的正文行：优先识别结果(asr.json)；导入的 ASS/SRT 没有 asr.json 时
-   *  退回当前字幕文件（ASS 取所有事件的纯文本、SRT 取复文本行），这样导入稿也能校对。 */
-  function subtitleLinesForReview(id) {
-    const clean = (s) => String(s || '')
-      .replace(/^\s*(?:\{[^}]*\}\s*)*\[[^\]]+\]\s*/, '').trim();
-    try {
-      const segs = readSegments(id);
-      const lines = segs.map(s => clean(s.text)).filter(Boolean);
-      if (lines.length) return lines;
-    } catch {}
-    try {
-      const src = subtitleSource(id);
-      const lines = (src.segs || []).map(r => clean(r.zh || r.text)).filter(Boolean);
-      if (lines.length) return lines;
-    } catch {}
-    /* 连 subtitleSource 都解析不了（例如只有中文轨、没有"非中文轨"可配对的 ASS）：
-       退到最朴素的读取，避免"导入稿完全用不了"。 */
-    const meta = readMeta(id);
-    const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
-    if (!file || !fs.existsSync(file)) throw new Error('这个稿件既没有识别结果，也没有可读的字幕文件');
-    const raw = fs.readFileSync(file, 'utf8');
-    if (/\.ass$/i.test(file)) {
-      const doc = new AssDoc(raw);
-      const lines = doc.sorted.map(e => clean(assSentencesMod.plainText(e.text))).filter(Boolean);
-      if (lines.length) return lines;
+/** 杀掉某项目正在跑的识别子进程(精确跟踪, 不会误伤无关 python/whisper)。
+ *  用途: 删除项目 / 重新开始初稿时, 防止旧进程变孤儿继续烧 CPU 半小时。
+ *  云端识别没有子进程, 它是靠 AbortSignal 收手的 —— 这里一并 abort。 */
+function killDraftProc(id) {
+  draftChunkPosts.get(id)?.controller.abort();
+  draftChunkPosts.delete(id);
+  const a = draftAborts.get(id);
+  if (a) { try { a.abort(); } catch {} draftAborts.delete(id); }
+  const p = draftProcs.get(id);
+  if (p) {
+    if (process.platform === 'win32') {
+      if (p.exitCode == null && p.signalCode == null) killProc(p);
     } else {
-      const out = [];
-      let inCue = false;
-      for (const line of raw.split(/\r?\n/)) {
-        if (/^\s*\d+\s*$/.test(line)) { inCue = false; continue; }
-        if (/-->/.test(line)) { inCue = true; continue; }
-        if (!line.trim()) { inCue = false; continue; }
-        if (inCue) out.push(clean(line));
-      }
-      if (out.length) return out;
+      try { if (p.pid) process.kill(-p.pid); } catch {}
+      try { p.kill('SIGKILL'); } catch {}
     }
-    throw new Error('这个稿件的字幕里没有可校对的文本');
+    draftProcs.delete(id);
   }
-  async function reviewGlossary(id) {
-    const cfg = translateCfgFor(id);
-    if (!llmReady(cfg)) {
-      throw new Error('术语表校对要用「字幕翻译」的模型：先到「设置 → 大模型方案」把接口地址、模型和 API Key 配好');
+}
+
+/* 项目目录里的长任务进程登记表(下载的 python、prepare 的 ffmpeg、说话人分离/选区重识别的进程)。
+ * 删除项目前必须按 id 把它们全部杀掉 —— 它们正握着项目目录里文件的写句柄, Windows 上
+ * 文件被占用时 unlink 直接 EBUSY, 整个删除会失败(实测: 下载中删项目 → 500 + 目录残留)。
+ * 与 draftProcs/draftAborts 分开: 识别链有自己的收尾语义(要往 draft 状态写结果、走 abort 信号)。 */
+const projProcs = new Map();            // 项目 id -> Set<proc>
+/** 杀掉一个子进程及其子孙。Windows 必须用 taskkill /T —— 只 p.kill() 会留下
+ *  下载时的 ffmpeg、对齐器内部的子进程等孤儿；用户实测退出应用后 Python 还在跑。 */
+function killProc(proc) {
+  if (!proc) return;
+  try {
+    if (process.platform === 'win32' && proc.pid) {
+      // 刻意用原生 childProcess.spawn：kill 本身不要再进 CHILDREN，否则退出时的
+      // CHILDREN 遍历会把刚启动的 taskkill 一起杀掉，worker 反而留成孤儿。
+      childProcess.spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } else if (proc.pid) {
+      proc.kill('SIGKILL');
     }
-    const lines = subtitleLinesForReview(id);
-    if (!lines.length) throw new Error('这个稿件还没有可校对的字幕文本');
-    const known = parseGlossary(cfg.glossary, cfg.glossaryLang);
-    const knownMap = new Map(known.map(([a, b]) => [a.toLowerCase(), { src: a, dst: b }]));
-    let text = lines.join('\n');
-    const truncated = text.length > 60000;
-    if (truncated) text = text.slice(0, 60000);
+  } catch {}
+}
+function trackProjProc(id, proc) {
+  let set = projProcs.get(id);
+  if (!set) { set = new Set(); projProcs.set(id, set); }
+  set.add(proc);
+  const forget = () => { set.delete(proc); if (!set.size) projProcs.delete(id); };
+  proc.once('close', forget);
+  proc.once('exit', forget);
+}
+function killProjProcs(id) {
+  asrSvc.cancelOwner(id);
+  const set = projProcs.get(id);
+  if (!set) return;
+  projProcs.delete(id);
+  for (const p of set) killProc(p);
+}
+/** 应用退出时收掉**所有**项目的长任务（不只是 CHILDREN）。
+ *  对齐/说话人分离/下载/重识别都可能跑很久，退出后不能留孤儿烧 GPU。 */
+function killAllProjProcs() {
+  for (const id of [...projProcs.keys()]) {
+    try { killProjProcs(id); } catch {}
+  }
+}
+function finishDraft(id, err, extra) {
+  draftJobs.delete(id);
+  pendingAsr.delete(id);
+  killDraftProc(id);
+  releaseDraftAsrSlot(id);
+  if (deletedProjects.has(id) || agentStoppedIds.has(id)) return;
+  const meta = readMeta(id);
+  if (!meta) return;
+  const d = Object.assign({ words: 0, lines: 0 }, meta.draft || {}, extra || {});
+  d.finishedAt = new Date().toISOString();
+  if (err) {
+    d.status = 'error';
+    // 保留失败时所在阶段, 不要覆盖成"失败" —— 否则卡片上的徽标会显示成「失败 · 失败」
+    d.failedStage = d.stage || '';
+    d.error = String(err.message || err);
+  } else {
+    // paused = 初稿已生成、但翻译还没做/没做完 —— **不是完毕**:
+    // 步骤条要停在「LLM翻译」、进度停在 86%，让用户一眼看出还差一步
+    d.status = (extra && extra.status) || 'done';
+    d.error = null; d.failedStage = '';
+    if (d.status === 'done') {
+      d.stage = STAGE.done; d.progress = 100;
+      if (!d.message) d.message = '初稿已生成';
+    }
+    // paused 的 stage/progress/message 由 extra 带入
+  }
+  meta.draft = d;
+  touchMeta(meta);
+  console.log('[project] draft', err ? ('失败: ' + err.message) : ('完成: ' + id));
+
+  /* 初稿成功 → 若项目建的时候勾了"创建后自动处理"，接着跑
+   * 反思纠错 + 全片逐词重校对。
+   *
+   * ⚠ 必须在这里而不是流水线中间：这两步都读**已落盘**的字幕与 asr.json。
+   * ⚠ 也不能 await：finishDraft 在子进程回调链里被调用，await 会把整条链挂住。
+   *   所以丢给 runAutoPost 自己跑，失败只记日志（初稿已经好了，不该因此判失败）。 */
+  if (!err && d.status === 'done' && meta.autoPost) {
+    runAutoPost(id).catch(e => {
+      const msg = String((e && e.message) || e);
+      console.error('[autopost] ' + id + ' 失败：' + msg);
+      pushDraftLog(id, apStamp() + '[自动后处理] 失败：' + msg + '（初稿不受影响）');
+      const m2 = readMeta(id);
+      if (m2 && m2.draft) {
+        m2.draft.autoPost = { status: 'error', error: msg, finishedAt: new Date().toISOString() };
+        writeMeta(m2);
+      }
+    });
+  }
+}
+
+/** 秒 → ASS 时间 H:MM:SS.cc。
+ *  必须与 main.py 的 format_time 一致: 先整体 round 到厘秒再拆分。
+ *  若先拆分再对小数位 round, 0.995~0.999 会进位溢出成 3 位小数 → ASS 解析失败。 */
+function fmtAssTime(sec) {
+  let cs = Math.round(Math.max(0, sec) * 100);
+  const h = Math.floor(cs / 360000); cs -= h * 360000;
+  const m = Math.floor(cs / 6000); cs -= m * 6000;
+  const s = Math.floor(cs / 100); cs -= s * 100;
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+/** ASS 时间 'H:MM:SS.cc' → 秒。解析不出来返回 NaN（调用方必须判，别把 NaN 当 0） */
+function assTimeToSec(s) {
+  const m = /^(\d+):(\d+):([\d.]+)$/.exec(String(s == null ? '' : s).trim());
+  return m ? (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]) : NaN;
+}
+
+function fmtSrtTime(sec) {
+  const t = Math.max(0, sec);
+  const h = Math.floor(t / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  const s = Math.floor(t % 60);
+  const ms = Math.round((t - Math.floor(t)) * 1000);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(Math.min(999, ms)).padStart(3, '0')}`;
+}
+
+/** '#RRGGBB' → ASS 的 '&HAABBGGRR'(BGR 顺序), 认不出来时返回 default。
+ *  与 main.py 的 hex_to_ass_bgr 保持一致, 两边生成的样式头必须同色。 */
+function hexToAssBgr(color, def) {
+  const s = String(color == null ? '' : color).trim().replace(/^#/, '');
+  if (!/^[0-9A-Fa-f]{6}$/.test(s)) return def;
+  const r = s.slice(0, 2), g = s.slice(2, 4), b = s.slice(4, 6);
+  return `&H00${b.toUpperCase()}${g.toUpperCase()}${r.toUpperCase()}`;
+}
+
+/** ASR 置信度 → ASS 的 Script Info 注释（编辑器据此在列表里标"需复核"）。
+ *  与逐词高亮色同一套元数据约定（见 ass.js 的 getScriptInfoComment），
+ *  其它 ASS 播放器会忽略 `;` 开头的注释，所以对成品字幕没有任何影响。
+ *  格式: `行号:分数:最差词下标` 逗号分隔；没有置信度数据（其它识别引擎）就返回空串。 */
+/** 把「分句前」每个 segment 的 confidence 搬到「分句后」的 segment 上。
+ *
+ *  为什么需要：语义分句（reseg）是"给同一串词补标点 → 重新切句"，
+ *  reseg.js 的 groupsToSegments() 只产出 start/end/text/words，会丢掉 confidence，
+ *  于是 asr.json 分句后就没有逐句置信度、ASS 注释也写不出来（实测踩过）。
+ *
+ *  按**时间重叠加权**而不是词序号：实测 reseg 会在句间挪词（27/11 → 28/10），
+ *  按序号会错位；时间区间是稳的，重叠多少就贡献多少。
+ *  句被切开 → 两边各拿一部分；被合并 → 按区间长短加权。
+ */
+function carryConfidence(oldSegs, newSegs) {
+  const src = (oldSegs || []).filter(s => s && s.confidence
+    && typeof s.confidence.score === 'number' && Number.isFinite(s.confidence.score));
+  if (!src.length) return 0;
+  let n = 0;
+  for (const seg of (newSegs || [])) {
+    if (!seg || !(seg.end > seg.start)) continue;
+    let wsum = 0, ssum = 0, best = null, bestOv = 0;
+    for (const o of src) {
+      const ov = Math.min(seg.end, o.end) - Math.max(seg.start, o.start);
+      if (ov <= 0) continue;
+      wsum += ov;
+      ssum += ov * o.confidence.score;
+      if (ov > bestOv) { bestOv = ov; best = o; }
+    }
+    if (!best) continue;                       // 完全没重叠（理论上不该发生）
+    const score = wsum > 0 ? ssum / wsum : best.confidence.score;
+    seg.confidence = {
+      score: Math.round(Math.max(0, Math.min(1, score)) * 1000) / 1000,
+      // 0.60 与 asr/confidence.py 的 LOW_CONFIDENCE、前端 LOW_CONFIDENCE_UI 同一口径
+      low: score < 0.60,
+      // 最可疑词的下标只在**整句直接沿用**时才有意义；被切/并过的句子不编造
+      worstWord: (bestOv >= (seg.end - seg.start) - 0.02) ? (best.confidence.worstWord ?? null) : null,
+      from: 'carry',                            // 标记来源，便于排查
+      parts: best.confidence.parts || null,
+    };
+    n++;
+  }
+  return n;
+}
+
+function confidenceMeta(segs) {
+  const parts = [];
+  for (let i = 0; i < segs.length; i++) {
+    const c = segs[i] && segs[i].confidence;
+    if (!c || typeof c.score !== 'number' || !Number.isFinite(c.score)) continue;
+    const w = Number.isInteger(c.worstWord) && c.worstWord >= 0 ? c.worstWord : '';
+    parts.push(i + ':' + Math.max(0, Math.min(1, c.score)).toFixed(2) + ':' + w);
+  }
+  return parts.length ? parts.join(',') : '';
+}
+
+/** 把置信度注释插进 ASS 头部（Script Info 段里）。没有数据就原样返回。 */
+function withConfidence(assText, segs) {
+  const meta = confidenceMeta(segs);
+  if (!meta) return assText;
+  const line = '; SubFabricConfidence: ' + meta + '\n';
+  // 插在最后一个 Script Info 行之后（即第一个以 [ 开头的小节之前）
+  const idx = assText.search(/\n\[/);
+  if (idx < 0) return assText + line;
+  return assText.slice(0, idx + 1) + line + assText.slice(idx + 1);
+}
+
+/** ASS 头: 与 main.py generate_ass_header 一致, 保留 Default / 中文字幕 两个样式轨。
+ *  label = 识别引擎名(必剪云端 / Parakeet / whisper…), 导出文件里能看出这份初稿是谁识别的。
+ *  colors = { zhColor, zhColor2, enColor, enColor2, wordColor }, 缺省时**中英都是白** ——
+ *  深色画面下白字最好认, 也避免与 main.py 生成的对白颜色不一致(那边过去硬编码白、样式表却是黄)。
+ *  wordColor 会写成 SubFabricWordHighlightColor 元数据, 编辑器据此恢复用户选的逐词高亮色
+ *  —— 重新识别/重跑初稿不再把它丢回绿色（上游 2.1.13 修复）。 */
+function assHeader(label, colors, kMeta) {
+  const c = colors || {};
+  const enPrimary = hexToAssBgr(c.enColor, '&H00FFFFFF');
+  const enSecondary = hexToAssBgr(c.enColor2, '&H0000FFFF');
+  const zhPrimary = hexToAssBgr(c.zhColor, '&H00FFFFFF');
+  const zhSecondary = hexToAssBgr(c.zhColor2, '&H00FFFFFF');
+  const wordColor = /^#[0-9a-f]{6}$/i.test(String(c.wordColor || '')) ? String(c.wordColor).toLowerCase() : '#00ff00';
+  // \k 初稿额外写 SubFabric 元数据: 词太少达不到分析器的切片阈值时, 编辑器靠它认出逐词样式/形态
+  const kMetaLines = kMeta
+    ? '; SubFabricWordStyle: Default\n; SubFabricKaraokeStyle: k\n; SubFabricKaraokeBaseColor: ' + kMeta + '\n'
+    : '';
+  return '[Script Info]\n'
+    + '; Generated by K-ASS-Editor draft (' + (label || 'Parakeet TDT 0.6B v2') + ')\n'
+    + '; SubFabricWordHighlightColor: ' + wordColor + '\n'
+    + kMetaLines
+    + 'ScriptType: v4.00+\nPlayDepth: 0\nScaledBorderAndShadow: Yes\n'
+    + 'PlayResX: 1920\nPlayResY: 1080\nWrapStyle: 3\n\n'
+    + '[V4+ Styles]\n'
+    + 'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n'
+    + 'Style: Default,Comic Sans MS,65,' + enPrimary + ',' + enSecondary + ',&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,3,2,20,20,120,1\n'
+    + 'Style: 中文字幕,Comic Sans MS,65,' + zhPrimary + ',' + zhSecondary + ',&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,3.0,2,2,10,10,125,1\n\n'
+    + '[Events]\n'
+    + 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n';
+}
+
+/** 一个逐词切片: 文本是**整句全文**, 只有当前词用 {\c&H......&}词{\c} 内联高亮。
+ *  这是本编辑器判定逐词特效的格式(karaoke.js 的 HL_RE), 不是 \k 系列标签。
+ *  name = 说话人(写进 Name 栏, 编辑器据此显示角色); 角色色只上中文行, 英文行保持高亮色。
+ *  wordAss = 逐词高亮色的 ASS BGR 串(如 'FFFFFF'); 缺省绿 —— 以前写死绿, 用户改成白色
+ *  高亮后重新识别出来的仍是绿的（用户报的 bug）。高亮色存在 ASS 头元数据里, 见 assHeader。
+ *  **颜色一律大写**: 上游工具(Subforges)解析 ASS 颜色标签时只认大写十六进制,
+ *  小写(&H00ff00&)会被当成不认得 → 逐词高亮在那边直接失效。历史稿件里的小写
+ *  值由编辑器加载时 normalizeAssColorTags() 归一化, 不必手工重导。 */
+/** 用户文本 → ASS 安全文本: 花括号会被 libass 当覆盖标签解析, 必须转义(与 karaoke-scribe 同款做法) */
+const escAss = (s) => String(s == null ? '' : s)
+  .replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\r?\n/g, '\\N');
+
+function wordSliceLine(words, idx, start, end, name, wordAss) {
+  const hl = wordAss || '00FF00';
+  const text = words.map((w, i) => (i === idx ? `{\\c&H${hl}&}${escAss(w.word)}{\\c}` : escAss(w.word))).join(' ');
+  return `Dialogue: 0,${fmtAssTime(start)},${fmtAssTime(end)},Default,${name || ''},0,0,0,,${text}\n`;
+}
+
+/** \k 卡拉OK行（整行单事件）: 每词一段 `{\k<厘秒>}`，头部自带颜色 `{\1c已唱&\2c未唱&}`。
+ *  与编辑器 karaoke.js 的 buildWordSpecsK 是**同一格式**（那边管"打开后重建"，这里只管初稿生成，
+ *  所以这边简单得多 —— 生成词表没有空档：每词亮到下一词起点、末词收在句尾，与颜色切片同规则，
+ *  段时长总和严格 = 行时长）。baseBgr 为空表示不写 \2c，由样式 SecondaryColour 接管；非空统一使用未唱默认色。
+ *  注意 \k 时长单位是**厘秒**，high 亮前显示 \2c、唱到时切 \1c（Aegisub 文档语义）。 */
+function wordKLine(words, start, end, name, sungBgr, baseBgr, sweep = false) {
+  // 行文本构造提取在 ./k-line.js（CJS 可单测）；与编辑器 karaoke.js buildWordSpecsK 同一格式
+  const txt = kLine.wordKText(words, start, end, sungBgr, baseBgr, sweep ? '\\kf' : '\\k');
+  return `Dialogue: 0,${fmtAssTime(start)},${fmtAssTime(end)},Default,${name || ''},0,0,0,,${txt}\n`;
+}
+
+/** 读项目现有字幕里的逐词高亮色('#rrggbb'), 没有/读不出时返回 null。
+ *  重新识别/重跑初稿会整体覆写字幕文件 —— 覆写前先把用户选过的高亮色读出来, 免得丢回默认绿。 */
+function readSavedWordColor(meta) {
+  try {
+    const file = meta && meta.subtitle && meta.subtitle.file;
+    if (!file) return null;
+    const fp = safeProjectFile(meta.id, file);
+    if (!fp) return null;                       // 路径越界：当作读不到（不抛）
+    const txt = fs.readFileSync(fp, 'utf8');
+    const m = /^;\s*SubFabricWordHighlightColor\s*:\s*(#[0-9a-f]{6})\s*$/im.exec(txt);
+    return m ? m[1].toLowerCase() : null;
+  } catch { return null; }
+}
+
+/* ── 识别结果 / 译文 读写 ── */
+function readSegments(id) {
+  let data;
+  try { data = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr.json'), 'utf8')); }
+  catch (e) { throw new Error('读取识别结果失败: ' + e.message); }
+  const segs = (data.segments || []).filter(s => s && s.end > s.start);
+  if (!segs.length) throw new Error('识别结果为空');
+  return segs;
+}
+const hasAlignedWords = segment => Array.isArray(segment.words) && segment.words.length > 0;
+function asrHasAlignedSegments(id) {
+  try { return readSegments(id).every(hasAlignedWords); }
+  catch { return false; }
+}
+/** 已有译文(行数对得上才算数, 否则视为无译文) */
+function readTranslations(id, n, sourceKey) {
+  try {
+    if (!sourceKey) sourceKey = subtitleSource(id).sourceKey;
+    const t = JSON.parse(fs.readFileSync(path.join(projDir(id), 'translation.json'), 'utf8'));
+    if (t.sourceKey === sourceKey && Array.isArray(t.lines) && t.lines.length === n) return t.lines;
+  } catch {}
+  return null;
+}
+
+/* ── 全片术语表校对 ──────────────────────────────────────────────
+ * 用「字幕翻译」那套模型通读全片中文行，挑出中英文专有名词；术语表里已有的词带出
+ * 原译法，其余由模型生成。只读不写：确认后的词条由 /glossary-apply 合并进方案术语表。
+ */
+const glossaryBusy = new Set();
+const GLOSSARY_SYS_PROMPT = '你是字幕术语校对助手。只输出 JSON 数组，不要解释、不要 markdown 代码块。';
+function schemeInfo() {
+  const s = readAsrSettings();
+  const item = (s.translateSchemes || []).find(it => it.id === s.translateSchemeId);
+  return item ? { id: item.id, name: String(item.name || '') } : null;
+}
+/** 模型返回的 JSON 数组 → [{src,dst}]；容忍代码块围栏、前后说明、以及逐行 "原文=译法"。 */
+function parseGlossaryJsonList(raw) {
+  const s = String(raw || '').trim();
+  const a = s.indexOf('['), b = s.lastIndexOf(']');
+  const body = a >= 0 && b > a ? s.slice(a, b + 1) : s;
+  try {
+    const v = JSON.parse(body);
+    if (Array.isArray(v)) return v;
+  } catch {}
+  const out = [];
+  for (const line of s.split(/\r?\n/)) {
+    const m = /^\s*(?:[-*]|\d+[.、])?\s*["']?(.{1,120}?)["']?\s*(?:=|->|→|：|:)\s*["']?(.{1,120}?)["']?\s*,?\s*$/.exec(line);
+    if (m) out.push({ src: m[1], dst: m[2] });
+  }
+  return out;
+}
+/** 备注/术语校对要用的正文行：优先识别结果(asr.json)；导入的 ASS/SRT 没有 asr.json 时
+ *  退回当前字幕文件（ASS 取所有事件的纯文本、SRT 取复文本行），这样导入稿也能校对。 */
+function subtitleLinesForReview(id) {
+  const clean = (s) => String(s || '')
+    .replace(/^\s*(?:\{[^}]*\}\s*)*\[[^\]]+\]\s*/, '').trim();
+  try {
+    const segs = readSegments(id);
+    const lines = segs.map(s => clean(s.text)).filter(Boolean);
+    if (lines.length) return lines;
+  } catch {}
+  try {
+    const src = subtitleSource(id);
+    const lines = (src.segs || []).map(r => clean(r.zh || r.text)).filter(Boolean);
+    if (lines.length) return lines;
+  } catch {}
+  /* 连 subtitleSource 都解析不了（例如只有中文轨、没有"非中文轨"可配对的 ASS）：
+     退到最朴素的读取，避免"导入稿完全用不了"。 */
+  const meta = readMeta(id);
+  const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
+  if (!file || !fs.existsSync(file)) throw new Error('这个稿件既没有识别结果，也没有可读的字幕文件');
+  const raw = fs.readFileSync(file, 'utf8');
+  if (/\.ass$/i.test(file)) {
+    const doc = new AssDoc(raw);
+    const lines = doc.sorted.map(e => clean(assSentencesMod.plainText(e.text))).filter(Boolean);
+    if (lines.length) return lines;
+  } else {
+    const out = [];
+    let inCue = false;
+    for (const line of raw.split(/\r?\n/)) {
+      if (/^\s*\d+\s*$/.test(line)) { inCue = false; continue; }
+      if (/-->/.test(line)) { inCue = true; continue; }
+      if (!line.trim()) { inCue = false; continue; }
+      if (inCue) out.push(clean(line));
+    }
+    if (out.length) return out;
+  }
+  throw new Error('这个稿件的字幕里没有可校对的文本');
+}
+async function reviewGlossary(id) {
+  const cfg = translateCfgFor(id);
+  if (!llmReady(cfg)) {
+    throw new Error('术语表校对要用「字幕翻译」的模型：先到「设置 → 大模型方案」把接口地址、模型和 API Key 配好');
+  }
+  const lines = subtitleLinesForReview(id);
+  if (!lines.length) throw new Error('这个稿件还没有可校对的字幕文本');
+  const known = parseGlossary(cfg.glossary, cfg.glossaryLang);
+  const knownMap = new Map(known.map(([a, b]) => [a.toLowerCase(), { src: a, dst: b }]));
+  let text = lines.join('\n');
+  const truncated = text.length > 60000;
+  if (truncated) text = text.slice(0, 60000);
+  const user = [
+    '下面是一部影片的中文字幕。请找出其中出现的**中英文专有名词**（人名、地名、组织、作品、游戏/道具/技能名、品牌、称号等）；普通名词、常用词、语气词不要。',
+    '每个词给出它在简体中文里的统一译法（2–20 字，不要写成一句解释）。',
+    '如果这个词已经出现在【现有术语表】里，译法必须沿用表里的写法，不要另译。',
+    '按在字幕里出现的先后顺序输出 JSON 数组，元素为 {"src":"原文","dst":"译法"}，最多 200 条；没有就输出 []。',
+    '',
+    '【现有术语表】',
+    known.length ? known.slice(0, 400).map(([a, b]) => `${a}=${b}`).join('\n') : '（空）',
+    '',
+    '【字幕正文】',
+    text,
+  ].join('\n');
+  const r = await llmChat(cfg, [
+    { role: 'system', content: GLOSSARY_SYS_PROMPT },
+    { role: 'user', content: user },
+  ], { jsonMode: true, maxTokens: 8192, debugFile: path.join(projDir(id), 'llm-debug.jsonl') });
+  const raw = parseGlossaryJsonList(r && r.content);
+  const out = [];
+  const seen = new Set();
+  for (const it of raw) {
+    const src = String((it && (it.src || it.source || it.term)) || '').trim();
+    const dst = String((it && (it.dst || it.translation || it.zh)) || '').trim();
+    if (!src || !dst || src.length > 300 || dst.length > 300) continue;
+    const key = src.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const hit = knownMap.get(key);
+    out.push({ src: hit ? hit.src : src, dst: hit ? hit.dst : dst, known: !!hit });
+  }
+  /* 术语表里有、字幕里也真的出现了的词：模型漏掉也补上（用户要的是"校对"，不是"重新发现"） */
+  for (const { src, dst } of knownMap.values()) {
+    const key = src.toLowerCase();
+    if (seen.has(key) || src.length < 2) continue;
+    if (!text.includes(src)) continue;
+    seen.add(key);
+    out.push({ src, dst, known: true });
+  }
+  return {
+    terms: out, total: out.length, known: out.filter(t => t.known).length,
+    scanned: lines.length, truncated, scheme: schemeInfo(),
+  };
+}
+/** 词条清洗（原文/译法都非空、长度上限）。 */
+function cleanGlossaryTerms(terms) {
+  return (Array.isArray(terms) ? terms : [])
+    .map(t => ({ src: String((t && t.src) || '').trim(), dst: String((t && t.dst) || '').trim() }))
+    .filter(t => t.src && t.dst && t.src.length <= 300 && t.dst.length <= 300);
+}
+/** 把确认的术语写进当前翻译方案（或当前翻译配置）。返回 saved/count/scheme。 */
+function saveGlossaryToScheme(terms) {
+  const clean = cleanGlossaryTerms(terms);
+  const s = readAsrSettings();
+  const schemeId = s.translateSchemeId || '';
+  const items = s.translateSchemes || [];
+  const idx = items.findIndex(it => it.id === schemeId);
+  const base = items[idx] || s.translate || {};
+  const plain = desktopGlossary(base.glossary, base.glossaryLang);
+  const next = glossaryMerge.mergeGlossary(plain, null, clean);
+  if (next.length > 100000) throw new Error('术语表超过 10 万字符，请先清理旧条目');
+  if (idx >= 0) items[idx] = withGlossary(items[idx], next);
+  s.translate = withGlossary(s.translate || {}, next);
+  writeAsrSettings(s);
+  return {
+    saved: true, count: clean.length,
+    scheme: idx >= 0 ? { id: items[idx].id, name: String(items[idx].name || '') } : null,
+  };
+}
+function applyGlossaryTerms(id, terms, save) {
+  const clean = cleanGlossaryTerms(terms);
+  if (!clean.length) throw new Error('没有可保存的术语：原文和译法都要填');
+  if (!save) return { saved: false, count: clean.length };
+  return saveGlossaryToScheme(clean);
+}
+/** 单条术语在文本里的替换：拉丁词按整词边界（前后不是字母/数字），中文按原样子串；
+ * 大小写敏感（模型给的是字幕里的实际写法，避免把普通小写词也换掉）。 */
+function replaceGlossaryTerm(text, src, dst) {
+  const s = String(src || ''), d = String(dst || '');
+  if (!s || !d || s === d) return { text: String(text || ''), n: 0 };
+  const esc = s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const latin = /[A-Za-z]/.test(s);
+  const re = new RegExp((latin ? '(?<![A-Za-z0-9])' : '') + esc + (latin ? '(?![A-Za-z0-9])' : ''), 'g');
+  let n = 0;
+  const out = String(text || '').replace(re, () => { n++; return d; });
+  return { text: out, n };
+}
+/** 把术语应用到**当前稿件的字幕**：只改中文轨的文字，时间与英文轨不动。
+ *  写入走 patchSubtitleTranslations（会做编辑冲突检查、保留 ASS 样式/标签）。 */
+function applyGlossaryToProject(id, terms, saveToScheme) {
+  const clean = cleanGlossaryTerms(terms);
+  if (!clean.length) throw new Error('没有可应用的术语：原文和译法都要填');
+  const source = subtitleSource(id);
+  const rows = source.segs || [];
+  const replaceAll = (text) => {
+    let out = String(text || ''), hits = 0;
+    for (const t of clean) {
+      if (t.src === t.dst) continue;
+      const r = replaceGlossaryTerm(out, t.src, t.dst);
+      out = r.text; hits += r.n;
+    }
+    return { text: out, n: hits };
+  };
+  let replaced = 0, changed = 0;
+  if (rows.some(r => r.zh)) {
+    /* 双语稿：只改中文轨（英文轨与时间不动） */
+    const lines = rows.map(row => {
+      if (!row.zh) return '';
+      const r = replaceAll(row.zh);
+      if (!r.n) return '';
+      replaced += r.n * Math.max(1, (row.targets || []).length);
+      changed++;
+      return r.text;
+    });
+    if (changed) patchSubtitleTranslations(id, source, lines);
+  } else if (source.format === 'srt' && source.file) {
+    /* 单语 SRT（导入的中文字幕没有单独译文轨）：直接替换每条正文行。
+       ⚠ 行首的 `[角色]` 是元信息，不能参与替换（否则 Alex 会被改成 亚历克斯）。 */
+    const raw = source.raw.slice();
+    for (const row of rows) {
+      for (let i = row.from; i < row.to; i++) {
+        const tag = /^(\s*(?:\{[^}]*\}\s*)*\[[^\]]+\]\s*)/.exec(raw[i]);
+        const prefix = tag ? tag[1] : '';
+        const r = replaceAll(raw[i].slice(prefix.length));
+        if (!r.n) continue;
+        raw[i] = prefix + r.text; replaced += r.n; changed++;
+      }
+    }
+    if (changed) {
+      if (subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
+        throw new Error('字幕在应用期间被改动过，请重新打开稿件再试');
+      }
+      assertProjectWritable(id);
+      fs.writeFileSync(source.file, raw.join(source.eol));
+    }
+  } else {
+    throw new Error('这个稿件的字幕没有中文译轨，暂时只能应用在双语 ASS / SRT 上（英文轨与时间不会改动）');
+  }
+  /* 先改字幕，再保存方案术语表。保存失败不能把已经写好的字幕回报成 400：
+   * 否则前端不会重载，用户看到“应用失败”但文件其实已经变了（下次打开才发现）。
+   * 保存异常作为 saveError 返回，前端仍重载并提示部分成功。 */
+  let saved = { saved: false, count: clean.length };
+  let saveError = null;
+  if (saveToScheme) {
+    try { saved = saveGlossaryToScheme(clean); }
+    catch (e) { saveError = String((e && e.message) || e); }
+  }
+  return { applied: true, replaced, rows: changed, ...saved, saveError };
+}
+
+/* ── 全片语义重分句（只拆不合并） ───────────────────────────────
+ * 前端把整片行发过来，模型只负责「哪一行太长、应该在哪断」；返回的每段文本必须是
+ * 原句的连续子串（服务端校验拼接后与原文一致，防止模型顺手改写/翻译）。
+ * 分句的落盘由前端用编辑器自己的 splitRowAt（保留逐词时间、样式、角色），
+ * 因此导入的 ASS 也能用。
+ */
+const RESEG_MAX_ROWS = 2000;
+const RESEG_BATCH = 120;
+const RESEG_ZH_MAX = 14;      // 单行中文超过这个长度才考虑拆
+const RESEG_EN_MAX = 42;      // 单行英文超过这个长度才考虑拆
+/* 「超长句重分句」：一口气说十几秒、中英各上百字的那种行，按普通阈值拆成 2~3 段
+ * 每段还是太长（实测 29 秒的行拆两段，每段仍 70 多个英文词）。这一档只挑真正超长的行，
+ * 并且要求拆成 3~8 段。前端的候选筛选（时长 ≥12s / 中文 ≥40 字 / 英文 ≥120 字符）
+ * 用同一组口径，改这里记得同步 main.js 的 resegXlong()。 */
+const RESEG_ZH_LONG = 40;
+const RESEG_EN_LONG = 120;
+function normResegText(s) {
+  return String(s || '').replace(/\s+/g, ' ').trim();
+}
+function parseJsonArrayLoose(raw) {
+  const s = String(raw || '').trim();
+  const a = s.indexOf('['), b = s.lastIndexOf(']');
+  const body = a >= 0 && b > a ? s.slice(a, b + 1) : s;
+  try { const v = JSON.parse(body); return Array.isArray(v) ? v : []; } catch {}
+  return [];
+}
+async function planResegRows(id, rows, cfg, opts = {}) {
+  const xlong = opts.xlong === true;
+  const zhMax = xlong ? RESEG_ZH_LONG : RESEG_ZH_MAX;
+  const enMax = xlong ? RESEG_EN_LONG : RESEG_EN_MAX;
+  /* 「超长句」档：行本身就长得离谱（一口气十几秒），两段的拆法等于没拆，
+   * 所以要求 3~8 段，并且给每段的长度上限，逼模型切到从句一级。 */
+  const rule1 = xlong
+    ? `1) 只判断**需要拆的行**：中文超过 ${zhMax} 字、或英文超过 ${enMax} 个字符的一行，按语义拆成 **3~8 段**：每段中文约 8~20 字、英文约 4~12 个词（行越长拆得越多，宁可多拆一段）；其余行不要列出。`
+    : `1) 只判断**需要拆的行**：中文超过 ${zhMax} 字、或英文超过 ${enMax} 个字符（约 8 个词）的一行，按语义拆成 2~3 段；其余行不要列出。`;
+  const plan = [];
+  const notes = [];
+  for (let lo = 0; lo < rows.length; lo += RESEG_BATCH) {
+    const hi = Math.min(rows.length, lo + RESEG_BATCH);
+    const lines = rows.slice(lo, hi).map((r, k) => `${lo + k}\t${r.zh}\t${r.en}`).join('\n');
     const user = [
-      '下面是一部影片的中文字幕。请找出其中出现的**中英文专有名词**（人名、地名、组织、作品、游戏/道具/技能名、品牌、称号等）；普通名词、常用词、语气词不要。',
-      '每个词给出它在简体中文里的统一译法（2–20 字，不要写成一句解释）。',
-      '如果这个词已经出现在【现有术语表】里，译法必须沿用表里的写法，不要另译。',
-      '按在字幕里出现的先后顺序输出 JSON 数组，元素为 {"src":"原文","dst":"译法"}，最多 200 条；没有就输出 []。',
+      '你在帮一部双语影片做「语义重分句」。下面按时间顺序给出每一行（数字是行号，制表符分隔：行号、中文、英文）。',
+      `规则：`,
+      rule1,
+      '2) 先按语义、标点和从句边界判断（逗号/句号/转折/从句前），中文和英文必须在同一个意思处对应。',
+      '3) **不要改写任何文字**：每段的 zh 必须原句连续字符、en 必须原句连续单词；各段按顺序拼起来（中文直接相连、英文以单个空格相连）要等于原句，只允许去掉段首尾空格。',
+      '4) 不要合并行、不要跨行移动文字或角色、不要翻译。',
+      '5) 输出 JSON 数组：[{"row":行号,"parts":[{"zh":"...","en":"..."}, ...]}]；不需要拆的行不要出现；没有可拆的就输出 []。',
       '',
-      '【现有术语表】',
-      known.length ? known.slice(0, 400).map(([a, b]) => `${a}=${b}`).join('\n') : '（空）',
-      '',
-      '【字幕正文】',
-      text,
+      '字幕行（行号\t中文\t英文）：',
+      lines,
     ].join('\n');
     const r = await llmChat(cfg, [
-      { role: 'system', content: GLOSSARY_SYS_PROMPT },
+      { role: 'system', content: '你是字幕断句助手。只输出 JSON 数组，不要解释、不要 markdown 代码块。' },
       { role: 'user', content: user },
     ], { jsonMode: true, maxTokens: 8192, debugFile: path.join(projDir(id), 'llm-debug.jsonl') });
-    const raw = parseGlossaryJsonList(r && r.content);
-    const out = [];
-    const seen = new Set();
-    for (const it of raw) {
-      const src = String((it && (it.src || it.source || it.term)) || '').trim();
-      const dst = String((it && (it.dst || it.translation || it.zh)) || '').trim();
-      if (!src || !dst || src.length > 300 || dst.length > 300) continue;
-      const key = src.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const hit = knownMap.get(key);
-      out.push({ src: hit ? hit.src : src, dst: hit ? hit.dst : dst, known: !!hit });
-    }
-    /* 术语表里有、字幕里也真的出现了的词：模型漏掉也补上（用户要的是"校对"，不是"重新发现"） */
-    for (const { src, dst } of knownMap.values()) {
-      const key = src.toLowerCase();
-      if (seen.has(key) || src.length < 2) continue;
-      if (!text.includes(src)) continue;
-      seen.add(key);
-      out.push({ src, dst, known: true });
-    }
-    return {
-      terms: out, total: out.length, known: out.filter(t => t.known).length,
-      scanned: lines.length, truncated, scheme: schemeInfo(),
-    };
-  }
-  /** 词条清洗（原文/译法都非空、长度上限）。 */
-  function cleanGlossaryTerms(terms) {
-    return (Array.isArray(terms) ? terms : [])
-      .map(t => ({ src: String((t && t.src) || '').trim(), dst: String((t && t.dst) || '').trim() }))
-      .filter(t => t.src && t.dst && t.src.length <= 300 && t.dst.length <= 300);
-  }
-  /** 把确认的术语写进当前翻译方案（或当前翻译配置）。返回 saved/count/scheme。 */
-  function saveGlossaryToScheme(terms) {
-    const clean = cleanGlossaryTerms(terms);
-    const s = readAsrSettings();
-    const schemeId = s.translateSchemeId || '';
-    const items = s.translateSchemes || [];
-    const idx = items.findIndex(it => it.id === schemeId);
-    const base = items[idx] || s.translate || {};
-    const plain = desktopGlossary(base.glossary, base.glossaryLang);
-    const next = glossaryMerge.mergeGlossary(plain, null, clean);
-    if (next.length > 100000) throw new Error('术语表超过 10 万字符，请先清理旧条目');
-    if (idx >= 0) items[idx] = withGlossary(items[idx], next);
-    s.translate = withGlossary(s.translate || {}, next);
-    writeAsrSettings(s);
-    return {
-      saved: true, count: clean.length,
-      scheme: idx >= 0 ? { id: items[idx].id, name: String(items[idx].name || '') } : null,
-    };
-  }
-  function applyGlossaryTerms(id, terms, save) {
-    const clean = cleanGlossaryTerms(terms);
-    if (!clean.length) throw new Error('没有可保存的术语：原文和译法都要填');
-    if (!save) return { saved: false, count: clean.length };
-    return saveGlossaryToScheme(clean);
-  }
-  /** 单条术语在文本里的替换：拉丁词按整词边界（前后不是字母/数字），中文按原样子串；
-   * 大小写敏感（模型给的是字幕里的实际写法，避免把普通小写词也换掉）。 */
-  function replaceGlossaryTerm(text, src, dst) {
-    const s = String(src || ''), d = String(dst || '');
-    if (!s || !d || s === d) return { text: String(text || ''), n: 0 };
-    const esc = s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const latin = /[A-Za-z]/.test(s);
-    const re = new RegExp((latin ? '(?<![A-Za-z0-9])' : '') + esc + (latin ? '(?![A-Za-z0-9])' : ''), 'g');
-    let n = 0;
-    const out = String(text || '').replace(re, () => { n++; return d; });
-    return { text: out, n };
-  }
-  /** 把术语应用到**当前稿件的字幕**：只改中文轨的文字，时间与英文轨不动。
-   *  写入走 patchSubtitleTranslations（会做编辑冲突检查、保留 ASS 样式/标签）。 */
-  function applyGlossaryToProject(id, terms, saveToScheme) {
-    const clean = cleanGlossaryTerms(terms);
-    if (!clean.length) throw new Error('没有可应用的术语：原文和译法都要填');
-    const source = subtitleSource(id);
-    const rows = source.segs || [];
-    const replaceAll = (text) => {
-      let out = String(text || ''), hits = 0;
-      for (const t of clean) {
-        if (t.src === t.dst) continue;
-        const r = replaceGlossaryTerm(out, t.src, t.dst);
-        out = r.text; hits += r.n;
+    const list = parseJsonArrayLoose(r && r.content);
+    for (const it of list) {
+      const idx = Number(it && it.row);
+      if (!Number.isInteger(idx) || idx < lo || idx >= hi) continue;
+      const row = rows[idx];
+      const parts = Array.isArray(it.parts) ? it.parts : [];
+      if (parts.length < 2 || parts.length > 8) continue;
+      const clean = [];
+      let bad = false;
+      for (const p of parts) {
+        const zh = normResegText(p && p.zh), en = normResegText(p && p.en);
+        if (!zh || !en || zh.length > 300 || en.length > 500) { bad = true; break; }
+        clean.push({ zh, en });
       }
-      return { text: out, n: hits };
-    };
-    let replaced = 0, changed = 0;
-    if (rows.some(r => r.zh)) {
-      /* 双语稿：只改中文轨（英文轨与时间不动） */
-      const lines = rows.map(row => {
-        if (!row.zh) return '';
-        const r = replaceAll(row.zh);
-        if (!r.n) return '';
-        replaced += r.n * Math.max(1, (row.targets || []).length);
-        changed++;
-        return r.text;
-      });
-      if (changed) patchSubtitleTranslations(id, source, lines);
-    } else if (source.format === 'srt' && source.file) {
-      /* 单语 SRT（导入的中文字幕没有单独译文轨）：直接替换每条正文行。
-         ⚠ 行首的 `[角色]` 是元信息，不能参与替换（否则 Alex 会被改成 亚历克斯）。 */
-      const raw = source.raw.slice();
-      for (const row of rows) {
-        for (let i = row.from; i < row.to; i++) {
-          const tag = /^(\s*(?:\{[^}]*\}\s*)*\[[^\]]+\]\s*)/.exec(raw[i]);
-          const prefix = tag ? tag[1] : '';
-          const r = replaceAll(raw[i].slice(prefix.length));
-          if (!r.n) continue;
-          raw[i] = prefix + r.text; replaced += r.n; changed++;
-        }
-      }
-      if (changed) {
-        if (subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
-          throw new Error('字幕在应用期间被改动过，请重新打开稿件再试');
-        }
-        assertProjectWritable(id);
-        fs.writeFileSync(source.file, raw.join(source.eol));
-      }
-    } else {
-      throw new Error('这个稿件的字幕没有中文译轨，暂时只能应用在双语 ASS / SRT 上（英文轨与时间不会改动）');
+      if (bad) continue;
+      /* 必须能拼回原文（中文忽略所有空白后逐字相同；英文按单空格相连），否则说明模型改写了 */
+      if (clean.map(p => p.zh).join('').replace(/\s+/g, '') !== String(row.zh).replace(/\s+/g, '')) { notes.push(idx); continue; }
+      if (normResegText(clean.map(p => p.en).join(' ')) !== normResegText(row.en)) { notes.push(idx); continue; }
+      plan.push({ row: idx, parts: clean });
     }
-    /* 先改字幕，再保存方案术语表。保存失败不能把已经写好的字幕回报成 400：
-     * 否则前端不会重载，用户看到“应用失败”但文件其实已经变了（下次打开才发现）。
-     * 保存异常作为 saveError 返回，前端仍重载并提示部分成功。 */
-    let saved = { saved: false, count: clean.length };
-    let saveError = null;
-    if (saveToScheme) {
-      try { saved = saveGlossaryToScheme(clean); }
-      catch (e) { saveError = String((e && e.message) || e); }
-    }
-    return { applied: true, replaced, rows: changed, ...saved, saveError };
   }
+  return { plan, dropped: notes.length };
+}
 
-  /* ── 全片语义重分句（只拆不合并） ───────────────────────────────
-   * 前端把整片行发过来，模型只负责「哪一行太长、应该在哪断」；返回的每段文本必须是
-   * 原句的连续子串（服务端校验拼接后与原文一致，防止模型顺手改写/翻译）。
-   * 分句的落盘由前端用编辑器自己的 splitRowAt（保留逐词时间、样式、角色），
-   * 因此导入的 ASS 也能用。
-   */
-  const RESEG_MAX_ROWS = 2000;
-  const RESEG_BATCH = 120;
-  const RESEG_ZH_MAX = 14;      // 单行中文超过这个长度才考虑拆
-  const RESEG_EN_MAX = 42;      // 单行英文超过这个长度才考虑拆
-  /* 「超长句重分句」：一口气说十几秒、中英各上百字的那种行，按普通阈值拆成 2~3 段
-   * 每段还是太长（实测 29 秒的行拆两段，每段仍 70 多个英文词）。这一档只挑真正超长的行，
-   * 并且要求拆成 3~8 段。前端的候选筛选（时长 ≥12s / 中文 ≥40 字 / 英文 ≥120 字符）
-   * 用同一组口径，改这里记得同步 main.js 的 resegXlong()。 */
-  const RESEG_ZH_LONG = 40;
-  const RESEG_EN_LONG = 120;
-  function normResegText(s) {
-    return String(s || '').replace(/\s+/g, ' ').trim();
-  }
-  function parseJsonArrayLoose(raw) {
-    const s = String(raw || '').trim();
-    const a = s.indexOf('['), b = s.lastIndexOf(']');
-    const body = a >= 0 && b > a ? s.slice(a, b + 1) : s;
-    try { const v = JSON.parse(body); return Array.isArray(v) ? v : []; } catch {}
-    return [];
-  }
-  async function planResegRows(id, rows, cfg, opts = {}) {
-    const xlong = opts.xlong === true;
-    const zhMax = xlong ? RESEG_ZH_LONG : RESEG_ZH_MAX;
-    const enMax = xlong ? RESEG_EN_LONG : RESEG_EN_MAX;
-    /* 「超长句」档：行本身就长得离谱（一口气十几秒），两段的拆法等于没拆，
-     * 所以要求 3~8 段，并且给每段的长度上限，逼模型切到从句一级。 */
-    const rule1 = xlong
-      ? `1) 只判断**需要拆的行**：中文超过 ${zhMax} 字、或英文超过 ${enMax} 个字符的一行，按语义拆成 **3~8 段**：每段中文约 8~20 字、英文约 4~12 个词（行越长拆得越多，宁可多拆一段）；其余行不要列出。`
-      : `1) 只判断**需要拆的行**：中文超过 ${zhMax} 字、或英文超过 ${enMax} 个字符（约 8 个词）的一行，按语义拆成 2~3 段；其余行不要列出。`;
-    const plan = [];
-    const notes = [];
-    for (let lo = 0; lo < rows.length; lo += RESEG_BATCH) {
-      const hi = Math.min(rows.length, lo + RESEG_BATCH);
-      const lines = rows.slice(lo, hi).map((r, k) => `${lo + k}\t${r.zh}\t${r.en}`).join('\n');
-      const user = [
-        '你在帮一部双语影片做「语义重分句」。下面按时间顺序给出每一行（数字是行号，制表符分隔：行号、中文、英文）。',
-        `规则：`,
-        rule1,
-        '2) 先按语义、标点和从句边界判断（逗号/句号/转折/从句前），中文和英文必须在同一个意思处对应。',
-        '3) **不要改写任何文字**：每段的 zh 必须原句连续字符、en 必须原句连续单词；各段按顺序拼起来（中文直接相连、英文以单个空格相连）要等于原句，只允许去掉段首尾空格。',
-        '4) 不要合并行、不要跨行移动文字或角色、不要翻译。',
-        '5) 输出 JSON 数组：[{"row":行号,"parts":[{"zh":"...","en":"..."}, ...]}]；不需要拆的行不要出现；没有可拆的就输出 []。',
-        '',
-        '字幕行（行号\t中文\t英文）：',
-        lines,
-      ].join('\n');
-      const r = await llmChat(cfg, [
-        { role: 'system', content: '你是字幕断句助手。只输出 JSON 数组，不要解释、不要 markdown 代码块。' },
-        { role: 'user', content: user },
-      ], { jsonMode: true, maxTokens: 8192, debugFile: path.join(projDir(id), 'llm-debug.jsonl') });
-      const list = parseJsonArrayLoose(r && r.content);
-      for (const it of list) {
-        const idx = Number(it && it.row);
-        if (!Number.isInteger(idx) || idx < lo || idx >= hi) continue;
-        const row = rows[idx];
-        const parts = Array.isArray(it.parts) ? it.parts : [];
-        if (parts.length < 2 || parts.length > 8) continue;
-        const clean = [];
-        let bad = false;
-        for (const p of parts) {
-          const zh = normResegText(p && p.zh), en = normResegText(p && p.en);
-          if (!zh || !en || zh.length > 300 || en.length > 500) { bad = true; break; }
-          clean.push({ zh, en });
-        }
-        if (bad) continue;
-        /* 必须能拼回原文（中文忽略所有空白后逐字相同；英文按单空格相连），否则说明模型改写了 */
-        if (clean.map(p => p.zh).join('').replace(/\s+/g, '') !== String(row.zh).replace(/\s+/g, '')) { notes.push(idx); continue; }
-        if (normResegText(clean.map(p => p.en).join(' ')) !== normResegText(row.en)) { notes.push(idx); continue; }
-        plan.push({ row: idx, parts: clean });
-      }
-    }
-    return { plan, dropped: notes.length };
-  }
+/* ── 长稿反思纠错 ──────────────────────────────────────────────
+ * 让 LLM **通读全片**（分批 + 相邻批重叠，见 reflect.js），找出语句不通顺之处，
+ * 产出两类可执行建议（merge / reidentify）+ 一类提示（gap），并把可执行建议
+ * 归并成**去重后的重识别区间**（同稿每段只跑一遍）。
+ *
+ * 只读不写：这个函数不碰字幕，纯产出建议给预览页。执行由前端确认后调
+ * /reidentify 完成 —— 这就是"预览优先、可全部接受"的实现方式。
+ */
+/* 纠错单批的 token 预算上限：撞到截断就翻倍重试，最多到这个数。
+ * 为什么要自适应：带"思考"的模型（如本地 Qwen3）思考长度与输入成正比，
+ * max_tokens 猜小了整批白跑；固定的默认值无法覆盖所有素材长度。 */
+const REFLECT_MAX_TOKENS = 16384;
 
-  /* ── 长稿反思纠错 ──────────────────────────────────────────────
-   * 让 LLM **通读全片**（分批 + 相邻批重叠，见 reflect.js），找出语句不通顺之处，
-   * 产出两类可执行建议（merge / reidentify）+ 一类提示（gap），并把可执行建议
-   * 归并成**去重后的重识别区间**（同稿每段只跑一遍）。
+async function runReflect(id, onProgress) {
+  const cfg = correctCfg();
+  if (!correctReady(cfg)) {
+    throw new Error('纠错用的模型没配好：先在「全局设置 → 识别增强 → 自动纠错」里填接口地址与模型名'
+      + '（默认跟随字幕翻译的配置；也可以用本地部署的 OpenAI 兼容服务）');
+  }
+  const segs = readSegments(id);
+  /* 带上**逐词时间**：行的 start/end 被 reseg 的 groupsToSegments 规整过
+   * （后一行起点被推到前一行终点，杜绝重叠），看上去永远严丝合缝；
+   * 只有逐词时间还保留着真实间隔 —— findTimeGaps 靠它判定"这段音频没识别出内容"，
+   * 否则空档会被行的规整时间掩盖掉（实测：全片唯一 4.75 秒的空档，
+   * 按行时间看就是 0，按词时间是 4.75）。 */
+  const rows = segs.map(s => ({
+    start: s.start, end: s.end, text: String(s.text || ''),
+    words: Array.isArray(s.words)
+      ? s.words.filter(w => w && Number.isFinite(w.start) && Number.isFinite(w.end))
+          .map(w => ({ start: w.start, end: w.end }))
+      : [],
+  }));
+  if (!rows.length) throw new Error('这个稿件还没有可校对的行');
+
+  const zh = readTranslations(id, rows.length);
+  if (zh) rows.forEach((r, i) => { r.zh = String(zh[i] == null ? '' : zh[i]); });
+
+  const batches = reflectMod.planBatches(rows, cfg.batchLines, reflectMod.BATCH_OVERLAP);
+  const all = [];
+  const notes = [];
+  /* 单批：撞上 max_tokens 截断就**自动加大预算重试**。
    *
-   * 只读不写：这个函数不碰字幕，纯产出建议给预览页。执行由前端确认后调
-   * /reidentify 完成 —— 这就是"预览优先、可全部接受"的实现方式。
+   * 为什么必须自适应（本地模型实测）：Qwen3 这类**带思考**的模型，思考文本与输入长度
+   * 成正比 —— 20 行批次光是思考就吃掉 ~1400 token，长批次更多。而 max_tokens 是猜出来的，
+   * 猜小了整批白跑（实测 4096 仍有两批被截断）。与其让用户反复试参数，
+   * 不如识别出"截断"这个明确的失败信号后翻倍重试。
+   *
+   * 只在 truncated 时重试：其它错误（认证、网络、格式）翻倍预算没有意义。
    */
-  /* 纠错单批的 token 预算上限：撞到截断就翻倍重试，最多到这个数。
-   * 为什么要自适应：带"思考"的模型（如本地 Qwen3）思考长度与输入成正比，
-   * max_tokens 猜小了整批白跑；固定的默认值无法覆盖所有素材长度。 */
-  const REFLECT_MAX_TOKENS = 16384;
-
-  async function runReflect(id, onProgress) {
-    const cfg = correctCfg();
-    if (!correctReady(cfg)) {
-      throw new Error('纠错用的模型没配好：先在「全局设置 → 识别增强 → 自动纠错」里填接口地址与模型名'
-        + '（默认跟随字幕翻译的配置；也可以用本地部署的 OpenAI 兼容服务）');
-    }
-    const segs = readSegments(id);
-    /* 带上**逐词时间**：行的 start/end 被 reseg 的 groupsToSegments 规整过
-     * （后一行起点被推到前一行终点，杜绝重叠），看上去永远严丝合缝；
-     * 只有逐词时间还保留着真实间隔 —— findTimeGaps 靠它判定"这段音频没识别出内容"，
-     * 否则空档会被行的规整时间掩盖掉（实测：全片唯一 4.75 秒的空档，
-     * 按行时间看就是 0，按词时间是 4.75）。 */
-    const rows = segs.map(s => ({
-      start: s.start, end: s.end, text: String(s.text || ''),
-      words: Array.isArray(s.words)
-        ? s.words.filter(w => w && Number.isFinite(w.start) && Number.isFinite(w.end))
-            .map(w => ({ start: w.start, end: w.end }))
-        : [],
-    }));
-    if (!rows.length) throw new Error('这个稿件还没有可校对的行');
-
-    const zh = readTranslations(id, rows.length);
-    if (zh) rows.forEach((r, i) => { r.zh = String(zh[i] == null ? '' : zh[i]); });
-
-    const batches = reflectMod.planBatches(rows, cfg.batchLines, reflectMod.BATCH_OVERLAP);
-    const all = [];
-    const notes = [];
-    /* 单批：撞上 max_tokens 截断就**自动加大预算重试**。
-     *
-     * 为什么必须自适应（本地模型实测）：Qwen3 这类**带思考**的模型，思考文本与输入长度
-     * 成正比 —— 20 行批次光是思考就吃掉 ~1400 token，长批次更多。而 max_tokens 是猜出来的，
-     * 猜小了整批白跑（实测 4096 仍有两批被截断）。与其让用户反复试参数，
-     * 不如识别出"截断"这个明确的失败信号后翻倍重试。
-     *
-     * 只在 truncated 时重试：其它错误（认证、网络、格式）翻倍预算没有意义。
-     */
-    const runBatch = async (user, budget) => {
-      try {
-        const r = await llmChat(cfg, [
-          { role: 'system', content: reflectMod.SYS_PROMPT },
-          { role: 'user', content: user },
-        ], { jsonMode: true, maxTokens: budget, debugFile: path.join(projDir(id), 'llm-debug.jsonl') });
-        return { raw: (r && r.content) || '', budget };
-      } catch (e) {
-        /* 判定"能不能靠加大预算救回来"。
-         *
-         * 两个信号都要认：
-         *   · kind='truncated' —— 有正文但被切断
-         *   · kind='empty' **且** finishReason='length' —— 预算全被"思考"吃完，
-         *     连正文都没轮上。带思考的模型（Qwen3 等）在思考较长时先走到这一支，
-         *     早期只认 truncated 会漏掉它，自适应重试等于没生效（实测踩过）。
-         */
-        const kind = e && e.kind;
-        const truncated = kind === 'truncated'
-          || (kind === 'empty' && e && e.finishReason === 'length');
-        const canRetry = truncated && budget < REFLECT_MAX_TOKENS;
-        if (!canRetry) throw e;
-        const next = Math.min(REFLECT_MAX_TOKENS, budget * 2);
-        console.log(`[llm] 纠错某批输出被截断（预算 ${budget}），自动加大到 ${next} 重试`);
-        return runBatch(user, next);
-      }
-    };
-
-    /* 确定性扫一遍"单词被粘住"（toescape / weescape 这类）—— 两处用它：
-     *   ① 贴到对应行后面给模型当提示（它才有机会确认并报 reidentify）
-     *   ② 模型漏报时**确定性补条目**（下面按批补），保证召回不依赖模型的强弱
-     * 为什么需要确定性兜底：实测 qwen3:8b 光靠提示词抓不住这种粘连。
-     *
-     * ⚠ SUBFABRIC_NO_GLUE_HINT=1 **只关①（提示）**，不关扫描本身 ——
-     *   兜底②要照常工作。早先这里写成"关提示时连 scanGluedByRow 也不跑"，
-     *   于是 gluedByRow 是空的、兜底循环没东西可遍历，**两个都废了**（实测踩过：
-     *   关了提示后 toescape/weescape 两条全丢，notes 也是空的）。
-     *   这个开关只用于对照实验，判断"提示"相对"兜底"各自贡献多少。 */
-    const glueHintOn = process.env.SUBFABRIC_NO_GLUE_HINT !== '1';
-    const gluedByRow = gluedWordsMod.scanGluedByRow(rows);
-    if (gluedByRow.size) {
-      const n = Array.from(gluedByRow.values()).reduce((a, v) => a + v.length, 0);
-      console.log(`[reflect] 扫出 ${n} 处疑似"单词被粘住"（${gluedByRow.size} 行：`
-        + [...gluedByRow.keys()].join(',') + `）提示${glueHintOn ? '已开' : '已关·兜底仍生效'}`);
-    }
-
-    for (let k = 0; k < batches.length; k++) {
-      const [bi, lo, hi] = batches[k];
-      if (onProgress) onProgress(k, batches.length, `反思中 … 第 ${k + 1}/${batches.length} 批（第 ${lo}~${hi} 行）`);
-      // 提示按开关传；**兜底不看这个开关**（见上面 glueHintOn 的说明）
-      const user = reflectMod.buildBatchPrompt(rows, lo, hi, rows.length, bi, batches.length,
-        glueHintOn ? gluedByRow : null);
-      let raw = '';
-      try {
-        const out = await runBatch(user, cfg.maxTokens);
-        raw = out.raw;
-        if (out.budget > cfg.maxTokens) {
-          notes.push(`第 ${k + 1} 批输出较长，已自动把预算从 ${cfg.maxTokens} 提到 ${out.budget} 后成功`);
-        }
-      } catch (e) {
-        // 单批失败不该让整个反思白跑：记下原因，用其余批次的结果继续
-        notes.push(`第 ${k + 1} 批失败：${String((e && e.message) || e).slice(0, 120)}`);
-      }
-      const [fs, note] = reflectMod.parseFindings(raw, rows.length, rows);
-      if (note) notes.push(`第 ${k + 1} 批：${note}`);
-      all.push(...fs);
-
-      /* 本批里扫出粘连、而模型没报到的行 → 确定性地补一条 reidentify。
-       * 为什么必须补：漏一行的代价是"这句永远读不通"，而误补一行的代价只是
-       * "多听一遍那段音频"（用户还能在预览里取消勾选）。两者不对称，宁可多报。 */
-      let added = 0;
-      for (const [ln, hits] of gluedByRow) {
-        if (ln < lo || ln > hi) continue;
-        if (fs.some(f => Number(f.from) <= ln && ln <= Number(f.to))) continue;  // 模型已覆盖
-        const first = hits[0];
-        all.push({
-          kind: 'reidentify', from: ln, to: ln,
-          reason: `${first.word} 像是两个词粘在一起（应为「${first.head} ${first.tail}」），这段需要重听`,
-          confidence: 0.9,
-        });
-        added++;
-      }
-      if (added) notes.push(`第 ${k + 1} 批：另有 ${added} 行是机器扫出的粘连（模型没报到），已一并列入`);
-    }
-
-    /* 确定性补一条：扫时间轴找出"有一段音频没被识别出内容"的空档。
-     *
-     * 为什么不交给模型：模型的输入是**文本**，看不到静音，只能靠语义感觉。
-     * 实测（41 行 / 235.6 秒）：全片唯一一处 ≥3 秒空档是 78.2~83.0（4.75 秒），
-     * 模型没报成 gap，而是报成 `merge 12~14` —— 于是那段漏掉的内容永远不会被补回来。
-     *
-     * 这里与模型并行给出，两边的 gap 由 mergeFindings 去重。
-     * 找出来的空档**可执行**：用户勾选后会把那段音频重新识别一遍。 */
-    const timeGaps = reflectMod.findTimeGaps(rows, { minSec: reflectMod.GAP_MIN_SEC });
-    if (timeGaps.length) {
-      console.log(`[reflect] 时间轴扫出 ${timeGaps.length} 处空档（≥${reflectMod.GAP_MIN_SEC}s）：`
-        + timeGaps.map(g => `${g.start.toFixed(1)}~${g.end.toFixed(1)}s`).join(', '));
-    }
-
-    /* 波形检测：**有人在说话、却没有任何字幕盖住**的地方。
-     *
-     * 与上面 findTimeGaps 的分工（两者互补，都要）：
-     *   · findTimeGaps  —— 只看字幕行之间的空档。两行**紧挨着**、但中间那段音频
-     *                      本来就没识别出内容，它看不出来。
-     *   · 这一条        —— 直接看音频。实测该稿件检出 5 处、共 23.5 秒（例如
-     *                      36.2~42.4s 与 138.8~145.7s 在 ASS 里完全没有事件）。
-     *
-     * 为什么用 ffmpeg silencedetect 取反而不是自己算 RMS：实测音频全程有底噪，
-     * 单纯按能量阈值会把整片都判成"有声"；silencedetect 用帧内中位能量模型，
-     * 对底噪不敏感。（peaks.bin 也不行：它是被钳位过的显示用包络，不是线性刻度。）
-     *
-     * 判定用**最终字幕文件**而不是 asr.json —— 用户看到的是前者。
-     * 实测两者会分叉（同一稿 asr.json 41 行齐全，ASS 却缺了前 36 秒且只有 37 行乱序）。 */
-    let waveGaps = [];
+  const runBatch = async (user, budget) => {
     try {
-      const metaW = readMeta(id) || {};
-      const wavName = (metaW.audio && metaW.audio.file) || 'audio.wav';
-      const wav = safeProjectFile(id, wavName);
-      if (wav && fs.existsSync(wav)) {
-        const dur = speechGapMod.readWavDuration(wav)
-          || (rows.length ? Number(rows[rows.length - 1].end) + 2 : 0);
-        // 字幕轨：优先用最终字幕文件（用户看到的），读不到才退回识别行
-        let track = null;
-        try {
-          const sub = (metaW.subtitle && metaW.subtitle.file) || '';
-          const subPath = sub ? safeProjectFile(id, sub) : null;
-          if (subPath && /\.ass$/i.test(sub)) {
-            const txt = fs.readFileSync(subPath, 'utf8');
-            track = [];
-            for (const line of txt.split('\n')) {
-              if (!line.startsWith('Dialogue:')) continue;
-              const f = line.slice(9).split(',');
-              const a = assTimeToSec(f[1]), b = assTimeToSec(f[2]);
-              if (Number.isFinite(a) && Number.isFinite(b) && b > a) track.push({ start: a, end: b });
-            }
-          }
-        } catch { /* 读不到就退回识别行 */ }
-        if (!track || !track.length) track = rows.map(r => ({ start: r.start, end: r.end }));
-        const sil = await audioSlice.detectSilences(FFMPEG, wav);
-        waveGaps = speechGapMod.speechGaps(sil, track, dur).map(g => ({
-          kind: 'gap',
-          // 用行号表达位置：找"这条时间落在哪两行之间"，好让区间规划与预览复用同一套结构
-          from: Math.max(1, rows.findIndex(r => Number(r.end) >= g.start) + 1),
-          to: Math.max(1, rows.findIndex(r => Number(r.start) >= g.end) + 1),
-          start: g.start, end: g.end, dur: g.dur,
-          reason: `波形显示这里有人在说话（${g.dur.toFixed(1)} 秒），但字幕轨完全没盖住，疑似漏识别`,
-          confidence: 0.95,
-          fromWave: true,
-        }));
-        if (waveGaps.length) {
-          console.log(`[reflect] 波形检出 ${waveGaps.length} 处"有声无字幕"：`
-            + waveGaps.map(g => `${g.start.toFixed(1)}~${g.end.toFixed(1)}s`).join(', '));
-        }
+      const r = await llmChat(cfg, [
+        { role: 'system', content: reflectMod.SYS_PROMPT },
+        { role: 'user', content: user },
+      ], { jsonMode: true, maxTokens: budget, debugFile: path.join(projDir(id), 'llm-debug.jsonl') });
+      return { raw: (r && r.content) || '', budget };
+    } catch (e) {
+      /* 判定"能不能靠加大预算救回来"。
+       *
+       * 两个信号都要认：
+       *   · kind='truncated' —— 有正文但被切断
+       *   · kind='empty' **且** finishReason='length' —— 预算全被"思考"吃完，
+       *     连正文都没轮上。带思考的模型（Qwen3 等）在思考较长时先走到这一支，
+       *     早期只认 truncated 会漏掉它，自适应重试等于没生效（实测踩过）。
+       */
+      const kind = e && e.kind;
+      const truncated = kind === 'truncated'
+        || (kind === 'empty' && e && e.finishReason === 'length');
+      const canRetry = truncated && budget < REFLECT_MAX_TOKENS;
+      if (!canRetry) throw e;
+      const next = Math.min(REFLECT_MAX_TOKENS, budget * 2);
+      console.log(`[llm] 纠错某批输出被截断（预算 ${budget}），自动加大到 ${next} 重试`);
+      return runBatch(user, next);
+    }
+  };
+
+  /* 确定性扫一遍"单词被粘住"（toescape / weescape 这类）—— 两处用它：
+   *   ① 贴到对应行后面给模型当提示（它才有机会确认并报 reidentify）
+   *   ② 模型漏报时**确定性补条目**（下面按批补），保证召回不依赖模型的强弱
+   * 为什么需要确定性兜底：实测 qwen3:8b 光靠提示词抓不住这种粘连。
+   *
+   * ⚠ SUBFABRIC_NO_GLUE_HINT=1 **只关①（提示）**，不关扫描本身 ——
+   *   兜底②要照常工作。早先这里写成"关提示时连 scanGluedByRow 也不跑"，
+   *   于是 gluedByRow 是空的、兜底循环没东西可遍历，**两个都废了**（实测踩过：
+   *   关了提示后 toescape/weescape 两条全丢，notes 也是空的）。
+   *   这个开关只用于对照实验，判断"提示"相对"兜底"各自贡献多少。 */
+  const glueHintOn = process.env.SUBFABRIC_NO_GLUE_HINT !== '1';
+  const gluedByRow = gluedWordsMod.scanGluedByRow(rows);
+  if (gluedByRow.size) {
+    const n = Array.from(gluedByRow.values()).reduce((a, v) => a + v.length, 0);
+    console.log(`[reflect] 扫出 ${n} 处疑似"单词被粘住"（${gluedByRow.size} 行：`
+      + [...gluedByRow.keys()].join(',') + `）提示${glueHintOn ? '已开' : '已关·兜底仍生效'}`);
+  }
+
+  for (let k = 0; k < batches.length; k++) {
+    const [bi, lo, hi] = batches[k];
+    if (onProgress) onProgress(k, batches.length, `反思中 … 第 ${k + 1}/${batches.length} 批（第 ${lo}~${hi} 行）`);
+    // 提示按开关传；**兜底不看这个开关**（见上面 glueHintOn 的说明）
+    const user = reflectMod.buildBatchPrompt(rows, lo, hi, rows.length, bi, batches.length,
+      glueHintOn ? gluedByRow : null);
+    let raw = '';
+    try {
+      const out = await runBatch(user, cfg.maxTokens);
+      raw = out.raw;
+      if (out.budget > cfg.maxTokens) {
+        notes.push(`第 ${k + 1} 批输出较长，已自动把预算从 ${cfg.maxTokens} 提到 ${out.budget} 后成功`);
       }
     } catch (e) {
-      // 波形检测失败不该让整个反思白跑：记一句提示，其余结果照常
-      notes.push('波形漏字幕检测跳过：' + String((e && e.message) || e).slice(0, 100));
+      // 单批失败不该让整个反思白跑：记下原因，用其余批次的结果继续
+      notes.push(`第 ${k + 1} 批失败：${String((e && e.message) || e).slice(0, 120)}`);
     }
+    const [fs, note] = reflectMod.parseFindings(raw, rows.length, rows);
+    if (note) notes.push(`第 ${k + 1} 批：${note}`);
+    all.push(...fs);
 
-    const [findings, dropped] = reflectMod.mergeFindings(all.concat(timeGaps, waveGaps), rows.length);
-    /* 传 opts **对象**。
-     * ⚠ 这里以前写的是 `planRegions(rows, findings, cfg.ctxLines)` —— 把 ctxLines（数字）
-     *   当成 opts 传了进去。新实现读的是 o.padSec / o.maxSec，于是**设置页那两项
-     *   「上下文 N 秒 / 单段上限」从来没生效过**，一直在用 reflect.js 里的默认值
-     *   （默认恰好也是 2/30，所以从没暴露出来）。ctxLines 是"按行取上下文"时代的
-     *   遗留字段，现在不再使用。 */
-    const regs0 = (readAsrSettings().correct) || {};
-    const regions = reflectMod.planRegions(rows, findings, {
-      padSec: Number.isFinite(Number(regs0.padSec)) ? Number(regs0.padSec) : reflectMod.PAD_SEC,
-      maxSec: Number.isFinite(Number(regs0.maxSec)) ? Number(regs0.maxSec) : reflectMod.MAX_REGION_SEC,
-    });
-    const summary = reflectMod.summarize(rows, findings, regions);
-    summary.batches = batches.length;
-    summary.dropped = dropped;
-    summary.model = cfg.model;
-    // 同时给出 rows 的时长信息，前端预览要显示"这句多长"以便解释判定
-    return { findings, regions, summary, notes, rows: rows.length };
+    /* 本批里扫出粘连、而模型没报到的行 → 确定性地补一条 reidentify。
+     * 为什么必须补：漏一行的代价是"这句永远读不通"，而误补一行的代价只是
+     * "多听一遍那段音频"（用户还能在预览里取消勾选）。两者不对称，宁可多报。 */
+    let added = 0;
+    for (const [ln, hits] of gluedByRow) {
+      if (ln < lo || ln > hi) continue;
+      if (fs.some(f => Number(f.from) <= ln && ln <= Number(f.to))) continue;  // 模型已覆盖
+      const first = hits[0];
+      all.push({
+        kind: 'reidentify', from: ln, to: ln,
+        reason: `${first.word} 像是两个词粘在一起（应为「${first.head} ${first.tail}」），这段需要重听`,
+        confidence: 0.9,
+      });
+      added++;
+    }
+    if (added) notes.push(`第 ${k + 1} 批：另有 ${added} 行是机器扫出的粘连（模型没报到），已一并列入`);
   }
 
-  /** 组装初稿字幕: 英文段 segs + 可选中文译文 trans(长度必须等于 segs)。
-   *  有译文时 ASS 会多写一轨「中文字幕」行 —— 那才是本编辑器的双语结构 */
-  function writeSubtitle(id, wordLevel, segs, trans, opts) {
-    assertProjectWritable(id);
-    /* 末词尾巴（秒）：只给**初稿识别**用（本地 Whisper v2 的末词终点常比真实收音早）。
-     * SRT→ASS 转换等路径必须保持"不越出原片区间"，所以默认 0。 */
-    const tailSec = opts && Number.isFinite(Number(opts.tail)) ? Number(opts.tail) : 0;
-    const totalWords = segs.reduce((n, s) => n + ((s.words || []).length), 0);
-    const hasTrans = Array.isArray(trans) && trans.length === segs.length;
-    const hasSpk = segs.some(s => s.speaker != null);
-    // ASS 头署名: 用项目**实际**用的识别引擎(可能是云端备份引擎), 别再写死 Parakeet
-    const engineLabel = (() => {
-      const meta = readMeta(id);
-      const d = (meta && meta.draft) || {};
-      const mid = d.usedModelId || d.modelId;
-      const m = mid ? modelById(mid) : null;
-      return m ? m.name : '';
-    })();
-    // 部分翻译时 lines 里会有空洞 —— 空洞不写中文行, 免得出现空字幕
-    // 译文写入时统一标点形成的断行空格。
-    // 口径统一在 llmText.normalizeZhPunctuation(浏览器侧同款见 karaoke.js) ——
-    // 以前这条规则散在两处、右键「重新翻译」漏了, 那一路径的中文会带回 ，。 (上游 2.1.13 修复)
-    const zhText = (i) => (hasTrans && String(trans[i] || '').trim())
-      ? llmText.normalizeZhPunctuation(trans[i]) : null;    // 角色行: 行首色标(角色色) + [SPKn] 标记 + Name 栏 —— 编辑器据此显示角色色与角色列表
-    // 角色名: 分角色成功就用真实角色名（[SPKn] → [角色名]）; 没映射上的保留 SPKn
-    const castMap = ((readMeta(id) || {}).draft || {}).cast;
-    const spkName = (n) => cast.roleNameFor(castMap && castMap.map, n);
-    const roleOf = (s) => (hasSpk && s.speaker != null) ? {
-      n: s.speaker + 1,
-      color: assColorFromRgb(ROLE_PALETTE[s.speaker % ROLE_PALETTE.length]),
-    } : null;
-    const zhLine = (s, t, role) => {
-      const tag = role ? `{\\c&H${role.color}&}[${spkName(role.n)}] ` : '';
-      const name = role ? `${spkName(role.n)}` : '';
-      return `Dialogue: 0,${fmtAssTime(s.start)},${fmtAssTime(s.end)},中文字幕,${name},0,0,0,,${tag}${escAss(t)}\n`;
-    };
-    /* 逐词高亮色: 沿用项目现有字幕里用户选过的色(重新识别/重跑初稿不把它丢回绿色), 没有则默认绿。
-     * 同一个色也写进 ASS 头元数据, 编辑器打开时据此恢复。 */
-    const metaNow = readMeta(id) || {};
-    const wordColor = readSavedWordColor(metaNow) || '#00ff00';
-    const wordAss = hexToAssBgr(wordColor, '00FF00').replace(/^&H00/, '');
-    const styleColors = { wordColor };
-    // 逐词形态(\k 初稿): 选项在建项目时定, 存 meta.draft —— 识别后/翻译后重写字幕都跟随它
-    const kOpt = (() => {
-      const meta = readMeta(id);
-      const d = (meta && meta.draft) || {};
-      if (d.karaokeStyle !== 'k') return null;
-      return {
-        sweep: !!d.karaokeSweep,
-        base: /^#[0-9a-fA-F]{6}$/.test(String(d.karaokeBase || '')) ? String(d.karaokeBase).toUpperCase() : '#FFFFFF',
-      };
-    })();
+  /* 确定性补一条：扫时间轴找出"有一段音频没被识别出内容"的空档。
+   *
+   * 为什么不交给模型：模型的输入是**文本**，看不到静音，只能靠语义感觉。
+   * 实测（41 行 / 235.6 秒）：全片唯一一处 ≥3 秒空档是 78.2~83.0（4.75 秒），
+   * 模型没报成 gap，而是报成 `merge 12~14` —— 于是那段漏掉的内容永远不会被补回来。
+   *
+   * 这里与模型并行给出，两边的 gap 由 mergeFindings 去重。
+   * 找出来的空档**可执行**：用户勾选后会把那段音频重新识别一遍。 */
+  const timeGaps = reflectMod.findTimeGaps(rows, { minSec: reflectMod.GAP_MIN_SEC });
+  if (timeGaps.length) {
+    console.log(`[reflect] 时间轴扫出 ${timeGaps.length} 处空档（≥${reflectMod.GAP_MIN_SEC}s）：`
+      + timeGaps.map(g => `${g.start.toFixed(1)}~${g.end.toFixed(1)}s`).join(', '));
+  }
 
-    let format, file, text;
-    if (modelById(((readMeta(id) || {}).draft || {}).modelId)?.engine === 'vibevoice') {
-      // VibeVoice 只有句级时间；用普通 ASS 行保留角色，不伪造逐词切片。
-      format = 'ass'; file = 'subtitle.ass';
-      let out = assHeader(engineLabel, styleColors);
-      segs.forEach((s, i) => {
-        const role = roleOf(s), name = role ? spkName(role.n) : '';
+  /* 波形检测：**有人在说话、却没有任何字幕盖住**的地方。
+   *
+   * 与上面 findTimeGaps 的分工（两者互补，都要）：
+   *   · findTimeGaps  —— 只看字幕行之间的空档。两行**紧挨着**、但中间那段音频
+   *                      本来就没识别出内容，它看不出来。
+   *   · 这一条        —— 直接看音频。实测该稿件检出 5 处、共 23.5 秒（例如
+   *                      36.2~42.4s 与 138.8~145.7s 在 ASS 里完全没有事件）。
+   *
+   * 为什么用 ffmpeg silencedetect 取反而不是自己算 RMS：实测音频全程有底噪，
+   * 单纯按能量阈值会把整片都判成"有声"；silencedetect 用帧内中位能量模型，
+   * 对底噪不敏感。（peaks.bin 也不行：它是被钳位过的显示用包络，不是线性刻度。）
+   *
+   * 判定用**最终字幕文件**而不是 asr.json —— 用户看到的是前者。
+   * 实测两者会分叉（同一稿 asr.json 41 行齐全，ASS 却缺了前 36 秒且只有 37 行乱序）。 */
+  let waveGaps = [];
+  try {
+    const metaW = readMeta(id) || {};
+    const wavName = (metaW.audio && metaW.audio.file) || 'audio.wav';
+    const wav = safeProjectFile(id, wavName);
+    if (wav && fs.existsSync(wav)) {
+      const dur = speechGapMod.readWavDuration(wav)
+        || (rows.length ? Number(rows[rows.length - 1].end) + 2 : 0);
+      // 字幕轨：优先用最终字幕文件（用户看到的），读不到才退回识别行
+      let track = null;
+      try {
+        const sub = (metaW.subtitle && metaW.subtitle.file) || '';
+        const subPath = sub ? safeProjectFile(id, sub) : null;
+        if (subPath && /\.ass$/i.test(sub)) {
+          const txt = fs.readFileSync(subPath, 'utf8');
+          track = [];
+          for (const line of txt.split('\n')) {
+            if (!line.startsWith('Dialogue:')) continue;
+            const f = line.slice(9).split(',');
+            const a = assTimeToSec(f[1]), b = assTimeToSec(f[2]);
+            if (Number.isFinite(a) && Number.isFinite(b) && b > a) track.push({ start: a, end: b });
+          }
+        }
+      } catch { /* 读不到就退回识别行 */ }
+      if (!track || !track.length) track = rows.map(r => ({ start: r.start, end: r.end }));
+      const sil = await audioSlice.detectSilences(FFMPEG, wav);
+      waveGaps = speechGapMod.speechGaps(sil, track, dur).map(g => ({
+        kind: 'gap',
+        // 用行号表达位置：找"这条时间落在哪两行之间"，好让区间规划与预览复用同一套结构
+        from: Math.max(1, rows.findIndex(r => Number(r.end) >= g.start) + 1),
+        to: Math.max(1, rows.findIndex(r => Number(r.start) >= g.end) + 1),
+        start: g.start, end: g.end, dur: g.dur,
+        reason: `波形显示这里有人在说话（${g.dur.toFixed(1)} 秒），但字幕轨完全没盖住，疑似漏识别`,
+        confidence: 0.95,
+        fromWave: true,
+      }));
+      if (waveGaps.length) {
+        console.log(`[reflect] 波形检出 ${waveGaps.length} 处"有声无字幕"：`
+          + waveGaps.map(g => `${g.start.toFixed(1)}~${g.end.toFixed(1)}s`).join(', '));
+      }
+    }
+  } catch (e) {
+    // 波形检测失败不该让整个反思白跑：记一句提示，其余结果照常
+    notes.push('波形漏字幕检测跳过：' + String((e && e.message) || e).slice(0, 100));
+  }
+
+  const [findings, dropped] = reflectMod.mergeFindings(all.concat(timeGaps, waveGaps), rows.length);
+  /* 传 opts **对象**。
+   * ⚠ 这里以前写的是 `planRegions(rows, findings, cfg.ctxLines)` —— 把 ctxLines（数字）
+   *   当成 opts 传了进去。新实现读的是 o.padSec / o.maxSec，于是**设置页那两项
+   *   「上下文 N 秒 / 单段上限」从来没生效过**，一直在用 reflect.js 里的默认值
+   *   （默认恰好也是 2/30，所以从没暴露出来）。ctxLines 是"按行取上下文"时代的
+   *   遗留字段，现在不再使用。 */
+  const regs0 = (readAsrSettings().correct) || {};
+  const regions = reflectMod.planRegions(rows, findings, {
+    padSec: Number.isFinite(Number(regs0.padSec)) ? Number(regs0.padSec) : reflectMod.PAD_SEC,
+    maxSec: Number.isFinite(Number(regs0.maxSec)) ? Number(regs0.maxSec) : reflectMod.MAX_REGION_SEC,
+  });
+  const summary = reflectMod.summarize(rows, findings, regions);
+  summary.batches = batches.length;
+  summary.dropped = dropped;
+  summary.model = cfg.model;
+  // 同时给出 rows 的时长信息，前端预览要显示"这句多长"以便解释判定
+  return { findings, regions, summary, notes, rows: rows.length };
+}
+
+/** 组装初稿字幕: 英文段 segs + 可选中文译文 trans(长度必须等于 segs)。
+ *  有译文时 ASS 会多写一轨「中文字幕」行 —— 那才是本编辑器的双语结构 */
+function writeSubtitle(id, wordLevel, segs, trans, opts) {
+  assertProjectWritable(id);
+  /* 末词尾巴（秒）：只给**初稿识别**用（本地 Whisper v2 的末词终点常比真实收音早）。
+   * SRT→ASS 转换等路径必须保持"不越出原片区间"，所以默认 0。 */
+  const tailSec = opts && Number.isFinite(Number(opts.tail)) ? Number(opts.tail) : 0;
+  const totalWords = segs.reduce((n, s) => n + ((s.words || []).length), 0);
+  const hasTrans = Array.isArray(trans) && trans.length === segs.length;
+  const hasSpk = segs.some(s => s.speaker != null);
+  // ASS 头署名: 用项目**实际**用的识别引擎(可能是云端备份引擎), 别再写死 Parakeet
+  const engineLabel = (() => {
+    const meta = readMeta(id);
+    const d = (meta && meta.draft) || {};
+    const mid = d.usedModelId || d.modelId;
+    const m = mid ? modelById(mid) : null;
+    return m ? m.name : '';
+  })();
+  // 部分翻译时 lines 里会有空洞 —— 空洞不写中文行, 免得出现空字幕
+  // 译文写入时统一标点形成的断行空格。
+  // 口径统一在 llmText.normalizeZhPunctuation(浏览器侧同款见 karaoke.js) ——
+  // 以前这条规则散在两处、右键「重新翻译」漏了, 那一路径的中文会带回 ，。 (上游 2.1.13 修复)
+  const zhText = (i) => (hasTrans && String(trans[i] || '').trim())
+    ? llmText.normalizeZhPunctuation(trans[i]) : null;    // 角色行: 行首色标(角色色) + [SPKn] 标记 + Name 栏 —— 编辑器据此显示角色色与角色列表
+  // 角色名: 分角色成功就用真实角色名（[SPKn] → [角色名]）; 没映射上的保留 SPKn
+  const castMap = ((readMeta(id) || {}).draft || {}).cast;
+  const spkName = (n) => cast.roleNameFor(castMap && castMap.map, n);
+  const roleOf = (s) => (hasSpk && s.speaker != null) ? {
+    n: s.speaker + 1,
+    color: assColorFromRgb(ROLE_PALETTE[s.speaker % ROLE_PALETTE.length]),
+  } : null;
+  const zhLine = (s, t, role) => {
+    const tag = role ? `{\\c&H${role.color}&}[${spkName(role.n)}] ` : '';
+    const name = role ? `${spkName(role.n)}` : '';
+    return `Dialogue: 0,${fmtAssTime(s.start)},${fmtAssTime(s.end)},中文字幕,${name},0,0,0,,${tag}${escAss(t)}\n`;
+  };
+  /* 逐词高亮色: 沿用项目现有字幕里用户选过的色(重新识别/重跑初稿不把它丢回绿色), 没有则默认绿。
+   * 同一个色也写进 ASS 头元数据, 编辑器打开时据此恢复。 */
+  const metaNow = readMeta(id) || {};
+  const wordColor = readSavedWordColor(metaNow) || '#00ff00';
+  const wordAss = hexToAssBgr(wordColor, '00FF00').replace(/^&H00/, '');
+  const styleColors = { wordColor };
+  // 逐词形态(\k 初稿): 选项在建项目时定, 存 meta.draft —— 识别后/翻译后重写字幕都跟随它
+  const kOpt = (() => {
+    const meta = readMeta(id);
+    const d = (meta && meta.draft) || {};
+    if (d.karaokeStyle !== 'k') return null;
+    return {
+      sweep: !!d.karaokeSweep,
+      base: /^#[0-9a-fA-F]{6}$/.test(String(d.karaokeBase || '')) ? String(d.karaokeBase).toUpperCase() : '#FFFFFF',
+    };
+  })();
+
+  let format, file, text;
+  if (modelById(((readMeta(id) || {}).draft || {}).modelId)?.engine === 'vibevoice') {
+    // VibeVoice 只有句级时间；用普通 ASS 行保留角色，不伪造逐词切片。
+    format = 'ass'; file = 'subtitle.ass';
+    let out = assHeader(engineLabel, styleColors);
+    segs.forEach((s, i) => {
+      const role = roleOf(s), name = role ? spkName(role.n) : '';
+      const tag = role ? `{\\c&H${role.color}&}` : '';
+      if (zhText(i)) out += zhLine(s, zhText(i), role);
+      out += `Dialogue: 0,${fmtAssTime(s.start)},${fmtAssTime(s.end)},Default,${name},0,0,0,,${tag}${escAss(s.text)}\n`;
+    });
+    text = out;
+  } else if (!wordLevel) {
+    format = 'srt';
+    file = 'subtitle.srt';
+    // SRT 双语约定: 第 1 行主语言(中文), 其余为副语言
+    text = segs.map((s, i) => {
+      const role = roleOf(s);
+      const zh = zhText(i);
+      let body = s.text;
+      if (zh) body = role ? `[${spkName(role.n)}] ${zh}\n${s.text}` : `${zh}\n${s.text}`;
+      return `${i + 1}\n${fmtSrtTime(s.start)} --> ${fmtSrtTime(s.end)}\n${body}\n\n`;
+    }).join('');
+  } else if (!totalWords || (totalWords < 6 && !kOpt)) {
+    // 颜色切片沿用至少 6 词的保守降级；显式 k 不受此限制，单事件可由元数据识别。
+    // 完全没有词时间时仍保留整句，不能伪造卡拉OK或丢正文。
+    // karaoke.js 的 analyzeKaraoke 要求逐词样式至少 6 个事件才认, 词太少会被当普通整句
+    // → 每个切片各自成一行、全是重复整句。这里降级为干净整句(但中文轨照写)。
+    pushDraftLog(id, `[提示] 识别内容较短（共 ${totalWords} 词），降级为无逐词效果的整句字幕`);
+    format = 'ass';
+    file = 'subtitle.ass';
+    let out = withConfidence(assHeader(engineLabel, styleColors), segs);
+    realignWordsMod.assCueSpans(segs, false, tailSec).forEach((s, i) => {
+      const zh = zhText(i);
+      if (zh) out += zhLine(s, zh, roleOf(s));
+      out += `Dialogue: 0,${fmtAssTime(s.start)},${fmtAssTime(s.end)},Default,,0,0,0,,${escAss(s.text)}\n`;
+    });
+    text = out;
+  } else {
+    format = 'ass';
+    file = 'subtitle.ass';
+    let out = withConfidence(assHeader(engineLabel, styleColors, kOpt ? kOpt.base : null), segs);
+    realignWordsMod.assCueSpans(segs, true, tailSec).forEach((s, i) => {
+      const ws = s.words || [];
+      const boundaries = kLine.wordBoundaries(ws, s.start, s.end);
+      const zh = zhText(i);
+      const role = roleOf(s);
+      if (zh) out += zhLine(s, zh, role);
+      // 缺词时间或句内放不下所有切片时，保留整句正文和起止时间。
+      if (!boundaries) {
         const tag = role ? `{\\c&H${role.color}&}` : '';
-        if (zhText(i)) out += zhLine(s, zhText(i), role);
-        out += `Dialogue: 0,${fmtAssTime(s.start)},${fmtAssTime(s.end)},Default,${name},0,0,0,,${tag}${escAss(s.text)}\n`;
-      });
-      text = out;
-    } else if (!wordLevel) {
-      format = 'srt';
-      file = 'subtitle.srt';
-      // SRT 双语约定: 第 1 行主语言(中文), 其余为副语言
-      text = segs.map((s, i) => {
-        const role = roleOf(s);
-        const zh = zhText(i);
-        let body = s.text;
-        if (zh) body = role ? `[${spkName(role.n)}] ${zh}\n${s.text}` : `${zh}\n${s.text}`;
-        return `${i + 1}\n${fmtSrtTime(s.start)} --> ${fmtSrtTime(s.end)}\n${body}\n\n`;
-      }).join('');
-    } else if (!totalWords || (totalWords < 6 && !kOpt)) {
-      // 颜色切片沿用至少 6 词的保守降级；显式 k 不受此限制，单事件可由元数据识别。
-      // 完全没有词时间时仍保留整句，不能伪造卡拉OK或丢正文。
-      // karaoke.js 的 analyzeKaraoke 要求逐词样式至少 6 个事件才认, 词太少会被当普通整句
-      // → 每个切片各自成一行、全是重复整句。这里降级为干净整句(但中文轨照写)。
-      pushDraftLog(id, `[提示] 识别内容较短（共 ${totalWords} 词），降级为无逐词效果的整句字幕`);
-      format = 'ass';
-      file = 'subtitle.ass';
-      let out = withConfidence(assHeader(engineLabel, styleColors), segs);
-      realignWordsMod.assCueSpans(segs, false, tailSec).forEach((s, i) => {
-        const zh = zhText(i);
-        if (zh) out += zhLine(s, zh, roleOf(s));
-        out += `Dialogue: 0,${fmtAssTime(s.start)},${fmtAssTime(s.end)},Default,,0,0,0,,${escAss(s.text)}\n`;
-      });
-      text = out;
-    } else {
-      format = 'ass';
-      file = 'subtitle.ass';
-      let out = withConfidence(assHeader(engineLabel, styleColors, kOpt ? kOpt.base : null), segs);
-      realignWordsMod.assCueSpans(segs, true, tailSec).forEach((s, i) => {
-        const ws = s.words || [];
-        const boundaries = kLine.wordBoundaries(ws, s.start, s.end);
-        const zh = zhText(i);
-        const role = roleOf(s);
-        if (zh) out += zhLine(s, zh, role);
-        // 缺词时间或句内放不下所有切片时，保留整句正文和起止时间。
-        if (!boundaries) {
-          const tag = role ? `{\\c&H${role.color}&}` : '';
-          out += `Dialogue: 0,${fmtAssTime(s.start)},${fmtAssTime(s.end)},Default,${role ? spkName(role.n) : ''},0,0,0,,${tag}${escAss(s.text)}\n`;
-          return;
-        }
-        if (kOpt) {
-          // \k 卡拉OK形态: 整行单事件。未唱位统一用「未唱默认色」；角色色只写中文行首。
-          // hexToAssBgr 返回 &HAABBGGRR(8 位) → 去掉 "A" 前缀取 6 位 BBGGRR, 行内 \2c 只认 6 位
-          const baseBgr = hexToAssBgr(kOpt.base, '&H00FFFFFF').slice(4);
-          out += wordKLine(ws, s.start, s.end, role ? `${spkName(role.n)}` : '', wordAss, baseBgr, kOpt.sweep);
-          return;
-        }
-        for (let k = 0; k < ws.length; k++) {
-          out += wordSliceLine(ws, k, boundaries[k] / 100, boundaries[k + 1] / 100, role ? spkName(role.n) : '', wordAss);
-        }
-      });
-      text = out;
-    }
-
-    const fpath = path.join(projDir(id), file);
-    const tmp = fpath + '.tmp';
-    fs.writeFileSync(tmp, text, 'utf8');
-    fs.renameSync(tmp, fpath);
-    const meta = readMeta(id);
-    if (meta) { meta.subtitle = { format, file, name: file }; writeMeta(meta); }
-    return { format, file, totalWords, hasTrans };
+        out += `Dialogue: 0,${fmtAssTime(s.start)},${fmtAssTime(s.end)},Default,${role ? spkName(role.n) : ''},0,0,0,,${tag}${escAss(s.text)}\n`;
+        return;
+      }
+      if (kOpt) {
+        // \k 卡拉OK形态: 整行单事件。未唱位统一用「未唱默认色」；角色色只写中文行首。
+        // hexToAssBgr 返回 &HAABBGGRR(8 位) → 去掉 "A" 前缀取 6 位 BBGGRR, 行内 \2c 只认 6 位
+        const baseBgr = hexToAssBgr(kOpt.base, '&H00FFFFFF').slice(4);
+        out += wordKLine(ws, s.start, s.end, role ? `${spkName(role.n)}` : '', wordAss, baseBgr, kOpt.sweep);
+        return;
+      }
+      for (let k = 0; k < ws.length; k++) {
+        out += wordSliceLine(ws, k, boundaries[k] / 100, boundaries[k + 1] / 100, role ? spkName(role.n) : '', wordAss);
+      }
+    });
+    text = out;
   }
 
-  /* ═══════════ 逐词时间重对齐（切原片音频重新识别 → 序列对齐）═══════════
-   *
-   * 用途：某条字幕的**逐词时间戳糊了**（拖动过、或识别时把词边界摊平了），
-   * 但文本是对的。这里切出它在**原片音频**里的那一段重新识别，拿识别出来的
-   * 真实位置当逐词时间；没对上的词按英文字母数在两侧锚点之间插值补齐。
-   *
-   * **只改词级时间，绝不动文本** —— 这是这个功能的硬约束。
-   *
-   * 历史（为什么不再走这条路）：这里原本是"用 TTS 把文本念一遍 → 识别那段合成语音
-   * → 把合成语音里的相对节奏按比例缩放到原句区间"。那样得到的逐词时间**不是从原片
-   * 量出来的**，而是按 TTS 的语速推出来的 —— 实测与实测音频相差平均 0.295s、最大
-   * 0.715s，而且原音频里"这句到底念得准不准"它根本看不到。已整体废弃，
-   * 连同 SAPI 合成代码（ttsToWav）一起删除。
-   */
+  const fpath = path.join(projDir(id), file);
+  const tmp = fpath + '.tmp';
+  fs.writeFileSync(tmp, text, 'utf8');
+  fs.renameSync(tmp, fpath);
+  const meta = readMeta(id);
+  if (meta) { meta.subtitle = { format, file, name: file }; writeMeta(meta); }
+  return { format, file, totalWords, hasTrans };
+}
 
-  /** 列出本机可用的英文 SAPI 语音（前端下拉用；取不到就返回空数组，前端用系统默认） */
-  function ttsVoices() {
-    return new Promise((resolve) => {
-      const ps = 'Add-Type -AssemblyName System.Speech;'
-        + ' $s = New-Object System.Speech.Synthesis.SpeechSynthesizer;'
-        + ' $s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object {'
-        + " $_.VoiceInfo.Name + '|' + $_.VoiceInfo.Culture.Name }; $s.Dispose()";
-      let out = '';
-      let p;
-      try {
-        p = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps],
-          { windowsHide: true });
-      } catch { return resolve([]); }
-      const t = setTimeout(() => { try { p.kill(); } catch {} resolve([]); }, 15000);
-      p.stdout.on('data', d => { out += d; });
-      p.on('error', () => { clearTimeout(t); resolve([]); });
-      p.on('close', () => {
-        clearTimeout(t);
-        resolve(out.split('\n').map(l => l.trim()).filter(Boolean).map((l) => {
-          const [name, culture] = l.split('|');
-          return { name: name || '', culture: culture || '' };
-        }).filter(v => v.name));
-      });
+/* ═══════════ 逐词时间重对齐（切原片音频重新识别 → 序列对齐）═══════════
+ *
+ * 用途：某条字幕的**逐词时间戳糊了**（拖动过、或识别时把词边界摊平了），
+ * 但文本是对的。这里切出它在**原片音频**里的那一段重新识别，拿识别出来的
+ * 真实位置当逐词时间；没对上的词按英文字母数在两侧锚点之间插值补齐。
+ *
+ * **只改词级时间，绝不动文本** —— 这是这个功能的硬约束。
+ *
+ * 历史（为什么不再走这条路）：这里原本是"用 TTS 把文本念一遍 → 识别那段合成语音
+ * → 把合成语音里的相对节奏按比例缩放到原句区间"。那样得到的逐词时间**不是从原片
+ * 量出来的**，而是按 TTS 的语速推出来的 —— 实测与实测音频相差平均 0.295s、最大
+ * 0.715s，而且原音频里"这句到底念得准不准"它根本看不到。已整体废弃，
+ * 连同 SAPI 合成代码（ttsToWav）一起删除。
+ */
+
+/** 列出本机可用的英文 SAPI 语音（前端下拉用；取不到就返回空数组，前端用系统默认） */
+function ttsVoices() {
+  return new Promise((resolve) => {
+    const ps = 'Add-Type -AssemblyName System.Speech;'
+      + ' $s = New-Object System.Speech.Synthesis.SpeechSynthesizer;'
+      + ' $s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object {'
+      + " $_.VoiceInfo.Name + '|' + $_.VoiceInfo.Culture.Name }; $s.Dispose()";
+    let out = '';
+    let p;
+    try {
+      p = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+        { windowsHide: true });
+    } catch { return resolve([]); }
+    const t = setTimeout(() => { try { p.kill(); } catch {} resolve([]); }, 15000);
+    p.stdout.on('data', d => { out += d; });
+    p.on('error', () => { clearTimeout(t); resolve([]); });
+    p.on('close', () => {
+      clearTimeout(t);
+      resolve(out.split('\n').map(l => l.trim()).filter(Boolean).map((l) => {
+        const [name, culture] = l.split('|');
+        return { name: name || '', culture: culture || '' };
+      }).filter(v => v.name));
+    });
+  });
+}
+
+/* 重校对用的引擎 id：CUDA 版 Parakeet 已停用，改用 **NPU 版 Parakeet**。
+ * 注意：asr_npu.py 会接受但忽略逐句热词，所以第二级热词偏置在本机不再生效；
+ * 逐词时间仍来自真实音频，保留该功能，但不再声称有热词增强。 */
+/* 切片的两侧 padding：句子的逐词边界与真实语音边界不会完全齐平，切太紧会把首尾词
+ * 的起音/收音削掉。实测 0.20s 够用；代价是边缘会带进相邻句的半个词 —— 那些词对不上
+ * 本句文本，会被 planBlock 的对齐判成落单丢掉，不会污染结果。 */
+const REALIGN_PAD = 0.20;
+
+/** 对一批字幕块做重对齐。**只算不写** —— 返回提案，由前端确认后才应用。 */
+/** 重对齐的共享准备：只检查原片音频与 Qwen3-ForcedAligner，不再加载 ASR。
+ *  文本由用户确认，realign 的职责只有“给已确认文本量时间”。
+ *  对齐器优先 CUDA（独立 qwen3-forced-aligner-0.6b），无 N 卡时用独立 Vulkan GGUF。 */
+async function realignPrep(id, opt) {
+  const o = (opt || {});
+  const meta = readMeta(id);
+  if (!meta) throw new Error('项目不存在');
+  const audioName = (meta.audio && meta.audio.file) || 'audio.wav';
+  const audioWav = safeProjectFile(id, audioName);
+  if (!audioWav || !fs.existsSync(audioWav)) {
+    throw new Error('这个稿件没有音频文件（' + audioName + '），没法重排逐词时间');
+  }
+  const cudaAligner = modelDirFor('qwen3-forced-aligner-0.6b');
+  // 冷启动时 nvidiaCache 还没热身；CUDA 运行时在、模型也在就先补一次 N 卡探测，
+  // 否则会误判成“没有对齐器”而退回 Vulkan（没有 Vulkan 对齐器时直接报错）。
+  const cudaReady = qwenRuntimeOk()
+    && fs.existsSync(path.join(cudaAligner, 'model.safetensors'))
+    && !!(nvidiaCache.name || await nvidiaGpu().catch(() => null));
+  const forceBackend = String(process.env.SUBFABRIC_REALIGN_BACKEND || '').toLowerCase();
+  let backend = '', aligner = '';
+  if (cudaReady && forceBackend !== 'vulkan') {
+    backend = 'cuda'; aligner = cudaAligner;
+  } else {
+    const f = 'qwen3-forced-aligner-0.6b-q8_0.gguf';
+    const p = path.join(modelDirFor('qwen3-forced-aligner-0.6b-vulkan'), f);
+    if (crispasrRuntimeOk() && fs.existsSync(p)) { backend = 'vulkan'; aligner = crispAsciiFile(p); }
+  }
+  if (!backend) {
+    throw new Error(draftAlignerMissingHint());
+  }
+  return { meta, audioWav, backend, aligner, language: 'English', offset: o.offset };
+}
+
+/** 用 Qwen3-ForcedAligner 对一批已确认文本做纯对齐；不跑 ASR、不改文本。
+ *
+ *  性能关键：**按 ≤120s 合并相邻行再对齐**（realign-batch.js）。逐行调用时每行都有
+ *  固定开销，4 小时稿件 4254 行实测要近半小时；合并成约 120 段后正常 1~2 分钟。
+ *  CUDA 一次加载模型处理整批；Vulkan 也按同样的段逐段调用 --align-only。
+ *  ctl = { canceled, child }：支持取消，并把 worker 登记进 projProcs（退出应用时一并收掉）。 */
+async function realignAlignBatch(prep, tasks, onProgress, ctl) {
+  const t0 = Date.now();
+  const items = [];
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    const start = Math.max(0, Number(t.start) || 0);
+    const end = Math.max(start + 0.05, Number(t.end) || 0);
+    const { from, to } = realignWordsMod.sliceRange(start, end, REALIGN_PAD, prep.meta && prep.meta.duration);
+    items.push({
+      id: i, start, end, from: Math.max(0, from), to: Math.max(from + 0.05, to),
+      text: String(t.text || ''), clean: alignMod.alignText(t.text),
     });
   }
+  const batches = realignBatchMod.planBatches(items);
+  const abort = () => Object.assign(new Error('已停止'), { name: 'AbortError' });
+  const report = (pct, msg) => { if (onProgress) onProgress(Math.max(0, Math.min(100, pct)), msg); };
+  if (ctl && ctl.canceled) throw abort();
+  report(2, `共 ${items.length} 句，合并为 ${batches.length} 段对齐…`);
 
-  /* 重校对用的引擎 id：CUDA 版 Parakeet 已停用，改用 **NPU 版 Parakeet**。
-   * 注意：asr_npu.py 会接受但忽略逐句热词，所以第二级热词偏置在本机不再生效；
-   * 逐词时间仍来自真实音频，保留该功能，但不再声称有热词增强。 */
-  /* 切片的两侧 padding：句子的逐词边界与真实语音边界不会完全齐平，切太紧会把首尾词
-   * 的起音/收音削掉。实测 0.20s 够用；代价是边缘会带进相邻句的半个词 —— 那些词对不上
-   * 本句文本，会被 planBlock 的对齐判成落单丢掉，不会污染结果。 */
-  const REALIGN_PAD = 0.20;
-
-  /** 对一批字幕块做重对齐。**只算不写** —— 返回提案，由前端确认后才应用。 */
-  /** 重对齐的共享准备：只检查原片音频与 Qwen3-ForcedAligner，不再加载 ASR。
-   *  文本由用户确认，realign 的职责只有“给已确认文本量时间”。
-   *  对齐器优先 CUDA（独立 qwen3-forced-aligner-0.6b），无 N 卡时用独立 Vulkan GGUF。 */
-  async function realignPrep(id, opt) {
-    const o = (opt || {});
-    const meta = readMeta(id);
-    if (!meta) throw new Error('项目不存在');
-    const audioName = (meta.audio && meta.audio.file) || 'audio.wav';
-    const audioWav = safeProjectFile(id, audioName);
-    if (!audioWav || !fs.existsSync(audioWav)) {
-      throw new Error('这个稿件没有音频文件（' + audioName + '），没法重排逐词时间');
-    }
-    const cudaAligner = modelDirFor('qwen3-forced-aligner-0.6b');
-    // 冷启动时 nvidiaCache 还没热身；CUDA 运行时在、模型也在就先补一次 N 卡探测，
-    // 否则会误判成“没有对齐器”而退回 Vulkan（没有 Vulkan 对齐器时直接报错）。
-    const cudaReady = qwenRuntimeOk()
-      && fs.existsSync(path.join(cudaAligner, 'model.safetensors'))
-      && !!(nvidiaCache.name || await nvidiaGpu().catch(() => null));
-    const forceBackend = String(process.env.SUBFABRIC_REALIGN_BACKEND || '').toLowerCase();
-    let backend = '', aligner = '';
-    if (cudaReady && forceBackend !== 'vulkan') {
-      backend = 'cuda'; aligner = cudaAligner;
-    } else {
-      const f = 'qwen3-forced-aligner-0.6b-q8_0.gguf';
-      const p = path.join(modelDirFor('qwen3-forced-aligner-0.6b-vulkan'), f);
-      if (crispasrRuntimeOk() && fs.existsSync(p)) { backend = 'vulkan'; aligner = crispAsciiFile(p); }
-    }
-    if (!backend) {
-      throw new Error(draftAlignerMissingHint());
-    }
-    return { meta, audioWav, backend, aligner, language: 'English', offset: o.offset };
-  }
-
-  /** 用 Qwen3-ForcedAligner 对一批已确认文本做纯对齐；不跑 ASR、不改文本。
-   *
-   *  性能关键：**按 ≤120s 合并相邻行再对齐**（realign-batch.js）。逐行调用时每行都有
-   *  固定开销，4 小时稿件 4254 行实测要近半小时；合并成约 120 段后正常 1~2 分钟。
-   *  CUDA 一次加载模型处理整批；Vulkan 也按同样的段逐段调用 --align-only。
-   *  ctl = { canceled, child }：支持取消，并把 worker 登记进 projProcs（退出应用时一并收掉）。 */
-  async function realignAlignBatch(prep, tasks, onProgress, ctl) {
-    const t0 = Date.now();
-    const items = [];
-    for (let i = 0; i < tasks.length; i++) {
-      const t = tasks[i];
-      const start = Math.max(0, Number(t.start) || 0);
-      const end = Math.max(start + 0.05, Number(t.end) || 0);
-      const { from, to } = realignWordsMod.sliceRange(start, end, REALIGN_PAD, prep.meta && prep.meta.duration);
-      items.push({
-        id: i, start, end, from: Math.max(0, from), to: Math.max(from + 0.05, to),
-        text: String(t.text || ''), clean: alignMod.alignText(t.text),
-      });
-    }
-    const batches = realignBatchMod.planBatches(items);
-    const abort = () => Object.assign(new Error('已停止'), { name: 'AbortError' });
-    const report = (pct, msg) => { if (onProgress) onProgress(Math.max(0, Math.min(100, pct)), msg); };
-    if (ctl && ctl.canceled) throw abort();
-    report(2, `共 ${items.length} 句，合并为 ${batches.length} 段对齐…`);
-
-    const aligned = new Map();   // batchId -> [{word,start,end}]（绝对时间）
-    if (prep.backend === 'cuda') {
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-align-'));
-      try {
-        const manifest = path.join(tmp, 'manifest.json');
-        const out = path.join(tmp, 'out.json');
-        fs.writeFileSync(manifest, JSON.stringify({
-          audio: prep.audioWav, language: prep.language,
-          items: batches.map(b => ({ id: b.id, start: b.start, end: b.end, text: alignMod.alignText(b.text) })),
-        }), 'utf8');
-        report(3, `加载 Qwen 对齐器，准备对齐 ${batches.length} 段（${items.length} 句）…`);
-        await new Promise((resolve, reject) => {
-          const p = spawn(qwenPython(), [path.join(ASR_DIR, 'qwen_align.py'),
-            '--model', prep.aligner, '--manifest', manifest, '--out', out],
-            { windowsHide: true, cwd: ASR_DIR, env: Object.assign({}, pySpawnEnv(), { SUBFABRIC_PARENT_WATCH: '1' }) });
-          if (ctl) ctl.child = p;
-          if (prep.meta && prep.meta.id) trackProjProc(prep.meta.id, p);
-          let err = '', buf = '', last = Date.now(), settled = false;
-          const finish = (fn) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            clearInterval(stall);
-            if (ctl && ctl.child === p) ctl.child = null;
-            fn();
-          };
-          const timer = setTimeout(() => {
+  const aligned = new Map();   // batchId -> [{word,start,end}]（绝对时间）
+  if (prep.backend === 'cuda') {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-align-'));
+    try {
+      const manifest = path.join(tmp, 'manifest.json');
+      const out = path.join(tmp, 'out.json');
+      fs.writeFileSync(manifest, JSON.stringify({
+        audio: prep.audioWav, language: prep.language,
+        items: batches.map(b => ({ id: b.id, start: b.start, end: b.end, text: alignMod.alignText(b.text) })),
+      }), 'utf8');
+      report(3, `加载 Qwen 对齐器，准备对齐 ${batches.length} 段（${items.length} 句）…`);
+      await new Promise((resolve, reject) => {
+        const p = spawn(qwenPython(), [path.join(ASR_DIR, 'qwen_align.py'),
+          '--model', prep.aligner, '--manifest', manifest, '--out', out],
+          { windowsHide: true, cwd: ASR_DIR, env: Object.assign({}, pySpawnEnv(), { SUBFABRIC_PARENT_WATCH: '1' }) });
+        if (ctl) ctl.child = p;
+        if (prep.meta && prep.meta.id) trackProjProc(prep.meta.id, p);
+        let err = '', buf = '', last = Date.now(), settled = false;
+        const finish = (fn) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clearInterval(stall);
+          if (ctl && ctl.child === p) ctl.child = null;
+          fn();
+        };
+        const timer = setTimeout(() => {
+          killProc(p);
+          finish(() => reject(new Error('Qwen 对齐超时')));
+        }, 2 * 60 * 60 * 1000);
+        /* 看门狗：worker 每完成一段会发一行 progress；5 分钟没有任何 stderr 输出
+         * 说明卡在加载/死锁，主动杀掉并给出可读原因（不要让界面永远停在 2%）。 */
+        const stall = setInterval(() => {
+          if (Date.now() - last > 5 * 60 * 1000) {
             killProc(p);
-            finish(() => reject(new Error('Qwen 对齐超时')));
-          }, 2 * 60 * 60 * 1000);
-          /* 看门狗：worker 每完成一段会发一行 progress；5 分钟没有任何 stderr 输出
-           * 说明卡在加载/死锁，主动杀掉并给出可读原因（不要让界面永远停在 2%）。 */
-          const stall = setInterval(() => {
-            if (Date.now() - last > 5 * 60 * 1000) {
-              killProc(p);
-              finish(() => reject(new Error('Qwen 对齐 5 分钟没有进展，已停止；请看「日志」页确认显卡/显存状态')));
-            }
-          }, 30 * 1000);
-          p.stderr.on('data', d => {
-            const s = String(d);
-            last = Date.now();
-            err = (err + s).slice(-4000);
-            buf += s;
-            const lines = buf.split('\n');
-            buf = lines.pop();
-            for (const line of lines) {
-              const t = line.trim();
-              if (!t.startsWith('{')) continue;
-              try {
-                const o = JSON.parse(t);
-                if (o && o.type === 'progress' && Number.isFinite(Number(o.pct))) {
-                  report(3 + Math.max(0, Math.min(100, Number(o.pct))) * 0.95, String(o.msg || '对齐中…'));
-                }
-              } catch { /* 普通日志行，忽略 */ }
-            }
-          });
-          p.on('error', e => finish(() => reject(new Error('无法启动 Qwen 对齐器: ' + e.message))));
-          p.on('close', code => finish(() => {
-            if (ctl && ctl.canceled) return reject(abort());
-            if (code !== 0) return reject(new Error('Qwen 对齐失败（' + code + '）' + (err ? '：' + err.replace(/\s+/g, ' ').slice(-300) : '')));
-            resolve();
-          }));
+            finish(() => reject(new Error('Qwen 对齐 5 分钟没有进展，已停止；请看「日志」页确认显卡/显存状态')));
+          }
+        }, 30 * 1000);
+        p.stderr.on('data', d => {
+          const s = String(d);
+          last = Date.now();
+          err = (err + s).slice(-4000);
+          buf += s;
+          const lines = buf.split('\n');
+          buf = lines.pop();
+          for (const line of lines) {
+            const t = line.trim();
+            if (!t.startsWith('{')) continue;
+            try {
+              const o = JSON.parse(t);
+              if (o && o.type === 'progress' && Number.isFinite(Number(o.pct))) {
+                report(3 + Math.max(0, Math.min(100, Number(o.pct))) * 0.95, String(o.msg || '对齐中…'));
+              }
+            } catch { /* 普通日志行，忽略 */ }
+          }
         });
-        const data = JSON.parse(fs.readFileSync(out, 'utf8'));
-        for (const x of (data.items || [])) aligned.set(x.id, Array.isArray(x.words) ? x.words : []);
-      } finally { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
-    } else {
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-align-vk-'));
-      const register = p => { if (prep.meta && prep.meta.id) trackProjProc(prep.meta.id, p); };
-      try {
-        for (let i = 0; i < batches.length; i++) {
-          if (ctl && ctl.canceled) throw abort();
-          const b = batches[i];
-          report(3 + Math.round((i / Math.max(1, batches.length)) * 95),
-            `Vulkan 对齐 ${i + 1}/${batches.length} 段（${items.length} 句）…`);
-          const slice = path.join(tmp, 'a' + b.id + '.wav');
-          try {
-            await crispSliceWav(prep.audioWav, slice, b.start, b.end, register);
-            const got = await crispAlignOnly(prep.aligner, slice, alignMod.alignText(b.text),
-              slice + '.out', null, register);
-            aligned.set(b.id, got.map(w => ({
-              word: w.text, start: w.start_time + b.start, end: w.end_time + b.start,
-            })));
-          } catch (e) {
-            aligned.set(b.id, []);
-            console.error('[realign] Vulkan 段 ' + (i + 1) + ' 失败：' + ((e && e.message) || e));
-          } finally { try { fs.unlinkSync(slice); } catch {} }
-        }
-      } finally { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
-    }
-    if (ctl && ctl.canceled) throw abort();
-    report(99, '正在把逐词时间映射回每一句…');
-    const assigned = realignBatchMod.assignChunkWords(batches, aligned);
-    const out = [];
-    for (const t of items) {
-      const r = assigned.get(t.id) || { ok: false, words: [], note: '对齐器没有返回结果' };
-      out.push({
-        start: t.start, end: t.end, text: t.text,
-        ok: !!r.ok, words: Array.isArray(r.words) ? r.words : [],
-        note: r.note || (r.ok ? '' : '对齐器没有给出有效的逐词时间，保留原时间'),
+        p.on('error', e => finish(() => reject(new Error('无法启动 Qwen 对齐器: ' + e.message))));
+        p.on('close', code => finish(() => {
+          if (ctl && ctl.canceled) return reject(abort());
+          if (code !== 0) return reject(new Error('Qwen 对齐失败（' + code + '）' + (err ? '：' + err.replace(/\s+/g, ' ').slice(-300) : '')));
+          resolve();
+        }));
       });
-    }
-    if (onProgress) onProgress(100, `对齐完成：${out.filter(x => x.ok).length}/${out.length} 句`);
-    return { items: out, elapsedSec: Math.round((Date.now() - t0) / 100) / 10 };
-  }
-
-
-  /** 音乐/无语音分块判定：OpenAI(gpt-transcribe) 对该分块的所有尝试都返回空文本，
-   *  说明这块本来就没有语音。若本地回退仍"听"出文字、而对齐器对不出词，那是幻觉，
-   *  不应让整稿对齐永久卡死。返回这些分块的时间区间 [start,end]。 */
-  function noSpeechChunkRanges(id) {
+      const data = JSON.parse(fs.readFileSync(out, 'utf8'));
+      for (const x of (data.items || [])) aligned.set(x.id, Array.isArray(x.words) ? x.words : []);
+    } finally { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
+  } else {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-align-vk-'));
+    const register = p => { if (prep.meta && prep.meta.id) trackProjProc(prep.meta.id, p); };
     try {
-      const rec = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr-chunks.json'), 'utf8'));
-      const out = [];
-      for (const c of (rec.chunks || [])) {
-        const oa = (c.attempts || []).filter(a => a.model === 'gpt-transcribe');
-        if (oa.length && oa.every(a => !a.textChars)) out.push([c.start, c.end]);
+      for (let i = 0; i < batches.length; i++) {
+        if (ctl && ctl.canceled) throw abort();
+        const b = batches[i];
+        report(3 + Math.round((i / Math.max(1, batches.length)) * 95),
+          `Vulkan 对齐 ${i + 1}/${batches.length} 段（${items.length} 句）…`);
+        const slice = path.join(tmp, 'a' + b.id + '.wav');
+        try {
+          await crispSliceWav(prep.audioWav, slice, b.start, b.end, register);
+          const got = await crispAlignOnly(prep.aligner, slice, alignMod.alignText(b.text),
+            slice + '.out', null, register);
+          aligned.set(b.id, got.map(w => ({
+            word: w.text, start: w.start_time + b.start, end: w.end_time + b.start,
+          })));
+        } catch (e) {
+          aligned.set(b.id, []);
+          console.error('[realign] Vulkan 段 ' + (i + 1) + ' 失败：' + ((e && e.message) || e));
+        } finally { try { fs.unlinkSync(slice); } catch {} }
       }
-      return out;
-    } catch { return []; }
+    } finally { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
   }
-
-  /** 初稿勾了「对齐」但不是 Qwen 引擎：ASR 可能已给原生词，也可能没给。
-   *  统一用对齐器按 ASR 的句级文本重算，再写回 asr.json（只改词时间，不动文本）。 */
-  async function alignAsrSegments(id, segments, requireAll = false, onProgress = () => {}) {
-    const segs = segments.filter(s => String(s.text || '').trim());
-    if (!segs.length) throw new Error('没有可对齐的字幕段');
-    const prep = await realignPrep(id, {});
-    const r = await realignAlignBatch(prep, segs, onProgress);
-    checkAsrOwner(id);
-    let changed = 0;
-    for (let i = 0; i < segs.length; i++) {
-      const item = r.items[i];
-      if (item && item.ok && item.words && item.words.length) {
-        segs[i].words = item.words.map(w => ({ word: w.w, start: w.s, end: w.e }));
-        if (requireAll) {
-          segs[i].start = segs[i].words[0].start;
-          segs[i].end = segs[i].words.at(-1).end;
-        }
-        changed++;
-      }
-    }
-    if (requireAll && changed !== segs.length) {
-      const noSpeech = noSpeechChunkRanges(id);
-      const failed = [];
-      let dropped = 0;
-      for (const [i, chunk] of segs.entries()) {
-        const item = r.items[i];
-        if (item?.ok && item.words?.length) continue;
-        const range = openAiChunkRange(chunk);
-        // OpenAI 全程听空 + 对齐器也对不出词 ⇒ 本地回退在音乐/静音上的幻觉，跳过而非卡死整稿。
-        if (noSpeech.some(([s, e]) => chunk.start < e && (chunk.end || chunk.start) > s)) {
-          chunk.__dropNoSpeech = true;
-          dropped++;
-          pushDraftLog(id, 'OpenAI 跳过无语音分块（音乐/静音幻觉） ' + range);
-          continue;
-        }
-        failed.push(range);
-        pushDraftLog(id, 'OpenAI 分块对齐失败 ' + range + (item?.note ? ' ' + item.note : ''));
-      }
-      if (changed + dropped !== segs.length) {
-        const ranges = failed.slice(0, 4).join(' ');
-        const more = failed.length > 4 ? ' 等 ' + failed.length + ' 块' : '';
-        throw new Error('OpenAI 转录有分块对齐失败，请重试对齐 ' + ranges + more);
-      }
-    }
-    if (!changed && !segs.some(s => s.__dropNoSpeech)) throw new Error('对齐器没有给出有效的逐词时间');
-    return { changed, total: segs.length };
-  }
-
-  async function alignDraftAsrJson(id, requireAll = false) {
-    const p = path.join(projDir(id), 'asr.json');
-    const d = JSON.parse(fs.readFileSync(p, 'utf8'));
-    const segments = d.segments || [];
-    let pending = segments;
-    if (requireAll) {
-      const meta = readMeta(id);
-      const wav = safeProjectFile(id, meta?.audio?.file || 'audio.wav');
-      const muted = wav ? await detectMutedAudio(wav, meta?.duration) : [];
-      checkAsrOwner(id);
-      d.segments = segments.filter(segment => {
-        if (hasAlignedWords(segment) || !isMutedRange(segment, muted)) return true;
-        pushDraftLog(id, 'OpenAI 跳过静音分块 ' + openAiChunkRange(segment));
-        return false;
-      });
-      pending = d.segments.filter(segment => !hasAlignedWords(segment));
-    }
-    let result;
-    try {
-      if (requireAll && !d.segments.length) throw new Error('OpenAI 没有识别到语音');
-      if (pending.length || !requireAll) result = await alignAsrSegments(id, pending, requireAll);
-    } finally {
-      // 音乐/静音幻觉块（OpenAI 听空 + 对齐器对不出）直接从稿子里剔除，避免永久卡对齐。
-      const kept = d.segments.filter(s => !s.__dropNoSpeech);
-      if (kept.length !== d.segments.length) {
-        pushDraftLog(id, `[对齐] 剔除 ${d.segments.length - kept.length} 个无语音分块（音乐/静音幻觉，不阻塞对齐）`);
-        d.segments = kept;
-      }
-      // Keep measured results when other blocks fail. A retry only aligns the remaining blocks.
-      if (result || (requireAll && (d.segments.length !== segments.length || pending.some(hasAlignedWords)))) {
-        checkAsrOwner(id);
-        fs.writeFileSync(p + '.tmp', JSON.stringify(d));
-        fs.renameSync(p + '.tmp', p);
-      }
-    }
-    const changed = result?.changed || 0;
-    const total = result?.total || 0;
-    if (changed) pushDraftLog(id, `[${logTime()}] [对齐] 已用 Qwen3 对齐器补齐 ${changed}/${total} 段逐词时间`);
-    return changed;
-  }
-
-  /** 对一批字幕块做重对齐（右键「重排逐词时间」走这里）。**只算不写**。
-   *  只调用 Qwen3-ForcedAligner，不再跑 ASR；文本由用户确认，时间由对齐器生成。 */
-  async function realignBlocks(id, blocks, opt) {
-    const prep = await realignPrep(id, opt);
-    const r = await realignAlignBatch(prep, blocks, () => {});
-    return r.items.map((item, index) => Object.assign({ index }, item));
-  }
-
-  /* ── 全片逐词重校对（Qwen3-ForcedAligner 纯对齐）──────────
-   *
-   * 和「重排逐词时间」（右键单条）是同一套实现：文本已确认，只量逐词时间；
-   * 不跑 ASR、不改文本、不改整句起止。
-   *
-   * 为什么要有这一步：单条重排需要用户先发现"这句的词时间不对"，而几百句的稿子
-   * 根本看不出来哪句糊了。这里用对齐器把全片批量重算一遍，供用户勾选应用。
-   *
-   * **只改逐词时间戳**。
-   */
-  /* ═══════════ 建稿后的自动后处理（反思纠错 + 全片逐词重校对）═══════════
-   *
-   * 用户在「创建稿稿 → 生成方式」里勾了"创建后自动处理"，则 buildDraftSubtitle
-   * 出稿、finishDraft 落盘之后，立刻接着跑这两步：
-   *   ① 反思纠错：LLM 通读全片，把**达到置信度门槛**的建议直接应用（重识别那几段）
-   *   ② 全片逐词重校对：Qwen3 对齐器给已确认文本重算逐词时间
-   *
-   * 为什么放在 finishDraft **之后**而不是插进流水线中间：
-   *   这两步都读"已落盘的字幕 + asr.json"，插在中间等于让它们依赖内存里还没写盘的中间态。
-   *   而"稿件已经生成好"本身也是个有用的中间状态 —— 后处理失败时用户手上仍有完整初稿。
-   *
-   * 自动 ≠ 无脑：反思只应用达标的；对齐器失败/无有效时间的句子保持原样。
-   */
-  function autoPostConfig() {
-    const s = readAsrSettings();
-    const a = (s.autoPost) || {};
-    return {
-      reflect: REFLECTION_ENABLED && a.reflect !== false,
-      realign: a.realign !== false,          // 默认开
-      // 反思：只自动应用"确定性"的发现（合并/空档这种有硬依据的），
-      // 模型主观判断的"疑似听错"留给人工 —— 见下面 runAutoReflect 的说明
-      reflectKinds: Array.isArray(a.reflectKinds) && a.reflectKinds.length
-        ? a.reflectKinds : ['merge', 'gap'],
-    };
-  }
-
-  /* ⚠ 这几条日志自己带时间戳，**不要**用流水线里那个 `stamp()` ——
-   *   它是某个函数内部的 `const`（`const stamp = () => ...`），
-   *   本段不在它的作用域里，引用会 ReferenceError（实测：
-   *   `[autopost] 失败：stamp is not defined`，而且整个自动流程因此中断）。*/
-  const apStamp = () => '[' + logTime() + '] ';
-
-  /** 自动后处理的主流程。失败只记录、不抛（不能让建稿因此判失败）。 */
-  async function runAutoPost(id) {
-    const cfg = autoPostConfig();
-    if (!cfg.reflect && !cfg.realign) return;
-    const meta0 = readMeta(id);
-    if (!meta0) return;
-    // 标记在跑：metaView 会把它带到前端，卡片上能看见进度
-    setDraft(id, {
-      stage: STAGE.done, progress: 100, message: '初稿已生成，正在自动后处理…',
-      autoPost: { status: 'running', step: '', reflect: null, realign: null },
+  if (ctl && ctl.canceled) throw abort();
+  report(99, '正在把逐词时间映射回每一句…');
+  const assigned = realignBatchMod.assignChunkWords(batches, aligned);
+  const out = [];
+  for (const t of items) {
+    const r = assigned.get(t.id) || { ok: false, words: [], note: '对齐器没有返回结果' };
+    out.push({
+      start: t.start, end: t.end, text: t.text,
+      ok: !!r.ok, words: Array.isArray(r.words) ? r.words : [],
+      note: r.note || (r.ok ? '' : '对齐器没有给出有效的逐词时间，保留原时间'),
     });
-    pushDraftLog(id, apStamp() + '[自动后处理] 开始');
-
-    let reflectRes = null, realignRes = null;
-
-    if (cfg.reflect) {
-      setDraft(id, { autoPost: { status: 'running', step: '反思纠错' } });
-      pushDraftLog(id, apStamp() + '[自动后处理] ① 反思纠错：让模型通读全片…');
-      try {
-        reflectRes = await runAutoReflect(id, cfg);
-        pushDraftLog(id, apStamp() + `[自动后处理] ① 完成：${reflectRes.applied} 条已应用`
-          + (reflectRes.skipped ? `、${reflectRes.skipped} 条留待人工` : ''));
-      } catch (e) {
-        reflectRes = { error: String((e && e.message) || e) };
-        pushDraftLog(id, apStamp() + '[自动后处理] ① 失败：' + reflectRes.error + '（初稿不受影响）');
-      }
-    }
-
-    if (cfg.realign) {
-      setDraft(id, { autoPost: { status: 'running', step: '全片逐词重校对' } });
-      pushDraftLog(id, apStamp() + '[自动后处理] ② 全片逐词重校对：逐句切出原片音频 + 重新识别…');
-      try {
-        realignRes = await runAutoRealign(id, (pct, msg) => {
-          setDraft(id, { autoPost: { status: 'running', step: '全片逐词重校对', pct, msg } });
-        });
-        pushDraftLog(id, apStamp() + `[自动后处理] ② 完成：${realignRes.applied}/${realignRes.total} 句已改逐词时间`);
-      } catch (e) {
-        realignRes = { error: String((e && e.message) || e) };
-        pushDraftLog(id, apStamp() + '[自动后处理] ② 失败：' + realignRes.error + '（初稿不受影响）');
-      }
-    }
-
-    const m = readMeta(id);
-    if (m && m.draft) {
-      m.draft.autoPost = {
-        status: 'done', finishedAt: new Date().toISOString(),
-        reflect: reflectRes, realign: realignRes,
-      };
-      m.draft.message = '初稿已生成（含自动纠错与逐词重校对）';
-      writeMeta(m);
-    }
-    pushDraftLog(id, apStamp() + '[自动后处理] 全部结束');
-    console.log('[autopost] ' + id + ' 完成');
   }
+  if (onProgress) onProgress(100, `对齐完成：${out.filter(x => x.ok).length}/${out.length} 句`);
+  return { items: out, elapsedSec: Math.round((Date.now() - t0) / 100) / 10 };
+}
 
-  /**
-   * 自动反思纠错：跑一遍反思，把**有硬依据**的发现拿去重识别。
-   *
-   * 为什么默认只处理 merge / gap：
-   *   · merge（几行本该是一句）与 gap（那段音频没有字幕覆盖）是**确定性**的 ——
-   *     前者靠词时间与行时间的关系、后者靠波形静音检测，不依赖模型的主观判断。
-   *   · reidentify（"这段疑似听错"）是模型读文字后的判断，可能误判；
-   *     自动重识别会覆盖原本正确的文本。这条留给用户在预览里决定。
-   *   用户可在 asr/settings.json 的 autoPost.reflectKinds 里放开。
-   *
-   * ⚠ 这一步**只重识别、不写回字幕**：写回要删掉区间内所有目标行再把新行加回去，
-   *   现有实现（main.js 的 applyRecognized + snapRegionsToRows）在浏览器里，
-   *   服务端没有等价物。硬造一条未经实测的写回路径，风险大于收益 ——
-   *   所以重识别结果留在 job 里，用户在编辑器的反思预览里复核应用。
-   *   全片逐词重校对（下一步）是独立的数据通路，不受此影响。
-   *
-   * 与手动反思共用 runReflect + startReidentifyBatch，判定标准完全一致。
-   */
-  async function runAutoReflect(id, cfg) {
-    const r = await runReflect(id, () => {});
-    const all = Array.isArray(r.findings) ? r.findings : [];
-    const use = all.filter(f => cfg.reflectKinds.includes(f.kind));
-    const skipped = all.length - use.length;
-    if (!use.length) return { applied: 0, skipped, findings: all.length, regions: 0, appliedNote: '没有需要自动处理的发现' };
-    /* ⚠ `runReflect` 返回的 `rows` 是**行数**（`rows: rows.length`），不是行数组 ——
-     *   早期这里写成 `(r.rows || []).map(...)`，直接 ReferenceError:
-     *   `(r.rows || []).map is not a function`，整个自动流程断在第一步。
-     *   planRegions 要的是 [{start,end}]，从 readSegments 现取。 */
-    const segRows = readSegments(id).map(s => ({ start: Number(s.start), end: Number(s.end) }));
-    const regions = reflectMod.planRegions(segRows, use,
-      { padSec: reflectMod.PAD_SEC, maxSec: reflectMod.MAX_REGION_SEC });
-    if (!regions.length) return { applied: 0, skipped, findings: all.length, regions: 0 };
+
+/** 音乐/无语音分块判定：OpenAI(gpt-transcribe) 对该分块的所有尝试都返回空文本，
+ *  说明这块本来就没有语音。若本地回退仍"听"出文字、而对齐器对不出词，那是幻觉，
+ *  不应让整稿对齐永久卡死。返回这些分块的时间区间 [start,end]。 */
+function noSpeechChunkRanges(id) {
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr-chunks.json'), 'utf8'));
+    const out = [];
+    for (const c of (rec.chunks || [])) {
+      const oa = (c.attempts || []).filter(a => a.model === 'gpt-transcribe');
+      if (oa.length && oa.every(a => !a.textChars)) out.push([c.start, c.end]);
+    }
+    return out;
+  } catch { return []; }
+}
+
+/** 初稿勾了「对齐」但不是 Qwen 引擎：ASR 可能已给原生词，也可能没给。
+ *  统一用对齐器按 ASR 的句级文本重算，再写回 asr.json（只改词时间，不动文本）。 */
+async function alignAsrSegments(id, segments, requireAll = false, onProgress = () => {}) {
+  const segs = segments.filter(s => String(s.text || '').trim());
+  if (!segs.length) throw new Error('没有可对齐的字幕段');
+  const prep = await realignPrep(id, {});
+  const r = await realignAlignBatch(prep, segs, onProgress);
+  checkAsrOwner(id);
+  let changed = 0;
+  for (let i = 0; i < segs.length; i++) {
+    const item = r.items[i];
+    if (item && item.ok && item.words && item.words.length) {
+      segs[i].words = item.words.map(w => ({ word: w.w, start: w.s, end: w.e }));
+      if (requireAll) {
+        segs[i].start = segs[i].words[0].start;
+        segs[i].end = segs[i].words.at(-1).end;
+      }
+      changed++;
+    }
+  }
+  if (requireAll && changed !== segs.length) {
+    const noSpeech = noSpeechChunkRanges(id);
+    const failed = [];
+    let dropped = 0;
+    for (const [i, chunk] of segs.entries()) {
+      const item = r.items[i];
+      if (item?.ok && item.words?.length) continue;
+      const range = openAiChunkRange(chunk);
+      // OpenAI 全程听空 + 对齐器也对不出词 ⇒ 本地回退在音乐/静音上的幻觉，跳过而非卡死整稿。
+      if (noSpeech.some(([s, e]) => chunk.start < e && (chunk.end || chunk.start) > s)) {
+        chunk.__dropNoSpeech = true;
+        dropped++;
+        pushDraftLog(id, 'OpenAI 跳过无语音分块（音乐/静音幻觉） ' + range);
+        continue;
+      }
+      failed.push(range);
+      pushDraftLog(id, 'OpenAI 分块对齐失败 ' + range + (item?.note ? ' ' + item.note : ''));
+    }
+    if (changed + dropped !== segs.length) {
+      const ranges = failed.slice(0, 4).join(' ');
+      const more = failed.length > 4 ? ' 等 ' + failed.length + ' 块' : '';
+      throw new Error('OpenAI 转录有分块对齐失败，请重试对齐 ' + ranges + more);
+    }
+  }
+  if (!changed && !segs.some(s => s.__dropNoSpeech)) throw new Error('对齐器没有给出有效的逐词时间');
+  return { changed, total: segs.length };
+}
+
+async function alignDraftAsrJson(id, requireAll = false) {
+  const p = path.join(projDir(id), 'asr.json');
+  const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+  const segments = d.segments || [];
+  let pending = segments;
+  if (requireAll) {
     const meta = readMeta(id);
-    await prepareVibeVoiceSelection(meta);
-    const rr = resolveRerecogModel(meta);
-    if (rr.error) throw new Error('重识别模型不可用：' + rr.error);
-    const job = startReidentifyBatch(id, regions, rr.model);   // 同步返回 job
-    await waitJob(job, 60 * 60 * 1000);                        // 等它跑完再往下（串行）
-    /* 有些区间**没有可识别语音**（尤其 gap 类空档），那段会被跳过而不是让整批失败
-     * （见 startReidentifyBatch 里的说明）。这里如实回报跳了几段，别让"跳过了"看着像"全成了"。 */
-    const failed = Array.isArray(job.failures) ? job.failures.length : 0;
-    if (failed) {
-      pushDraftLog(id, `[重识别] 共 ${regions.length} 段，跳过 ${failed} 段`
-        + `（那段没有可识别语音；例如 ${failed ? job.failures[0].start.toFixed(1) + '~' + job.failures[0].end.toFixed(1) + 's' : ''}）`);
+    const wav = safeProjectFile(id, meta?.audio?.file || 'audio.wav');
+    const muted = wav ? await detectMutedAudio(wav, meta?.duration) : [];
+    checkAsrOwner(id);
+    d.segments = segments.filter(segment => {
+      if (hasAlignedWords(segment) || !isMutedRange(segment, muted)) return true;
+      pushDraftLog(id, 'OpenAI 跳过静音分块 ' + openAiChunkRange(segment));
+      return false;
+    });
+    pending = d.segments.filter(segment => !hasAlignedWords(segment));
+  }
+  let result;
+  try {
+    if (requireAll && !d.segments.length) throw new Error('OpenAI 没有识别到语音');
+    if (pending.length || !requireAll) result = await alignAsrSegments(id, pending, requireAll);
+  } finally {
+    // 音乐/静音幻觉块（OpenAI 听空 + 对齐器对不出）直接从稿子里剔除，避免永久卡对齐。
+    const kept = d.segments.filter(s => !s.__dropNoSpeech);
+    if (kept.length !== d.segments.length) {
+      pushDraftLog(id, `[对齐] 剔除 ${d.segments.length - kept.length} 个无语音分块（音乐/静音幻觉，不阻塞对齐）`);
+      d.segments = kept;
     }
-    return {
-      applied: use.length, skipped, findings: all.length, regions: regions.length,
-      kinds: use.map(f => f.kind),
-      rows: job.segments ? job.segments.length : 0,
-      failedRegions: failed,
-      appliedNote: '重识别结果已就绪，在编辑器的「反思纠错」预览里复核应用',
+    // Keep measured results when other blocks fail. A retry only aligns the remaining blocks.
+    if (result || (requireAll && (d.segments.length !== segments.length || pending.some(hasAlignedWords)))) {
+      checkAsrOwner(id);
+      fs.writeFileSync(p + '.tmp', JSON.stringify(d));
+      fs.renameSync(p + '.tmp', p);
+    }
+  }
+  const changed = result?.changed || 0;
+  const total = result?.total || 0;
+  if (changed) pushDraftLog(id, `[${logTime()}] [对齐] 已用 Qwen3 对齐器补齐 ${changed}/${total} 段逐词时间`);
+  return changed;
+}
+
+/** 对一批字幕块做重对齐（右键「重排逐词时间」走这里）。**只算不写**。
+ *  只调用 Qwen3-ForcedAligner，不再跑 ASR；文本由用户确认，时间由对齐器生成。 */
+async function realignBlocks(id, blocks, opt) {
+  const prep = await realignPrep(id, opt);
+  const r = await realignAlignBatch(prep, blocks, () => {});
+  return r.items.map((item, index) => Object.assign({ index }, item));
+}
+
+/* ── 全片逐词重校对（Qwen3-ForcedAligner 纯对齐）──────────
+ *
+ * 和「重排逐词时间」（右键单条）是同一套实现：文本已确认，只量逐词时间；
+ * 不跑 ASR、不改文本、不改整句起止。
+ *
+ * 为什么要有这一步：单条重排需要用户先发现"这句的词时间不对"，而几百句的稿子
+ * 根本看不出来哪句糊了。这里用对齐器把全片批量重算一遍，供用户勾选应用。
+ *
+ * **只改逐词时间戳**。
+ */
+/* ═══════════ 建稿后的自动后处理（反思纠错 + 全片逐词重校对）═══════════
+ *
+ * 用户在「创建稿稿 → 生成方式」里勾了"创建后自动处理"，则 buildDraftSubtitle
+ * 出稿、finishDraft 落盘之后，立刻接着跑这两步：
+ *   ① 反思纠错：LLM 通读全片，把**达到置信度门槛**的建议直接应用（重识别那几段）
+ *   ② 全片逐词重校对：Qwen3 对齐器给已确认文本重算逐词时间
+ *
+ * 为什么放在 finishDraft **之后**而不是插进流水线中间：
+ *   这两步都读"已落盘的字幕 + asr.json"，插在中间等于让它们依赖内存里还没写盘的中间态。
+ *   而"稿件已经生成好"本身也是个有用的中间状态 —— 后处理失败时用户手上仍有完整初稿。
+ *
+ * 自动 ≠ 无脑：反思只应用达标的；对齐器失败/无有效时间的句子保持原样。
+ */
+function autoPostConfig() {
+  const s = readAsrSettings();
+  const a = (s.autoPost) || {};
+  return {
+    reflect: REFLECTION_ENABLED && a.reflect !== false,
+    realign: a.realign !== false,          // 默认开
+    // 反思：只自动应用"确定性"的发现（合并/空档这种有硬依据的），
+    // 模型主观判断的"疑似听错"留给人工 —— 见下面 runAutoReflect 的说明
+    reflectKinds: Array.isArray(a.reflectKinds) && a.reflectKinds.length
+      ? a.reflectKinds : ['merge', 'gap'],
+  };
+}
+
+/* ⚠ 这几条日志自己带时间戳，**不要**用流水线里那个 `stamp()` ——
+ *   它是某个函数内部的 `const`（`const stamp = () => ...`），
+ *   本段不在它的作用域里，引用会 ReferenceError（实测：
+ *   `[autopost] 失败：stamp is not defined`，而且整个自动流程因此中断）。*/
+const apStamp = () => '[' + logTime() + '] ';
+
+/** 自动后处理的主流程。失败只记录、不抛（不能让建稿因此判失败）。 */
+async function runAutoPost(id) {
+  const cfg = autoPostConfig();
+  if (!cfg.reflect && !cfg.realign) return;
+  const meta0 = readMeta(id);
+  if (!meta0) return;
+  // 标记在跑：metaView 会把它带到前端，卡片上能看见进度
+  setDraft(id, {
+    stage: STAGE.done, progress: 100, message: '初稿已生成，正在自动后处理…',
+    autoPost: { status: 'running', step: '', reflect: null, realign: null },
+  });
+  pushDraftLog(id, apStamp() + '[自动后处理] 开始');
+
+  let reflectRes = null, realignRes = null;
+
+  if (cfg.reflect) {
+    setDraft(id, { autoPost: { status: 'running', step: '反思纠错' } });
+    pushDraftLog(id, apStamp() + '[自动后处理] ① 反思纠错：让模型通读全片…');
+    try {
+      reflectRes = await runAutoReflect(id, cfg);
+      pushDraftLog(id, apStamp() + `[自动后处理] ① 完成：${reflectRes.applied} 条已应用`
+        + (reflectRes.skipped ? `、${reflectRes.skipped} 条留待人工` : ''));
+    } catch (e) {
+      reflectRes = { error: String((e && e.message) || e) };
+      pushDraftLog(id, apStamp() + '[自动后处理] ① 失败：' + reflectRes.error + '（初稿不受影响）');
+    }
+  }
+
+  if (cfg.realign) {
+    setDraft(id, { autoPost: { status: 'running', step: '全片逐词重校对' } });
+    pushDraftLog(id, apStamp() + '[自动后处理] ② 全片逐词重校对：逐句切出原片音频 + 重新识别…');
+    try {
+      realignRes = await runAutoRealign(id, (pct, msg) => {
+        setDraft(id, { autoPost: { status: 'running', step: '全片逐词重校对', pct, msg } });
+      });
+      pushDraftLog(id, apStamp() + `[自动后处理] ② 完成：${realignRes.applied}/${realignRes.total} 句已改逐词时间`);
+    } catch (e) {
+      realignRes = { error: String((e && e.message) || e) };
+      pushDraftLog(id, apStamp() + '[自动后处理] ② 失败：' + realignRes.error + '（初稿不受影响）');
+    }
+  }
+
+  const m = readMeta(id);
+  if (m && m.draft) {
+    m.draft.autoPost = {
+      status: 'done', finishedAt: new Date().toISOString(),
+      reflect: reflectRes, realign: realignRes,
     };
+    m.draft.message = '初稿已生成（含自动纠错与逐词重校对）';
+    writeMeta(m);
   }
+  pushDraftLog(id, apStamp() + '[自动后处理] 全部结束');
+  console.log('[autopost] ' + id + ' 完成');
+}
 
-  /**
-   * 自动全片逐词重校对：跑一遍 runFullRealign，**只把达标的写回**。
-   * 复用与手动版同一个 runFullRealign，所以置信度判定完全一致。
-   */
-  async function runAutoRealign(id, onProgress) {
-    const r = await runFullRealign(id, onProgress || (() => {}), {});
-    const okItems = r.items.filter(i => i.ok && Array.isArray(i.words) && i.words.length);
-    if (!okItems.length) return { applied: 0, total: r.total };
-    const n = await applyRealignToProject(id, okItems);
-    return { applied: n, total: r.total };
+/**
+ * 自动反思纠错：跑一遍反思，把**有硬依据**的发现拿去重识别。
+ *
+ * 为什么默认只处理 merge / gap：
+ *   · merge（几行本该是一句）与 gap（那段音频没有字幕覆盖）是**确定性**的 ——
+ *     前者靠词时间与行时间的关系、后者靠波形静音检测，不依赖模型的主观判断。
+ *   · reidentify（"这段疑似听错"）是模型读文字后的判断，可能误判；
+ *     自动重识别会覆盖原本正确的文本。这条留给用户在预览里决定。
+ *   用户可在 asr/settings.json 的 autoPost.reflectKinds 里放开。
+ *
+ * ⚠ 这一步**只重识别、不写回字幕**：写回要删掉区间内所有目标行再把新行加回去，
+ *   现有实现（main.js 的 applyRecognized + snapRegionsToRows）在浏览器里，
+ *   服务端没有等价物。硬造一条未经实测的写回路径，风险大于收益 ——
+ *   所以重识别结果留在 job 里，用户在编辑器的反思预览里复核应用。
+ *   全片逐词重校对（下一步）是独立的数据通路，不受此影响。
+ *
+ * 与手动反思共用 runReflect + startReidentifyBatch，判定标准完全一致。
+ */
+async function runAutoReflect(id, cfg) {
+  const r = await runReflect(id, () => {});
+  const all = Array.isArray(r.findings) ? r.findings : [];
+  const use = all.filter(f => cfg.reflectKinds.includes(f.kind));
+  const skipped = all.length - use.length;
+  if (!use.length) return { applied: 0, skipped, findings: all.length, regions: 0, appliedNote: '没有需要自动处理的发现' };
+  /* ⚠ `runReflect` 返回的 `rows` 是**行数**（`rows: rows.length`），不是行数组 ——
+   *   早期这里写成 `(r.rows || []).map(...)`，直接 ReferenceError:
+   *   `(r.rows || []).map is not a function`，整个自动流程断在第一步。
+   *   planRegions 要的是 [{start,end}]，从 readSegments 现取。 */
+  const segRows = readSegments(id).map(s => ({ start: Number(s.start), end: Number(s.end) }));
+  const regions = reflectMod.planRegions(segRows, use,
+    { padSec: reflectMod.PAD_SEC, maxSec: reflectMod.MAX_REGION_SEC });
+  if (!regions.length) return { applied: 0, skipped, findings: all.length, regions: 0 };
+  const meta = readMeta(id);
+  await prepareVibeVoiceSelection(meta);
+  const rr = resolveRerecogModel(meta);
+  if (rr.error) throw new Error('重识别模型不可用：' + rr.error);
+  const job = startReidentifyBatch(id, regions, rr.model);   // 同步返回 job
+  await waitJob(job, 60 * 60 * 1000);                        // 等它跑完再往下（串行）
+  /* 有些区间**没有可识别语音**（尤其 gap 类空档），那段会被跳过而不是让整批失败
+   * （见 startReidentifyBatch 里的说明）。这里如实回报跳了几段，别让"跳过了"看着像"全成了"。 */
+  const failed = Array.isArray(job.failures) ? job.failures.length : 0;
+  if (failed) {
+    pushDraftLog(id, `[重识别] 共 ${regions.length} 段，跳过 ${failed} 段`
+      + `（那段没有可识别语音；例如 ${failed ? job.failures[0].start.toFixed(1) + '~' + job.failures[0].end.toFixed(1) + 's' : ''}）`);
   }
+  return {
+    applied: use.length, skipped, findings: all.length, regions: regions.length,
+    kinds: use.map(f => f.kind),
+    rows: job.segments ? job.segments.length : 0,
+    failedRegions: failed,
+    appliedNote: '重识别结果已就绪，在编辑器的「反思纠错」预览里复核应用',
+  };
+}
 
-  /** 把重校对结果写回字幕（**只改逐词时间戳**）。
-   *
-   *  自动流程要用，所以从路由里抽出来 —— 手动版由前端在浏览器副本上应用，
-   *  这里直接在服务端改文件（自动流程没有前端参与）。
-   *
-   *  实现上**复用 writeSubtitle**（生成初稿时用的同一个函数），而不是自己拼 ASS：
-   *   · 它处理了首片贴齐句首、末片收在句尾、角色色标、中文行等所有细节；
-   *     自己再拼一遍必然与初稿不一致（实测差异会体现在"中英双行时间对不上"）。
-   *   · 改动只是把 asr.json 里对应句子的 words 换掉，再整体重写。 */
-  async function applyRealignToProject(id, items) {
-    assertProjectWritable(id);
-    const meta = readMeta(id);
-    const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
-    if (!file) throw new Error('项目或字幕不存在');
-    const doc = new AssDoc(fs.readFileSync(file, 'utf8'));
-    const revision = subtitleRevision(doc.serialize());
-    const result = karaokeMod.applyRealignItems(doc, karaokeMod.analyzeKaraoke(doc), items, { projectId: id, revision });
-    if (!result.changed) return 0;
-    const tmp = file + '.' + crypto.randomUUID() + '.tmp';
-    try { fs.writeFileSync(tmp, doc.serialize(), { flag: 'wx' }); fs.renameSync(tmp, file); }
-    finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
-    touchMeta(readMeta(id));
-    return result.changed;
+/**
+ * 自动全片逐词重校对：跑一遍 runFullRealign，**只把达标的写回**。
+ * 复用与手动版同一个 runFullRealign，所以置信度判定完全一致。
+ */
+async function runAutoRealign(id, onProgress) {
+  const r = await runFullRealign(id, onProgress || (() => {}), {});
+  const okItems = r.items.filter(i => i.ok && Array.isArray(i.words) && i.words.length);
+  if (!okItems.length) return { applied: 0, total: r.total };
+  const n = await applyRealignToProject(id, okItems);
+  return { applied: n, total: r.total };
+}
+
+/** 把重校对结果写回字幕（**只改逐词时间戳**）。
+ *
+ *  自动流程要用，所以从路由里抽出来 —— 手动版由前端在浏览器副本上应用，
+ *  这里直接在服务端改文件（自动流程没有前端参与）。
+ *
+ *  实现上**复用 writeSubtitle**（生成初稿时用的同一个函数），而不是自己拼 ASS：
+ *   · 它处理了首片贴齐句首、末片收在句尾、角色色标、中文行等所有细节；
+ *     自己再拼一遍必然与初稿不一致（实测差异会体现在"中英双行时间对不上"）。
+ *   · 改动只是把 asr.json 里对应句子的 words 换掉，再整体重写。 */
+async function applyRealignToProject(id, items) {
+  assertProjectWritable(id);
+  const meta = readMeta(id);
+  const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
+  if (!file) throw new Error('项目或字幕不存在');
+  const doc = new AssDoc(fs.readFileSync(file, 'utf8'));
+  const revision = subtitleRevision(doc.serialize());
+  const result = karaokeMod.applyRealignItems(doc, karaokeMod.analyzeKaraoke(doc), items, { projectId: id, revision });
+  if (!result.changed) return 0;
+  const tmp = file + '.' + crypto.randomUUID() + '.tmp';
+  try { fs.writeFileSync(tmp, doc.serialize(), { flag: 'wx' }); fs.renameSync(tmp, file); }
+  finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
+  touchMeta(readMeta(id));
+  return result.changed;
+}
+
+/* ── 全片逐词重校对的作业管理 ──────────────────────────────────────
+ *
+ * 为什么做成后台作业而不是同步请求：全片几百句，每句一次 TTS + 一次识别，
+ * 实测单句约 1~2 秒 —— 整片要几分钟到十几分钟，任何 HTTP 超时都撑不住。
+ * 所以 POST 立即返回、前端轮询进度（与重识别/反思同一套做法）。
+ */
+/* 全片重校对的作业表 `realignJobs` 定义在**模块作用域**（见文件上方
+ * "跨请求状态"那段）：跨请求的作业状态放这里会得到新的空容器。 */
+
+/** 已有作业在跑？（与重识别同一套"看状态不看有无"的判定，别把已完成的当在跑） */
+function realignJobRunning(id) {
+  const j = realignJobs.get(id);
+  return !!(j && (j.status === 'running' || j.status === 'pending'));
+}
+
+function realignJobView(j) {
+  return {
+    projectId: j.projectId, sourceRevision: j.sourceRevision, sourceFormat: j.sourceFormat || '',
+    status: j.status, pct: j.pct, msg: j.msg, total: j.total, usable: j.usable,
+    items: j.items, error: j.error || '',
+  };
+}
+
+/** 启动全片重校对（后台跑）。同一项目同一时刻只允许一个。 */
+function startFullRealign(id, opt) {
+  if (realignJobRunning(id)) {
+    throw new Error('这个稿件已经有一个全片重校对在跑了');
   }
-
-  /* ── 全片逐词重校对的作业管理 ──────────────────────────────────────
-   *
-   * 为什么做成后台作业而不是同步请求：全片几百句，每句一次 TTS + 一次识别，
-   * 实测单句约 1~2 秒 —— 整片要几分钟到十几分钟，任何 HTTP 超时都撑不住。
-   * 所以 POST 立即返回、前端轮询进度（与重识别/反思同一套做法）。
-   */
-  /* 全片重校对的作业表 `realignJobs` 定义在**模块作用域**（见文件上方
-   * "跨请求状态"那段）：跨请求的作业状态放这里会得到新的空容器。 */
-
-  /** 已有作业在跑？（与重识别同一套"看状态不看有无"的判定，别把已完成的当在跑） */
-  function realignJobRunning(id) {
-    const j = realignJobs.get(id);
-    return !!(j && (j.status === 'running' || j.status === 'pending'));
-  }
-
-  function realignJobView(j) {
-    return {
-      projectId: j.projectId, sourceRevision: j.sourceRevision, sourceFormat: j.sourceFormat || '',
-      status: j.status, pct: j.pct, msg: j.msg, total: j.total, usable: j.usable,
-      items: j.items, error: j.error || '',
-    };
-  }
-
-  /** 启动全片重校对（后台跑）。同一项目同一时刻只允许一个。 */
-  function startFullRealign(id, opt) {
-    if (realignJobRunning(id)) {
-      throw new Error('这个稿件已经有一个全片重校对在跑了');
+  const ctl = { canceled: false, child: null };
+  const job = {
+    status: 'running', pct: 0, msg: '准备中…', total: 0, usable: 0,
+    items: [], error: '', ctl,
+  };
+  realignJobs.set(id, job);
+  const onProgress = (pct, msg) => {
+    if (job.canceled) return;
+    job.pct = Math.max(0, Math.min(100, Math.round(pct)));
+    job.msg = String(msg || '');
+  };
+  // 刻意不 await：POST 要立刻返回，进度靠轮询
+  (async () => {
+    try {
+      const r = await runFullRealign(id, onProgress, Object.assign({}, opt, { ctl }));
+      job.projectId = id; job.sourceRevision = r.sourceRevision;
+      job.sourceFormat = r.sourceFormat;
+      job.items = r.items; job.total = r.total;
+      job.usable = r.usable;
+      job.status = 'done'; job.pct = 100;
+      job.msg = `完成：${r.usable}/${r.total} 句已对齐`;
+      job.finishedAt = new Date().toISOString();   // GET 路由的老化清理靠它（与重识别同套路）
+      console.log(`[realign-full] ${id}：${r.usable}/${r.total} 句已对齐`);
+    } catch (e) {
+      job.finishedAt = new Date().toISOString();
+      if (job.canceled) {
+        job.status = 'canceled'; job.error = ''; job.msg = '已停止';
+        console.log('[realign-full] ' + id + ' 已停止');
+      } else {
+        job.status = 'error';
+        job.error = String((e && e.message) || e);
+        job.msg = '失败：' + job.error.slice(0, 120);
+        console.error('[realign-full] 失败：' + job.error);
+      }
+    } finally {
+      if (ctl.child) ctl.child = null;
     }
-    const ctl = { canceled: false, child: null };
-    const job = {
-      status: 'running', pct: 0, msg: '准备中…', total: 0, usable: 0,
-      items: [], error: '', ctl,
-    };
-    realignJobs.set(id, job);
-    const onProgress = (pct, msg) => {
-      if (job.canceled) return;
-      job.pct = Math.max(0, Math.min(100, Math.round(pct)));
-      job.msg = String(msg || '');
-    };
-    // 刻意不 await：POST 要立刻返回，进度靠轮询
-    (async () => {
-      try {
-        const r = await runFullRealign(id, onProgress, Object.assign({}, opt, { ctl }));
-        job.projectId = id; job.sourceRevision = r.sourceRevision;
-        job.sourceFormat = r.sourceFormat;
-        job.items = r.items; job.total = r.total;
-        job.usable = r.usable;
-        job.status = 'done'; job.pct = 100;
-        job.msg = `完成：${r.usable}/${r.total} 句已对齐`;
-        job.finishedAt = new Date().toISOString();   // GET 路由的老化清理靠它（与重识别同套路）
-        console.log(`[realign-full] ${id}：${r.usable}/${r.total} 句已对齐`);
-      } catch (e) {
-        job.finishedAt = new Date().toISOString();
-        if (job.canceled) {
-          job.status = 'canceled'; job.error = ''; job.msg = '已停止';
-          console.log('[realign-full] ' + id + ' 已停止');
-        } else {
-          job.status = 'error';
-          job.error = String((e && e.message) || e);
-          job.msg = '失败：' + job.error.slice(0, 120);
-          console.error('[realign-full] 失败：' + job.error);
-        }
-      } finally {
-        if (ctl.child) ctl.child = null;
-      }
-    })();
-    return job;
-  }
+  })();
+  return job;
+}
 
-  /** 取该项目的重校对目标。两种来源：
-   *  · ASS：只有逐词轨上的句子才谈得上"重校对逐词时间"；
-   *  · SRT：没有逐词时间，逐行英文原文交给对齐器，之后整份转成逐词 ASS
-   *    （allowSrt 由前端在确认框里点过之后才传；自动后处理不传，避免悄悄改格式）。 */
-  function realignSource(id, meta, allowSrt) {
-    const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
-    if (!file || !fs.existsSync(file)) throw new Error('项目或字幕不存在');
-    if (/\.srt$/i.test(file)) {
-      if (!allowSrt) {
-        throw new Error('当前字幕是没有逐词时间的 SRT；点「全片逐词重校对」并确认后可直接转成逐词 ASS');
-      }
-      const src = subtitleSource(id);
-      const targets = srtAssMod.planSrtTargets(src.rows);
-      if (!targets.length) {
-        throw new Error('这个 SRT 没有可对齐的英文原文行（逐词对齐器按英文运行）');
-      }
-      return { sourceFormat: 'srt', file, revision: subtitleRevision(fs.readFileSync(file)), targets };
-    }
-    if (!/\.ass$/i.test(file)) throw new Error('逐词重校对需要 ASS 或 SRT 字幕');
-    const doc = new AssDoc(fs.readFileSync(file, 'utf8'));
-    const revision = subtitleRevision(doc.serialize());
-    const targets = karaokeMod.analyzeKaraoke(doc).sentences
-      .map((s, index) => ({ ...s, index })).filter(s => s.words.length)
-      .map(s => ({ index: s.index, projectId: id, sourceRevision: revision,
-        targetKey: karaokeMod.realignTargetKey(s), start: s.start, end: s.end,
-        text: s.text, words: s.words.map(w => ({ w: w.w, s: w.s, e: w.e })) }));
-    return { sourceFormat: 'ass', file, revision, targets };
-  }
-
-  /** 跑全片重校对。onProgress(pct, msg) 回报进度。 */
-  async function runFullRealign(id, onProgress, opt) {
-    const o = opt || {};
-    /* 先看字幕格式/目标，再看音频与对齐器：
-     * SRT 没确认过就直接给出"点按钮并确认"的明确原因，而不是先报缺对齐模型。 */
-    const meta = readMeta(id);
-    const src = realignSource(id, meta, o.allowSrtToAss === true);
-    const sourceRevision = src.revision;
-    /* 区域重校对：只对齐与时间轴选区相交的句子。先过滤再叫对齐器 —— 选区里没东西时
-     * 直接报错，不要让用户等模型加载。 */
-    const rg = o.region && Number.isFinite(Number(o.region.start)) && Number.isFinite(Number(o.region.end))
-      ? { start: Number(o.region.start), end: Number(o.region.end) } : null;
-    /* 列表里「已校对」的标签：按行开始时间跳过（编辑过的行默认打上，可手动取消）。
-     * 存在 project.json 的 realignSkip（数组，元素是 toFixed(3) 的开始秒），自动流程也吃它。 */
-    const skipKeys = new Set((Array.isArray(meta.realignSkip) ? meta.realignSkip : []).map(String));
-    let all = skipKeys.size
-      ? src.targets.filter(t => !skipKeys.has(Number(t.start).toFixed(3)))
-      : src.targets;
-    if (rg) all = all.filter(t => Number(t.end) > rg.start && Number(t.start) < rg.end);
-    /* 仅逐词异常的行：前端按「逐词缺词/多词/重叠」算好开始时间列表传上来。 */
-    const onlyKeys = Array.isArray(o.onlyKeys) && o.onlyKeys.length
-      ? new Set(o.onlyKeys.map(String)) : null;
-    if (onlyKeys) all = all.filter(t => onlyKeys.has(Number(t.start).toFixed(3)));
-    if (!src.targets.length) {
-      throw new Error('这个稿件没有带逐词时间的英文行，没法重排'
-        + '（中文整句轨没有逐词时间；先在「设置 → 逐词转换」把英文转成逐词）');
-    }
-    if (!all.length) {
-      if (onlyKeys) {
-        throw new Error('没有可重校对的逐词异常行（可能都带「已校对」标签，或刚刚已被修复）');
-      }
-      if (rg) {
-        throw new Error('选中区间里没有可重校对的句子'
-          + '（先拖一段有字幕的区间；区间内的行若都带「已校对」标签，点掉标签再试）');
-      }
-      throw new Error(`这 ${src.targets.length} 条都标成了「已校对」，没有需要重校对的句子；`
-        + '在列表里点掉标签再试');
-    }
-    const prep = await realignPrep(id, o);
-    const cap = Number.isFinite(Number(o.maxItems)) && Number(o.maxItems) > 0
-      ? Math.floor(Number(o.maxItems)) : all.length;
-    const list = all.slice(0, cap);
-    onProgress(2, `共 ${list.length} 句待对齐（Qwen3-ForcedAligner，不跑 ASR）`);
-    const batch = await realignAlignBatch(prep, list, onProgress, o.ctl);
-    const items = batch.items.map((item, i) => Object.assign({}, item, {
-      projectId: id, sourceRevision, targetKey: list[i].targetKey,
-      index: list[i].index, target: `第 ${list[i].index + 1} 行`,
-    }));
-    const usable = items.filter(i => i.ok).length;
-    onProgress(100, `完成：${usable}/${items.length} 句已对齐`);
-    return { items, total: items.length, usable, sourceRevision, sourceFormat: src.sourceFormat };
-  }
-
-  /** 把 SRT 重校对结果写成逐词 ASS（**只适用于 SRT 项目**）。
-   *
-   *  这是"SRT → 逐词 ASS"的落盘端：前端预览勾选后才调它。整份字幕按当前 SRT 内容重建，
-   *  勾选且对齐成功的行用对齐器时间，其余行在句内平均分配；中文行原样进译文轨。
-   *  写入复用 writeSubtitle（初稿同一个生成器），再把 meta.subtitle 指向新的 ASS。 */
-  function applySrtRealignToProject(id, job, pickedKeys) {
-    assertProjectWritable(id);
-    const meta = readMeta(id);
-    const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
-    if (!file || !/\.srt$/i.test(file)) throw new Error('当前字幕已不是 SRT，无法按 SRT 方式转换');
-    if (job.sourceRevision && subtitleRevision(fs.readFileSync(file)) !== job.sourceRevision) {
-      throw new Error('稿件在重校对期间被修改，请重新校对');
+/** 取该项目的重校对目标。两种来源：
+ *  · ASS：只有逐词轨上的句子才谈得上"重校对逐词时间"；
+ *  · SRT：没有逐词时间，逐行英文原文交给对齐器，之后整份转成逐词 ASS
+ *    （allowSrt 由前端在确认框里点过之后才传；自动后处理不传，避免悄悄改格式）。 */
+function realignSource(id, meta, allowSrt) {
+  const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
+  if (!file || !fs.existsSync(file)) throw new Error('项目或字幕不存在');
+  if (/\.srt$/i.test(file)) {
+    if (!allowSrt) {
+      throw new Error('当前字幕是没有逐词时间的 SRT；点「全片逐词重校对」并确认后可直接转成逐词 ASS');
     }
     const src = subtitleSource(id);
     const targets = srtAssMod.planSrtTargets(src.rows);
-    const built = srtAssMod.buildSrtSegments(src.rows, targets, job.items || [], pickedKeys);
-    if (!built.segs.length) throw new Error('这份 SRT 没有可写入的字幕行');
-    const info = writeSubtitle(id, true, built.segs, built.trans);
-    pushDraftLog(id, `[${logTime()}] [逐词] 已把 ${built.total} 行 SRT 转成逐词 ASS`
-      + `（${built.aligned} 行由 Qwen3 对齐，其余按句内时长分配）`);
-    return Object.assign({ applied: built.aligned, total: built.total }, info);
+    if (!targets.length) {
+      throw new Error('这个 SRT 没有可对齐的英文原文行（逐词对齐器按英文运行）');
+    }
+    return { sourceFormat: 'srt', file, revision: subtitleRevision(fs.readFileSync(file)), targets };
   }
+  if (!/\.ass$/i.test(file)) throw new Error('逐词重校对需要 ASS 或 SRT 字幕');
+  const doc = new AssDoc(fs.readFileSync(file, 'utf8'));
+  const revision = subtitleRevision(doc.serialize());
+  const targets = karaokeMod.analyzeKaraoke(doc).sentences
+    .map((s, index) => ({ ...s, index })).filter(s => s.words.length)
+    .map(s => ({ index: s.index, projectId: id, sourceRevision: revision,
+      targetKey: karaokeMod.realignTargetKey(s), start: s.start, end: s.end,
+      text: s.text, words: s.words.map(w => ({ w: w.w, s: w.s, e: w.e })) }));
+  return { sourceFormat: 'ass', file, revision, targets };
+}
 
-  /* ── 高级字幕操作：给已有稿件补做说话人分离 ────────────────────────
-   *
-   * 初稿在创建页勾了「区分说话人」时，流水线会在识别后直接分离并写角色标注。
-   * 没勾的稿件事后想补角色，以前只能重跑整条初稿（会覆盖字幕）。这里只跑分离模型，
-   * 把"每句属于哪个说话人"返回给编辑器；字幕文件由编辑器沿用现有的角色标注逻辑写入
-   * （保留文本、时间、逐词标签与用户手改），服务端不直接改字幕。
-   *
-   * 做成后台作业是因为整段音频一次处理，长音频要跑几十分钟，同步请求必超时。
-   */
-  function diarizeJobView(j) {
-    return {
-      status: j.status, pct: j.pct, msg: j.msg, estSec: j.estSec || 0,
-      speakers: j.speakers || 0, regions: j.regions || [], error: j.error || '',
-      detail: j.detail || null,
-    };
+/** 跑全片重校对。onProgress(pct, msg) 回报进度。 */
+async function runFullRealign(id, onProgress, opt) {
+  const o = opt || {};
+  /* 先看字幕格式/目标，再看音频与对齐器：
+   * SRT 没确认过就直接给出"点按钮并确认"的明确原因，而不是先报缺对齐模型。 */
+  const meta = readMeta(id);
+  const src = realignSource(id, meta, o.allowSrtToAss === true);
+  const sourceRevision = src.revision;
+  /* 区域重校对：只对齐与时间轴选区相交的句子。先过滤再叫对齐器 —— 选区里没东西时
+   * 直接报错，不要让用户等模型加载。 */
+  const rg = o.region && Number.isFinite(Number(o.region.start)) && Number.isFinite(Number(o.region.end))
+    ? { start: Number(o.region.start), end: Number(o.region.end) } : null;
+  /* 列表里「已校对」的标签：按行开始时间跳过（编辑过的行默认打上，可手动取消）。
+   * 存在 project.json 的 realignSkip（数组，元素是 toFixed(3) 的开始秒），自动流程也吃它。 */
+  const skipKeys = new Set((Array.isArray(meta.realignSkip) ? meta.realignSkip : []).map(String));
+  let all = skipKeys.size
+    ? src.targets.filter(t => !skipKeys.has(Number(t.start).toFixed(3)))
+    : src.targets;
+  if (rg) all = all.filter(t => Number(t.end) > rg.start && Number(t.start) < rg.end);
+  /* 仅逐词异常的行：前端按「逐词缺词/多词/重叠」算好开始时间列表传上来。 */
+  const onlyKeys = Array.isArray(o.onlyKeys) && o.onlyKeys.length
+    ? new Set(o.onlyKeys.map(String)) : null;
+  if (onlyKeys) all = all.filter(t => onlyKeys.has(Number(t.start).toFixed(3)));
+  if (!src.targets.length) {
+    throw new Error('这个稿件没有带逐词时间的英文行，没法重排'
+      + '（中文整句轨没有逐词时间；先在「设置 → 逐词转换」把英文转成逐词）');
   }
-  function diarizeJobRunning(id) {
-    const j = diarizeJobs.get(id);
-    return !!(j && (j.status === 'running' || j.status === 'pending'));
+  if (!all.length) {
+    if (onlyKeys) {
+      throw new Error('没有可重校对的逐词异常行（可能都带「已校对」标签，或刚刚已被修复）');
+    }
+    if (rg) {
+      throw new Error('选中区间里没有可重校对的句子'
+        + '（先拖一段有字幕的区间；区间内的行若都带「已校对」标签，点掉标签再试）');
+    }
+    throw new Error(`这 ${src.targets.length} 条都标成了「已校对」，没有需要重校对的句子；`
+      + '在列表里点掉标签再试');
   }
+  const prep = await realignPrep(id, o);
+  const cap = Number.isFinite(Number(o.maxItems)) && Number(o.maxItems) > 0
+    ? Math.floor(Number(o.maxItems)) : all.length;
+  const list = all.slice(0, cap);
+  onProgress(2, `共 ${list.length} 句待对齐（Qwen3-ForcedAligner，不跑 ASR）`);
+  const batch = await realignAlignBatch(prep, list, onProgress, o.ctl);
+  const items = batch.items.map((item, i) => Object.assign({}, item, {
+    projectId: id, sourceRevision, targetKey: list[i].targetKey,
+    index: list[i].index, target: `第 ${list[i].index + 1} 行`,
+  }));
+  const usable = items.filter(i => i.ok).length;
+  onProgress(100, `完成：${usable}/${items.length} 句已对齐`);
+  return { items, total: items.length, usable, sourceRevision, sourceFormat: src.sourceFormat };
+}
 
-  /** 启动补做说话人分离（后台跑）。同一项目同一时刻只允许一个。 */
-  function startProjectDiarize(id, opt) {
-    if (diarizeJobRunning(id)) throw new Error('这个稿件已经有一个说话人分离在跑了');
-    const ctl = { canceled: false, child: null };
-    const job = {
-      status: 'running', pct: 0, msg: '准备中…', speakers: 0, regions: [], error: '',
-      ctl, startedAt: Date.now(), estSec: 0,
-    };
-    diarizeJobs.set(id, job);
-    const stamp = () => '[' + logTime() + '] ';
-    const log = (m) => pushDraftLog(id, stamp() + '[说话人分离] ' + m);
-    const fmtMin = (sec) => Math.max(1, Math.round(Number(sec) / 60)) + ' 分钟';
-    (async () => {
-      try {
-        const meta = readMeta(id);
-        if (!meta) throw new Error('项目不存在');
-        const audioName = (meta.audio && meta.audio.file) || 'audio.wav';
-        const wav = safeProjectFile(id, audioName);
-        if (!wav || !fs.existsSync(wav)) {
-          throw new Error('这个稿件没有已保存的音频（' + audioName + '），没法做说话人分离');
-        }
-        if (!diarizeReady()) {
-          throw new Error('说话人分离模型没装好：到「全局设置 → 语音识别 → 前置」里下载（约 32MB）');
-        }
-        /* 分离整段一次处理、不做分片；粗略历史时长只写日志。
-         * 展示真实回调与通信时间，不用预计耗时制造进度。 */
-        let durSec = 0;
-        try { durSec = fs.statSync(wav).size / (16000 * 2); } catch {}
-        job.estSec = Math.max(60, Math.round(durSec * 0.335));
-        const d = meta.draft || {};
-        // 创建时填过人数就沿用；没填（=0）交给聚类按 threshold 自动判断。
-        const want = Number(opt && opt.speakerCount);
-        const spk = Number.isFinite(want) && want > 0
-          ? Math.max(1, Math.min(20, Math.round(want)))
-          : (Number(d.speakerCount) > 0 ? Math.max(1, Math.min(20, Math.round(Number(d.speakerCount)))) : 0);
-        log('开始，' + (spk ? '按 ' + spk + ' 人聚类' : '自动判断说话人数')
-          + '；音频约 ' + Math.round(durSec / 60) + ' 分钟，预计约 ' + fmtMin(job.estSec));
-        const onProg = (pct, msg, detail) => {
-          if (ctl.canceled) return;
-          job.pct = Math.max(0, Math.min(99, Math.round(Number(pct) || 0)));
-          job.msg = String(msg || '区分说话人中 …');
-          job.detail = detail;
-        };
-        const r = await runDiarize(id, wav, onProg, spk, log, ctl);
-        if (ctl.canceled) throw Object.assign(new Error('已停止'), { name: 'AbortError' });
-        const regions = (r.regions || [])
-          .map(x => ({ start: Number(x.start), end: Number(x.end), speaker: Number(x.speaker) }))
-          .filter(x => Number.isFinite(x.start) && Number.isFinite(x.end) && x.end > x.start && Number.isFinite(x.speaker));
-        if (!regions.length) throw new Error('分离模型没有返回任何说话人片段');
-        job.regions = regions;
-        job.speakers = Number(r.speakers) || new Set(regions.map(x => x.speaker)).size;
-        job.status = 'done'; job.pct = 100;
-        job.msg = '完成：识别到 ' + job.speakers + ' 位说话人、' + regions.length + ' 个片段';
-        job.finishedAt = new Date().toISOString();
-        log(job.msg + '（角色标注由编辑器写入字幕）');
-      } catch (e) {
-        job.finishedAt = new Date().toISOString();
-        if (ctl.canceled || (e && e.name === 'AbortError')) {
-          job.status = 'canceled'; job.error = ''; job.msg = '已停止';
-          log('已停止');
-        } else {
-          job.status = 'error';
-          job.error = String((e && e.message) || e);
-          job.msg = '失败：' + job.error.slice(0, 140);
-          log(job.msg);
-        }
-      } finally {
-        if (ctl.child) ctl.child = null;
-      }
-    })();
-    return job;
+/** 把 SRT 重校对结果写成逐词 ASS（**只适用于 SRT 项目**）。
+ *
+ *  这是"SRT → 逐词 ASS"的落盘端：前端预览勾选后才调它。整份字幕按当前 SRT 内容重建，
+ *  勾选且对齐成功的行用对齐器时间，其余行在句内平均分配；中文行原样进译文轨。
+ *  写入复用 writeSubtitle（初稿同一个生成器），再把 meta.subtitle 指向新的 ASS。 */
+function applySrtRealignToProject(id, job, pickedKeys) {
+  assertProjectWritable(id);
+  const meta = readMeta(id);
+  const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
+  if (!file || !/\.srt$/i.test(file)) throw new Error('当前字幕已不是 SRT，无法按 SRT 方式转换');
+  if (job.sourceRevision && subtitleRevision(fs.readFileSync(file)) !== job.sourceRevision) {
+    throw new Error('稿件在重校对期间被修改，请重新校对');
   }
+  const src = subtitleSource(id);
+  const targets = srtAssMod.planSrtTargets(src.rows);
+  const built = srtAssMod.buildSrtSegments(src.rows, targets, job.items || [], pickedKeys);
+  if (!built.segs.length) throw new Error('这份 SRT 没有可写入的字幕行');
+  const info = writeSubtitle(id, true, built.segs, built.trans);
+  pushDraftLog(id, `[${logTime()}] [逐词] 已把 ${built.total} 行 SRT 转成逐词 ASS`
+    + `（${built.aligned} 行由 Qwen3 对齐，其余按句内时长分配）`);
+  return Object.assign({ applied: built.aligned, total: built.total }, info);
+}
 
+/* ── 高级字幕操作：给已有稿件补做说话人分离 ────────────────────────
+ *
+ * 初稿在创建页勾了「区分说话人」时，流水线会在识别后直接分离并写角色标注。
+ * 没勾的稿件事后想补角色，以前只能重跑整条初稿（会覆盖字幕）。这里只跑分离模型，
+ * 把"每句属于哪个说话人"返回给编辑器；字幕文件由编辑器沿用现有的角色标注逻辑写入
+ * （保留文本、时间、逐词标签与用户手改），服务端不直接改字幕。
+ *
+ * 做成后台作业是因为整段音频一次处理，长音频要跑几十分钟，同步请求必超时。
+ */
+function diarizeJobView(j) {
+  return {
+    status: j.status, pct: j.pct, msg: j.msg, estSec: j.estSec || 0,
+    speakers: j.speakers || 0, regions: j.regions || [], error: j.error || '',
+    detail: j.detail || null,
+  };
+}
+function diarizeJobRunning(id) {
+  const j = diarizeJobs.get(id);
+  return !!(j && (j.status === 'running' || j.status === 'pending'));
+}
 
-  /* ── 备注（时间点留言；播放时当置顶弹幕显示）────────────────────────
-   *
-   * 用途：看到某处有问题，不想中断播放去改字幕 —— 直接在备注条上写一句，
-   * 记下当时的播放位置；播放到那个时间点会以"置顶弹幕"浮在画面上。
-   *
-   * 落盘 projects/<id>/notes.json（跟项目走、跨重启留存）。
-   * 上限 1000 条：备注是人工写的，不会像日志那样暴涨，但也别无限长。
-   *
-   * at = 写下时的播放位置（秒）。服务端只负责存，**不校验**它是否在片长内 ——
-   * 片长信息在客户端，而且用户完全可能先写备注再加载视频。 */
-  const NOTES_MAX = 1000;
-  const notesPath = (id) => path.join(projDir(id), 'notes.json');
-
-  function readNotes(id) {
+/** 启动补做说话人分离（后台跑）。同一项目同一时刻只允许一个。 */
+function startProjectDiarize(id, opt) {
+  if (diarizeJobRunning(id)) throw new Error('这个稿件已经有一个说话人分离在跑了');
+  const ctl = { canceled: false, child: null };
+  const job = {
+    status: 'running', pct: 0, msg: '准备中…', speakers: 0, regions: [], error: '',
+    ctl, startedAt: Date.now(), estSec: 0,
+  };
+  diarizeJobs.set(id, job);
+  const stamp = () => '[' + logTime() + '] ';
+  const log = (m) => pushDraftLog(id, stamp() + '[说话人分离] ' + m);
+  const fmtMin = (sec) => Math.max(1, Math.round(Number(sec) / 60)) + ' 分钟';
+  (async () => {
     try {
-      const a = JSON.parse(fs.readFileSync(notesPath(id), 'utf8'));
-      return Array.isArray(a) ? a : [];
-    } catch { return []; }
-  }
-
-  /** 原子写回。失败要报出来，否则前端以为存上了。 */
-  function writeNotes(id, list) {
-    const p = notesPath(id);
-    fs.writeFileSync(p + '.tmp', JSON.stringify(list, null, 1));
-    fs.renameSync(p + '.tmp', p);
-  }
-
-  /** 片子多长？优先读项目里的 audio.wav（识别时生成的 16k 单声道），
-   *  没有就退回元数据 / 字幕末尾。弹幕判定要用它。 */
-  function projectDuration(id, meta) {
-    try {
-      const wav = path.join(projDir(id), 'audio.wav');
-      if (fs.existsSync(wav)) {
-        const d = speechGapMod.readWavDuration(wav);
-        if (Number.isFinite(d) && d > 0) return d;
+      const meta = readMeta(id);
+      if (!meta) throw new Error('项目不存在');
+      const audioName = (meta.audio && meta.audio.file) || 'audio.wav';
+      const wav = safeProjectFile(id, audioName);
+      if (!wav || !fs.existsSync(wav)) {
+        throw new Error('这个稿件没有已保存的音频（' + audioName + '），没法做说话人分离');
       }
-    } catch { /* 读不到就往下退 */ }
-    const m = meta || readMeta(id) || {};
-    const c = Number(m.duration || m.mediaDuration || 0);
-    return Number.isFinite(c) && c > 0 ? c : 0;
-  }
-
-  /* ═══════════ 项目压缩包：导出 / 导入 ═══════════
-   *
-   * 导出：只带**人做出来的东西**（字幕 / 识别结果 / 译文 / 备注 / 操作日志 / 建稿日志）。
-   *   刻意**不带** `audio.wav`（40 分钟视频就是 40~80 MB，且能从视频重新生成）、
-   *   `peaks.bin`（audio.wav 的派生）、视频本体（版权 + 体积）。
-   *   一个 40 分钟稿件的包大约 1 MB —— 真正的"分享稿件"。
-   *
-   * 导入：解包 → 校验 → 建新项目 → 由用户选本地/在线视频 → 复用现有 prepare 流水线
-   *   重新生成音频与波形。**包里的 audio.wav / peaks.bin 一律拒绝**：它们可能是
-   *   另一个视频的音频，拿它当权威数据比重新生成危险得多。
-   *
-   * 用 Windows 自带的 bsdtar 建包/解包（本机没有 zip 依赖，项目一直是零依赖；
-   * 实测 bsdtar 建包与解包都正常，中文文件名也保留）。失败再退回 Compress-Archive。
-   */
-  const SYS_TAR = process.env.SUBFABRIC_TAR || (process.platform === 'win32'
-    ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar');
-
-  /** 跑一个外部命令，返回 { code, out }（与 prepare 里的实现同款：异步 spawn，不阻塞） */
-  function runTool(cmd, args, timeoutMs, cwd) {
-    return new Promise((resolve) => {
-      let p;
-      try { p = spawn(cmd, args, { windowsHide: true, cwd }); }
-      catch (e) { return resolve({ code: -1, out: String((e && e.message) || e) }); }
-      let out = '', settled = false, timedOut = false, forceTimer;
-      const finish = (code, message = out) => {
-        if (settled) return; settled = true; clearTimeout(t); clearTimeout(forceTimer);
-        resolve({ code: timedOut ? -2 : code, out: message + (timedOut ? '\n(超时)' : '') });
+      if (!diarizeReady()) {
+        throw new Error('说话人分离模型没装好：到「全局设置 → 语音识别 → 前置」里下载（约 32MB）');
+      }
+      /* 分离整段一次处理、不做分片；粗略历史时长只写日志。
+       * 展示真实回调与通信时间，不用预计耗时制造进度。 */
+      let durSec = 0;
+      try { durSec = fs.statSync(wav).size / (16000 * 2); } catch {}
+      job.estSec = Math.max(60, Math.round(durSec * 0.335));
+      const d = meta.draft || {};
+      // 创建时填过人数就沿用；没填（=0）交给聚类按 threshold 自动判断。
+      const want = Number(opt && opt.speakerCount);
+      const spk = Number.isFinite(want) && want > 0
+        ? Math.max(1, Math.min(20, Math.round(want)))
+        : (Number(d.speakerCount) > 0 ? Math.max(1, Math.min(20, Math.round(Number(d.speakerCount)))) : 0);
+      log('开始，' + (spk ? '按 ' + spk + ' 人聚类' : '自动判断说话人数')
+        + '；音频约 ' + Math.round(durSec / 60) + ' 分钟，预计约 ' + fmtMin(job.estSec));
+      const onProg = (pct, msg, detail) => {
+        if (ctl.canceled) return;
+        job.pct = Math.max(0, Math.min(99, Math.round(Number(pct) || 0)));
+        job.msg = String(msg || '区分说话人中 …');
+        job.detail = detail;
       };
-      const t = setTimeout(() => {
-        timedOut = true; try { p.kill(); } catch {}
-        forceTimer = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} finish(-2); }, 2000);
-      }, timeoutMs || 10 * 60 * 1000);
-      p.stdout.on('data', d => { if (out.length < 8000) out += d; });
-      p.stderr.on('data', d => { if (out.length < 8000) out += d; });
-      p.on('error', e => finish(-1, String((e && e.message) || e)));
-      p.on('close', c => finish(c));
+      const r = await runDiarize(id, wav, onProg, spk, log, ctl);
+      if (ctl.canceled) throw Object.assign(new Error('已停止'), { name: 'AbortError' });
+      const regions = (r.regions || [])
+        .map(x => ({ start: Number(x.start), end: Number(x.end), speaker: Number(x.speaker) }))
+        .filter(x => Number.isFinite(x.start) && Number.isFinite(x.end) && x.end > x.start && Number.isFinite(x.speaker));
+      if (!regions.length) throw new Error('分离模型没有返回任何说话人片段');
+      job.regions = regions;
+      job.speakers = Number(r.speakers) || new Set(regions.map(x => x.speaker)).size;
+      job.status = 'done'; job.pct = 100;
+      job.msg = '完成：识别到 ' + job.speakers + ' 位说话人、' + regions.length + ' 个片段';
+      job.finishedAt = new Date().toISOString();
+      log(job.msg + '（角色标注由编辑器写入字幕）');
+    } catch (e) {
+      job.finishedAt = new Date().toISOString();
+      if (ctl.canceled || (e && e.name === 'AbortError')) {
+        job.status = 'canceled'; job.error = ''; job.msg = '已停止';
+        log('已停止');
+      } else {
+        job.status = 'error';
+        job.error = String((e && e.message) || e);
+        job.msg = '失败：' + job.error.slice(0, 140);
+        log(job.msg);
+      }
+    } finally {
+      if (ctl.child) ctl.child = null;
+    }
+  })();
+  return job;
+}
+
+
+/* ── 备注（时间点留言；播放时当置顶弹幕显示）────────────────────────
+ *
+ * 用途：看到某处有问题，不想中断播放去改字幕 —— 直接在备注条上写一句，
+ * 记下当时的播放位置；播放到那个时间点会以"置顶弹幕"浮在画面上。
+ *
+ * 落盘 projects/<id>/notes.json（跟项目走、跨重启留存）。
+ * 上限 1000 条：备注是人工写的，不会像日志那样暴涨，但也别无限长。
+ *
+ * at = 写下时的播放位置（秒）。服务端只负责存，**不校验**它是否在片长内 ——
+ * 片长信息在客户端，而且用户完全可能先写备注再加载视频。 */
+const NOTES_MAX = 1000;
+const notesPath = (id) => path.join(projDir(id), 'notes.json');
+
+function readNotes(id) {
+  try {
+    const a = JSON.parse(fs.readFileSync(notesPath(id), 'utf8'));
+    return Array.isArray(a) ? a : [];
+  } catch { return []; }
+}
+
+/** 原子写回。失败要报出来，否则前端以为存上了。 */
+function writeNotes(id, list) {
+  const p = notesPath(id);
+  fs.writeFileSync(p + '.tmp', JSON.stringify(list, null, 1));
+  fs.renameSync(p + '.tmp', p);
+}
+
+/** 片子多长？优先读项目里的 audio.wav（识别时生成的 16k 单声道），
+ *  没有就退回元数据 / 字幕末尾。弹幕判定要用它。 */
+function projectDuration(id, meta) {
+  try {
+    const wav = path.join(projDir(id), 'audio.wav');
+    if (fs.existsSync(wav)) {
+      const d = speechGapMod.readWavDuration(wav);
+      if (Number.isFinite(d) && d > 0) return d;
+    }
+  } catch { /* 读不到就往下退 */ }
+  const m = meta || readMeta(id) || {};
+  const c = Number(m.duration || m.mediaDuration || 0);
+  return Number.isFinite(c) && c > 0 ? c : 0;
+}
+
+/* ═══════════ 项目压缩包：导出 / 导入 ═══════════
+ *
+ * 导出：只带**人做出来的东西**（字幕 / 识别结果 / 译文 / 备注 / 操作日志 / 建稿日志）。
+ *   刻意**不带** `audio.wav`（40 分钟视频就是 40~80 MB，且能从视频重新生成）、
+ *   `peaks.bin`（audio.wav 的派生）、视频本体（版权 + 体积）。
+ *   一个 40 分钟稿件的包大约 1 MB —— 真正的"分享稿件"。
+ *
+ * 导入：解包 → 校验 → 建新项目 → 由用户选本地/在线视频 → 复用现有 prepare 流水线
+ *   重新生成音频与波形。**包里的 audio.wav / peaks.bin 一律拒绝**：它们可能是
+ *   另一个视频的音频，拿它当权威数据比重新生成危险得多。
+ *
+ * 用 Windows 自带的 bsdtar 建包/解包（本机没有 zip 依赖，项目一直是零依赖；
+ * 实测 bsdtar 建包与解包都正常，中文文件名也保留）。失败再退回 Compress-Archive。
+ */
+const SYS_TAR = process.env.SUBFABRIC_TAR || (process.platform === 'win32'
+  ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar');
+
+/** 跑一个外部命令，返回 { code, out }（与 prepare 里的实现同款：异步 spawn，不阻塞） */
+function runTool(cmd, args, timeoutMs, cwd) {
+  return new Promise((resolve) => {
+    let p;
+    try { p = spawn(cmd, args, { windowsHide: true, cwd }); }
+    catch (e) { return resolve({ code: -1, out: String((e && e.message) || e) }); }
+    let out = '', settled = false, timedOut = false, forceTimer;
+    const finish = (code, message = out) => {
+      if (settled) return; settled = true; clearTimeout(t); clearTimeout(forceTimer);
+      resolve({ code: timedOut ? -2 : code, out: message + (timedOut ? '\n(超时)' : '') });
+    };
+    const t = setTimeout(() => {
+      timedOut = true; try { p.kill(); } catch {}
+      forceTimer = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} finish(-2); }, 2000);
+    }, timeoutMs || 10 * 60 * 1000);
+    p.stdout.on('data', d => { if (out.length < 8000) out += d; });
+    p.stderr.on('data', d => { if (out.length < 8000) out += d; });
+    p.on('error', e => finish(-1, String((e && e.message) || e)));
+    p.on('close', c => finish(c));
+  });
+}
+
+/** 把项目里该进包的文件打包成 zip。返回 { zipPath, files, bytes } */
+async function packProject(id) {
+  const dir = projDir(id);
+  const meta = readMeta(id);
+  if (!meta) throw new Error('项目不存在');
+  const names = fs.readdirSync(dir).filter(f => packMod.shouldPack(f));
+  if (!names.length) throw new Error('这个项目里没有可导出的内容');
+  for (const name of names) if (!fs.lstatSync(path.join(dir, name)).isFile()) throw new Error('项目核心文件不是普通文件：' + name);
+  // 打包到临时目录，打完直接回给响应，磁盘上不留文件
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-pack-'));
+  const zipPath = path.join(tmpDir, 'pack.zip');
+  try {
+  let tool = 'tar';
+  let r = await runTool(SYS_TAR, ['-a', '-c', '-f', zipPath, '-C', dir, ...names], 10 * 60 * 1000, dir);
+  if (r.code !== 0 || !fs.existsSync(zipPath) || !fs.statSync(zipPath).size) {
+    if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
+    // 退回 PowerShell 的 Compress-Archive（bsdtar 不可用/被拦截时）
+    const list = names.map(n => path.join(dir, n));
+    const ps = "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath " + list.map(p => `'${String(p).replace(/'/g, "''")}'`).join(',')
+      + ` -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`;
+    const r2 = await runTool('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], 10 * 60 * 1000, dir);
+    if (r2.code !== 0 || !fs.existsSync(zipPath) || !fs.statSync(zipPath).size) {
+      throw new Error('打包失败：bsdtar 与 Compress-Archive 都不可用（' + [r.out, r2.out].filter(Boolean).join('; ').slice(-320) + '）');
+    }
+    tool = 'PowerShell';
+  }
+  return { zipPath, tmpDir, files: names, bytes: fs.statSync(zipPath).size, tool };
+  } catch (e) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    throw e;
+  }
+}
+
+/** 解一个上传的项目包到临时目录，返回 { dir, files, manifest } */
+async function unpackProject(zipPath, signal) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-unpack-'));
+  let fd;
+  try {
+    fd = fs.openSync(zipPath, 'r');
+    const size = fs.fstatSync(fd).size, tail = Buffer.alloc(Math.min(size, 65557));
+    fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+    let end = -1;
+    for (let i = tail.length - 22; i >= 0; i--) {
+      if (tail.readUInt32LE(i) === 0x06054b50 && i + 22 + tail.readUInt16LE(i + 20) === tail.length) { end = i; break; }
+    }
+    if (end < 0 || tail.readUInt16LE(end + 4) || tail.readUInt16LE(end + 6)
+        || tail.readUInt16LE(end + 8) !== tail.readUInt16LE(end + 10)) throw new Error('不是有效的单卷 ZIP 项目包');
+    const count = tail.readUInt16LE(end + 10), length = tail.readUInt32LE(end + 12), offset = tail.readUInt32LE(end + 16);
+    if (count > packMod.PACK_LIMITS.entries || length > packMod.PACK_LIMITS.directoryBytes
+        || offset + length !== size - tail.length + end) throw new Error('项目包目录超过上限或范围无效');
+    const directory = Buffer.alloc(length);
+    if (fs.readSync(fd, directory, 0, length, offset) !== length) throw new Error('项目包目录不完整');
+    const preflight = packMod.zipManifest(directory, count, size, offset);
+    const ranges = [];
+    let total = 0;
+    const abort = AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]);
+    for (const e of preflight.entries) {
+      const header = Buffer.alloc(30);
+      if (fs.readSync(fd, header, 0, 30, e.offset) !== 30 || header.readUInt32LE(0) !== 0x04034b50
+          || header.readUInt16LE(6) !== e.flags || header.readUInt16LE(8) !== e.method) throw new Error('项目包本地文件头不一致');
+      const nameBytes = header.readUInt16LE(26), extra = header.readUInt16LE(28);
+      const name = Buffer.alloc(nameBytes);
+      fs.readSync(fd, name, 0, nameBytes, e.offset + 30);
+      if (name.toString('utf8') !== e.name) throw new Error('项目包文件名不一致');
+      const start = e.offset + 30 + nameBytes + extra, end = start + e.compressed;
+      if (end > offset || ranges.some(r => start < r.end && end > r.start)) throw new Error('项目包数据范围无效');
+      ranges.push({ start, end });
+      let bytes = 0, crc = 0xffffffff;
+      const guard = new Transform({ transform(chunk, encoding, callback) {
+        bytes += chunk.length; total += chunk.length;
+        if (bytes > e.bytes || bytes > packMod.PACK_LIMITS.fileBytes || total > packMod.PACK_LIMITS.totalBytes) return callback(new Error('实际解压大小超过上限'));
+        crc = packMod.crcChunk(crc, chunk); callback(null, chunk);
+      } });
+      const dest = fs.createWriteStream(path.join(tmpDir, e.file), { flags: 'wx' });
+      if (!e.compressed) {
+        if (e.bytes) throw new Error('项目包压缩数据为空');
+        dest.end(); await new Promise((resolve, reject) => { dest.on('finish', resolve); dest.on('error', reject); });
+      } else {
+        const input = fs.createReadStream(zipPath, { start, end: end - 1 });
+        const stages = e.method === 8 ? [input, zlib.createInflateRaw(), guard, dest] : [input, guard, dest];
+        await pipeline(...stages, { signal: abort });
+      }
+      if (bytes !== e.bytes || ((crc ^ 0xffffffff) >>> 0) !== e.crc) throw new Error('项目包文件大小或 CRC 不一致');
+    }
+    return { dir: tmpDir, tmpDir, files: preflight.entries.map(e => e.file), manifest: preflight.manifest };
+  } catch (e) { fs.rmSync(tmpDir, { recursive: true, force: true }); throw e; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+/** 识别完成后先落英文初稿；翻译模型可用时自动继续。 */
+function buildDraftSubtitle(id, wordLevel, opts = {}) {
+  setDraft(id, { stage: STAGE.asr, progress: 88, message: '写入初稿字幕 …' });
+  let segs, info;
+  try {
+    segs = readSegments(id);
+    /* 0.15s 末词尾巴：只给初稿识别加（Whisper v2 词尾偏早）。 */
+    const lines = segs.map(s => s.zh || '');
+    info = writeSubtitle(id, wordLevel, segs, lines, { tail: 0.15 });
+  } catch (e) { return finishDraft(id, e); }
+
+  const metaQ = readMeta(id);
+  if (metaQ?.draft?.translateQueued) {
+    metaQ.draft.translateQueued = false;
+    writeMeta(metaQ);
+  }
+  if (segs.every(s => String(s.zh || '').trim())) {
+    try {
+      const source = subtitleSource(id);
+      if (source.segs.length === segs.length) saveTranslations(id, translateCfgFor(id).model, segs.map(s => s.zh), source.sourceKey);
+    } catch (error) { return finishDraft(id, error); }
+    return finishDraft(id, null, { translated: true, needTranslate: false, pendingTranslate: 0,
+      lines: segs.length, words: info.totalWords,
+      message: `初稿已生成：${segs.length} 行（含中文译文）` });
+  }
+  if (opts.skipTranslate) {
+    return finishDraft(id, null, {
+      status: 'done', stage: STAGE.done, progress: 100,
+      translated: false, needTranslate: false, skippedTranslate: true, pendingTranslate: 0,
+      lines: segs.length, words: info.totalWords,
+      message: '已跳过翻译：初稿保留语音识别结果（英文），之后仍可在卡片上点「翻译」补中文',
     });
   }
+  if (opts.deferTranslate) {
+    return finishDraft(id, null, {
+      status: 'paused', stage: STAGE.translate, progress: 86,
+      translated: false, needTranslate: true, pendingTranslate: segs.length, retryable: true,
+      lines: segs.length, words: info.totalWords,
+      message: '语义分句已完成，等待翻译回填或手动开始翻译',
+    });
+  }
+  if (!llmReady(translateCfgFor(id))) {
+    return finishDraft(id, null, { status: 'paused', stage: STAGE.translate, progress: 86,
+      translated: false, needTranslate: true, lines: segs.length, words: info.totalWords,
+      message: '语音识别完成。请在「设置 → 大模型方案」配置翻译模型后继续。' });
+  }
+  // ASR 与翻译共用任务锁，交棒时先清掉已结束的识别任务。
+  draftJobs.delete(id);
+  return startTranslate(id);
+}
 
-  /** 把项目里该进包的文件打包成 zip。返回 { zipPath, files, bytes } */
-  async function packProject(id) {
-    const dir = projDir(id);
-    const meta = readMeta(id);
-    if (!meta) throw new Error('项目不存在');
-    const names = fs.readdirSync(dir).filter(f => packMod.shouldPack(f));
-    if (!names.length) throw new Error('这个项目里没有可导出的内容');
-    for (const name of names) if (!fs.lstatSync(path.join(dir, name)).isFile()) throw new Error('项目核心文件不是普通文件：' + name);
-    // 打包到临时目录，打完直接回给响应，磁盘上不留文件
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-pack-'));
-    const zipPath = path.join(tmpDir, 'pack.zip');
-    try {
-    let tool = 'tar';
-    let r = await runTool(SYS_TAR, ['-a', '-c', '-f', zipPath, '-C', dir, ...names], 10 * 60 * 1000, dir);
-    if (r.code !== 0 || !fs.existsSync(zipPath) || !fs.statSync(zipPath).size) {
-      if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
-      // 退回 PowerShell 的 Compress-Archive（bsdtar 不可用/被拦截时）
-      const list = names.map(n => path.join(dir, n));
-      const ps = "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath " + list.map(p => `'${String(p).replace(/'/g, "''")}'`).join(',')
-        + ` -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`;
-      const r2 = await runTool('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], 10 * 60 * 1000, dir);
-      if (r2.code !== 0 || !fs.existsSync(zipPath) || !fs.statSync(zipPath).size) {
-        throw new Error('打包失败：bsdtar 与 Compress-Archive 都不可用（' + [r.out, r2.out].filter(Boolean).join('; ').slice(-320) + '）');
-      }
-      tool = 'PowerShell';
+/* ── 翻译 ── */
+function subtitleSource(id) {
+  const meta = readMeta(id);
+  const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
+  if (!file || !fs.existsSync(file)) {
+    const segs = readSegments(id);
+    return { segs, sourceKey: subtitleRevision(JSON.stringify(segs)), revision: null, file: null };
+  }
+  const text = fs.readFileSync(file, 'utf8'), revision = subtitleRevision(Buffer.from(text));
+  const raw = text.split(/\r?\n/), eol = text.includes('\r\n') ? '\r\n' : '\n';
+  let rows = [], format = /\.srt$/i.test(file) ? 'srt' : 'ass', doc = null;
+  if (format === 'ass') {
+    doc = new AssDoc(text);
+    const draftColor = karaokeMod.hasDraftColorSlices(doc);
+    const isZh = e => /中文|翻译|translation|^zh|chinese|chs|cht|简体|繁體|繁体/i.test(e.style)
+      || /[\u3400-\u9fff]/.test(assSentencesMod.plainText(e.text));
+    const targets = doc.events.filter(isZh);
+    const events = doc.sorted.filter(e => !isZh(e));
+    for (const ev of events) {
+      const plain = assSentencesMod.plainText(ev.text);
+      if (!plain) continue;
+      const last = rows[rows.length - 1];
+      const color = /\\c&H[\da-f]{6}&/i.test(ev.text);
+      if (last && (color || last.color) && last.text === plain && last.style === ev.style && last.name === ev.name
+          && ev.start >= last.start && ev.start - last.end <= 0.05
+          && !(draftColor && karaokeMod.restartsColorCue(last.events.at(-1), ev))) {
+        last.end = Math.max(last.end, ev.end); last.events.push(ev); last.color ||= color;
+      } else rows.push({ text: plain, start: ev.start, end: ev.end, style: ev.style, name: ev.name, color, events: [ev] });
     }
-    return { zipPath, tmpDir, files: names, bytes: fs.statSync(zipPath).size, tool };
-    } catch (e) {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-      throw e;
+    const used = new Set();
+    for (const row of rows) {
+      const matches = targets.filter(e => !used.has(e) && Math.abs(e.start - row.start) < 0.02 && Math.abs(e.end - row.end) < 0.02);
+      /* 同一个时间点有多条中文轨（重复译文轨、双语样式各写一遍）时，不再整单报
+       * “译文轨匹配不唯一”；把这几条都记为该行的译文目标，替换时一起改。 */
+      row.targets = matches;
+      row.target = matches[0] || null;
+      for (const ev of matches) used.add(ev);
+      row.zh = row.target ? assSentencesMod.plainText(row.target.text).replace(/^\[[^\]]+\]\s*/, '') : '';
+    }
+  } else {
+    // 保留 SRT 的原始编号、时间、标签、空行；只替换/插入译文行。
+    for (let i = 0; i < raw.length; i++) {
+      const m = /^(\d+:\d+:\d+[,.]\d+)\s*-->\s*(\d+:\d+:\d+[,.]\d+)/.exec(raw[i]);
+      if (!m) continue;
+      let end = i + 1; while (end < raw.length && raw[end].trim()) end++;
+      const content = raw.slice(i + 1, end);
+      const bilingual = content.length > 1 && /[\u3400-\u9fff]/.test(content[0]);
+      const source = content.slice(bilingual ? 1 : 0);
+      rows.push({ text: source.join('\n'), start: assTimeToSec(m[1].replace(',', '.')), end: assTimeToSec(m[2].replace(',', '.')),
+        from: i + 1, to: end, source, zh: bilingual ? content[0] : '', target: bilingual });
     }
   }
-
-  /** 解一个上传的项目包到临时目录，返回 { dir, files, manifest } */
-  async function unpackProject(zipPath, signal) {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-unpack-'));
-    let fd;
-    try {
-      fd = fs.openSync(zipPath, 'r');
-      const size = fs.fstatSync(fd).size, tail = Buffer.alloc(Math.min(size, 65557));
-      fs.readSync(fd, tail, 0, tail.length, size - tail.length);
-      let end = -1;
-      for (let i = tail.length - 22; i >= 0; i--) {
-        if (tail.readUInt32LE(i) === 0x06054b50 && i + 22 + tail.readUInt16LE(i + 20) === tail.length) { end = i; break; }
-      }
-      if (end < 0 || tail.readUInt16LE(end + 4) || tail.readUInt16LE(end + 6)
-          || tail.readUInt16LE(end + 8) !== tail.readUInt16LE(end + 10)) throw new Error('不是有效的单卷 ZIP 项目包');
-      const count = tail.readUInt16LE(end + 10), length = tail.readUInt32LE(end + 12), offset = tail.readUInt32LE(end + 16);
-      if (count > packMod.PACK_LIMITS.entries || length > packMod.PACK_LIMITS.directoryBytes
-          || offset + length !== size - tail.length + end) throw new Error('项目包目录超过上限或范围无效');
-      const directory = Buffer.alloc(length);
-      if (fs.readSync(fd, directory, 0, length, offset) !== length) throw new Error('项目包目录不完整');
-      const preflight = packMod.zipManifest(directory, count, size, offset);
-      const ranges = [];
-      let total = 0;
-      const abort = AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]);
-      for (const e of preflight.entries) {
-        const header = Buffer.alloc(30);
-        if (fs.readSync(fd, header, 0, 30, e.offset) !== 30 || header.readUInt32LE(0) !== 0x04034b50
-            || header.readUInt16LE(6) !== e.flags || header.readUInt16LE(8) !== e.method) throw new Error('项目包本地文件头不一致');
-        const nameBytes = header.readUInt16LE(26), extra = header.readUInt16LE(28);
-        const name = Buffer.alloc(nameBytes);
-        fs.readSync(fd, name, 0, nameBytes, e.offset + 30);
-        if (name.toString('utf8') !== e.name) throw new Error('项目包文件名不一致');
-        const start = e.offset + 30 + nameBytes + extra, end = start + e.compressed;
-        if (end > offset || ranges.some(r => start < r.end && end > r.start)) throw new Error('项目包数据范围无效');
-        ranges.push({ start, end });
-        let bytes = 0, crc = 0xffffffff;
-        const guard = new Transform({ transform(chunk, encoding, callback) {
-          bytes += chunk.length; total += chunk.length;
-          if (bytes > e.bytes || bytes > packMod.PACK_LIMITS.fileBytes || total > packMod.PACK_LIMITS.totalBytes) return callback(new Error('实际解压大小超过上限'));
-          crc = packMod.crcChunk(crc, chunk); callback(null, chunk);
-        } });
-        const dest = fs.createWriteStream(path.join(tmpDir, e.file), { flags: 'wx' });
-        if (!e.compressed) {
-          if (e.bytes) throw new Error('项目包压缩数据为空');
-          dest.end(); await new Promise((resolve, reject) => { dest.on('finish', resolve); dest.on('error', reject); });
-        } else {
-          const input = fs.createReadStream(zipPath, { start, end: end - 1 });
-          const stages = e.method === 8 ? [input, zlib.createInflateRaw(), guard, dest] : [input, guard, dest];
-          await pipeline(...stages, { signal: abort });
-        }
-        if (bytes !== e.bytes || ((crc ^ 0xffffffff) >>> 0) !== e.crc) throw new Error('项目包文件大小或 CRC 不一致');
-      }
-      return { dir: tmpDir, tmpDir, files: preflight.entries.map(e => e.file), manifest: preflight.manifest };
-    } catch (e) { fs.rmSync(tmpDir, { recursive: true, force: true }); throw e; }
-    finally { if (fd !== undefined) fs.closeSync(fd); }
-  }
-
-  /** 识别完成后先落英文初稿；翻译模型可用时自动继续。 */
-  function buildDraftSubtitle(id, wordLevel, opts = {}) {
-    setDraft(id, { stage: STAGE.asr, progress: 88, message: '写入初稿字幕 …' });
-    let segs, info;
-    try {
-      segs = readSegments(id);
-      /* 0.15s 末词尾巴：只给初稿识别加（Whisper v2 词尾偏早）。 */
-      const lines = segs.map(s => s.zh || '');
-      info = writeSubtitle(id, wordLevel, segs, lines, { tail: 0.15 });
-    } catch (e) { return finishDraft(id, e); }
-
-    const metaQ = readMeta(id);
-    if (metaQ?.draft?.translateQueued) {
-      metaQ.draft.translateQueued = false;
-      writeMeta(metaQ);
-    }
-    if (segs.every(s => String(s.zh || '').trim())) {
-      try {
-        const source = subtitleSource(id);
-        if (source.segs.length === segs.length) saveTranslations(id, translateCfgFor(id).model, segs.map(s => s.zh), source.sourceKey);
-      } catch (error) { return finishDraft(id, error); }
-      return finishDraft(id, null, { translated: true, needTranslate: false, pendingTranslate: 0,
-        lines: segs.length, words: info.totalWords,
-        message: `初稿已生成：${segs.length} 行（含中文译文）` });
-    }
-    if (opts.skipTranslate) {
-      return finishDraft(id, null, {
-        status: 'done', stage: STAGE.done, progress: 100,
-        translated: false, needTranslate: false, skippedTranslate: true, pendingTranslate: 0,
-        lines: segs.length, words: info.totalWords,
-        message: '已跳过翻译：初稿保留语音识别结果（英文），之后仍可在卡片上点「翻译」补中文',
-      });
-    }
-    if (opts.deferTranslate) {
-      return finishDraft(id, null, {
-        status: 'paused', stage: STAGE.translate, progress: 86,
-        translated: false, needTranslate: true, pendingTranslate: segs.length, retryable: true,
-        lines: segs.length, words: info.totalWords,
-        message: '语义分句已完成，等待翻译回填或手动开始翻译',
-      });
-    }
-    if (!llmReady(translateCfgFor(id))) {
-      return finishDraft(id, null, { status: 'paused', stage: STAGE.translate, progress: 86,
-        translated: false, needTranslate: true, lines: segs.length, words: info.totalWords,
-        message: '语音识别完成。请在「设置 → 大模型方案」配置翻译模型后继续。' });
-    }
-    // ASR 与翻译共用任务锁，交棒时先清掉已结束的识别任务。
-    draftJobs.delete(id);
-    return startTranslate(id);
-  }
-
-  /* ── 翻译 ── */
-  function subtitleSource(id) {
-    const meta = readMeta(id);
-    const file = meta && meta.subtitle && safeProjectFile(id, meta.subtitle.file);
-    if (!file || !fs.existsSync(file)) {
-      const segs = readSegments(id);
-      return { segs, sourceKey: subtitleRevision(JSON.stringify(segs)), revision: null, file: null };
-    }
-    const text = fs.readFileSync(file, 'utf8'), revision = subtitleRevision(Buffer.from(text));
-    const raw = text.split(/\r?\n/), eol = text.includes('\r\n') ? '\r\n' : '\n';
-    let rows = [], format = /\.srt$/i.test(file) ? 'srt' : 'ass', doc = null;
-    if (format === 'ass') {
-      doc = new AssDoc(text);
-      const draftColor = karaokeMod.hasDraftColorSlices(doc);
-      const isZh = e => /中文|翻译|translation|^zh|chinese|chs|cht|简体|繁體|繁体/i.test(e.style)
-        || /[\u3400-\u9fff]/.test(assSentencesMod.plainText(e.text));
-      const targets = doc.events.filter(isZh);
-      const events = doc.sorted.filter(e => !isZh(e));
-      for (const ev of events) {
-        const plain = assSentencesMod.plainText(ev.text);
-        if (!plain) continue;
-        const last = rows[rows.length - 1];
-        const color = /\\c&H[\da-f]{6}&/i.test(ev.text);
-        if (last && (color || last.color) && last.text === plain && last.style === ev.style && last.name === ev.name
-            && ev.start >= last.start && ev.start - last.end <= 0.05
-            && !(draftColor && karaokeMod.restartsColorCue(last.events.at(-1), ev))) {
-          last.end = Math.max(last.end, ev.end); last.events.push(ev); last.color ||= color;
-        } else rows.push({ text: plain, start: ev.start, end: ev.end, style: ev.style, name: ev.name, color, events: [ev] });
-      }
-      const used = new Set();
-      for (const row of rows) {
-        const matches = targets.filter(e => !used.has(e) && Math.abs(e.start - row.start) < 0.02 && Math.abs(e.end - row.end) < 0.02);
-        /* 同一个时间点有多条中文轨（重复译文轨、双语样式各写一遍）时，不再整单报
-         * “译文轨匹配不唯一”；把这几条都记为该行的译文目标，替换时一起改。 */
-        row.targets = matches;
-        row.target = matches[0] || null;
-        for (const ev of matches) used.add(ev);
-        row.zh = row.target ? assSentencesMod.plainText(row.target.text).replace(/^\[[^\]]+\]\s*/, '') : '';
+  if (!rows.length) throw new Error('当前字幕没有可翻译的原文');
+  const sourceKey = subtitleRevision(JSON.stringify(rows.map(r => ({ text: r.text, start: r.start, end: r.end,
+    style: r.style, name: r.name, raw: r.events ? r.events.map(e => e.text) : r.source }))));
+  return { segs: rows, rows, sourceKey, revision, file, text, raw, eol, format, doc };
+}
+function patchSubtitleTranslations(id, source, lines) {
+  assertProjectWritable(id);
+  if (!source.file) return writeSubtitle(id, !!((readMeta(id) || {}).draft || {}).wordLevel, source.segs, lines, { tail: 0.15 });
+  if (subtitleRevision(fs.readFileSync(source.file)) !== source.revision) throw new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译');
+  const raw = source.raw.slice(), inserts = new Map();
+  const zhStyle = '中文字幕';
+  const draft = (readMeta(id) || {}).draft;
+  source.rows.forEach((row, i) => {
+    if (!lines[i] || lines[i] === row.zh) return;
+    const zh = llmText.normalizeZhPunctuation(lines[i]);
+    if (source.format === 'srt') {
+      raw[row.from] = row.target ? zh : zh + source.eol + raw[row.from];
+    } else if (row.target) {
+      /* 同一时间点可能有多条中文轨（重复译文轨）；一起写，避免只改到其中一条。 */
+      for (const ev of (row.targets && row.targets.length ? row.targets : [row.target])) {
+        const parts = ev._rawParts.slice();
+        const prefix = /^(?:\{[^}]*\})*(?:\[[^\]]+\]\s*)?/.exec(ev.text)[0];
+        const tags = ev.text.slice(prefix.length).match(/\{[^}]*\}/g) || [];
+        parts[source.doc.format.indexOf('text')] = karaokeMod.draftSpeakerText(
+          prefix + escAss(zh) + tags.join(''), ev.name || row.name, draft);
+        raw[ev.lineIdx] = 'Dialogue: ' + parts.join(',');
       }
     } else {
-      // 保留 SRT 的原始编号、时间、标签、空行；只替换/插入译文行。
-      for (let i = 0; i < raw.length; i++) {
-        const m = /^(\d+:\d+:\d+[,.]\d+)\s*-->\s*(\d+:\d+:\d+[,.]\d+)/.exec(raw[i]);
-        if (!m) continue;
-        let end = i + 1; while (end < raw.length && raw[end].trim()) end++;
-        const content = raw.slice(i + 1, end);
-        const bilingual = content.length > 1 && /[\u3400-\u9fff]/.test(content[0]);
-        const source = content.slice(bilingual ? 1 : 0);
-        rows.push({ text: source.join('\n'), start: assTimeToSec(m[1].replace(',', '.')), end: assTimeToSec(m[2].replace(',', '.')),
-          from: i + 1, to: end, source, zh: bilingual ? content[0] : '', target: bilingual });
-      }
+      const ev = row.events[0], parts = ev._rawParts.slice(), fmt = source.doc.format;
+      parts[fmt.indexOf('start')] = fmtAssTime(row.start); parts[fmt.indexOf('end')] = fmtAssTime(row.end);
+      parts[fmt.indexOf('style')] = zhStyle;
+      parts[fmt.indexOf('text')] = karaokeMod.draftSpeakerText(escAss(zh), row.name, draft);
+      inserts.set(ev.lineIdx, 'Dialogue: ' + parts.join(','));
     }
-    if (!rows.length) throw new Error('当前字幕没有可翻译的原文');
-    const sourceKey = subtitleRevision(JSON.stringify(rows.map(r => ({ text: r.text, start: r.start, end: r.end,
-      style: r.style, name: r.name, raw: r.events ? r.events.map(e => e.text) : r.source }))));
-    return { segs: rows, rows, sourceKey, revision, file, text, raw, eol, format, doc };
+  });
+  if (source.format === 'ass' && inserts.size && !source.doc.styles.has(zhStyle.toLowerCase())) {
+    const style = source.doc.styles.values().next().value;
+    if (!style) throw new Error('缺少 ASS 样式，无法添加译文轨');
+    const values = style.values.slice(); values[style.format.indexOf('name')] = zhStyle;
+    inserts.set(style.lineIdx, 'Style: ' + values.join(','));
   }
-  function patchSubtitleTranslations(id, source, lines) {
-    assertProjectWritable(id);
-    if (!source.file) return writeSubtitle(id, !!((readMeta(id) || {}).draft || {}).wordLevel, source.segs, lines, { tail: 0.15 });
-    if (subtitleRevision(fs.readFileSync(source.file)) !== source.revision) throw new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译');
-    const raw = source.raw.slice(), inserts = new Map();
-    const zhStyle = '中文字幕';
-    const draft = (readMeta(id) || {}).draft;
-    source.rows.forEach((row, i) => {
-      if (!lines[i] || lines[i] === row.zh) return;
-      const zh = llmText.normalizeZhPunctuation(lines[i]);
-      if (source.format === 'srt') {
-        raw[row.from] = row.target ? zh : zh + source.eol + raw[row.from];
-      } else if (row.target) {
-        /* 同一时间点可能有多条中文轨（重复译文轨）；一起写，避免只改到其中一条。 */
-        for (const ev of (row.targets && row.targets.length ? row.targets : [row.target])) {
-          const parts = ev._rawParts.slice();
-          const prefix = /^(?:\{[^}]*\})*(?:\[[^\]]+\]\s*)?/.exec(ev.text)[0];
-          const tags = ev.text.slice(prefix.length).match(/\{[^}]*\}/g) || [];
-          parts[source.doc.format.indexOf('text')] = karaokeMod.draftSpeakerText(
-            prefix + escAss(zh) + tags.join(''), ev.name || row.name, draft);
-          raw[ev.lineIdx] = 'Dialogue: ' + parts.join(',');
-        }
-      } else {
-        const ev = row.events[0], parts = ev._rawParts.slice(), fmt = source.doc.format;
-        parts[fmt.indexOf('start')] = fmtAssTime(row.start); parts[fmt.indexOf('end')] = fmtAssTime(row.end);
-        parts[fmt.indexOf('style')] = zhStyle;
-        parts[fmt.indexOf('text')] = karaokeMod.draftSpeakerText(escAss(zh), row.name, draft);
-        inserts.set(ev.lineIdx, 'Dialogue: ' + parts.join(','));
-      }
-    });
-    if (source.format === 'ass' && inserts.size && !source.doc.styles.has(zhStyle.toLowerCase())) {
-      const style = source.doc.styles.values().next().value;
-      if (!style) throw new Error('缺少 ASS 样式，无法添加译文轨');
-      const values = style.values.slice(); values[style.format.indexOf('name')] = zhStyle;
-      inserts.set(style.lineIdx, 'Style: ' + values.join(','));
-    }
-    /* 末尾补行尾：raw 是按原文 split 出来的，原文若本来就没有结尾换行（历次落盘留下的
-     * "末行缺 LF"），join 回去也补不上；这里统一保证最后一条 Dialogue 后面有换行。 */
-    const joined = raw.flatMap((line, i) => inserts.has(i) ? [line, inserts.get(i)] : [line]).join(source.eol);
-    const text = joined.endsWith(source.eol) ? joined : joined + source.eol;
-    const tmp = source.file + '.' + crypto.randomUUID() + '.tmp';
-    try { fs.writeFileSync(tmp, text, { flag: 'wx' }); fs.renameSync(tmp, source.file); }
-    finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
-    return { totalWords: source.segs.reduce((n, s) => n + s.text.split(/\s+/).length, 0) };
-  }
-  /* 翻译批量大小：**用户可调**（「全局设置 → 字幕翻译 → 每批行数」，5~100，默认 25）。
-   * 过去是写死的 25：小模型希望更小（"返回行数必须等于输入行数"这条对齐越容易整批翻车），
-   * 强模型希望更大（请求数更少）。夹取与切批都在 llm-text.js（纯函数，有单测），这里只取配置。 */
-  const transBatchSize = (cfg) => desktopBatchSize(cfg?.batchSize);
+  /* 末尾补行尾：raw 是按原文 split 出来的，原文若本来就没有结尾换行（历次落盘留下的
+   * "末行缺 LF"），join 回去也补不上；这里统一保证最后一条 Dialogue 后面有换行。 */
+  const joined = raw.flatMap((line, i) => inserts.has(i) ? [line, inserts.get(i)] : [line]).join(source.eol);
+  const text = joined.endsWith(source.eol) ? joined : joined + source.eol;
+  const tmp = source.file + '.' + crypto.randomUUID() + '.tmp';
+  try { fs.writeFileSync(tmp, text, { flag: 'wx' }); fs.renameSync(tmp, source.file); }
+  finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
+  return { totalWords: source.segs.reduce((n, s) => n + s.text.split(/\s+/).length, 0) };
+}
+/* 翻译批量大小：**用户可调**（「全局设置 → 字幕翻译 → 每批行数」，5~100，默认 25）。
+ * 过去是写死的 25：小模型希望更小（"返回行数必须等于输入行数"这条对齐越容易整批翻车），
+ * 强模型希望更大（请求数更少）。夹取与切批都在 llm-text.js（纯函数，有单测），这里只取配置。 */
+const transBatchSize = (cfg) => desktopBatchSize(cfg?.batchSize);
 
-  /* 解析模型回复的工具都在 editor/llm-text.js（纯函数, 可单测）:
-   *  · stripReasoning   —— 剥掉  thinking… 思维链（推理模型必踩的坑, 以前完全没处理）
-   *  · parseJsonArray   —— 平衡扫描取**第一个完整闭合**的数组（不再"首个 [ 到末个 ]", 那会被思考里的示例数组带偏）
-   *  · parseTranslationReply —— 批量核对 ID / 原文回显 / 译文，单句兼容既有文本形态
-   *    内部复用 parseJsonArray / parseLineArrayReply。
-   *  · punctPairsSane   —— 标点密度合理性（防小模型"每词加逗号"） */
-  const parseTranslationReply = llmText.parseTranslationReply;
+/* 解析模型回复的工具都在 editor/llm-text.js（纯函数, 可单测）:
+ *  · stripReasoning   —— 剥掉  thinking… 思维链（推理模型必踩的坑, 以前完全没处理）
+ *  · parseJsonArray   —— 平衡扫描取**第一个完整闭合**的数组（不再"首个 [ 到末个 ]", 那会被思考里的示例数组带偏）
+ *  · parseTranslationReply —— 批量核对 ID / 原文回显 / 译文，单句兼容既有文本形态
+ *    内部复用 parseJsonArray / parseLineArrayReply。
+ *  · punctPairsSane   —— 标点密度合理性（防小模型"每词加逗号"） */
+const parseTranslationReply = llmText.parseTranslationReply;
 
 
-  /** 落盘译文（每批一次），服务重启/刷新后可续翻。
-   *  ⚠ 落盘前过一遍 unwrapJsonArrayString：实测有整句译文是**原样的 JSON 数组字符串**
-   *  （`["译文1","译文2"]`）被写了进来，然后行首那个 `["…` 被当成 `[角色名]` 读走
-   *  → 角色栏里列出一堆台词（用户报的 bug）。解析层已经修了根因，这里是最后一道闸。 */
-  function saveTranslations(id, model, lines, sourceKey) {
-    const tp = path.join(projDir(id), 'translation.json');
-    const clean = (lines || []).map(v => llmText.unwrapJsonArrayString(v));
-    fs.writeFileSync(tp + '.tmp', JSON.stringify({ model, sourceKey, updatedAt: new Date().toISOString(), lines: clean }));
-    fs.renameSync(tp + '.tmp', tp);
-  }
+/** 落盘译文（每批一次），服务重启/刷新后可续翻。
+ *  ⚠ 落盘前过一遍 unwrapJsonArrayString：实测有整句译文是**原样的 JSON 数组字符串**
+ *  （`["译文1","译文2"]`）被写了进来，然后行首那个 `["…` 被当成 `[角色名]` 读走
+ *  → 角色栏里列出一堆台词（用户报的 bug）。解析层已经修了根因，这里是最后一道闸。 */
+function saveTranslations(id, model, lines, sourceKey) {
+  const tp = path.join(projDir(id), 'translation.json');
+  const clean = (lines || []).map(v => llmText.unwrapJsonArrayString(v));
+  fs.writeFileSync(tp + '.tmp', JSON.stringify({ model, sourceKey, updatedAt: new Date().toISOString(), lines: clean }));
+  fs.renameSync(tp + '.tmp', tp);
+}
 
-  /** 请求一次译文。批量绑定序号及原文，strict=true 时追加逐行校验的重试指令。 */
-  /** 本地引擎的翻译入口。目标语言取自「术语表语言」设置（简体/繁體）。 */
-  async function translateLocal(cfg, texts) {
-    const lang = String((cfg && cfg.glossaryLang) || '简体');
-    const tgt = lang.includes('繁') ? 'zh-Hant' : 'zh';
-    const r = await localMt().translate(texts, 'en', tgt, Math.min(512, 128 + texts.length * 24));
-    // 术语表：本地模型没有提示词可塞，按"译后替换"生效（不如提示词工程，但可预测）
-    let out = r.texts;
-    try {
-      const pairs = parseGlossary((cfg && cfg.glossary) || '', lang);
-      if (pairs && pairs.length) out = mtLocal.applyGlossary(pairs, out);
-    } catch {}
-    return out;
-  }
+/** 请求一次译文。批量绑定序号及原文，strict=true 时追加逐行校验的重试指令。 */
+/** 本地引擎的翻译入口。目标语言取自「术语表语言」设置（简体/繁體）。 */
+async function translateLocal(cfg, texts) {
+  const lang = String((cfg && cfg.glossaryLang) || '简体');
+  const tgt = lang.includes('繁') ? 'zh-Hant' : 'zh';
+  const r = await localMt().translate(texts, 'en', tgt, Math.min(512, 128 + texts.length * 24));
+  // 术语表：本地模型没有提示词可塞，按"译后替换"生效（不如提示词工程，但可预测）
+  let out = r.texts;
+  try {
+    const pairs = parseGlossary((cfg && cfg.glossary) || '', lang);
+    if (pairs && pairs.length) out = mtLocal.applyGlossary(pairs, out);
+  } catch {}
+  return out;
+}
 
-  async function translateOnce(cfg, texts, strict, opts) {
-    const o = opts || {};
-    // 本地引擎：不走 llmChat。放在这里而不是 translateLines —— 上面那层的拆批/退避/
-    // 等行数校验对本地引擎同样需要，复用它比再写一份可靠。
-    if (cfg && cfg.provider === 'nllb-local') {
-      const arr = await translateLocal(cfg, texts);
-      if (!Array.isArray(arr) || arr.length !== texts.length) {
-        throw new LlmError('本地翻译返回行数与输入不一致（' + (arr ? arr.length : 0)
-          + ' vs ' + texts.length + '）', 'format');
-      }
-      return arr;
-    }
-    const sys = systemPromptWithGlossary(cfg, strict, texts.length > 1);
-    const r = await llmChat(cfg, [
-      { role: 'system', content: sys },
-      { role: 'user', content: llmText.buildTranslateUserMessage(texts, o.refs, texts.length > 1) },
-    ], { maxTokens: o.maxTokens, debugFile: o.debugFile, kind: 'translate', signal: o.signal });
-    const arr = parseTranslationReply(r.content, texts);
-    if (!arr) {
-      const head = String(r.content).slice(0, 300);
-      noteLlmRejected('translate', r.usage);
-      console.error(`[llm] 译文回复不合规（${texts.length} 行, finish_reason=${r.finishReason || '?'}）：${head}`);
-      throw new LlmError('译文未通过逐行对应校验（序号、原文或行数不匹配）：' + String(r.content).slice(0, 300), 'format', { rawHead: head });
+async function translateOnce(cfg, texts, strict, opts) {
+  const o = opts || {};
+  // 本地引擎：不走 llmChat。放在这里而不是 translateLines —— 上面那层的拆批/退避/
+  // 等行数校验对本地引擎同样需要，复用它比再写一份可靠。
+  if (cfg && cfg.provider === 'nllb-local') {
+    const arr = await translateLocal(cfg, texts);
+    if (!Array.isArray(arr) || arr.length !== texts.length) {
+      throw new LlmError('本地翻译返回行数与输入不一致（' + (arr ? arr.length : 0)
+        + ' vs ' + texts.length + '）', 'format');
     }
     return arr;
   }
+  const sys = systemPromptWithGlossary(cfg, strict, texts.length > 1);
+  const r = await llmChat(cfg, [
+    { role: 'system', content: sys },
+    { role: 'user', content: llmText.buildTranslateUserMessage(texts, o.refs, texts.length > 1) },
+  ], { maxTokens: o.maxTokens, debugFile: o.debugFile, kind: 'translate', signal: o.signal });
+  const arr = parseTranslationReply(r.content, texts);
+  if (!arr) {
+    const head = String(r.content).slice(0, 300);
+    noteLlmRejected('translate', r.usage);
+    console.error(`[llm] 译文回复不合规（${texts.length} 行, finish_reason=${r.finishReason || '?'}）：${head}`);
+    throw new LlmError('译文未通过逐行对应校验（序号、原文或行数不匹配）：' + String(r.content).slice(0, 300), 'format', { rawHead: head });
+  }
+  return arr;
+}
 
-  /** 翻译一组文本，带**升级式重试**，并按错误类型分流（用户报"失效且定位不到"的根治）：
-   *  · 原提示词 → 强化指令 → 仍失败就**拆成两半**递归（最多拆到单行）
-   *  · `truncated`（输出被 max_tokens 砍断）：原样重试必然再失败 → **直接拆批**；单行还截断就放大 max_tokens 重试
-   *  · `rate`/`net`/`timeout`：指数退避（尊重 Retry-After）—— 限流时递归拆半只会把请求数翻倍，所以退避更重要
-   *  · `empty`（模型只吐思考过程）：换严格提示词再试一次，仍为空就带着明确原因失败
-   *  成功返回与 texts 等长的译文数组；最终失败抛错（调用方决定怎么兜底）。 */
-  async function translateLines(cfg, texts, depth = 0, debugFile = null, refs = null, context = null) {
-    const signal = context?.signal;
-    signal?.throwIfAborted();
-    if (context) refs = llmText.translationRefs(context.items, context.idxs[0], cfg.contextRows, context.lines);
-    // 思考模型的思维链与译文共用 max_tokens，留出思考余量，否则译文被挤空。
-    const maxTokens = Math.min(131072, Math.max(1024, texts.length * 220 + 512) + 32768);
-    let lastErr = null;
-    for (const strict of [false, true]) {
-      for (let attempt = 0; attempt < 2; attempt++) {
+/** 翻译一组文本，带**升级式重试**，并按错误类型分流（用户报"失效且定位不到"的根治）：
+ *  · 原提示词 → 强化指令 → 仍失败就**拆成两半**递归（最多拆到单行）
+ *  · `truncated`（输出被 max_tokens 砍断）：原样重试必然再失败 → **直接拆批**；单行还截断就放大 max_tokens 重试
+ *  · `rate`/`net`/`timeout`：指数退避（尊重 Retry-After）—— 限流时递归拆半只会把请求数翻倍，所以退避更重要
+ *  · `empty`（模型只吐思考过程）：换严格提示词再试一次，仍为空就带着明确原因失败
+ *  成功返回与 texts 等长的译文数组；最终失败抛错（调用方决定怎么兜底）。 */
+async function translateLines(cfg, texts, depth = 0, debugFile = null, refs = null, context = null) {
+  const signal = context?.signal;
+  signal?.throwIfAborted();
+  if (context) refs = llmText.translationRefs(context.items, context.idxs[0], cfg.contextRows, context.lines);
+  // 思考模型的思维链与译文共用 max_tokens，留出思考余量，否则译文被挤空。
+  const maxTokens = Math.min(131072, Math.max(1024, texts.length * 220 + 512) + 32768);
+  let lastErr = null;
+  for (const strict of [false, true]) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      signal?.throwIfAborted();
+      try { return await translateOnce(cfg, texts, strict, { maxTokens, debugFile, refs, signal }); }
+      catch (e) {
         signal?.throwIfAborted();
-        try { return await translateOnce(cfg, texts, strict, { maxTokens, debugFile, refs, signal }); }
-        catch (e) {
-          signal?.throwIfAborted();
-          lastErr = e;
-          const kind = e && e.kind;
-          /* 确定性失败：Key 错、模型名错、地址错、内容审核 —— 再发多少次都是同一个结果。
-           * 以前这些也走重试+递归拆批，实测 100 行能打出 48 次注定失败的请求。 */
-          if (kind === 'content_filter' || kind === 'http') throw e;
-          if (kind === 'truncated') break;                       // 截断: 不原地重试
-          if (kind === 'net' || kind === 'rate' || kind === 'timeout') {
-            const wait = Math.min(10000, (e.retryAfter ? e.retryAfter * 1000 : 900 * Math.pow(3, attempt)));
-            await new Promise(r => setTimeout(r, wait));
-            continue;
-          }
-          break;                                                 // 格式/空回复: 换严格提示词，不重复同一份
+        lastErr = e;
+        const kind = e && e.kind;
+        /* 确定性失败：Key 错、模型名错、地址错、内容审核 —— 再发多少次都是同一个结果。
+         * 以前这些也走重试+递归拆批，实测 100 行能打出 48 次注定失败的请求。 */
+        if (kind === 'content_filter' || kind === 'http') throw e;
+        if (kind === 'truncated') break;                       // 截断: 不原地重试
+        if (kind === 'net' || kind === 'rate' || kind === 'timeout') {
+          const wait = Math.min(10000, (e.retryAfter ? e.retryAfter * 1000 : 900 * Math.pow(3, attempt)));
+          await new Promise(r => setTimeout(r, wait));
+          continue;
         }
+        break;                                                 // 格式/空回复: 换严格提示词，不重复同一份
       }
-      if (lastErr && lastErr.kind === 'truncated') break;
     }
-    // 单行仍然被截断 → 把 max_tokens 放大一倍再试（不能再拆了）
-    if (texts.length === 1 && lastErr && lastErr.kind === 'truncated' && depth < 6) {
-      try {
-        return await translateOnce(cfg, texts, 'strict', { maxTokens: Math.min(131072, maxTokens * 2), debugFile, refs, signal });
-      } catch (e) { lastErr = e; }
-    }
-    /* 拆批只服务"这批太大/模型没按格式回"，且只拆两层。
-     * 限流与网络故障拆批只会把请求数翻倍；递归到单行更是灾难（实测 112 次请求）。 */
-    const splittable = ['format', 'empty', 'truncated'].includes(lastErr && lastErr.kind);
-    if (texts.length > 1 && depth < 2 && splittable) {
-      /* 降批走阶梯（一次砍到 1/3 左右），而不是死板折半：
-         每档失败都要付一次完整请求（100 行约 90 秒），少一层无效请求就是省时间。 */
-      const mid = Math.min(llmText.nextBatchSize(texts.length), texts.length - 1);
-      try {
-        const left = context && { ...context, idxs: context.idxs.slice(0, mid) };
-        const a = await translateLines(cfg, texts.slice(0, mid), depth + 1, debugFile, refs, left);
-        // 右半批参考左半批刚完成的译文；保留完整稿件索引以包含中间已译行。
-        const right = context && { ...context, idxs: context.idxs.slice(mid), lines: context.lines.slice() };
-        if (right) a.forEach((zh, k) => { right.lines[context.idxs[k]] = zh; });
-        const count = llmText.clampContextRows(cfg.contextRows);
-        const rightRefs = count ? [...(refs || []), ...a.map((zh, k) => ({ text: texts[k], zh }))].slice(-count) : null;
-        const b = await translateLines(cfg, texts.slice(mid), depth + 1, debugFile, rightRefs, right);
-        return a.concat(b);
-      } catch (e) { lastErr = e; }
-    }
-    if (lastErr?.kind === 'content_filter') throw lastErr;
-    throw new Error(String((lastErr && lastErr.message) || lastErr || '翻译失败'));
+    if (lastErr && lastErr.kind === 'truncated') break;
   }
-
-  async function translateBatch(cfg, segs, idxs, depth, debugFile, refs, lines = null, signal) {
-    const context = lines && { items: segs, idxs, lines, signal };
-    try { return { texts: await translateLines(cfg, idxs.map(i => segs[i].text), depth, debugFile, refs, context) }; }
-    catch (e) {
-      const range = e?.kind === 'content_filter' ? `（本批字幕范围：第 ${idxs[0] + 1}–${idxs.at(-1) + 1} 行）` : '';
-      return { texts: null, err: String(e?.message || e) + range, kind: e?.kind || '' };
-    }
-  }
-
-  /** 把当前已有译文写进字幕，并按完成度收尾。
-   *  部分成功**不回滚**：已翻的行照常写入，只把未完成的记下来交给「重试」补。 */
-  function finishTranslate(id, segs, lines, source) {
-    let info;
+  // 单行仍然被截断 → 把 max_tokens 放大一倍再试（不能再拆了）
+  if (texts.length === 1 && lastErr && lastErr.kind === 'truncated' && depth < 6) {
     try {
-      info = patchSubtitleTranslations(id, source, lines);
-    } catch (e) { draftJobs.delete(id); return finishDraft(id, e); }
+      return await translateOnce(cfg, texts, 'strict', { maxTokens: Math.min(131072, maxTokens * 2), debugFile, refs, signal });
+    } catch (e) { lastErr = e; }
+  }
+  /* 拆批只服务"这批太大/模型没按格式回"，且只拆两层。
+   * 限流与网络故障拆批只会把请求数翻倍；递归到单行更是灾难（实测 112 次请求）。 */
+  const splittable = ['format', 'empty', 'truncated'].includes(lastErr && lastErr.kind);
+  if (texts.length > 1 && depth < 2 && splittable) {
+    /* 降批走阶梯（一次砍到 1/3 左右），而不是死板折半：
+       每档失败都要付一次完整请求（100 行约 90 秒），少一层无效请求就是省时间。 */
+    const mid = Math.min(llmText.nextBatchSize(texts.length), texts.length - 1);
+    try {
+      const left = context && { ...context, idxs: context.idxs.slice(0, mid) };
+      const a = await translateLines(cfg, texts.slice(0, mid), depth + 1, debugFile, refs, left);
+      // 右半批参考左半批刚完成的译文；保留完整稿件索引以包含中间已译行。
+      const right = context && { ...context, idxs: context.idxs.slice(mid), lines: context.lines.slice() };
+      if (right) a.forEach((zh, k) => { right.lines[context.idxs[k]] = zh; });
+      const count = llmText.clampContextRows(cfg.contextRows);
+      const rightRefs = count ? [...(refs || []), ...a.map((zh, k) => ({ text: texts[k], zh }))].slice(-count) : null;
+      const b = await translateLines(cfg, texts.slice(mid), depth + 1, debugFile, rightRefs, right);
+      return a.concat(b);
+    } catch (e) { lastErr = e; }
+  }
+  if (lastErr?.kind === 'content_filter') throw lastErr;
+  throw new Error(String((lastErr && lastErr.message) || lastErr || '翻译失败'));
+}
 
-    const doneN = lines.filter(x => !!x).length;
-    const pendingN = lines.length - doneN;
-    if (pendingN === 0) {
-      return finishDraft(id, null, {
-        translated: true, needTranslate: false, pendingTranslate: 0,
-        lines: segs.length, words: info.totalWords,
-        message: `初稿已生成：${segs.length} 行（含中文译文）`,
-      });
-    }
-    if (doneN === 0) {
-      return finishDraft(id, new Error(
-        `翻译失败：${pendingN} 行均未完成。点「重试」可只补未完成的行，已识别的内容不会丢`));
-    }
-    finishDraft(id, null, {
-      status: 'paused', stage: STAGE.translate, progress: 86,
-      translated: false, needTranslate: true, pendingTranslate: pendingN, retryable: true,
+async function translateBatch(cfg, segs, idxs, depth, debugFile, refs, lines = null, signal) {
+  const context = lines && { items: segs, idxs, lines, signal };
+  try { return { texts: await translateLines(cfg, idxs.map(i => segs[i].text), depth, debugFile, refs, context) }; }
+  catch (e) {
+    const range = e?.kind === 'content_filter' ? `（本批字幕范围：第 ${idxs[0] + 1}–${idxs.at(-1) + 1} 行）` : '';
+    return { texts: null, err: String(e?.message || e) + range, kind: e?.kind || '' };
+  }
+}
+
+/** 把当前已有译文写进字幕，并按完成度收尾。
+ *  部分成功**不回滚**：已翻的行照常写入，只把未完成的记下来交给「重试」补。 */
+function finishTranslate(id, segs, lines, source) {
+  let info;
+  try {
+    info = patchSubtitleTranslations(id, source, lines);
+  } catch (e) { draftJobs.delete(id); return finishDraft(id, e); }
+
+  const doneN = lines.filter(x => !!x).length;
+  const pendingN = lines.length - doneN;
+  if (pendingN === 0) {
+    return finishDraft(id, null, {
+      translated: true, needTranslate: false, pendingTranslate: 0,
       lines: segs.length, words: info.totalWords,
-      message: `翻译完成 ${doneN}/${lines.length} 行，还有 ${pendingN} 行没翻。点「重试」接着翻`,
+      message: `初稿已生成：${segs.length} 行（含中文译文）`,
     });
   }
+  if (doneN === 0) {
+    return finishDraft(id, new Error(
+      `翻译失败：${pendingN} 行均未完成。点「重试」可只补未完成的行，已识别的内容不会丢`));
+  }
+  finishDraft(id, null, {
+    status: 'paused', stage: STAGE.translate, progress: 86,
+    translated: false, needTranslate: true, pendingTranslate: pendingN, retryable: true,
+    lines: segs.length, words: info.totalWords,
+    message: `翻译完成 ${doneN}/${lines.length} 行，还有 ${pendingN} 行没翻。点「重试」接着翻`,
+  });
+}
 
-  /* ── 穷人模式（手动导出提示词 / 粘贴回填）─────────────────────────────
-   * 付费 LLM 全部不可用（余额耗尽/限流）时的出路：把**下一待处理批**的提示词原样
-   * 导出给用户复制，用户拿任意外部工作流跑出结果再粘贴回来。复用既有解析/校验/落盘，
-   * 全程不调用任何 API。翻译回填 translation.json，分句回填 reseg.json 断点。 */
-  function manualTranslateState(id) {
-    const cfg = translateCfgFor(id);
-    const source = subtitleSource(id);
-    const segs = source.segs;
-    const n = segs.length;
-    const cached = readTranslations(id, n, source.sourceKey) || new Array(n).fill('');
-    const lines = segs.map((s, i) => s.zh || cached[i] || '');
-    const todo = [];
-    for (let i = 0; i < n; i++) if (!lines[i]) todo.push(i);
-    const jobs = llmText.planJobs(segs, transBatchSize(cfg), cfg.contextRows, todo);
-    return { cfg, source, segs, lines, todo, jobs, n };
+/* ── 穷人模式（手动导出提示词 / 粘贴回填）─────────────────────────────
+ * 付费 LLM 全部不可用（余额耗尽/限流）时的出路：把**下一待处理批**的提示词原样
+ * 导出给用户复制，用户拿任意外部工作流跑出结果再粘贴回来。复用既有解析/校验/落盘，
+ * 全程不调用任何 API。翻译回填 translation.json，分句回填 reseg.json 断点。 */
+function manualTranslateState(id) {
+  const cfg = translateCfgFor(id);
+  const source = subtitleSource(id);
+  const segs = source.segs;
+  const n = segs.length;
+  const cached = readTranslations(id, n, source.sourceKey) || new Array(n).fill('');
+  const lines = segs.map((s, i) => s.zh || cached[i] || '');
+  const todo = [];
+  for (let i = 0; i < n; i++) if (!lines[i]) todo.push(i);
+  const jobs = llmText.planJobs(segs, transBatchSize(cfg), cfg.contextRows, todo);
+  return { cfg, source, segs, lines, todo, jobs, n };
+}
+function manualResegState(id) {
+  const meta = readMeta(id);
+  const extreme = !!(meta && meta.draft && meta.draft.extremeReseg);
+  const data = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr.json'), 'utf8'));
+  const words = resegMod.flattenWords(resegMod.repairFusedEnglishNumbers(data.segments || []), extreme);
+  const batches = resegMod.planBatches(words);
+  const sig = resegMod.wordsSig(words) + '|strict-v2' + (extreme ? '|extreme' : '');
+  let ck = null;
+  try { ck = JSON.parse(fs.readFileSync(path.join(projDir(id), 'reseg.json'), 'utf8')); } catch {}
+  const done = (ck && ck.words === words.length && ck.sig === sig && ck.batches) ? ck.batches : {};
+  const marks = extreme ? resegMod.EXTREME_PUNCT : resegMod.SENT_PUNCT;
+  const usable = batches.map(([lo, hi], i) => Array.isArray(done[i]) && done[i].length > 0
+    && done[i].every(p => Array.isArray(p) && Number.isInteger(p[0]) && p[0] >= lo && p[0] < hi && marks.has(p[1])));
+  const cfg = translateCfgFor(id);
+  const prompt = (cfg.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT)
+    + (extreme ? ' Semicolons, colons and dashes may mark natural boundaries as well.' : '');
+  return { extreme, words, batches, sig, ck, done, usable, marks, prompt, cfg };
+}
+/** 导出下一待处理批的提示词（只读，不调用 API）。stage='translate'|'reseg'。 */
+function manualExport(id, stage) {
+  if (draftJobs.has(id)) throw new Error('该稿件有任务正在运行，等它结束（或失败）后再用穷人模式');
+  if (stage === 'reseg') {
+    const st = manualResegState(id);
+    if (st.words.length < 8) return { done: true, stage, reason: '词数太少，无需语义分句' };
+    const b = st.usable.findIndex(u => !u);
+    if (b < 0) return { done: true, stage, batchTotal: st.batches.length, remainingBatches: 0 };
+    const [lo, hi] = st.batches[b];
+    const user = resegMod.buildResegUserMessage(st.words, lo, hi);
+    const hasCtx = hi < st.words.length;
+    const system = st.prompt + (hasCtx && !st.prompt.includes('Context') ? ' ' + resegMod.RESEG_CONTEXT_RULES : '');
+    return {
+      done: false, stage, batchIndex: b, batchTotal: st.batches.length,
+      remainingBatches: st.usable.filter(u => !u).length, count: hi - lo, fromWord: lo, toWord: hi - 1,
+      system, user, sig: st.sig, extreme: st.extreme,
+    };
   }
-  function manualResegState(id) {
-    const meta = readMeta(id);
-    const extreme = !!(meta && meta.draft && meta.draft.extremeReseg);
-    const data = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr.json'), 'utf8'));
-    const words = resegMod.flattenWords(resegMod.repairFusedEnglishNumbers(data.segments || []), extreme);
-    const batches = resegMod.planBatches(words);
-    const sig = resegMod.wordsSig(words) + '|strict-v2' + (extreme ? '|extreme' : '');
-    let ck = null;
-    try { ck = JSON.parse(fs.readFileSync(path.join(projDir(id), 'reseg.json'), 'utf8')); } catch {}
-    const done = (ck && ck.words === words.length && ck.sig === sig && ck.batches) ? ck.batches : {};
-    const marks = extreme ? resegMod.EXTREME_PUNCT : resegMod.SENT_PUNCT;
-    const usable = batches.map(([lo, hi], i) => Array.isArray(done[i]) && done[i].length > 0
-      && done[i].every(p => Array.isArray(p) && Number.isInteger(p[0]) && p[0] >= lo && p[0] < hi && marks.has(p[1])));
-    const cfg = translateCfgFor(id);
-    const prompt = (cfg.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT)
-      + (extreme ? ' Semicolons, colons and dashes may mark natural boundaries as well.' : '');
-    return { extreme, words, batches, sig, ck, done, usable, marks, prompt, cfg };
+  const st = manualTranslateState(id);
+  if (!st.todo.length) return { done: true, stage, totalLines: st.n, remainingLines: 0 };
+  const job = st.jobs[0];
+  const idxs = job.idxs;
+  const texts = idxs.map(i => st.segs[i].text);
+  const refs = llmText.translationRefs(st.segs, idxs[0], st.cfg.contextRows, st.lines);
+  const multi = texts.length > 1;
+  return {
+    done: false, stage, batchIndex: 0, batchTotal: st.jobs.length,
+    remainingBatches: st.jobs.length, remainingLines: st.todo.length, totalLines: st.n,
+    count: texts.length, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1,
+    system: systemPromptWithGlossary(st.cfg, false, multi),
+    user: llmText.buildTranslateUserMessage(texts, refs, multi),
+    sourceKey: st.source.sourceKey,
+  };
+}
+/** 粘贴回填：复用既有解析/校验，落盘到对应缓存。返回剩余与是否完成。 */
+function manualImport(id, stage, content) {
+  assertProjectWritable(id);
+  if (draftJobs.has(id)) throw new Error('该稿件有任务正在运行，等它结束（或失败）后再用穷人模式');
+  const text = String(content == null ? '' : content);
+  if (!text.trim()) throw new Error('粘贴内容为空');
+  if (stage === 'reseg') {
+    const st = manualResegState(id);
+    const b = st.usable.findIndex(u => !u);
+    if (b < 0) return { ok: true, done: true, stage, batchTotal: st.batches.length, remainingBatches: 0 };
+    const [lo, hi] = st.batches[b];
+    const pairs = resegMod.parsePunctTextReply(text, st.words, lo, hi, st.marks)
+      || (resegMod.parsePunctReply(text, st.words.length, st.marks) || []).filter(([i]) => i >= lo && i < hi);
+    if (!pairs || !pairs.length) throw new Error('未解析到本批可用的标点：请按原词顺序复述并在词尾加标点（不要 JSON/编号/解释）');
+    const clean = pairs.filter(p => p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
+    if (!clean.length) throw new Error('解析到的标点都不在本批范围内');
+    const ck = (st.ck && st.ck.sig === st.sig && st.ck.words === st.words.length) ? st.ck : { batches: {} };
+    ck.words = st.words.length; ck.sig = st.sig; ck.batches = ck.batches || {};
+    ck.batches[String(b)] = clean; ck.total = st.batches.length; ck.updatedAt = new Date().toISOString();
+    ck.model = ck.model || 'manual';
+    const p = path.join(projDir(id), 'reseg.json');
+    fs.writeFileSync(p + '.tmp', JSON.stringify(ck)); fs.renameSync(p + '.tmp', p);
+    const remainingBatches = st.usable.filter((u, i) => i !== b && !u).length;
+    pushDraftLog(id, `[穷人模式] 语义分句第 ${b + 1}/${st.batches.length} 批已回填（${clean.length} 个标点）`);
+    return { ok: true, stage, done: remainingBatches === 0, batchIndex: b, batchTotal: st.batches.length, remainingBatches, filled: clean.length };
   }
-  /** 导出下一待处理批的提示词（只读，不调用 API）。stage='translate'|'reseg'。 */
-  function manualExport(id, stage) {
-    if (draftJobs.has(id)) throw new Error('该稿件有任务正在运行，等它结束（或失败）后再用穷人模式');
-    if (stage === 'reseg') {
+  const st = manualTranslateState(id);
+  if (!st.todo.length) return { ok: true, done: true, stage, totalLines: st.n, remainingLines: 0 };
+  const idxs = st.jobs[0].idxs;
+  const texts = idxs.map(i => st.segs[i].text);
+  const arr = parseTranslationReply(text, texts);
+  if (!arr) throw new Error('译文未通过逐行对应校验（序号、原文或行数不匹配）：请输出与输入等长、按序号对应的译文');
+  idxs.forEach((gi, k) => { st.lines[gi] = String(arr[k] == null ? '' : arr[k]); });
+  saveTranslations(id, st.cfg.model, st.lines, st.source.sourceKey);
+  const remainingLines = st.lines.filter(x => !x).length;
+  pushDraftLog(id, `[穷人模式] 翻译第 ${idxs[0] + 1}–${idxs.at(-1) + 1} 行已回填（${idxs.length} 行）`);
+  if (remainingLines === 0) {
+    finishTranslate(id, st.segs, st.lines, st.source);
+    return { ok: true, stage, done: true, totalLines: st.n, remainingLines: 0, filled: idxs.length };
+  }
+  setDraft(id, {
+    status: 'paused', stage: STAGE.translate, progress: 86, translated: false, needTranslate: true,
+    pendingTranslate: remainingLines, retryable: true, lines: st.n,
+    message: `翻译完成 ${st.n - remainingLines}/${st.n} 行，还有 ${remainingLines} 行没翻。可继续穷人模式或点「重试」`,
+  });
+  return { ok: true, stage, done: false, batchTotal: st.jobs.length, totalLines: st.n, remainingLines, filled: idxs.length };
+}
+
+/** 把流水线步骤包一层：任何未捕获异常都记成该项目失败，**绝不能带崩整个服务** ——
+ *  这些函数都在子进程/回调里被调用，一抛就是进程级崩溃（实测 buildDraftSubtitle
+ *  里引用一个未定义变量就把 server 打挂了）。
+ *  异步步骤的 reject 也要收 —— try/catch 只接得住同步 throw：startDraftAsr 在
+ *  await detectSilences 处 reject 时（实测 ffmpeg 缺失走的就是这条路），漏接会让
+ *  draftJobs 永远停在 running —— 界面显示"处理中"但没有任何进程在跑，重试按钮
+ *  也被防重入挡住，只能重启服务。 */
+function safeDraftStep(id, fn) {
+  try {
+    const r = fn();
+    if (r && typeof r.catch === 'function') r.catch((e) => finishDraft(id, e));
+    return r;
+  } catch (e) { finishDraft(id, e); }
+}
+
+/** 重试：按现有产物决定从哪一步续跑 —— 有识别结果就只补翻译（已有译文不重翻），
+ *  识别结果都没有才重跑识别。不会重头再来，所以已有进度不会丢。 */
+function retryDraft(id, modelId) {
+  agentStoppedIds.delete(id);
+  const meta = readMeta(id);
+  if (!meta) return { error: '项目不存在' };
+  if (!meta.draft) return { error: '该项目不是「创建初稿」项目，无法重试' };
+  // 同一步正在跑就拒绝：再点一次会开出第二个任务，两个任务抢同一份 asr.json / reseg.json
+  if (draftJobs.has(id) || pendingAsr.has(id)) {
+    return { error: '这一步正在跑（进度见「详细信息」里的日志），别重复点；它跑完自己会往下走' };
+  }
+  // 用户在详情页显式换了识别模型：落到本稿 modelId，续跑就用新模型（不静默换，只认显式选择）
+  if (modelId) {
+    const m = modelById(modelId);
+    if (!m) return { error: '未知模型' };
+    if (!draftAllowedOf(m)) return { error: '「' + m.name + '」只能用于重新识别，不能创建初稿' };
+    if (meta.draft.modelId !== m.id) { meta.draft.modelId = m.id; touchMeta(meta); }
+  }
+  const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
+  const wordLevel = !!meta.draft.wordLevel;
+  const wavOk = fs.existsSync(path.join(projDir(id), 'audio.wav'));
+  const draftModel = modelById(meta.draft.modelId);
+  if (hasAsr && draftModel?.engine === 'vibevoice' && !meta.subtitle) {
+    draftJobs.add(id);
+    safeDraftStep(id, () => continueDraftAfterAsr(id, false));
+    return { ok: true, from: 'subtitle' };
+  }
+  // 先做校验再计数：配置不全、点了也不会真正跑的情况，不该消耗重试次数
+  const needsReseg = !meta.draft.resegDone;
+  if (hasAsr && !llmReady(translateCfgFor(id))) {
+    return { error: '还没配置 LLM（语义分句和翻译都要用）：在右上角「设置」里填接口地址、API Key 和模型名' };
+  }
+  draftJobs.delete(id);
+  pendingAsr.delete(id);
+  // 统计用户手动续跑的次数：满 SKIP_AFTER_RETRIES 次仍不成功就放开「跳过此步」
+  meta.draft.retries = (meta.draft.retries || 0) + 1;
+  writeMeta(meta);
+
+  if (hasAsr) {
+    // 语义分句还欠着时，从已保存的识别结果继续。
+    if (needsReseg) {
+      // ★ 必须登记到 draftJobs：metaView 靠它区分"真在跑"和"服务重启被中断"。
+      //   漏登记时每批都在正常跑，界面却显示 ✕「服务已重启，处理被中断」→ 用户以为点不动（实测踩过）。
+      draftJobs.add(id);
+      setDraft(id, { status: 'running', stage: STAGE.reseg, progress: 76, message: '重试语义分句…', error: null, failedStage: '' });
+      safeDraftStep(id, async () => {
+        if (draftModel?.requiresAlignment) {
+          setDraft(id, { align: true, wordLevel: true });
+          if (!asrHasAlignedSegments(id)) {
+            setDraft(id, { stage: STAGE.asr, message: '正在对齐逐词时间…' });
+            if (!(await draftAlignerReady(draftModel))) throw new Error(draftAlignerMissingHint(draftModel));
+            await alignDraftAsrJson(id, true);
+          }
+        }
+        await runDraftReseg(id);
+        return continueDraftAfterAsr(id, wordLevel || !!draftModel?.requiresAlignment);
+      });
+      return { ok: true, from: 'reseg' };
+    }
+    setDraft(id, { status: 'running', stage: STAGE.translate, progress: 86, message: '准备重试翻译…', error: null });
+    Promise.resolve(startTranslate(id)).catch(e => finishDraft(id, e));
+    return { ok: true, from: 'translate' };
+  }
+  if (wavOk) {
+    try { fs.unlinkSync(path.join(projDir(id), 'draft.log')); } catch {}
+    setDraft(id, { status: 'running', stage: STAGE.asr, progress: 28, message: '重新识别语音…', error: null, failedStage: '' });
+    safeDraftStep(id, () => startDraftAsr(id, wordLevel, !!(meta.draft && meta.draft.align)));
+    return { ok: true, from: 'asr' };
+  }
+  const input = projectAudioInput(meta) || (meta.video?.path && fs.existsSync(meta.video.path) ? meta.video.path : '');
+  if (!input && meta.draft.fetch?.url) {
+    draftJobs.add(id);
+    const isAudioOnly = !!meta.draft.fetch.audioOnly;
+    setDraft(id, {
+      status: 'running', stage: FETCH_STAGE, progress: 1,
+      message: isAudioOnly ? '准备重新下载音频…' : '准备下载…',
+      error: null, failedStage: '',
+    });
+    safeDraftStep(id, () => startFetchJob(id, { ...meta.draft.fetch, wordLevel, align: meta.draft.align }));
+    return { ok: true, from: 'fetch' };
+  }
+  if (!input) return { error: '找不到用于识别的本地音频或视频' };
+  pendingAsr.set(id, { wordLevel, align: !!(meta.draft && meta.draft.align) });
+  setDraft(id, { status: 'running', stage: STAGE.extract, progress: 3, message: '重新提取音频与波形…', error: null, failedStage: '' });
+  startPrepare(id, input, (meta.audio && meta.audio.mode) || 'raw');
+  return { ok: true, from: 'extract' };
+}
+
+/* ═══════════ Agent 模式（自动化发现 / 暂停正在处理的任务 / 批量导出与回填）═══════════
+ * 不影响普通用户界面与既有流程；供本机外部 Agent 走捷径接管分句与翻译。 */
+function agentIsRunning(id) {
+  return draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)
+    || draftChunkPosts.has(id) || draftProcs.has(id) || projProcs.has(id)
+    || [realignJobs, diarizeJobs, rerecogJobs].some(m => m.get(id)?.status === 'running');
+}
+
+function agentProjectSummary(meta) {
+  const id = meta.id;
+  const pDir = projDir(id);
+  const hasAsr = fs.existsSync(path.join(pDir, 'asr.json'));
+  const hasSubtitle = !!(meta.subtitle && meta.subtitle.file && safeProjectFile(id, meta.subtitle.file)
+    && fs.existsSync(safeProjectFile(id, meta.subtitle.file)));
+  const hasResegCk = fs.existsSync(path.join(pDir, 'reseg.json'));
+  const hasResegChunksCk = fs.existsSync(path.join(pDir, 'reseg-chunks.json'));
+  const hasTranslationCk = fs.existsSync(path.join(pDir, 'translation.json'));
+  const d = (metaView(meta) || {}).draft || null;
+  const summary = {
+    id, name: meta.name || id, modifiedAt: meta.modifiedAt || '',
+    isRunning: agentIsRunning(id),
+    format: meta.format || (hasSubtitle ? (/\.srt$/i.test(meta.subtitle.file) ? 'srt' : 'ass') : null),
+    draft: d ? {
+      status: d.status, stage: d.stage, failedStage: d.failedStage || '',
+      progress: d.progress || 0, message: d.message || '', error: d.error || null,
+      resegDone: !!d.resegDone, translated: !!d.translated, needTranslate: !!d.needTranslate,
+      pendingTranslate: d.pendingTranslate || 0, lines: d.lines || 0, words: d.words || 0,
+      extremeReseg: !!d.extremeReseg, modelId: d.modelId || '',
+    } : null,
+    files: { asr: hasAsr, subtitle: hasSubtitle, reseg: hasResegCk, resegChunks: hasResegChunksCk, translation: hasTranslationCk },
+  };
+  return summary;
+}
+
+function agentListProjects() {
+  let entries = [];
+  try { entries = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch { return []; }
+  const out = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const meta = readMeta(ent.name);
+    if (!meta) continue;
+    out.push(agentProjectSummary(meta));
+  }
+  out.sort((a, b) => String(b.modifiedAt).localeCompare(String(a.modifiedAt)));
+  return out;
+}
+
+function agentProjectStatus(id) {
+  const meta = readMeta(id);
+  if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+  const base = agentProjectSummary(meta);
+  let reseg = null;
+  if (base.files.asr) {
+    try {
       const st = manualResegState(id);
-      if (st.words.length < 8) return { done: true, stage, reason: '词数太少，无需语义分句' };
-      const b = st.usable.findIndex(u => !u);
-      if (b < 0) return { done: true, stage, batchTotal: st.batches.length, remainingBatches: 0 };
+      const doneBatches = st.usable.filter(Boolean).length;
+      const todoIndices = [];
+      st.usable.forEach((u, i) => { if (!u) todoIndices.push(i); });
+      reseg = {
+        totalWords: st.words.length, totalBatches: st.batches.length,
+        doneBatches, remainingBatches: todoIndices.length,
+        todoIndices, sig: st.sig, extreme: st.extreme,
+      };
+    } catch (e) { reseg = { error: String((e && e.message) || e) }; }
+  }
+  let resegChunks = null;
+  if (base.files.resegChunks) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(projDir(id), 'reseg-chunks.json'), 'utf8'));
+      const chunks = {};
+      for (const [k, v] of Object.entries(raw || {})) {
+        chunks[k] = {
+          words: v?.words || 0,
+          doneBatches: v?.batches ? Object.keys(v.batches).length : 0,
+          totalBatches: v?.total || 0,
+        };
+      }
+      resegChunks = chunks;
+    } catch {}
+  }
+  let translate = null;
+  if (base.files.subtitle || base.files.asr) {
+    try {
+      const st = manualTranslateState(id);
+      translate = {
+        totalLines: st.n, doneLines: st.n - st.todo.length,
+        remainingLines: st.todo.length, todoCount: st.todo.length,
+        batchSize: transBatchSize(st.cfg), totalBatches: st.jobs.length,
+        contextRows: llmText.clampContextRows(st.cfg.contextRows),
+        sourceKey: st.source.sourceKey,
+      };
+    } catch (e) { translate = { error: String((e && e.message) || e) }; }
+  }
+  let recentLog = [];
+  try {
+    const lines = fs.readFileSync(draftLogFile(id), 'utf8').split(/\r?\n/).filter(Boolean);
+    recentLog = lines.slice(-50);
+  } catch {}
+  return {
+    ...base,
+    active: {
+      draftJob: draftJobs.has(id),
+      pendingAsr: pendingAsr.has(id),
+      prepareJob: prepareJobs.has(id),
+      chunkPost: draftChunkPosts.has(id),
+      draftProc: draftProcs.has(id),
+      projProc: projProcs.has(id),
+      draftAbort: draftAborts.has(id),
+    },
+    reseg,
+    resegChunks,
+    translate,
+    recentLog,
+  };
+}
+
+function agentStopProject(id) {
+  assertProjectWritable(id);
+  const meta0 = readMeta(id);
+  if (!meta0) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+  const wasRunning = agentIsRunning(id);
+  agentStoppedIds.add(id);
+
+  let savedAsrFromChunks = false;
+  const chunkPost = draftChunkPosts.get(id);
+  if (chunkPost) {
+    const outJson = path.join(projDir(id), 'asr.json');
+    const raw = asrChunks.mergeChunkSegments(chunkPost.rawParts || []);
+    if (chunkPost.waitingForPost && raw.length && !fs.existsSync(outJson)) {
+      try {
+        const terms = asrTerms().terms;
+        if (terms.length) {
+          const n0 = glossaryRepair.repairSegments(raw, terms);
+          if (n0) pushDraftLog(id, `[${logTime()}] [术语] 按术语表修正 ${n0} 个词`);
+        }
+        if (asrConfidenceFor(meta0) === 'off') stripConfidence(raw);
+        fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: raw }));
+        fs.renameSync(outJson + '.tmp', outJson);
+        savedAsrFromChunks = true;
+        pushDraftLog(id, `[${logTime()}] [Agent模式] 已保存分片识别结果（${raw.length} 句），跳过外部 LLM 后处理`);
+      } catch {}
+    }
+  }
+
+  const rj = rerecogJobs.get(id);
+  if (rj && rj.status === 'running') {
+    Object.assign(rj, { status: 'error', error: '已由 Agent 模式停止', message: '已停止', finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+  }
+  const dj = diarizeJobs.get(id);
+  if (dj && dj.status === 'running') {
+    Object.assign(dj, { status: 'error', canceled: true, error: '已由 Agent 模式停止', message: '已停止', finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+  }
+  const aj = realignJobs.get(id);
+  if (aj && aj.status === 'running') {
+    aj.canceled = true;
+    Object.assign(aj, { status: 'error', error: '已由 Agent 模式停止', message: '已停止', finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+  }
+
+  killDraftProc(id);
+  killProjProcs(id);
+  releaseDraftAsrSlot(id);
+  pendingAsr.delete(id);
+  draftJobs.delete(id);
+
+  const meta = readMeta(id);
+  if (meta && meta.draft) {
+    const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
+    const hasSub = !!(meta.subtitle && meta.subtitle.file && safeProjectFile(id, meta.subtitle.file)
+      && fs.existsSync(safeProjectFile(id, meta.subtitle.file)));
+    const now = new Date().toISOString();
+    if (hasAsr && !meta.draft.resegDone) {
+      meta.draft = Object.assign({}, meta.draft, {
+        status: 'error', stage: STAGE.reseg, failedStage: STAGE.reseg,
+        progress: Math.max(76, Number(meta.draft.progress) || 76),
+        error: '已由 Agent 模式停止，等待分句回填',
+        message: '已由 Agent 模式停止，保留已有断点',
+        finishedAt: now,
+      });
+    } else if (meta.draft.resegDone || hasSub) {
+      let pendingTranslate = meta.draft.pendingTranslate || 0;
+      let totalLines = meta.draft.lines || 0;
+      try {
+        const st = manualTranslateState(id);
+        pendingTranslate = st.todo.length;
+        totalLines = st.n;
+      } catch {}
+      meta.draft = Object.assign({}, meta.draft, {
+        status: 'paused', stage: STAGE.translate, failedStage: '',
+        progress: 86, error: null,
+        translated: pendingTranslate === 0 && totalLines > 0,
+        needTranslate: pendingTranslate > 0,
+        pendingTranslate, retryable: pendingTranslate > 0, lines: totalLines,
+        message: pendingTranslate > 0 ? '已由 Agent 模式暂停，等待翻译回填' : '初稿已完成',
+        finishedAt: now,
+      });
+    } else {
+      meta.draft = Object.assign({}, meta.draft, {
+        status: 'error', failedStage: meta.draft.stage || '',
+        error: '已由 Agent 模式停止',
+        message: '已由 Agent 模式停止',
+        finishedAt: now,
+      });
+    }
+    touchMeta(meta);
+  }
+  pushDraftLog(id, `[${logTime()}] [Agent模式] 已停止运行中的任务（保留已完成断点）`);
+  return { ok: true, wasRunning, savedAsrFromChunks, status: agentProjectStatus(id) };
+}
+
+function agentExport(id, opts = {}) {
+  if (draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)) {
+    throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再导出'), { statusCode: 409 });
+  }
+  const meta = readMeta(id);
+  if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+  const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
+  let stage = opts.stage || 'auto';
+  if (stage === 'auto') {
+    if (hasAsr && !(meta.draft && meta.draft.resegDone)) stage = 'reseg';
+    else stage = 'translate';
+  }
+  if (stage === 'reseg') {
+    const st = manualResegState(id);
+    if (st.words.length < 8) return { ok: true, done: true, stage: 'reseg', reason: '词数太少，无需语义分句', totalBatches: 0, remainingBatches: 0, batches: [] };
+    const filterSet = Array.isArray(opts.batchIndices) ? new Set(opts.batchIndices.map(Number)) : null;
+    const includeWords = opts.includeWords !== false;
+    const batches = [];
+    let remainingBatches = 0;
+    for (let b = 0; b < st.batches.length; b++) {
+      if (st.usable[b]) continue;
+      remainingBatches++;
+      if (filterSet && !filterSet.has(b)) continue;
       const [lo, hi] = st.batches[b];
       const user = resegMod.buildResegUserMessage(st.words, lo, hi);
-      const hasCtx = hi < st.words.length;
-      const system = st.prompt + (hasCtx && !st.prompt.includes('Context') ? ' ' + resegMod.RESEG_CONTEXT_RULES : '');
-      return {
-        done: false, stage, batchIndex: b, batchTotal: st.batches.length,
-        remainingBatches: st.usable.filter(u => !u).length, count: hi - lo, fromWord: lo, toWord: hi - 1,
-        system, user, sig: st.sig, extreme: st.extreme,
-      };
+      const ctx = hi < st.words.length
+        ? st.words.slice(hi, hi + resegMod.RESEG_CONTEXT_WORDS)
+            .map(w => String((w && w.word) || '') + ((w && w.asrPunct) || '')).join(' ').trim()
+        : '';
+      batches.push({
+        batchIndex: b, lo, hi, count: hi - lo,
+        text: st.words.slice(lo, hi).map(w => w.word).join(' '),
+        ...(includeWords ? { words: st.words.slice(lo, hi).map((w, k) => ({ idx: lo + k, word: w.word })) } : {}),
+        context: ctx, user,
+      });
     }
-    const st = manualTranslateState(id);
-    if (!st.todo.length) return { done: true, stage, totalLines: st.n, remainingLines: 0 };
-    const job = st.jobs[0];
-    const idxs = job.idxs;
+    if (!remainingBatches) {
+      return { ok: true, done: true, stage: 'reseg', totalWords: st.words.length, totalBatches: st.batches.length, doneBatches: st.batches.length, remainingBatches: 0, sig: st.sig, extreme: st.extreme, batches: [] };
+    }
+    const system = st.prompt + (!st.prompt.includes('Context') ? ' ' + resegMod.RESEG_CONTEXT_RULES : '');
+    return {
+      ok: true, done: false, stage: 'reseg',
+      totalWords: st.words.length, totalBatches: st.batches.length,
+      doneBatches: st.batches.length - remainingBatches, remainingBatches,
+      sig: st.sig, extreme: st.extreme, system, batches,
+    };
+  }
+  if (stage !== 'translate') throw Object.assign(new Error('未知阶段: ' + stage), { statusCode: 400 });
+  const st = manualTranslateState(id);
+  if (!st.todo.length) {
+    return { ok: true, done: true, stage: 'translate', totalLines: st.n, doneLines: st.n, remainingLines: 0, totalBatches: 0, batches: [] };
+  }
+  const filterSet = Array.isArray(opts.batchIndices) ? new Set(opts.batchIndices.map(Number)) : null;
+  const batches = [];
+  for (let bi = 0; bi < st.jobs.length; bi++) {
+    if (filterSet && !filterSet.has(bi)) continue;
+    const idxs = st.jobs[bi].idxs;
     const texts = idxs.map(i => st.segs[i].text);
     const refs = llmText.translationRefs(st.segs, idxs[0], st.cfg.contextRows, st.lines);
     const multi = texts.length > 1;
-    return {
-      done: false, stage, batchIndex: 0, batchTotal: st.jobs.length,
-      remainingBatches: st.jobs.length, remainingLines: st.todo.length, totalLines: st.n,
-      count: texts.length, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1,
-      system: systemPromptWithGlossary(st.cfg, false, multi),
+    batches.push({
+      batchIndex: bi, idxs, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1, count: texts.length,
+      lines: idxs.map(i => ({ id: i + 1, index: i, text: st.segs[i].text })),
+      refs: refs || [],
       user: llmText.buildTranslateUserMessage(texts, refs, multi),
-      sourceKey: st.source.sourceKey,
-    };
-  }
-  /** 粘贴回填：复用既有解析/校验，落盘到对应缓存。返回剩余与是否完成。 */
-  function manualImport(id, stage, content) {
-    assertProjectWritable(id);
-    if (draftJobs.has(id)) throw new Error('该稿件有任务正在运行，等它结束（或失败）后再用穷人模式');
-    const text = String(content == null ? '' : content);
-    if (!text.trim()) throw new Error('粘贴内容为空');
-    if (stage === 'reseg') {
-      const st = manualResegState(id);
-      const b = st.usable.findIndex(u => !u);
-      if (b < 0) return { ok: true, done: true, stage, batchTotal: st.batches.length, remainingBatches: 0 };
-      const [lo, hi] = st.batches[b];
-      const pairs = resegMod.parsePunctTextReply(text, st.words, lo, hi, st.marks)
-        || (resegMod.parsePunctReply(text, st.words.length, st.marks) || []).filter(([i]) => i >= lo && i < hi);
-      if (!pairs || !pairs.length) throw new Error('未解析到本批可用的标点：请按原词顺序复述并在词尾加标点（不要 JSON/编号/解释）');
-      const clean = pairs.filter(p => p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
-      if (!clean.length) throw new Error('解析到的标点都不在本批范围内');
-      const ck = (st.ck && st.ck.sig === st.sig && st.ck.words === st.words.length) ? st.ck : { batches: {} };
-      ck.words = st.words.length; ck.sig = st.sig; ck.batches = ck.batches || {};
-      ck.batches[String(b)] = clean; ck.total = st.batches.length; ck.updatedAt = new Date().toISOString();
-      ck.model = ck.model || 'manual';
-      const p = path.join(projDir(id), 'reseg.json');
-      fs.writeFileSync(p + '.tmp', JSON.stringify(ck)); fs.renameSync(p + '.tmp', p);
-      const remainingBatches = st.usable.filter((u, i) => i !== b && !u).length;
-      pushDraftLog(id, `[穷人模式] 语义分句第 ${b + 1}/${st.batches.length} 批已回填（${clean.length} 个标点）`);
-      return { ok: true, stage, done: remainingBatches === 0, batchIndex: b, batchTotal: st.batches.length, remainingBatches, filled: clean.length };
-    }
-    const st = manualTranslateState(id);
-    if (!st.todo.length) return { ok: true, done: true, stage, totalLines: st.n, remainingLines: 0 };
-    const idxs = st.jobs[0].idxs;
-    const texts = idxs.map(i => st.segs[i].text);
-    const arr = parseTranslationReply(text, texts);
-    if (!arr) throw new Error('译文未通过逐行对应校验（序号、原文或行数不匹配）：请输出与输入等长、按序号对应的译文');
-    idxs.forEach((gi, k) => { st.lines[gi] = String(arr[k] == null ? '' : arr[k]); });
-    saveTranslations(id, st.cfg.model, st.lines, st.source.sourceKey);
-    const remainingLines = st.lines.filter(x => !x).length;
-    pushDraftLog(id, `[穷人模式] 翻译第 ${idxs[0] + 1}–${idxs.at(-1) + 1} 行已回填（${idxs.length} 行）`);
-    if (remainingLines === 0) {
-      finishTranslate(id, st.segs, st.lines, st.source);
-      return { ok: true, stage, done: true, totalLines: st.n, remainingLines: 0, filled: idxs.length };
-    }
-    setDraft(id, {
-      status: 'paused', stage: STAGE.translate, progress: 86, translated: false, needTranslate: true,
-      pendingTranslate: remainingLines, retryable: true, lines: st.n,
-      message: `翻译完成 ${st.n - remainingLines}/${st.n} 行，还有 ${remainingLines} 行没翻。可继续穷人模式或点「重试」`,
     });
-    return { ok: true, stage, done: false, batchTotal: st.jobs.length, totalLines: st.n, remainingLines, filled: idxs.length };
   }
+  return {
+    ok: true, done: false, stage: 'translate',
+    totalLines: st.n, doneLines: st.n - st.todo.length, remainingLines: st.todo.length,
+    batchSize: transBatchSize(st.cfg), contextRows: llmText.clampContextRows(st.cfg.contextRows),
+    totalBatches: st.jobs.length, sourceKey: st.source.sourceKey,
+    system: systemPromptWithGlossary(st.cfg, false, st.n > 1),
+    batches,
+  };
+}
 
-  /** 把流水线步骤包一层：任何未捕获异常都记成该项目失败，**绝不能带崩整个服务** ——
-   *  这些函数都在子进程/回调里被调用，一抛就是进程级崩溃（实测 buildDraftSubtitle
-   *  里引用一个未定义变量就把 server 打挂了）。
-   *  异步步骤的 reject 也要收 —— try/catch 只接得住同步 throw：startDraftAsr 在
-   *  await detectSilences 处 reject 时（实测 ffmpeg 缺失走的就是这条路），漏接会让
-   *  draftJobs 永远停在 running —— 界面显示"处理中"但没有任何进程在跑，重试按钮
-   *  也被防重入挡住，只能重启服务。 */
-  function safeDraftStep(id, fn) {
-    try {
-      const r = fn();
-      if (r && typeof r.catch === 'function') r.catch((e) => finishDraft(id, e));
-      return r;
-    } catch (e) { finishDraft(id, e); }
+function agentFinalizeReseg(id, opts = {}) {
+  assertProjectWritable(id);
+  if (draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)) {
+    throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再收尾'), { statusCode: 409 });
   }
+  const meta = readMeta(id);
+  if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+  const p = path.join(projDir(id), 'asr.json');
+  if (!fs.existsSync(p)) throw Object.assign(new Error('缺少 asr.json，无法完成分句收尾'), { statusCode: 400 });
+  const st = manualResegState(id);
+  const remainingBatches = st.usable.filter(u => !u).length;
+  if (remainingBatches > 0) {
+    const todoIndices = [];
+    st.usable.forEach((u, i) => { if (!u) todoIndices.push(i); });
+    throw Object.assign(new Error(`语义分句尚未全部完成，还剩 ${remainingBatches} 批`), { statusCode: 400, remainingBatches, todoIndices });
+  }
+  agentStoppedIds.delete(id);
+  const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+  const before = (data.segments || []).length;
+  let segs2;
+  if (st.words.length < 8) {
+    segs2 = st.extreme && st.words.length
+      ? resegMod.groupsToSegments(resegMod.groupResegWords(resegMod.applyPunct(st.words, [], true), { extreme: true, splitOnComma: resegSplitOnComma() }))
+      : (data.segments || []);
+  } else {
+    const allPairs = [];
+    for (let i = 0; i < st.batches.length; i++) allPairs.push(...st.done[i]);
+    resegMod.applyPunct(st.words, allPairs, st.extreme);
+    const groups = resegMod.groupResegWords(st.words, { extreme: st.extreme, splitOnComma: resegSplitOnComma() });
+    segs2 = resegMod.groupsToSegments(st.extreme ? groups : resegMod.mergeTinyFrags(groups));
+  }
+  const carried = carryConfidence(data.segments, segs2);
+  data.segments = segs2;
+  fs.writeFileSync(p + '.tmp', JSON.stringify(data));
+  fs.renameSync(p + '.tmp', p);
+  const m2 = readMeta(id);
+  if (m2 && m2.draft) { m2.draft.resegDone = true; writeMeta(m2); }
+  pushDraftLog(id, `[${logTime()}] [Agent模式] 语义分句完成：${before} 行 → ${segs2.length} 行（置信度迁移 ${carried} 行）`);
+  const wordLevel = !!(m2 && m2.draft && m2.draft.wordLevel);
+  continueDraftAfterAsr(id, wordLevel, { deferTranslate: true, skipTranslate: !!opts.skipTranslate });
+  return { ok: true, beforeLines: before, lines: segs2.length, carriedConfidence: carried, status: agentProjectStatus(id) };
+}
 
-  /** 重试：按现有产物决定从哪一步续跑 —— 有识别结果就只补翻译（已有译文不重翻），
-   *  识别结果都没有才重跑识别。不会重头再来，所以已有进度不会丢。 */
-  function retryDraft(id, modelId) {
-    agentStoppedIds.delete(id);
-    const meta = readMeta(id);
-    if (!meta) return { error: '项目不存在' };
-    if (!meta.draft) return { error: '该项目不是「创建初稿」项目，无法重试' };
-    // 同一步正在跑就拒绝：再点一次会开出第二个任务，两个任务抢同一份 asr.json / reseg.json
-    if (draftJobs.has(id) || pendingAsr.has(id)) {
-      return { error: '这一步正在跑（进度见「详细信息」里的日志），别重复点；它跑完自己会往下走' };
-    }
-    // 用户在详情页显式换了识别模型：落到本稿 modelId，续跑就用新模型（不静默换，只认显式选择）
-    if (modelId) {
-      const m = modelById(modelId);
-      if (!m) return { error: '未知模型' };
-      if (!draftAllowedOf(m)) return { error: '「' + m.name + '」只能用于重新识别，不能创建初稿' };
-      if (meta.draft.modelId !== m.id) { meta.draft.modelId = m.id; touchMeta(meta); }
-    }
-    const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
-    const wordLevel = !!meta.draft.wordLevel;
-    const wavOk = fs.existsSync(path.join(projDir(id), 'audio.wav'));
-    const draftModel = modelById(meta.draft.modelId);
-    if (hasAsr && draftModel?.engine === 'vibevoice' && !meta.subtitle) {
-      draftJobs.add(id);
-      safeDraftStep(id, () => continueDraftAfterAsr(id, false));
-      return { ok: true, from: 'subtitle' };
-    }
-    // 先做校验再计数：配置不全、点了也不会真正跑的情况，不该消耗重试次数
-    const needsReseg = !meta.draft.resegDone;
-    if (hasAsr && !llmReady(translateCfgFor(id))) {
-      return { error: '还没配置 LLM（语义分句和翻译都要用）：在右上角「设置」里填接口地址、API Key 和模型名' };
-    }
-    draftJobs.delete(id);
-    pendingAsr.delete(id);
-    // 统计用户手动续跑的次数：满 SKIP_AFTER_RETRIES 次仍不成功就放开「跳过此步」
-    meta.draft.retries = (meta.draft.retries || 0) + 1;
-    writeMeta(meta);
-
-    if (hasAsr) {
-      // 语义分句还欠着时，从已保存的识别结果继续。
-      if (needsReseg) {
-        // ★ 必须登记到 draftJobs：metaView 靠它区分"真在跑"和"服务重启被中断"。
-        //   漏登记时每批都在正常跑，界面却显示 ✕「服务已重启，处理被中断」→ 用户以为点不动（实测踩过）。
-        draftJobs.add(id);
-        setDraft(id, { status: 'running', stage: STAGE.reseg, progress: 76, message: '重试语义分句…', error: null, failedStage: '' });
-        safeDraftStep(id, async () => {
-          if (draftModel?.requiresAlignment) {
-            setDraft(id, { align: true, wordLevel: true });
-            if (!asrHasAlignedSegments(id)) {
-              setDraft(id, { stage: STAGE.asr, message: '正在对齐逐词时间…' });
-              if (!(await draftAlignerReady(draftModel))) throw new Error(draftAlignerMissingHint(draftModel));
-              await alignDraftAsrJson(id, true);
-            }
-          }
-          await runDraftReseg(id);
-          return continueDraftAfterAsr(id, wordLevel || !!draftModel?.requiresAlignment);
-        });
-        return { ok: true, from: 'reseg' };
+function agentImport(id, data = {}) {
+  assertProjectWritable(id);
+  if (draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)) {
+    throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再回填'), { statusCode: 409 });
+  }
+  const meta = readMeta(id);
+  if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+  const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
+  let stage = data.stage || 'auto';
+  if (stage === 'auto') {
+    if (hasAsr && !(meta.draft && meta.draft.resegDone)) stage = 'reseg';
+    else stage = 'translate';
+  }
+  if (stage === 'reseg') {
+    if (typeof data.content === 'string' && !data.items && !data.batches) {
+      const single = manualImport(id, 'reseg', data.content);
+      if (data.finalize && single.done) {
+        return { ...single, finalized: agentFinalizeReseg(id, { skipTranslate: !!data.skipTranslate }) };
       }
-      setDraft(id, { status: 'running', stage: STAGE.translate, progress: 86, message: '准备重试翻译…', error: null });
-      Promise.resolve(startTranslate(id)).catch(e => finishDraft(id, e));
-      return { ok: true, from: 'translate' };
+      return single;
     }
-    if (wavOk) {
-      try { fs.unlinkSync(path.join(projDir(id), 'draft.log')); } catch {}
-      setDraft(id, { status: 'running', stage: STAGE.asr, progress: 28, message: '重新识别语音…', error: null, failedStage: '' });
-      safeDraftStep(id, () => startDraftAsr(id, wordLevel, !!(meta.draft && meta.draft.align)));
-      return { ok: true, from: 'asr' };
-    }
-    const input = projectAudioInput(meta) || (meta.video?.path && fs.existsSync(meta.video.path) ? meta.video.path : '');
-    if (!input && meta.draft.fetch?.url) {
-      draftJobs.add(id);
-      const isAudioOnly = !!meta.draft.fetch.audioOnly;
-      setDraft(id, {
-        status: 'running', stage: FETCH_STAGE, progress: 1,
-        message: isAudioOnly ? '准备重新下载音频…' : '准备下载…',
-        error: null, failedStage: '',
-      });
-      safeDraftStep(id, () => startFetchJob(id, { ...meta.draft.fetch, wordLevel, align: meta.draft.align }));
-      return { ok: true, from: 'fetch' };
-    }
-    if (!input) return { error: '找不到用于识别的本地音频或视频' };
-    pendingAsr.set(id, { wordLevel, align: !!(meta.draft && meta.draft.align) });
-    setDraft(id, { status: 'running', stage: STAGE.extract, progress: 3, message: '重新提取音频与波形…', error: null, failedStage: '' });
-    startPrepare(id, input, (meta.audio && meta.audio.mode) || 'raw');
-    return { ok: true, from: 'extract' };
-  }
-
-  /* ═══════════ Agent 模式（自动化发现 / 暂停正在处理的任务 / 批量导出与回填）═══════════
-   * 不影响普通用户界面与既有流程；供本机外部 Agent 走捷径接管分句与翻译。 */
-  function agentIsRunning(id) {
-    return draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)
-      || draftChunkPosts.has(id) || draftProcs.has(id) || projProcs.has(id)
-      || [realignJobs, diarizeJobs, rerecogJobs].some(m => m.get(id)?.status === 'running');
-  }
-
-  function agentProjectSummary(meta) {
-    const id = meta.id;
-    const pDir = projDir(id);
-    const hasAsr = fs.existsSync(path.join(pDir, 'asr.json'));
-    const hasSubtitle = !!(meta.subtitle && meta.subtitle.file && safeProjectFile(id, meta.subtitle.file)
-      && fs.existsSync(safeProjectFile(id, meta.subtitle.file)));
-    const hasResegCk = fs.existsSync(path.join(pDir, 'reseg.json'));
-    const hasResegChunksCk = fs.existsSync(path.join(pDir, 'reseg-chunks.json'));
-    const hasTranslationCk = fs.existsSync(path.join(pDir, 'translation.json'));
-    const d = (metaView(meta) || {}).draft || null;
-    const summary = {
-      id, name: meta.name || id, modifiedAt: meta.modifiedAt || '',
-      isRunning: agentIsRunning(id),
-      format: meta.format || (hasSubtitle ? (/\.srt$/i.test(meta.subtitle.file) ? 'srt' : 'ass') : null),
-      draft: d ? {
-        status: d.status, stage: d.stage, failedStage: d.failedStage || '',
-        progress: d.progress || 0, message: d.message || '', error: d.error || null,
-        resegDone: !!d.resegDone, translated: !!d.translated, needTranslate: !!d.needTranslate,
-        pendingTranslate: d.pendingTranslate || 0, lines: d.lines || 0, words: d.words || 0,
-        extremeReseg: !!d.extremeReseg, modelId: d.modelId || '',
-      } : null,
-      files: { asr: hasAsr, subtitle: hasSubtitle, reseg: hasResegCk, resegChunks: hasResegChunksCk, translation: hasTranslationCk },
-    };
-    return summary;
-  }
-
-  function agentListProjects() {
-    let entries = [];
-    try { entries = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch { return []; }
-    const out = [];
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      const meta = readMeta(ent.name);
-      if (!meta) continue;
-      out.push(agentProjectSummary(meta));
-    }
-    out.sort((a, b) => String(b.modifiedAt).localeCompare(String(a.modifiedAt)));
-    return out;
-  }
-
-  function agentProjectStatus(id) {
-    const meta = readMeta(id);
-    if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
-    const base = agentProjectSummary(meta);
-    let reseg = null;
-    if (base.files.asr) {
-      try {
-        const st = manualResegState(id);
-        const doneBatches = st.usable.filter(Boolean).length;
-        const todoIndices = [];
-        st.usable.forEach((u, i) => { if (!u) todoIndices.push(i); });
-        reseg = {
-          totalWords: st.words.length, totalBatches: st.batches.length,
-          doneBatches, remainingBatches: todoIndices.length,
-          todoIndices, sig: st.sig, extreme: st.extreme,
-        };
-      } catch (e) { reseg = { error: String((e && e.message) || e) }; }
-    }
-    let resegChunks = null;
-    if (base.files.resegChunks) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(path.join(projDir(id), 'reseg-chunks.json'), 'utf8'));
-        const chunks = {};
-        for (const [k, v] of Object.entries(raw || {})) {
-          chunks[k] = {
-            words: v?.words || 0,
-            doneBatches: v?.batches ? Object.keys(v.batches).length : 0,
-            totalBatches: v?.total || 0,
-          };
-        }
-        resegChunks = chunks;
-      } catch {}
-    }
-    let translate = null;
-    if (base.files.subtitle || base.files.asr) {
-      try {
-        const st = manualTranslateState(id);
-        translate = {
-          totalLines: st.n, doneLines: st.n - st.todo.length,
-          remainingLines: st.todo.length, todoCount: st.todo.length,
-          batchSize: transBatchSize(st.cfg), totalBatches: st.jobs.length,
-          contextRows: llmText.clampContextRows(st.cfg.contextRows),
-          sourceKey: st.source.sourceKey,
-        };
-      } catch (e) { translate = { error: String((e && e.message) || e) }; }
-    }
-    let recentLog = [];
-    try {
-      const lines = fs.readFileSync(draftLogFile(id), 'utf8').split(/\r?\n/).filter(Boolean);
-      recentLog = lines.slice(-50);
-    } catch {}
-    return {
-      ...base,
-      active: {
-        draftJob: draftJobs.has(id),
-        pendingAsr: pendingAsr.has(id),
-        prepareJob: prepareJobs.has(id),
-        chunkPost: draftChunkPosts.has(id),
-        draftProc: draftProcs.has(id),
-        projProc: projProcs.has(id),
-        draftAbort: draftAborts.has(id),
-      },
-      reseg,
-      resegChunks,
-      translate,
-      recentLog,
-    };
-  }
-
-  function agentStopProject(id) {
-    assertProjectWritable(id);
-    const meta0 = readMeta(id);
-    if (!meta0) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
-    const wasRunning = agentIsRunning(id);
-    agentStoppedIds.add(id);
-
-    let savedAsrFromChunks = false;
-    const chunkPost = draftChunkPosts.get(id);
-    if (chunkPost) {
-      const outJson = path.join(projDir(id), 'asr.json');
-      const raw = asrChunks.mergeChunkSegments(chunkPost.rawParts || []);
-      if (chunkPost.waitingForPost && raw.length && !fs.existsSync(outJson)) {
-        try {
-          const terms = asrTerms().terms;
-          if (terms.length) {
-            const n0 = glossaryRepair.repairSegments(raw, terms);
-            if (n0) pushDraftLog(id, `[${logTime()}] [术语] 按术语表修正 ${n0} 个词`);
-          }
-          if (asrConfidenceFor(meta0) === 'off') stripConfidence(raw);
-          fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: raw }));
-          fs.renameSync(outJson + '.tmp', outJson);
-          savedAsrFromChunks = true;
-          pushDraftLog(id, `[${logTime()}] [Agent模式] 已保存分片识别结果（${raw.length} 句），跳过外部 LLM 后处理`);
-        } catch {}
-      }
-    }
-
-    const rj = rerecogJobs.get(id);
-    if (rj && rj.status === 'running') {
-      Object.assign(rj, { status: 'error', error: '已由 Agent 模式停止', message: '已停止', finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-    }
-    const dj = diarizeJobs.get(id);
-    if (dj && dj.status === 'running') {
-      Object.assign(dj, { status: 'error', canceled: true, error: '已由 Agent 模式停止', message: '已停止', finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-    }
-    const aj = realignJobs.get(id);
-    if (aj && aj.status === 'running') {
-      aj.canceled = true;
-      Object.assign(aj, { status: 'error', error: '已由 Agent 模式停止', message: '已停止', finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-    }
-
-    killDraftProc(id);
-    killProjProcs(id);
-    releaseDraftAsrSlot(id);
-    pendingAsr.delete(id);
-    draftJobs.delete(id);
-
-    const meta = readMeta(id);
-    if (meta && meta.draft) {
-      const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
-      const hasSub = !!(meta.subtitle && meta.subtitle.file && safeProjectFile(id, meta.subtitle.file)
-        && fs.existsSync(safeProjectFile(id, meta.subtitle.file)));
-      const now = new Date().toISOString();
-      if (hasAsr && !meta.draft.resegDone) {
-        meta.draft = Object.assign({}, meta.draft, {
-          status: 'error', stage: STAGE.reseg, failedStage: STAGE.reseg,
-          progress: Math.max(76, Number(meta.draft.progress) || 76),
-          error: '已由 Agent 模式停止，等待分句回填',
-          message: '已由 Agent 模式停止，保留已有断点',
-          finishedAt: now,
-        });
-      } else if (meta.draft.resegDone || hasSub) {
-        let pendingTranslate = meta.draft.pendingTranslate || 0;
-        let totalLines = meta.draft.lines || 0;
-        try {
-          const st = manualTranslateState(id);
-          pendingTranslate = st.todo.length;
-          totalLines = st.n;
-        } catch {}
-        meta.draft = Object.assign({}, meta.draft, {
-          status: 'paused', stage: STAGE.translate, failedStage: '',
-          progress: 86, error: null,
-          translated: pendingTranslate === 0 && totalLines > 0,
-          needTranslate: pendingTranslate > 0,
-          pendingTranslate, retryable: pendingTranslate > 0, lines: totalLines,
-          message: pendingTranslate > 0 ? '已由 Agent 模式暂停，等待翻译回填' : '初稿已完成',
-          finishedAt: now,
-        });
-      } else {
-        meta.draft = Object.assign({}, meta.draft, {
-          status: 'error', failedStage: meta.draft.stage || '',
-          error: '已由 Agent 模式停止',
-          message: '已由 Agent 模式停止',
-          finishedAt: now,
-        });
-      }
-      touchMeta(meta);
-    }
-    pushDraftLog(id, `[${logTime()}] [Agent模式] 已停止运行中的任务（保留已完成断点）`);
-    return { ok: true, wasRunning, savedAsrFromChunks, status: agentProjectStatus(id) };
-  }
-
-  function agentExport(id, opts = {}) {
-    if (draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)) {
-      throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再导出'), { statusCode: 409 });
-    }
-    const meta = readMeta(id);
-    if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
-    const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
-    let stage = opts.stage || 'auto';
-    if (stage === 'auto') {
-      if (hasAsr && !(meta.draft && meta.draft.resegDone)) stage = 'reseg';
-      else stage = 'translate';
-    }
-    if (stage === 'reseg') {
-      const st = manualResegState(id);
-      if (st.words.length < 8) return { ok: true, done: true, stage: 'reseg', reason: '词数太少，无需语义分句', totalBatches: 0, remainingBatches: 0, batches: [] };
-      const filterSet = Array.isArray(opts.batchIndices) ? new Set(opts.batchIndices.map(Number)) : null;
-      const includeWords = opts.includeWords !== false;
-      const batches = [];
-      let remainingBatches = 0;
-      for (let b = 0; b < st.batches.length; b++) {
-        if (st.usable[b]) continue;
-        remainingBatches++;
-        if (filterSet && !filterSet.has(b)) continue;
-        const [lo, hi] = st.batches[b];
-        const user = resegMod.buildResegUserMessage(st.words, lo, hi);
-        const ctx = hi < st.words.length
-          ? st.words.slice(hi, hi + resegMod.RESEG_CONTEXT_WORDS)
-              .map(w => String((w && w.word) || '') + ((w && w.asrPunct) || '')).join(' ').trim()
-          : '';
-        batches.push({
-          batchIndex: b, lo, hi, count: hi - lo,
-          text: st.words.slice(lo, hi).map(w => w.word).join(' '),
-          ...(includeWords ? { words: st.words.slice(lo, hi).map((w, k) => ({ idx: lo + k, word: w.word })) } : {}),
-          context: ctx, user,
-        });
-      }
-      if (!remainingBatches) {
-        return { ok: true, done: true, stage: 'reseg', totalWords: st.words.length, totalBatches: st.batches.length, doneBatches: st.batches.length, remainingBatches: 0, sig: st.sig, extreme: st.extreme, batches: [] };
-      }
-      const system = st.prompt + (!st.prompt.includes('Context') ? ' ' + resegMod.RESEG_CONTEXT_RULES : '');
-      return {
-        ok: true, done: false, stage: 'reseg',
-        totalWords: st.words.length, totalBatches: st.batches.length,
-        doneBatches: st.batches.length - remainingBatches, remainingBatches,
-        sig: st.sig, extreme: st.extreme, system, batches,
-      };
-    }
-    if (stage !== 'translate') throw Object.assign(new Error('未知阶段: ' + stage), { statusCode: 400 });
-    const st = manualTranslateState(id);
-    if (!st.todo.length) {
-      return { ok: true, done: true, stage: 'translate', totalLines: st.n, doneLines: st.n, remainingLines: 0, totalBatches: 0, batches: [] };
-    }
-    const filterSet = Array.isArray(opts.batchIndices) ? new Set(opts.batchIndices.map(Number)) : null;
-    const batches = [];
-    for (let bi = 0; bi < st.jobs.length; bi++) {
-      if (filterSet && !filterSet.has(bi)) continue;
-      const idxs = st.jobs[bi].idxs;
-      const texts = idxs.map(i => st.segs[i].text);
-      const refs = llmText.translationRefs(st.segs, idxs[0], st.cfg.contextRows, st.lines);
-      const multi = texts.length > 1;
-      batches.push({
-        batchIndex: bi, idxs, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1, count: texts.length,
-        lines: idxs.map(i => ({ id: i + 1, index: i, text: st.segs[i].text })),
-        refs: refs || [],
-        user: llmText.buildTranslateUserMessage(texts, refs, multi),
-      });
-    }
-    return {
-      ok: true, done: false, stage: 'translate',
-      totalLines: st.n, doneLines: st.n - st.todo.length, remainingLines: st.todo.length,
-      batchSize: transBatchSize(st.cfg), contextRows: llmText.clampContextRows(st.cfg.contextRows),
-      totalBatches: st.jobs.length, sourceKey: st.source.sourceKey,
-      system: systemPromptWithGlossary(st.cfg, false, st.n > 1),
-      batches,
-    };
-  }
-
-  function agentFinalizeReseg(id, opts = {}) {
-    assertProjectWritable(id);
-    if (draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)) {
-      throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再收尾'), { statusCode: 409 });
-    }
-    const meta = readMeta(id);
-    if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
-    const p = path.join(projDir(id), 'asr.json');
-    if (!fs.existsSync(p)) throw Object.assign(new Error('缺少 asr.json，无法完成分句收尾'), { statusCode: 400 });
     const st = manualResegState(id);
-    const remainingBatches = st.usable.filter(u => !u).length;
-    if (remainingBatches > 0) {
-      const todoIndices = [];
-      st.usable.forEach((u, i) => { if (!u) todoIndices.push(i); });
-      throw Object.assign(new Error(`语义分句尚未全部完成，还剩 ${remainingBatches} 批`), { statusCode: 400, remainingBatches, todoIndices });
-    }
-    agentStoppedIds.delete(id);
-    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
-    const before = (data.segments || []).length;
-    let segs2;
-    if (st.words.length < 8) {
-      segs2 = st.extreme && st.words.length
-        ? resegMod.groupsToSegments(resegMod.groupResegWords(resegMod.applyPunct(st.words, [], true), { extreme: true, splitOnComma: resegSplitOnComma() }))
-        : (data.segments || []);
-    } else {
-      const allPairs = [];
-      for (let i = 0; i < st.batches.length; i++) allPairs.push(...st.done[i]);
-      resegMod.applyPunct(st.words, allPairs, st.extreme);
-      const groups = resegMod.groupResegWords(st.words, { extreme: st.extreme, splitOnComma: resegSplitOnComma() });
-      segs2 = resegMod.groupsToSegments(st.extreme ? groups : resegMod.mergeTinyFrags(groups));
-    }
-    const carried = carryConfidence(data.segments, segs2);
-    data.segments = segs2;
-    fs.writeFileSync(p + '.tmp', JSON.stringify(data));
-    fs.renameSync(p + '.tmp', p);
-    const m2 = readMeta(id);
-    if (m2 && m2.draft) { m2.draft.resegDone = true; writeMeta(m2); }
-    pushDraftLog(id, `[${logTime()}] [Agent模式] 语义分句完成：${before} 行 → ${segs2.length} 行（置信度迁移 ${carried} 行）`);
-    const wordLevel = !!(m2 && m2.draft && m2.draft.wordLevel);
-    continueDraftAfterAsr(id, wordLevel, { deferTranslate: true, skipTranslate: !!opts.skipTranslate });
-    return { ok: true, beforeLines: before, lines: segs2.length, carriedConfidence: carried, status: agentProjectStatus(id) };
-  }
-
-  function agentImport(id, data = {}) {
-    assertProjectWritable(id);
-    if (draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id)) {
-      throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再回填'), { statusCode: 409 });
-    }
-    const meta = readMeta(id);
-    if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
-    const hasAsr = fs.existsSync(path.join(projDir(id), 'asr.json'));
-    let stage = data.stage || 'auto';
-    if (stage === 'auto') {
-      if (hasAsr && !(meta.draft && meta.draft.resegDone)) stage = 'reseg';
-      else stage = 'translate';
-    }
-    if (stage === 'reseg') {
-      if (typeof data.content === 'string' && !data.items && !data.batches) {
-        const single = manualImport(id, 'reseg', data.content);
-        if (data.finalize && single.done) {
-          return { ...single, finalized: agentFinalizeReseg(id, { skipTranslate: !!data.skipTranslate }) };
-        }
-        return single;
-      }
-      const st = manualResegState(id);
-      const entries = [];
-      if (Array.isArray(data.items)) {
-        for (const it of data.items) {
-          if (it && Number.isInteger(Number(it.batchIndex))) entries.push({ batchIndex: Number(it.batchIndex), text: it.text, pairs: it.pairs });
-        }
-      } else if (data.batches && typeof data.batches === 'object') {
-        for (const [k, v] of Object.entries(data.batches)) {
-          const b = Number(k);
-          if (Array.isArray(v)) entries.push({ batchIndex: b, pairs: v });
-          else entries.push({ batchIndex: b, text: String(v == null ? '' : v) });
-        }
-      }
-      if (!entries.length) throw Object.assign(new Error('缺少分句回填数据（items / batches / content）'), { statusCode: 400 });
-
-      const parsed = new Map();
-      const failed = [];
-      for (const ent of entries) {
-        const b = ent.batchIndex;
-        if (!Number.isInteger(b) || b < 0 || b >= st.batches.length) {
-          failed.push({ batchIndex: b, error: '批号越界' });
-          continue;
-        }
-        const [lo, hi] = st.batches[b];
-        let pairs = null;
-        let mismatch = null;
-        if (Array.isArray(ent.pairs)) {
-          const validPairs = ent.pairs.every(p => Array.isArray(p) && Number.isInteger(p[0]) && p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
-          if (!validPairs || !ent.pairs.length) {
-            failed.push({ batchIndex: b, error: '标点对格式或范围不合法' });
-            continue;
-          }
-          pairs = ent.pairs;
-        } else {
-          const text = String(ent.text == null ? '' : ent.text);
-          if (!text.trim()) {
-            failed.push({ batchIndex: b, error: '内容为空' });
-            continue;
-          }
-          const exact = resegMod.parsePunctCore(text, st.words, lo, hi, st.marks);
-          mismatch = exact.mismatch;
-          pairs = exact.pairs
-            || (resegMod.parsePunctReply(text, st.words.length, st.marks) || []).filter(([i]) => i >= lo && i < hi);
-        }
-        if (!pairs || !pairs.length) {
-          const detail = mismatch && mismatch.expected
-            ? `（第 ${mismatch.index} 词应为「${mismatch.expected}」，收到「${String(mismatch.token || '无').slice(0, 40)}」）`
-            : '';
-          failed.push({ batchIndex: b, error: '未解析到本批可用的标点' + detail });
-          continue;
-        }
-        let clean = pairs.filter(p => p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
-        if (!clean.length) {
-          failed.push({ batchIndex: b, error: '解析到的标点都不在本批范围内' });
-          continue;
-        }
-        if (!st.extreme && !llmText.punctPairsSane(clean, hi - lo)) {
-          const only = clean.filter(p => p[1] !== ',');
-          if (only.length && llmText.punctPairsSane(only, hi - lo)) clean = only;
-          else {
-            failed.push({ batchIndex: b, error: `标点密度异常（${clean.length} 个标点 / ${hi - lo} 词）` });
-            continue;
-          }
-        }
-        parsed.set(b, clean);
-      }
-
-      if (data.atomic && failed.length) {
-        return { ok: false, stage: 'reseg', importedCount: 0, totalBatches: st.batches.length, doneBatches: st.usable.filter(Boolean).length, remainingBatches: st.usable.filter(u => !u).length, done: false, failed };
-      }
-
-      if (parsed.size) {
-        const ck = (st.ck && st.ck.sig === st.sig && st.ck.words === st.words.length) ? st.ck : { batches: {} };
-        ck.words = st.words.length; ck.sig = st.sig; ck.batches = ck.batches || {};
-        for (const [b, clean] of parsed.entries()) ck.batches[String(b)] = clean;
-        ck.total = st.batches.length;
-        ck.updatedAt = new Date().toISOString();
-        ck.model = String(data.model || ck.model || 'agent-mode');
-        const ckPath = path.join(projDir(id), 'reseg.json');
-        fs.writeFileSync(ckPath + '.tmp', JSON.stringify(ck));
-        fs.renameSync(ckPath + '.tmp', ckPath);
-      }
-
-      const stAfter = manualResegState(id);
-      const doneBatches = stAfter.usable.filter(Boolean).length;
-      const remainingBatches = stAfter.batches.length - doneBatches;
-      if (parsed.size) {
-        pushDraftLog(id, `[${logTime()}] [Agent模式] 语义分句批量回填：本次 ${parsed.size} 批，累计 ${doneBatches}/${stAfter.batches.length} 批`);
-      }
-      const res = {
-        ok: failed.length === 0, stage: 'reseg', importedCount: parsed.size,
-        totalBatches: stAfter.batches.length, doneBatches, remainingBatches,
-        done: remainingBatches === 0, failed,
-      };
-      if (data.finalize && remainingBatches === 0 && failed.length === 0) {
-        res.finalized = agentFinalizeReseg(id, { skipTranslate: !!data.skipTranslate });
-      }
-      return res;
-    }
-
-    if (stage !== 'translate') throw Object.assign(new Error('未知阶段: ' + stage), { statusCode: 400 });
-    if (typeof data.content === 'string' && !data.items && !data.lines && !data.batches) {
-      return manualImport(id, 'translate', data.content);
-    }
-    const st = manualTranslateState(id);
-    if (!st.todo.length) {
-      return { ok: true, stage: 'translate', importedCount: 0, totalLines: st.n, doneLines: st.n, remainingLines: 0, done: true };
-    }
-
-    let importedCount = 0;
-    const failed = [];
+    const entries = [];
     if (Array.isArray(data.items)) {
       for (const it of data.items) {
-        const lineId = Number(it && it.id);
-        const gi = Number.isInteger(lineId) ? lineId - 1 : Number(it && it.index);
-        if (!Number.isInteger(gi) || gi < 0 || gi >= st.n) {
-          failed.push({ id: it?.id, error: '行号越界' });
-          continue;
-        }
-        if (it.source != null && String(it.source).trim() !== String(st.segs[gi].text || '').trim()) {
-          failed.push({ id: lineId || gi + 1, error: '原文不匹配' });
-          continue;
-        }
-        const zh = String(it.translation == null ? (it.zh == null ? '' : it.zh) : it.translation).trim();
-        if (!zh) {
-          failed.push({ id: lineId || gi + 1, error: '译文为空' });
-          continue;
-        }
-        if (st.lines[gi] !== zh) importedCount++;
-        st.lines[gi] = zh;
+        if (it && Number.isInteger(Number(it.batchIndex))) entries.push({ batchIndex: Number(it.batchIndex), text: it.text, pairs: it.pairs });
       }
-    } else if (Array.isArray(data.lines)) {
-      if (Array.isArray(data.idxs) && data.idxs.length === data.lines.length) {
-        data.idxs.forEach((gi, k) => {
-          if (Number.isInteger(gi) && gi >= 0 && gi < st.n) {
-            const zh = String(data.lines[k] == null ? '' : data.lines[k]).trim();
-            if (zh) { st.lines[gi] = zh; importedCount++; }
-          }
-        });
-      } else if (data.lines.length === st.n) {
-        data.lines.forEach((v, gi) => {
-          const zh = String(v == null ? '' : v).trim();
-          if (zh) { st.lines[gi] = zh; importedCount++; }
-        });
+    } else if (data.batches && typeof data.batches === 'object') {
+      for (const [k, v] of Object.entries(data.batches)) {
+        const b = Number(k);
+        if (Array.isArray(v)) entries.push({ batchIndex: b, pairs: v });
+        else entries.push({ batchIndex: b, text: String(v == null ? '' : v) });
+      }
+    }
+    if (!entries.length) throw Object.assign(new Error('缺少分句回填数据（items / batches / content）'), { statusCode: 400 });
+
+    const parsed = new Map();
+    const failed = [];
+    for (const ent of entries) {
+      const b = ent.batchIndex;
+      if (!Number.isInteger(b) || b < 0 || b >= st.batches.length) {
+        failed.push({ batchIndex: b, error: '批号越界' });
+        continue;
+      }
+      const [lo, hi] = st.batches[b];
+      let pairs = null;
+      let mismatch = null;
+      if (Array.isArray(ent.pairs)) {
+        const validPairs = ent.pairs.every(p => Array.isArray(p) && Number.isInteger(p[0]) && p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
+        if (!validPairs || !ent.pairs.length) {
+          failed.push({ batchIndex: b, error: '标点对格式或范围不合法' });
+          continue;
+        }
+        pairs = ent.pairs;
       } else {
-        throw Object.assign(new Error(`译文数组长度（${data.lines.length}）与总行数（${st.n}）不一致`), { statusCode: 400 });
+        const text = String(ent.text == null ? '' : ent.text);
+        if (!text.trim()) {
+          failed.push({ batchIndex: b, error: '内容为空' });
+          continue;
+        }
+        const exact = resegMod.parsePunctCore(text, st.words, lo, hi, st.marks);
+        mismatch = exact.mismatch;
+        pairs = exact.pairs
+          || (resegMod.parsePunctReply(text, st.words.length, st.marks) || []).filter(([i]) => i >= lo && i < hi);
       }
-    } else if (data.lines && typeof data.lines === 'object') {
-      for (const [k, v] of Object.entries(data.lines)) {
-        const gi = Number(k);
-        if (!Number.isInteger(gi) || gi < 0 || gi >= st.n) {
-          failed.push({ index: k, error: '行号越界' });
-          continue;
-        }
-        const zh = String(v == null ? '' : v).trim();
-        if (!zh) {
-          failed.push({ index: gi, error: '译文为空' });
-          continue;
-        }
-        st.lines[gi] = zh;
-        importedCount++;
+      if (!pairs || !pairs.length) {
+        const detail = mismatch && mismatch.expected
+          ? `（第 ${mismatch.index} 词应为「${mismatch.expected}」，收到「${String(mismatch.token || '无').slice(0, 40)}」）`
+          : '';
+        failed.push({ batchIndex: b, error: '未解析到本批可用的标点' + detail });
+        continue;
       }
-    } else if (Array.isArray(data.batches)) {
-      for (const b of data.batches) {
-        const idxs = Array.isArray(b?.idxs) ? b.idxs
-          : (Number.isInteger(Number(b?.batchIndex)) && st.jobs[Number(b.batchIndex)] ? st.jobs[Number(b.batchIndex)].idxs : null);
-        if (!idxs || !idxs.length) {
-          failed.push({ batchIndex: b?.batchIndex, error: '找不到批索引或行列表' });
-          continue;
-        }
-        const texts = idxs.map(i => st.segs[i].text);
-        const reply = typeof b.reply === 'string' ? b.reply : (typeof b.content === 'string' ? b.content : JSON.stringify(b.items || b.translations || []));
-        const arr = parseTranslationReply(reply, texts);
-        if (!arr) {
-          failed.push({ batchIndex: b?.batchIndex, error: '译文未通过逐行对应校验' });
-          continue;
-        }
-        idxs.forEach((gi, k) => {
-          const zh = String(arr[k] == null ? '' : arr[k]).trim();
-          if (zh) { st.lines[gi] = zh; importedCount++; }
-        });
+      let clean = pairs.filter(p => p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
+      if (!clean.length) {
+        failed.push({ batchIndex: b, error: '解析到的标点都不在本批范围内' });
+        continue;
       }
-    } else {
-      throw Object.assign(new Error('缺少翻译回填数据（items / lines / batches / content）'), { statusCode: 400 });
+      if (!st.extreme && !llmText.punctPairsSane(clean, hi - lo)) {
+        const only = clean.filter(p => p[1] !== ',');
+        if (only.length && llmText.punctPairsSane(only, hi - lo)) clean = only;
+        else {
+          failed.push({ batchIndex: b, error: `标点密度异常（${clean.length} 个标点 / ${hi - lo} 词）` });
+          continue;
+        }
+      }
+      parsed.set(b, clean);
     }
 
     if (data.atomic && failed.length) {
-      return { ok: false, stage: 'translate', importedCount: 0, totalLines: st.n, doneLines: st.n - st.todo.length, remainingLines: st.todo.length, done: false, failed };
+      return { ok: false, stage: 'reseg', importedCount: 0, totalBatches: st.batches.length, doneBatches: st.usable.filter(Boolean).length, remainingBatches: st.usable.filter(u => !u).length, done: false, failed };
     }
 
-    if (importedCount > 0) {
-      saveTranslations(id, String(data.model || st.cfg.model || 'agent-mode'), st.lines, st.source.sourceKey);
+    if (parsed.size) {
+      const ck = (st.ck && st.ck.sig === st.sig && st.ck.words === st.words.length) ? st.ck : { batches: {} };
+      ck.words = st.words.length; ck.sig = st.sig; ck.batches = ck.batches || {};
+      for (const [b, clean] of parsed.entries()) ck.batches[String(b)] = clean;
+      ck.total = st.batches.length;
+      ck.updatedAt = new Date().toISOString();
+      ck.model = String(data.model || ck.model || 'agent-mode');
+      const ckPath = path.join(projDir(id), 'reseg.json');
+      fs.writeFileSync(ckPath + '.tmp', JSON.stringify(ck));
+      fs.renameSync(ckPath + '.tmp', ckPath);
     }
-    const remainingLines = st.lines.filter(x => !x).length;
-    const doneLines = st.n - remainingLines;
-    if (importedCount > 0) {
-      pushDraftLog(id, `[${logTime()}] [Agent模式] 翻译批量回填：本次 ${importedCount} 行，累计 ${doneLines}/${st.n} 行`);
+
+    const stAfter = manualResegState(id);
+    const doneBatches = stAfter.usable.filter(Boolean).length;
+    const remainingBatches = stAfter.batches.length - doneBatches;
+    if (parsed.size) {
+      pushDraftLog(id, `[${logTime()}] [Agent模式] 语义分句批量回填：本次 ${parsed.size} 批，累计 ${doneBatches}/${stAfter.batches.length} 批`);
     }
-    if (remainingLines === 0 && failed.length === 0 && data.finalize !== false) {
-      agentStoppedIds.delete(id);
-      finishTranslate(id, st.segs, st.lines, st.source);
-      return { ok: true, stage: 'translate', importedCount, totalLines: st.n, doneLines, remainingLines: 0, done: true, finalized: true, failed };
+    const res = {
+      ok: failed.length === 0, stage: 'reseg', importedCount: parsed.size,
+      totalBatches: stAfter.batches.length, doneBatches, remainingBatches,
+      done: remainingBatches === 0, failed,
+    };
+    if (data.finalize && remainingBatches === 0 && failed.length === 0) {
+      res.finalized = agentFinalizeReseg(id, { skipTranslate: !!data.skipTranslate });
     }
-    if (importedCount > 0) {
-      agentStoppedIds.delete(id);
-      setDraft(id, {
-        status: 'paused', stage: STAGE.translate, progress: 86, translated: false, needTranslate: true,
-        pendingTranslate: remainingLines, retryable: true, lines: st.n,
-        message: `翻译完成 ${doneLines}/${st.n} 行，还有 ${remainingLines} 行未翻`,
+    return res;
+  }
+
+  if (stage !== 'translate') throw Object.assign(new Error('未知阶段: ' + stage), { statusCode: 400 });
+  if (typeof data.content === 'string' && !data.items && !data.lines && !data.batches) {
+    return manualImport(id, 'translate', data.content);
+  }
+  const st = manualTranslateState(id);
+  if (!st.todo.length) {
+    return { ok: true, stage: 'translate', importedCount: 0, totalLines: st.n, doneLines: st.n, remainingLines: 0, done: true };
+  }
+
+  let importedCount = 0;
+  const failed = [];
+  if (Array.isArray(data.items)) {
+    for (const it of data.items) {
+      const lineId = Number(it && it.id);
+      const gi = Number.isInteger(lineId) ? lineId - 1 : Number(it && it.index);
+      if (!Number.isInteger(gi) || gi < 0 || gi >= st.n) {
+        failed.push({ id: it?.id, error: '行号越界' });
+        continue;
+      }
+      if (it.source != null && String(it.source).trim() !== String(st.segs[gi].text || '').trim()) {
+        failed.push({ id: lineId || gi + 1, error: '原文不匹配' });
+        continue;
+      }
+      const zh = String(it.translation == null ? (it.zh == null ? '' : it.zh) : it.translation).trim();
+      if (!zh) {
+        failed.push({ id: lineId || gi + 1, error: '译文为空' });
+        continue;
+      }
+      if (st.lines[gi] !== zh) importedCount++;
+      st.lines[gi] = zh;
+    }
+  } else if (Array.isArray(data.lines)) {
+    if (Array.isArray(data.idxs) && data.idxs.length === data.lines.length) {
+      data.idxs.forEach((gi, k) => {
+        if (Number.isInteger(gi) && gi >= 0 && gi < st.n) {
+          const zh = String(data.lines[k] == null ? '' : data.lines[k]).trim();
+          if (zh) { st.lines[gi] = zh; importedCount++; }
+        }
+      });
+    } else if (data.lines.length === st.n) {
+      data.lines.forEach((v, gi) => {
+        const zh = String(v == null ? '' : v).trim();
+        if (zh) { st.lines[gi] = zh; importedCount++; }
+      });
+    } else {
+      throw Object.assign(new Error(`译文数组长度（${data.lines.length}）与总行数（${st.n}）不一致`), { statusCode: 400 });
+    }
+  } else if (data.lines && typeof data.lines === 'object') {
+    for (const [k, v] of Object.entries(data.lines)) {
+      const gi = Number(k);
+      if (!Number.isInteger(gi) || gi < 0 || gi >= st.n) {
+        failed.push({ index: k, error: '行号越界' });
+        continue;
+      }
+      const zh = String(v == null ? '' : v).trim();
+      if (!zh) {
+        failed.push({ index: gi, error: '译文为空' });
+        continue;
+      }
+      st.lines[gi] = zh;
+      importedCount++;
+    }
+  } else if (Array.isArray(data.batches)) {
+    for (const b of data.batches) {
+      const idxs = Array.isArray(b?.idxs) ? b.idxs
+        : (Number.isInteger(Number(b?.batchIndex)) && st.jobs[Number(b.batchIndex)] ? st.jobs[Number(b.batchIndex)].idxs : null);
+      if (!idxs || !idxs.length) {
+        failed.push({ batchIndex: b?.batchIndex, error: '找不到批索引或行列表' });
+        continue;
+      }
+      const texts = idxs.map(i => st.segs[i].text);
+      const reply = typeof b.reply === 'string' ? b.reply : (typeof b.content === 'string' ? b.content : JSON.stringify(b.items || b.translations || []));
+      const arr = parseTranslationReply(reply, texts);
+      if (!arr) {
+        failed.push({ batchIndex: b?.batchIndex, error: '译文未通过逐行对应校验' });
+        continue;
+      }
+      idxs.forEach((gi, k) => {
+        const zh = String(arr[k] == null ? '' : arr[k]).trim();
+        if (zh) { st.lines[gi] = zh; importedCount++; }
       });
     }
-    return {
-      ok: failed.length === 0, stage: 'translate', importedCount,
-      totalLines: st.n, doneLines, remainingLines, done: remainingLines === 0, finalized: false, failed,
-    };
+  } else {
+    throw Object.assign(new Error('缺少翻译回填数据（items / lines / batches / content）'), { statusCode: 400 });
   }
 
-  function agentContinue(id, opts = {}) {
+  if (data.atomic && failed.length) {
+    return { ok: false, stage: 'translate', importedCount: 0, totalLines: st.n, doneLines: st.n - st.todo.length, remainingLines: st.todo.length, done: false, failed };
+  }
+
+  if (importedCount > 0) {
+    saveTranslations(id, String(data.model || st.cfg.model || 'agent-mode'), st.lines, st.source.sourceKey);
+  }
+  const remainingLines = st.lines.filter(x => !x).length;
+  const doneLines = st.n - remainingLines;
+  if (importedCount > 0) {
+    pushDraftLog(id, `[${logTime()}] [Agent模式] 翻译批量回填：本次 ${importedCount} 行，累计 ${doneLines}/${st.n} 行`);
+  }
+  if (remainingLines === 0 && failed.length === 0 && data.finalize !== false) {
     agentStoppedIds.delete(id);
-    const r = retryDraft(id, opts.modelId);
-    if (r && r.error) throw Object.assign(new Error(r.error), { statusCode: 400 });
-    return r;
+    finishTranslate(id, st.segs, st.lines, st.source);
+    return { ok: true, stage: 'translate', importedCount, totalLines: st.n, doneLines, remainingLines: 0, done: true, finalized: true, failed };
   }
+  if (importedCount > 0) {
+    agentStoppedIds.delete(id);
+    setDraft(id, {
+      status: 'paused', stage: STAGE.translate, progress: 86, translated: false, needTranslate: true,
+      pendingTranslate: remainingLines, retryable: true, lines: st.n,
+      message: `翻译完成 ${doneLines}/${st.n} 行，还有 ${remainingLines} 行未翻`,
+    });
+  }
+  return {
+    ok: failed.length === 0, stage: 'translate', importedCount,
+    totalLines: st.n, doneLines, remainingLines, done: remainingLines === 0, finalized: false, failed,
+  };
+}
 
-  /* ═══════════ 选区重新识别（后台任务执行器） ═══════════
-   * 进度分段: 切音频 0~10 → 识别 10~72 → 翻译 76~97 → 完毕 100。
-   * 任务对象挂在 rerecogJobs, 前端每秒轮询 GET 同名接口。 */
-  function startRerecognize(id, start, end, model, opt) {
-    const o = opt || {};
-    // 复用外部 job 对象：批量重识别（纠错机制）逐段驱动同一个 job，
-    // 每段识别完把结果**追加**到 job.segments，全部跑完才置 done。
-    // 没有外部 job 时就是原来的单区间行为。
-    const job = o.job || {
-      start, end, status: 'running', stage: '切音频', progress: 2,
-      message: '正在切出音频片段…', error: null, segments: null,
-      startedAt: new Date().toISOString(),
-    };
-    if (o.job) {
-      job.start = start; job.end = end;
-      job.status = 'running'; job.stage = '切音频'; job.progress = 2;
-      job.message = '正在切出音频片段…'; job.error = null;
-      if (!Array.isArray(job.segments)) job.segments = [];
-    }
-    rerecogJobs.set(id, job);
-    // 收尾时记 finishedAt: GET 路由靠它判断"这条结果已经没人要了", 超时清掉陈旧任务
-    const setRr = (patch) => {
-      if (patch) {
-        // 每次进展都盖时间戳: GET 路由据此判断任务是否卡死(见那边的自愈逻辑)
-        patch = Object.assign({}, patch, { updatedAt: new Date().toISOString() });
-        if ((patch.status === 'done' || patch.status === 'error') && !patch.finishedAt) {
-          patch.finishedAt = patch.updatedAt;
-        }
+function agentContinue(id, opts = {}) {
+  agentStoppedIds.delete(id);
+  const r = retryDraft(id, opts.modelId);
+  if (r && r.error) throw Object.assign(new Error(r.error), { statusCode: 400 });
+  return r;
+}
+
+/* ═══════════ 选区重新识别（后台任务执行器） ═══════════
+ * 进度分段: 切音频 0~10 → 识别 10~72 → 翻译 76~97 → 完毕 100。
+ * 任务对象挂在 rerecogJobs, 前端每秒轮询 GET 同名接口。 */
+function startRerecognize(id, start, end, model, opt) {
+  const o = opt || {};
+  // 复用外部 job 对象：批量重识别（纠错机制）逐段驱动同一个 job，
+  // 每段识别完把结果**追加**到 job.segments，全部跑完才置 done。
+  // 没有外部 job 时就是原来的单区间行为。
+  const job = o.job || {
+    start, end, status: 'running', stage: '切音频', progress: 2,
+    message: '正在切出音频片段…', error: null, segments: null,
+    startedAt: new Date().toISOString(),
+  };
+  if (o.job) {
+    job.start = start; job.end = end;
+    job.status = 'running'; job.stage = '切音频'; job.progress = 2;
+    job.message = '正在切出音频片段…'; job.error = null;
+    if (!Array.isArray(job.segments)) job.segments = [];
+  }
+  rerecogJobs.set(id, job);
+  // 收尾时记 finishedAt: GET 路由靠它判断"这条结果已经没人要了", 超时清掉陈旧任务
+  const setRr = (patch) => {
+    if (patch) {
+      // 每次进展都盖时间戳: GET 路由据此判断任务是否卡死(见那边的自愈逻辑)
+      patch = Object.assign({}, patch, { updatedAt: new Date().toISOString() });
+      if ((patch.status === 'done' || patch.status === 'error') && !patch.finishedAt) {
+        patch.finishedAt = patch.updatedAt;
       }
-      return Object.assign(job, patch);
-    };
-    // 逐句置信度的档位：按**项目级 → 全局**解析，与创建初稿同一套规则。
-    // ⚠ 这个变量以前漏了定义，而下面的常驻服务与 spawn 两处都在用它 ——
-    // 结果是**选区/行级重识别一跑就 ReferenceError: confMode is not defined**。
-    // 跟着项目设置走是对的：用户在稿件上选了"关闭"，重新识别也不该偷偷跑稳定性。
-    const confMode = asrConfidenceFor(readMeta(id));
-    (async () => {
-      // 从 job 读区间（而不是闭包里的 start/end）：批量模式下每段都会改写它。
-      // 下面的代码全部沿用原来的写法，只有这两行是新增的。
-      start = job.start; end = job.end;
-      // 收尾函数提到 try 外面: catch 分支也要能清理临时文件 —— 识别失败时 25 分钟长
-      // 的 wav 切片(~45MB)不该留在 %TEMP%（此前 catch 不调 cleanup，每次失败泄漏一份）。
-      let cleanup = () => {};
-      let releaseAsr;
-      try {
-        releaseAsr = await acquireAsrSlot(model, id, () => {
-          setRr({ stage: STAGE.asrQueued, message: ASR_WAITING_MESSAGE });
-        });
-        checkAsrOwner(id);
-        if (job.status === 'error') return;
-        if (model.requiresAlignment && !(await draftAlignerReady(model))) {
-          throw new Error(draftAlignerMissingHint(model));
-        }
-        checkAsrOwner(id);
-        setRr({ stage: '切音频', message: '正在切出音频片段…' });
-        const wav = path.join(projDir(id), 'audio.wav');
-        const mdir = model.cloud ? '' : modelDirFor(model.id);
-        const mp = modelParamsFor(model);
-        if (!model.cloud && (!mdir || missingModelFiles(mdir, model).length)) throw new Error('模型文件不完整（' + model.id + '）');
-        // GPU 硬校验: ASR 必须跑在 GPU 上, 不做 CPU 兜底
-        const gpuGate = asrGpuGateError(model);
-        if (gpuGate) throw new Error(gpuGate);
-        const segWav = path.join(os.tmpdir(), `kass-rr-${process.pid}-${crypto.randomUUID()}.wav`);
-        const outJson = segWav + '.json';
-        cleanup = () => { for (const f of [segWav, outJson]) { try { fs.unlinkSync(f); } catch {} } };
+    }
+    return Object.assign(job, patch);
+  };
+  // 逐句置信度的档位：按**项目级 → 全局**解析，与创建初稿同一套规则。
+  // ⚠ 这个变量以前漏了定义，而下面的常驻服务与 spawn 两处都在用它 ——
+  // 结果是**选区/行级重识别一跑就 ReferenceError: confMode is not defined**。
+  // 跟着项目设置走是对的：用户在稿件上选了"关闭"，重新识别也不该偷偷跑稳定性。
+  const confMode = asrConfidenceFor(readMeta(id));
+  (async () => {
+    // 从 job 读区间（而不是闭包里的 start/end）：批量模式下每段都会改写它。
+    // 下面的代码全部沿用原来的写法，只有这两行是新增的。
+    start = job.start; end = job.end;
+    // 收尾函数提到 try 外面: catch 分支也要能清理临时文件 —— 识别失败时 25 分钟长
+    // 的 wav 切片(~45MB)不该留在 %TEMP%（此前 catch 不调 cleanup，每次失败泄漏一份）。
+    let cleanup = () => {};
+    let releaseAsr;
+    try {
+      releaseAsr = await acquireAsrSlot(model, id, () => {
+        setRr({ stage: STAGE.asrQueued, message: ASR_WAITING_MESSAGE });
+      });
+      checkAsrOwner(id);
+      if (job.status === 'error') return;
+      if (model.requiresAlignment && !(await draftAlignerReady(model))) {
+        throw new Error(draftAlignerMissingHint(model));
+      }
+      checkAsrOwner(id);
+      setRr({ stage: '切音频', message: '正在切出音频片段…' });
+      const wav = path.join(projDir(id), 'audio.wav');
+      const mdir = model.cloud ? '' : modelDirFor(model.id);
+      const mp = modelParamsFor(model);
+      if (!model.cloud && (!mdir || missingModelFiles(mdir, model).length)) throw new Error('模型文件不完整（' + model.id + '）');
+      // GPU 硬校验: ASR 必须跑在 GPU 上, 不做 CPU 兜底
+      const gpuGate = asrGpuGateError(model);
+      if (gpuGate) throw new Error(gpuGate);
+      const segWav = path.join(os.tmpdir(), `kass-rr-${process.pid}-${crypto.randomUUID()}.wav`);
+      const outJson = segWav + '.json';
+      cleanup = () => { for (const f of [segWav, outJson]) { try { fs.unlinkSync(f); } catch {} } };
 
-        // 1) 从已保存的音频切出该时间段（-ss 放 -i 前 + -t, 对 PCM 是采样级精确的）
-        await new Promise((resolve, reject) => {
-          const ff = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-ss', String(start), '-i', wav,
-            '-t', String(end - start), '-vn', '-ac', '1', '-ar', String(AUDIO_SR), '-c:a', 'pcm_s16le', '-y', segWav],
-            { windowsHide: true });
-          trackProjProc(id, ff);   // 切音频要读项目的 audio.wav, 删除项目前要能停掉
-          let e2 = '';
-          const t = setTimeout(() => { try { ff.kill(); } catch {} }, 5 * 60 * 1000);
-          ff.stderr.on('data', d => { if (e2.length < 800) e2 += String(d); });
-          ff.on('error', e => { clearTimeout(t); reject(new Error('ffmpeg 不可用: ' + e.message)); });
-          ff.on('close', c => { clearTimeout(t); c === 0 ? resolve() : reject(new Error('切音频失败: ' + e2.slice(-200))); });
-        });
+      // 1) 从已保存的音频切出该时间段（-ss 放 -i 前 + -t, 对 PCM 是采样级精确的）
+      await new Promise((resolve, reject) => {
+        const ff = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-ss', String(start), '-i', wav,
+          '-t', String(end - start), '-vn', '-ac', '1', '-ar', String(AUDIO_SR), '-c:a', 'pcm_s16le', '-y', segWav],
+          { windowsHide: true });
+        trackProjProc(id, ff);   // 切音频要读项目的 audio.wav, 删除项目前要能停掉
+        let e2 = '';
+        const t = setTimeout(() => { try { ff.kill(); } catch {} }, 5 * 60 * 1000);
+        ff.stderr.on('data', d => { if (e2.length < 800) e2 += String(d); });
+        ff.on('error', e => { clearTimeout(t); reject(new Error('ffmpeg 不可用: ' + e.message)); });
+        ff.on('close', c => { clearTimeout(t); c === 0 ? resolve() : reject(new Error('切音频失败: ' + e2.slice(-200))); });
+      });
 
-        checkAsrOwner(id);
-        // 2) 识别（按引擎分流: whisper.cpp → whisper-cli；sherpa-onnx → asr.py）
-        setRr({ stage: '识别中', progress: 10, message: '识别中（' + model.name + '）…' });
-        let data;
-        if (model.engine === 'whisper.cpp') {
-          const bin = path.join(mdir, model.files[0]);
-          data = await runWhisperCpp(bin, segWav, pct =>
-            setRr({ progress: 10 + Math.round(pct * 0.62), message: `识别中（whisper.cpp）… ${pct}%` }),
-            Object.assign({}, mp, { register: p => trackProjProc(id, p) }));
-        } else if (model.engine === 'faster-whisper') {
-          data = await runFasterWhisper(segWav, mdir, (pct) => {
-            const p = Number.isFinite(Number(pct)) && Number(pct) >= 0 ? Number(pct) : 0;
-            setRr({ progress: 10 + Math.round(p * 0.62), message: `识别中（Whisper large-v2·CUDA）… ${p}%` });
-          }, Object.assign({}, mp, { register: p => trackProjProc(id, p), outRoot: projDir(id) }));
-        } else if (isCrispEngine(model.engine)) {
-          const bin = path.join(mdir, model.crispModelFile || model.files[0]);
-          const label = model.crispBackend === 'qwen3' ? 'Qwen3·Vulkan' : (model.crispBackend === 'whisper' ? 'Whisper·Vulkan' : 'Parakeet·Vulkan');
-          data = await runCrispAsr(bin, segWav, pct =>
-            setRr({ progress: 10 + Math.round(pct * 0.62), message: `识别中（${label}）… ${pct}%` }),
-            crispOptionsFor(model, mdir, { register: p => trackProjProc(id, p) }));
-        } else if (model.engine === 'vibevoice') {
-          const ea = asrEngineArgs(model);
-          data = await new Promise((resolve, reject) => {
-            const args = [ea.script, ...asrArgsFor(ea, mdir, segWav, outJson, confMode)];
-            const py = spawn(vibevoicePython(), args, { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
-            trackProjProc(id, py);
-            let pyErr = '', buffer = '';
-            const t = setTimeout(() => { try { py.kill(); } catch {} }, 45 * 60 * 1000);
-            const feed = chunk => {
-              buffer += String(chunk);
-              let at;
-              while ((at = buffer.indexOf('\n')) >= 0) {
-                const line = buffer.slice(0, at).trim(); buffer = buffer.slice(at + 1);
-                if (!line.startsWith('{')) { pyErr = (pyErr + line).slice(-3000); continue; }
-                try {
-                  const event = JSON.parse(line);
-                  if (event.type === 'progress') setRr({ stage: '识别中', progress: 10 + Math.round(event.pct * 0.62), message: event.msg });
-                  else if (event.type === 'log') setRr({ message: event.msg });
-                  else if (event.type === 'error') pyErr = event.msg || pyErr;
-                } catch {}
-              }
-            };
-            py.stdout.on('data', feed); py.stderr.on('data', feed);
-            py.on('error', error => { clearTimeout(t); reject(new Error('无法启动 VibeVoice CUDA 进程: ' + error.message)); });
-            py.on('close', code => {
-              clearTimeout(t); let out = null;
-              try { out = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
-              if (code !== 0 || !out || !Array.isArray(out.segments)) return reject(new Error('VibeVoice 识别失败（' + (pyErr || asrExitHint(code)) + '）'));
-              resolve(out);
-            });
-          });
-        } else if (model.engine === 'nemo') {
-          // NeMo 多说话人: 走 multitalker.py(PyTorch + NeMo, CUDA 专属)。单说话人模式 —— 选区重识别按单人处理
-          data = await new Promise((resolve, reject) => {
-            const py = spawn(ASR_PY, [NEMO_SCRIPT, '--model', mdir, '--audio', segWav, '--out', outJson,
-              '--threads', '4', '--provider', 'cuda'],
-              { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
-            trackProjProc(id, py);   // 删除项目时一起收掉, 别再空烧 GPU
-            let pyErr = '';
-            const t = setTimeout(() => { try { py.kill(); } catch {} }, 25 * 60 * 1000);
-            py.stderr.on('data', d => {
-              const s2 = String(d);
-              if (pyErr.length < 3000) pyErr += s2;
-              for (const line of s2.split('\n')) {
-                const tt = line.trim();
-                if (!tt.startsWith('{')) continue;
-                let o; try { o = JSON.parse(tt); } catch { continue; }
-                if (o.type === 'progress') setRr({ stage: '识别中', progress: 10 + Math.round(o.pct * 0.62), message: o.msg });
-                else if (o.type === 'log') setRr({ message: o.msg });
-              }
-            });
-            py.on('error', e => { clearTimeout(t); reject(new Error('无法启动识别进程: ' + e.message)); });
-            py.on('close', c => {
-              clearTimeout(t);
-              let out = null;
-              try { out = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
-              if (c !== 0 || !out || !Array.isArray(out.segments)) {
-                const m2 = /"type":"error","msg":"([^"]*)"/.exec(pyErr || '');
-                const tail2 = pyErrTail(pyErr);
-                const why2 = (m2 && m2[1]) || (asrExitHint(c) + (tail2 ? '｜' + tail2 : ''));
-                console.error('[rerecog/nemo] 识别失败（exit=' + c + '）：'
-                  + ((m2 && m2[1]) || tail2 || '(无 stderr 输出)'));
-                return reject(new Error('识别失败（' + why2 + '）'));
-              }
-              resolve(out);
-            });
-          });
-        } else if (model.engine === 'openai-asr') {
-          data = await transcribeOpenAiAudio(id, segWav, end - start, null, (pct, msg) => {
-            setRr({ progress: 10 + Math.round(pct * 0.62), message: msg });
-          });
-        } else if (model.cloud) {
-          // 云端引擎: 选区音频同样转 mp3 上传识别(本地无模型、无子进程); 同样享受"两个引擎互为备份"
-          const mp3 = await toCloudAudio(segWav);
-          try {
-            const used = await transcribeCloud({
-              engine: model.engine, audioPath: mp3,
-              log: (m) => setRr({ message: m }),
-              onProgress: (pct, msg) => setRr({ stage: '识别中', progress: 10 + Math.round(pct * 0.62), message: msg }),
-            });
-            data = { segments: used.segments };
-          } finally { try { fs.unlinkSync(mp3); } catch {} }
-        } else {
-          const ea = asrEngineArgs(model);
-          let servedOk = false;
-          if (asrCanServe(ea.script)) {
-            // 单行重识别是最典型的短任务：走常驻服务能省掉绝大部分固定开销
-            try {
-              await asrSvc.transcribe({
-                owner: id,
-                script: ea.script, model: mdir, provider: ea.provider,
-                // 线程数 / blank 惩罚是识别器构造期参数，换值必须换一个常驻 worker。
-                variant: ea.variant || '',
-                threads: ea.threads || 0,
-                extra: (ea.extra || []).concat(ea.hotwords || []),
-                // 常驻服务模式：按项目级→全局解析出的有效值传重跑遍数（关掉=0）。
-                // 原来读 readAsrSettings().confidenceTta —— 那个字段从没被写入过，
-                // 一直是 undefined，worker 便退回了自己的默认值 2（踩过）。
-                audio: segWav, tta: (confMode === 'full' ? CONFIDENCE_TTA : 0), outPath: outJson,
-              });
-              servedOk = true;
-            } catch (e) {
-              if (e.name === 'AbortError' || deletedProjects.has(id) || shuttingDown) throw e;
-              /* 常驻服务失败会退回 spawn，所以这里不算最终失败 —— 但**原始信息不能只留在
-               * console**：日志面板看不到它，事后排查就只剩"退回 spawn"这一句。
-               * 实测踩过：常驻服务报「未识别到语音内容(模型输出为空)」，退回 spawn 后仍然失败，
-               * 用户拿到的却是"通常是 Python 依赖缺失"，与真实原因无关。 */
-              const em = (e && e.message) || String(e);
-              console.error('[asr-serve] 失败，退回 spawn：' + em);
-              try { pushDraftLog(id, `[重识别] 常驻识别失败，退回单次进程：${String(em).slice(0, 300)}`); } catch {}
+      checkAsrOwner(id);
+      // 2) 识别（按引擎分流: whisper.cpp → whisper-cli；sherpa-onnx → asr.py）
+      setRr({ stage: '识别中', progress: 10, message: '识别中（' + model.name + '）…' });
+      let data;
+      if (model.engine === 'whisper.cpp') {
+        const bin = path.join(mdir, model.files[0]);
+        data = await runWhisperCpp(bin, segWav, pct =>
+          setRr({ progress: 10 + Math.round(pct * 0.62), message: `识别中（whisper.cpp）… ${pct}%` }),
+          Object.assign({}, mp, { register: p => trackProjProc(id, p) }));
+      } else if (model.engine === 'faster-whisper') {
+        data = await runFasterWhisper(segWav, mdir, (pct) => {
+          const p = Number.isFinite(Number(pct)) && Number(pct) >= 0 ? Number(pct) : 0;
+          setRr({ progress: 10 + Math.round(p * 0.62), message: `识别中（Whisper large-v2·CUDA）… ${p}%` });
+        }, Object.assign({}, mp, { register: p => trackProjProc(id, p), outRoot: projDir(id) }));
+      } else if (isCrispEngine(model.engine)) {
+        const bin = path.join(mdir, model.crispModelFile || model.files[0]);
+        const label = model.crispBackend === 'qwen3' ? 'Qwen3·Vulkan' : (model.crispBackend === 'whisper' ? 'Whisper·Vulkan' : 'Parakeet·Vulkan');
+        data = await runCrispAsr(bin, segWav, pct =>
+          setRr({ progress: 10 + Math.round(pct * 0.62), message: `识别中（${label}）… ${pct}%` }),
+          crispOptionsFor(model, mdir, { register: p => trackProjProc(id, p) }));
+      } else if (model.engine === 'vibevoice') {
+        const ea = asrEngineArgs(model);
+        data = await new Promise((resolve, reject) => {
+          const args = [ea.script, ...asrArgsFor(ea, mdir, segWav, outJson, confMode)];
+          const py = spawn(vibevoicePython(), args, { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
+          trackProjProc(id, py);
+          let pyErr = '', buffer = '';
+          const t = setTimeout(() => { try { py.kill(); } catch {} }, 45 * 60 * 1000);
+          const feed = chunk => {
+            buffer += String(chunk);
+            let at;
+            while ((at = buffer.indexOf('\n')) >= 0) {
+              const line = buffer.slice(0, at).trim(); buffer = buffer.slice(at + 1);
+              if (!line.startsWith('{')) { pyErr = (pyErr + line).slice(-3000); continue; }
+              try {
+                const event = JSON.parse(line);
+                if (event.type === 'progress') setRr({ stage: '识别中', progress: 10 + Math.round(event.pct * 0.62), message: event.msg });
+                else if (event.type === 'log') setRr({ message: event.msg });
+                else if (event.type === 'error') pyErr = event.msg || pyErr;
+              } catch {}
             }
-          }
-          data = servedOk ? JSON.parse(fs.readFileSync(outJson, 'utf8'))
-            : await new Promise((resolve, reject) => {
-            const asrArgs = [ea.script,
-                             ...asrArgsFor(ea, mdir, segWav, outJson, confMode)];
-            const py = spawn(ea.python || ASR_PY, asrArgs,
-              { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
-            trackProjProc(id, py);   // 删除项目时一起收掉, 别再空烧 GPU
-            let pyErr = '';
-            const t = setTimeout(() => { try { py.kill(); } catch {} }, 25 * 60 * 1000);
-            py.stderr.on('data', d => {
-              const s = String(d);
-              if (pyErr.length < 3000) pyErr += s;
-              for (const line of s.split('\n')) {
-                const tt = line.trim();
-                if (!tt.startsWith('{')) continue;
-                let o; try { o = JSON.parse(tt); } catch { continue; }
-                if (o.type === 'progress') setRr({ stage: '识别中', progress: 10 + Math.round(o.pct * 0.62), message: o.msg });
-                else if (o.type === 'log') setRr({ message: o.msg });
-              }
-            });
-            py.on('error', e => { clearTimeout(t); reject(new Error('无法启动识别进程: ' + e.message)); });
-            py.on('close', c => {
-              clearTimeout(t);
-              let out = null;
-              try { out = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
-              if (c !== 0 || !out || !Array.isArray(out.segments)) {
-                const m = /"type":"error","msg":"([^"]*)"/.exec(pyErr || '');
-                const tail = pyErrTail(pyErr);
-                /* 匹配不到 JSON 报错时，把 stderr 的尾巴**一起报出来**（原来整段丢弃，
-                 * 只剩"通常是 Python 依赖缺失"这种可能完全不对的猜测 —— 实测踩过：
-                 * 环境明明是好的，手工跑同一套参数能成功，用户却被指向"缺依赖"）。 */
-                const why = (m && m[1]) || (asrExitHint(c) + (tail ? '｜' + tail : ''));
-                console.error('[rerecog] 识别失败（exit=' + c + '）：'
-                  + ((m && m[1]) || pyErrTail(pyErr) || '(无 stderr 输出)'));
-                return reject(new Error('识别失败（' + why + '）'));
-              }
-              resolve(out);
-            });
+          };
+          py.stdout.on('data', feed); py.stderr.on('data', feed);
+          py.on('error', error => { clearTimeout(t); reject(new Error('无法启动 VibeVoice CUDA 进程: ' + error.message)); });
+          py.on('close', code => {
+            clearTimeout(t); let out = null;
+            try { out = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
+            if (code !== 0 || !out || !Array.isArray(out.segments)) return reject(new Error('VibeVoice 识别失败（' + (pyErr || asrExitHint(code)) + '）'));
+            resolve(out);
           });
-        }
-        cleanup();
-        releaseAsr();
-        checkAsrOwner(id);
-
-        // 3) 时间戳加回区间偏移
-        let segs = data.segments
-          .filter(s => s && s.end > s.start)
-          .map(s => ({
-            start: +(s.start + start).toFixed(3),
-            end: +(s.end + start).toFixed(3),
-            text: s.text,
-            words: (s.words || []).map(w => ({
-              word: w.word, start: +(w.start + start).toFixed(3), end: +(w.end + start).toFixed(3),
-            })),
-          }));
-        if (!segs.length) {
-          // 空区间也要清理切片临时文件（这条 return 之前不经过 4911 行的 cleanup）
-          cleanup();
-          if (o.batch) {
-            // 批量模式**不能**把 status 置 done：调度器 startReidentifyBatch 的等待
-            // 循环只排除 error、等的是 regionDone 递增 —— 置 done 会让循环对"本段
-            // 已结束"视而不见，空转等满 30 分钟才开下一段（实测含 N 个静音区间的
-            // 批量任务挂 N×30min）。这里按"跳过"处理：regionDone+1 + 记 warning。
-            job.regionDone = (job.regionDone || 0) + 1;
-            job.warnings = (job.warnings || []).concat(['该区间没有识别到语音']);
-            job.message = '该区间没有识别到语音，已跳过';
-            job.updatedAt = new Date().toISOString();
-            return;
-          }
-          setRr({ status: 'done', stage: '完毕', progress: 100, segments: [],
-            message: '该区间没有识别到语音' });
-          return;
-        }
-
-        // 3.5) OpenAI 的块级转录先取得实际时间，再进入语义分句。
-        if (model.requiresAlignment) {
-          setRr({ message: '正在对齐逐词时间…' });
-          await alignAsrSegments(id, segs, true, (_pct, message) => setRr({ message }));
-        }
-        let resegWarning = null;
-        if (model.engine !== 'vibevoice') {
-          setRr({ stage: STAGE.reseg, progress: 72, message: '语义分句中 …' });
-          const cfgR = translateCfgFor(id);
-          const before = segs.length;
-          try {
-            if (!llmReady(cfgR)) {
-              throw new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名');
+        });
+      } else if (model.engine === 'nemo') {
+        // NeMo 多说话人: 走 multitalker.py(PyTorch + NeMo, CUDA 专属)。单说话人模式 —— 选区重识别按单人处理
+        data = await new Promise((resolve, reject) => {
+          const py = spawn(ASR_PY, [NEMO_SCRIPT, '--model', mdir, '--audio', segWav, '--out', outJson,
+            '--threads', '4', '--provider', 'cuda'],
+            { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
+          trackProjProc(id, py);   // 删除项目时一起收掉, 别再空烧 GPU
+          let pyErr = '';
+          const t = setTimeout(() => { try { py.kill(); } catch {} }, 25 * 60 * 1000);
+          py.stderr.on('data', d => {
+            const s2 = String(d);
+            if (pyErr.length < 3000) pyErr += s2;
+            for (const line of s2.split('\n')) {
+              const tt = line.trim();
+              if (!tt.startsWith('{')) continue;
+              let o; try { o = JSON.parse(tt); } catch { continue; }
+              if (o.type === 'progress') setRr({ stage: '识别中', progress: 10 + Math.round(o.pct * 0.62), message: o.msg });
+              else if (o.type === 'log') setRr({ message: o.msg });
             }
-            segs = await resegMod.resegWithLLM(
-              (messages, o) => llmChat(cfgR, messages, o).then(r => r.content), segs,
-              (frac, msg) => setRr({ progress: 72 + Math.round((frac || 0) * 3), message: msg || '语义分句中 …' }),
-              { extreme: readMeta(id)?.draft?.extremeReseg === true, splitOnComma: resegSplitOnComma(),
-                prompt: cfgR.resegPrompt,
-                onLog: (m) => setRr({ message: '语义分句中 … ' + m }) });
-            setRr({ message: `语义分句完成：${before} 行 → ${segs.length} 行` });
+          });
+          py.on('error', e => { clearTimeout(t); reject(new Error('无法启动识别进程: ' + e.message)); });
+          py.on('close', c => {
+            clearTimeout(t);
+            let out = null;
+            try { out = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
+            if (c !== 0 || !out || !Array.isArray(out.segments)) {
+              const m2 = /"type":"error","msg":"([^"]*)"/.exec(pyErr || '');
+              const tail2 = pyErrTail(pyErr);
+              const why2 = (m2 && m2[1]) || (asrExitHint(c) + (tail2 ? '｜' + tail2 : ''));
+              console.error('[rerecog/nemo] 识别失败（exit=' + c + '）：'
+                + ((m2 && m2[1]) || tail2 || '(无 stderr 输出)'));
+              return reject(new Error('识别失败（' + why2 + '）'));
+            }
+            resolve(out);
+          });
+        });
+      } else if (model.engine === 'openai-asr') {
+        data = await transcribeOpenAiAudio(id, segWav, end - start, null, (pct, msg) => {
+          setRr({ progress: 10 + Math.round(pct * 0.62), message: msg });
+        });
+      } else if (model.cloud) {
+        // 云端引擎: 选区音频同样转 mp3 上传识别(本地无模型、无子进程); 同样享受"两个引擎互为备份"
+        const mp3 = await toCloudAudio(segWav);
+        try {
+          const used = await transcribeCloud({
+            engine: model.engine, audioPath: mp3,
+            log: (m) => setRr({ message: m }),
+            onProgress: (pct, msg) => setRr({ stage: '识别中', progress: 10 + Math.round(pct * 0.62), message: msg }),
+          });
+          data = { segments: used.segments };
+        } finally { try { fs.unlinkSync(mp3); } catch {} }
+      } else {
+        const ea = asrEngineArgs(model);
+        let servedOk = false;
+        if (asrCanServe(ea.script)) {
+          // 单行重识别是最典型的短任务：走常驻服务能省掉绝大部分固定开销
+          try {
+            await asrSvc.transcribe({
+              owner: id,
+              script: ea.script, model: mdir, provider: ea.provider,
+              // 线程数 / blank 惩罚是识别器构造期参数，换值必须换一个常驻 worker。
+              variant: ea.variant || '',
+              threads: ea.threads || 0,
+              extra: (ea.extra || []).concat(ea.hotwords || []),
+              // 常驻服务模式：按项目级→全局解析出的有效值传重跑遍数（关掉=0）。
+              // 原来读 readAsrSettings().confidenceTta —— 那个字段从没被写入过，
+              // 一直是 undefined，worker 便退回了自己的默认值 2（踩过）。
+              audio: segWav, tta: (confMode === 'full' ? CONFIDENCE_TTA : 0), outPath: outJson,
+            });
+            servedOk = true;
           } catch (e) {
-            /* 语义分句走不了（LLM 未配置 / 额度用完 / 模型报错）时**不能把识别结果整个扔掉** ——
-             * 重识别的 ASR 结果只在任务内存里，任务失败就全没了（用户报"识别完成后分句失败，
-             * 连英文都没写回"）。按 ASR 自带标点 + 停顿兜底切句，英文照常写回；warning 说明原因。 */
-            const reason = String((e && e.message) || e).slice(0, 120);
-            segs = resegMod.resegHeuristic(segs, {
-              extreme: readMeta(id)?.draft?.extremeReseg === true, splitOnComma: resegSplitOnComma(),
-            });
-            resegWarning = `语义分句失败（${reason}），已按标点/停顿兜底切句写回英文；修好 LLM 后可重新识别这段`;
-            setRr({ message: `语义分句失败，已按标点/停顿兜底切句：${before} 行 → ${segs.length} 行` });
+            if (e.name === 'AbortError' || deletedProjects.has(id) || shuttingDown) throw e;
+            /* 常驻服务失败会退回 spawn，所以这里不算最终失败 —— 但**原始信息不能只留在
+             * console**：日志面板看不到它，事后排查就只剩"退回 spawn"这一句。
+             * 实测踩过：常驻服务报「未识别到语音内容(模型输出为空)」，退回 spawn 后仍然失败，
+             * 用户拿到的却是"通常是 Python 依赖缺失"，与真实原因无关。 */
+            const em = (e && e.message) || String(e);
+            console.error('[asr-serve] 失败，退回 spawn：' + em);
+            try { pushDraftLog(id, `[重识别] 常驻识别失败，退回单次进程：${String(em).slice(0, 300)}`); } catch {}
           }
         }
-
-        // 4) 用设置里的 LLM 翻译（没配 Key 的情况在上面 3.5 就被拦下了, 这里只兜"跑到一半配置被清掉"）
-        const cfg = translateCfgFor(id);
-        let warning = null;
-        if (llmReady(cfg)) {
-          setRr({ stage: '翻译中', progress: 76, message: '翻译中 …' });
-          const translations = [];
-          const bSize = transBatchSize(cfg);
-          // planJobs 而不是 planChunks：多带"上文参考"（cfg.contextRows = 0 时行为与 planChunks 完全一致）
-          const parts = llmText.planJobs(segs, bSize, cfg.contextRows);
-          const chunks = parts.length || 1;
-          try {
-            for (let bi = 0; bi < parts.length; bi++) {
-              const part = await translateLines(cfg, parts[bi].idxs.map(i => segs[i].text), 0,
-                path.join(projDir(id), 'llm-debug.jsonl'), null, { items: segs, idxs: parts[bi].idxs, lines: translations });
-              translations.push(...part);
-              setRr({ progress: 76 + Math.round(((bi + 1) / chunks) * 21),
-                message: `翻译中 … ${bi + 1}/${chunks} 批（每批 ${bSize} 行${cfg.contextRows ? ` · 上文 ${cfg.contextRows} 行` : ''}）` });
+        data = servedOk ? JSON.parse(fs.readFileSync(outJson, 'utf8'))
+          : await new Promise((resolve, reject) => {
+          const asrArgs = [ea.script,
+                           ...asrArgsFor(ea, mdir, segWav, outJson, confMode)];
+          const py = spawn(ea.python || ASR_PY, asrArgs,
+            { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
+          trackProjProc(id, py);   // 删除项目时一起收掉, 别再空烧 GPU
+          let pyErr = '';
+          const t = setTimeout(() => { try { py.kill(); } catch {} }, 25 * 60 * 1000);
+          py.stderr.on('data', d => {
+            const s = String(d);
+            if (pyErr.length < 3000) pyErr += s;
+            for (const line of s.split('\n')) {
+              const tt = line.trim();
+              if (!tt.startsWith('{')) continue;
+              let o; try { o = JSON.parse(tt); } catch { continue; }
+              if (o.type === 'progress') setRr({ stage: '识别中', progress: 10 + Math.round(o.pct * 0.62), message: o.msg });
+              else if (o.type === 'log') setRr({ message: o.msg });
             }
-            if (translations.length === segs.length) segs.forEach((s, i) => { s.zh = String(translations[i] == null ? '' : translations[i]); });
-            else warning = '翻译行数不一致，已跳过译文';
-          } catch (e) { warning = '翻译失败：' + String((e && e.message) || e); }
-        } else {
-          warning = 'API Key 为空，本次没翻。点右上角「设置」填好之后，其它区间就能用';
-        }
-        if (resegWarning) warning = warning ? `${resegWarning}；${warning}` : resegWarning;
+          });
+          py.on('error', e => { clearTimeout(t); reject(new Error('无法启动识别进程: ' + e.message)); });
+          py.on('close', c => {
+            clearTimeout(t);
+            let out = null;
+            try { out = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
+            if (c !== 0 || !out || !Array.isArray(out.segments)) {
+              const m = /"type":"error","msg":"([^"]*)"/.exec(pyErr || '');
+              const tail = pyErrTail(pyErr);
+              /* 匹配不到 JSON 报错时，把 stderr 的尾巴**一起报出来**（原来整段丢弃，
+               * 只剩"通常是 Python 依赖缺失"这种可能完全不对的猜测 —— 实测踩过：
+               * 环境明明是好的，手工跑同一套参数能成功，用户却被指向"缺依赖"）。 */
+              const why = (m && m[1]) || (asrExitHint(c) + (tail ? '｜' + tail : ''));
+              console.error('[rerecog] 识别失败（exit=' + c + '）：'
+                + ((m && m[1]) || pyErrTail(pyErr) || '(无 stderr 输出)'));
+              return reject(new Error('识别失败（' + why + '）'));
+            }
+            resolve(out);
+          });
+        });
+      }
+      cleanup();
+      releaseAsr();
+      checkAsrOwner(id);
 
+      // 3) 时间戳加回区间偏移
+      let segs = data.segments
+        .filter(s => s && s.end > s.start)
+        .map(s => ({
+          start: +(s.start + start).toFixed(3),
+          end: +(s.end + start).toFixed(3),
+          text: s.text,
+          words: (s.words || []).map(w => ({
+            word: w.word, start: +(w.start + start).toFixed(3), end: +(w.end + start).toFixed(3),
+          })),
+        }));
+      if (!segs.length) {
+        // 空区间也要清理切片临时文件（这条 return 之前不经过 4911 行的 cleanup）
+        cleanup();
         if (o.batch) {
-          // 批量模式：把这一段的结果**追加**到 job.segments，并把状态留在 running
-          // —— 前端要等所有区间跑完才写回（写回必须一次做完, 否则行号会串）。
-          job.segments = (job.segments || []).concat(segs);
-          job.regionDone = (job.regionDone || 0) + 1;
-          job.warnings = (job.warnings || []).concat(warning ? [warning] : []);
-          return;                                  // 不置 done，交给批量调度器
-        }
-        setRr({ status: 'done', stage: '完毕', progress: 100, segments: segs, warning,
-          message: `识别完成：${segs.length} 行${warning ? `（${warning}）` : '（含中文译文）'}` });
-      } catch (e) {
-        cleanup();                               // 失败路径同样清掉 wav 切片/结果 JSON, 别留 %TEMP%
-        const msg = String((e && e.message) || e);
-        /* ⚠「这一段没有可识别语音」**不是任务失败**，而是正常结果 —— 批量重识别的区间里
-         *   （尤其 reflect 标出的 gap 空档）本来就会有静音/纯噪声片段。
-         *
-         *   这正是自动后处理「① 反思纠错」整步归零的真凶（实测复现）：Python 侧对空结果
-         *   抛 `未识别到语音内容(模型输出为空)`，常驻服务与单次进程两条路都抛 → 这里把整个
-         *   job 置成 error → 批量调度器把它交给 waitJob 抛出 → 用户看到
-         *   「① 失败：识别失败（进程报错退出（1）：通常是 Python 依赖缺失…）」，
-         *   而真相只是"有那么几段没内容"，其它几十段白跑了。
-         *
-         *   注意 5340 行那条路（识别器**不抛异常**、只是返回空片段）早就按"跳过"处理了；
-         *   这里补的是**同一个语义、另一条实现路径**（抛异常的那条）—— 两者必须一致，
-         *   否则同一件事会因为"模型这次是抛还是返回空"而表现完全不同。 */
-        if (o.batch && job.stage !== STAGE.reseg && /未识别到语音|模型输出为空|no speech|empty/i.test(msg)) {
+          // 批量模式**不能**把 status 置 done：调度器 startReidentifyBatch 的等待
+          // 循环只排除 error、等的是 regionDone 递增 —— 置 done 会让循环对"本段
+          // 已结束"视而不见，空转等满 30 分钟才开下一段（实测含 N 个静音区间的
+          // 批量任务挂 N×30min）。这里按"跳过"处理：regionDone+1 + 记 warning。
           job.regionDone = (job.regionDone || 0) + 1;
           job.warnings = (job.warnings || []).concat(['该区间没有识别到语音']);
           job.message = '该区间没有识别到语音，已跳过';
           job.updatedAt = new Date().toISOString();
           return;
         }
-        setRr({ status: 'error', error: msg, message: msg });
-      } finally {
-        releaseAsr?.();
+        setRr({ status: 'done', stage: '完毕', progress: 100, segments: [],
+          message: '该区间没有识别到语音' });
+        return;
       }
-    })();
-    return job;
-  }
 
-  /* ── 批量重识别（纠错机制的执行端）──────────────────────────────
-   * 输入是 reflectMod.planRegions() 产出的**互不重叠**区间（路由里还会再求一次并）。
-   * 逐段调用 startRerecognize()，共用**同一个 job 对象**：
-   *   · 每段跑完把结果追加到 job.segments（见 startRerecognize 里的 o.batch 分支）
-   *   · 全部跑完才置 done —— 写回必须一次做完，否则先写回的区间会让后面的行号错位
-   * 于是"同一稿件只重识别一遍"在服务端也成立：区间已经并过，每段音频只进一次模型。
-   */
-  /* 任务是否**真的**还在跑。
-   *
-   * 为什么要这个判断：POST 的互斥检查曾经只看"任务表里有没有这个 id"，不看状态 ——
-   * 于是一个**已经跑完或失败**的任务，只要还没被 10 分钟的老化清理掉，
-   * 就会把该稿件的下一次重识别挡死，报"这个稿件已有重新识别任务在跑"（用户实测报的 bug）。
-   * 前端那边任务已经结束、按钮也恢复了，用户完全不知道为什么被拒。
-   *
-   * 除了状态，还看"最后一次心跳"：状态卡在 running 但没有心跳超过 15 分钟，
-   * 说明这个任务已经不可能再推进（进程被杀、休眠、异常退出没走到收尾），放行新任务，
-   * 别让用户永久卡住。 */
-  const JOB_STALE_MS = 15 * 60 * 1000;
-  function jobStillRunning(job) {
-    if (!job || job.status !== 'running') return false;
-    if (job.stage === STAGE.asrQueued) return true;
-    const beat = job.updatedAt ? Date.parse(job.updatedAt) : NaN;
-    if (Number.isFinite(beat) && Date.now() - beat > JOB_STALE_MS) return false;   // 心跳停了 → 当作死任务
-    return true;
-  }
-
-  /** 等一个后台作业跑完（自动后处理必须串行：下一步要读上一步的结果）。
-   *  与前端轮询同一套判定（jobStillRunning 看状态+心跳），所以"死任务"不会把自动流程挂住。 */
-  async function waitJob(job, timeoutMs) {
-    const limit = Number.isFinite(timeoutMs) ? timeoutMs : 30 * 60 * 1000;
-    let activeMs = 0;
-    let lastCheck = Date.now();
-    while (jobStillRunning(job)) {
-      const now = Date.now();
-      if (job.stage !== STAGE.asrQueued) activeMs += now - lastCheck;
-      if (activeMs > limit) throw new Error('等待后台任务超时');
-      lastCheck = now;
-      await new Promise(r => setTimeout(r, 1000));
-    }
-    if (job && job.status === 'error') throw new Error(job.error || '后台任务失败');
-    return job;
-  }
-
-  function startReidentifyBatch(id, regions, model) {
-    const job = {
-      batch: true,
-      regions: regions.map(r => ({ start: r.start, end: r.end })),
-      regionTotal: regions.length, regionDone: 0,
-      start: regions[0].start, end: regions[0].end,
-      status: 'running', stage: '切音频', progress: 1,
-      message: `纠错重识别：共 ${regions.length} 段 …`, error: null,
-      segments: [], startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-    };
-    rerecogJobs.set(id, job);
-    // 心跳：每次读任务状态时刷新。GET /reidentify 与 startRerecognize 的 setRr 都会经过这里
-    job.touch = () => { job.updatedAt = new Date().toISOString(); };
-    (async () => {
-      try {
-        for (let i = 0; i < regions.length; i++) {
-          /* ⚠ 段开头的这个早退**只在真的不可恢复时才该触发**。原来它是"上一段失败就整批停"，
-           *   而"上一段失败"里混着"该段没有语音"这种正常结果 —— 那会让整个第①步归零
-           *   （实测：26 段里 6 段是空档，全批被判失败）。现在单区间的空结果已被归为"跳过"
-           *   （见 startRerecognize 的 catch），能走到这里的 error 才是真问题。 */
-          checkAsrOwner(id);
-          if (job.status === 'error') return;              // 中途失败：不再往下跑
-          const r = regions[i];
-          job.regionIndex = i;
-          job.message = `纠错重识别 ${i + 1}/${regions.length} 段（${r.start.toFixed(1)}~${r.end.toFixed(1)}s）…`;
-          job.stage = '识别中'; job.progress = Math.round((i / regions.length) * 100);
-          // 复用单区间识别：同一 job、batch 模式（追加结果、不置 done）
-          startRerecognize(id, r.start, r.end, model, { job, batch: true });
-          // 等这一段真正结束（job.status 被单区间流程改成 done/error，batch 模式下
-          // 单区间不会置 done，所以这里用一个"本段完成"的标记来等）
-          const n0 = (job.segments || []).length;
-          const done0 = job.regionDone || 0;
-          // 轮询等待：简单可靠，且不会与单区间流程的内部 await 链打架
-          let t0 = Date.now();
-          // eslint-disable-next-line no-await-in-loop
-          while (job.regionDone === done0 && job.status !== 'error' && Date.now() - t0 < 30 * 60 * 1000) {
-            if (job.stage === STAGE.asrQueued) t0 = Date.now();
-            job.touch();                       // 心跳：本段还在跑，别被当成死任务
-            // eslint-disable-next-line no-await-in-loop
-            await new Promise(res => setTimeout(res, 250));
+      // 3.5) OpenAI 的块级转录先取得实际时间，再进入语义分句。
+      if (model.requiresAlignment) {
+        setRr({ message: '正在对齐逐词时间…' });
+        await alignAsrSegments(id, segs, true, (_pct, message) => setRr({ message }));
+      }
+      let resegWarning = null;
+      if (model.engine !== 'vibevoice') {
+        setRr({ stage: STAGE.reseg, progress: 72, message: '语义分句中 …' });
+        const cfgR = translateCfgFor(id);
+        const before = segs.length;
+        try {
+          if (!llmReady(cfgR)) {
+            throw new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名');
           }
-          if (job.status === 'error') {
-            /* ⚠ 单段失败**不再整批中断**（原来这里直接 `return`，于是整个自动后处理的第①步归零）。
-             *
-             * 实测踩到的形状：反思纠错会标出「gap」类区间 —— 那是"波形里有说话、但没识别出字幕"
-             * 的空档，重新识别时**常常真的没有可识别语音**，Python 侧于是抛
-             * 「未识别到语音内容(模型输出为空)」退出码 1。这种"这一段没内容"是**正常结果**，
-             * 不是环境坏了；把它当致命错误，用户看到的就是
-             * 「① 失败：识别失败（进程报错退出（1）：通常是 Python 依赖缺失…）」
-             * —— 指向完全错误的方向，而且其它几十段白跑了。
-             *
-             * 现在的口径：记下这一段失败（带区间与原因），清掉 job 的错误态，继续下一段；
-             * 最后在完成提示里如实报出"跳过 N 段"。真正致命的情况（模型不可用、ffmpeg 挂了）
-             * 会在每一段上重复失败，最终由"一段都没成功"体现出来，不会被这里掩盖。 */
-            job.failures = (job.failures || []);
-            job.failures.push({ start: r.start, end: r.end, error: job.error || '未知原因' });
-            try {
-              /* 日志按用户口径写人话：**没识别到语音**是正常结果，不该把 Python 的
-               * traceback 整段糊在日志里（那是排查用信息，不是给用户读的）。
-               * 其它真错误仍带原因，方便定位。 */
-              const em = String(job.error || '');
-              const noSpeech = /未识别到语音|模型输出为空|no speech|empty/i.test(em);
-              pushDraftLog(id, `[重识别] 第 ${i + 1}/${regions.length} 段`
-                + `（${r.start.toFixed(1)}~${r.end.toFixed(1)}s）`
-                + (noSpeech ? '未识别到语音，已跳过' : `失败：${em.slice(0, 200)}`));
-            } catch { /* 日志失败不影响继续 */ }
-            job.regionDone = (job.regionDone || 0) + 1;
-            job.status = 'running'; job.error = null;
-            job.progress = Math.round(((i + 1) / regions.length) * 100);
-            continue;
-          }
-          job.progress = Math.round(((i + 1) / regions.length) * 100);
-          void n0;
+          segs = await resegMod.resegWithLLM(
+            (messages, o) => llmChat(cfgR, messages, o).then(r => r.content), segs,
+            (frac, msg) => setRr({ progress: 72 + Math.round((frac || 0) * 3), message: msg || '语义分句中 …' }),
+            { extreme: readMeta(id)?.draft?.extremeReseg === true, splitOnComma: resegSplitOnComma(),
+              prompt: cfgR.resegPrompt,
+              onLog: (m) => setRr({ message: '语义分句中 … ' + m }) });
+          setRr({ message: `语义分句完成：${before} 行 → ${segs.length} 行` });
+        } catch (e) {
+          /* 语义分句走不了（LLM 未配置 / 额度用完 / 模型报错）时**不能把识别结果整个扔掉** ——
+           * 重识别的 ASR 结果只在任务内存里，任务失败就全没了（用户报"识别完成后分句失败，
+           * 连英文都没写回"）。按 ASR 自带标点 + 停顿兜底切句，英文照常写回；warning 说明原因。 */
+          const reason = String((e && e.message) || e).slice(0, 120);
+          segs = resegMod.resegHeuristic(segs, {
+            extreme: readMeta(id)?.draft?.extremeReseg === true, splitOnComma: resegSplitOnComma(),
+          });
+          resegWarning = `语义分句失败（${reason}），已按标点/停顿兜底切句写回英文；修好 LLM 后可重新识别这段`;
+          setRr({ message: `语义分句失败，已按标点/停顿兜底切句：${before} 行 → ${segs.length} 行` });
         }
-        // 全部跑完 → 排序（区间是按时间递增的，结果天然有序，保险起见排一次）
-        const segs = (job.segments || []).slice().sort((a, b) => a.start - b.start || a.end - b.end);
-        job.segments = segs;
-        job.status = 'done'; job.stage = '完毕'; job.progress = 100;
-        job.finishedAt = new Date().toISOString();
-        job.warning = (job.warnings || [])[0] || null;
-        job.message = `纠错重识别完成：${regions.length} 段 → ${segs.length} 行`
-          + ((job.failures && job.failures.length) ? `（跳过 ${job.failures.length} 段：那段没有可识别语音）` : '')
-          + (job.warning ? `（${job.warning}）` : '');
-      } catch (e) {
-        const msg = String((e && e.message) || e);
-        job.status = 'error'; job.error = msg; job.message = msg;
-        job.finishedAt = new Date().toISOString();
       }
-    })();
-    return job;
-  }
 
-  /** 任务对象 → 给前端的视图（只暴露需要的字段，别把整个 job 抖出去） */
-  function jobView(job) {
-    if (!job) return null;
-    return {
-      batch: !!job.batch,
-      regions: job.regions || null,
-      regionIndex: job.regionIndex | 0,
-      regionTotal: job.regionTotal | 0,
-      regionDone: job.regionDone | 0,
-      start: job.start, end: job.end,
-      status: job.status, stage: job.stage, progress: job.progress,
-      message: job.message, error: job.error, warning: job.warning || null,
-      // 批量模式下 segments 在跑完前是累加中的，前端只在 done 后写回
-      segments: job.status === 'done' ? (job.segments || []) : null,
-      finishedAt: job.finishedAt || null,
-    };
-  }
-  /** 纠错反思的互斥标记：同一稿件不并发反思（会重复烧 token 且结果互相覆盖） */
-  const reflectBusy = new Set();
-  /** 纠错重识别的任务表：与单区间共用 rerecogJobs —— 同一稿件的重识别必须串行，
-   *  否则两个任务会同时改同一份字幕。 */
-  const jobRerecog = rerecogJobs;
+      // 4) 用设置里的 LLM 翻译（没配 Key 的情况在上面 3.5 就被拦下了, 这里只兜"跑到一半配置被清掉"）
+      const cfg = translateCfgFor(id);
+      let warning = null;
+      if (llmReady(cfg)) {
+        setRr({ stage: '翻译中', progress: 76, message: '翻译中 …' });
+        const translations = [];
+        const bSize = transBatchSize(cfg);
+        // planJobs 而不是 planChunks：多带"上文参考"（cfg.contextRows = 0 时行为与 planChunks 完全一致）
+        const parts = llmText.planJobs(segs, bSize, cfg.contextRows);
+        const chunks = parts.length || 1;
+        try {
+          for (let bi = 0; bi < parts.length; bi++) {
+            const part = await translateLines(cfg, parts[bi].idxs.map(i => segs[i].text), 0,
+              path.join(projDir(id), 'llm-debug.jsonl'), null, { items: segs, idxs: parts[bi].idxs, lines: translations });
+            translations.push(...part);
+            setRr({ progress: 76 + Math.round(((bi + 1) / chunks) * 21),
+              message: `翻译中 … ${bi + 1}/${chunks} 批（每批 ${bSize} 行${cfg.contextRows ? ` · 上文 ${cfg.contextRows} 行` : ''}）` });
+          }
+          if (translations.length === segs.length) segs.forEach((s, i) => { s.zh = String(translations[i] == null ? '' : translations[i]); });
+          else warning = '翻译行数不一致，已跳过译文';
+        } catch (e) { warning = '翻译失败：' + String((e && e.message) || e); }
+      } else {
+        warning = 'API Key 为空，本次没翻。点右上角「设置」填好之后，其它区间就能用';
+      }
+      if (resegWarning) warning = warning ? `${resegWarning}；${warning}` : resegWarning;
 
-  async function startTranslate(id, opts = {}) {
-    assertProjectWritable(id);
-    const cfg = translateCfgFor(id);
-    if (!llmReady(cfg)) return finishDraft(id, new Error('还没配置翻译：在主界面右上角「设置」里填接口地址、API Key 和模型名'));
-    if (draftJobs.has(id)) return;
-
-    let source, segs;
-    try { source = subtitleSource(id); segs = source.segs; } catch (e) { return finishDraft(id, e); }
-
-    draftJobs.add(id);
-    setDraft(id, { status: 'running', stage: STAGE.translate, progress: 86, message: '准备翻译…' });
-    pushDraftLog(id, `[${logTime()}] 开始翻译（模型 ${cfg.model}）`);
-
-    const usageBefore = llmUsageSnapshot();
-    const n = segs.length;
-    const cached = readTranslations(id, n, source.sourceKey) || new Array(n).fill('');
-    const lines = opts.redo ? new Array(n).fill('') : segs.map((s, i) => s.zh || cached[i] || '');
-    const todo = [];
-    for (let i = 0; i < n; i++) if (!lines[i]) todo.push(i);
-    if (!todo.length) {
-      pushDraftLog(id, '每行都已有译文，不需要重翻');
-      return finishTranslate(id, segs, lines, source);
+      if (o.batch) {
+        // 批量模式：把这一段的结果**追加**到 job.segments，并把状态留在 running
+        // —— 前端要等所有区间跑完才写回（写回必须一次做完, 否则行号会串）。
+        job.segments = (job.segments || []).concat(segs);
+        job.regionDone = (job.regionDone || 0) + 1;
+        job.warnings = (job.warnings || []).concat(warning ? [warning] : []);
+        return;                                  // 不置 done，交给批量调度器
+      }
+      setRr({ status: 'done', stage: '完毕', progress: 100, segments: segs, warning,
+        message: `识别完成：${segs.length} 行${warning ? `（${warning}）` : '（含中文译文）'}` });
+    } catch (e) {
+      cleanup();                               // 失败路径同样清掉 wav 切片/结果 JSON, 别留 %TEMP%
+      const msg = String((e && e.message) || e);
+      /* ⚠「这一段没有可识别语音」**不是任务失败**，而是正常结果 —— 批量重识别的区间里
+       *   （尤其 reflect 标出的 gap 空档）本来就会有静音/纯噪声片段。
+       *
+       *   这正是自动后处理「① 反思纠错」整步归零的真凶（实测复现）：Python 侧对空结果
+       *   抛 `未识别到语音内容(模型输出为空)`，常驻服务与单次进程两条路都抛 → 这里把整个
+       *   job 置成 error → 批量调度器把它交给 waitJob 抛出 → 用户看到
+       *   「① 失败：识别失败（进程报错退出（1）：通常是 Python 依赖缺失…）」，
+       *   而真相只是"有那么几段没内容"，其它几十段白跑了。
+       *
+       *   注意 5340 行那条路（识别器**不抛异常**、只是返回空片段）早就按"跳过"处理了；
+       *   这里补的是**同一个语义、另一条实现路径**（抛异常的那条）—— 两者必须一致，
+       *   否则同一件事会因为"模型这次是抛还是返回空"而表现完全不同。 */
+      if (o.batch && job.stage !== STAGE.reseg && /未识别到语音|模型输出为空|no speech|empty/i.test(msg)) {
+        job.regionDone = (job.regionDone || 0) + 1;
+        job.warnings = (job.warnings || []).concat(['该区间没有识别到语音']);
+        job.message = '该区间没有识别到语音，已跳过';
+        job.updatedAt = new Date().toISOString();
+        return;
+      }
+      setRr({ status: 'error', error: msg, message: msg });
+    } finally {
+      releaseAsr?.();
     }
-    const batchSize = transBatchSize(cfg);
-    pushDraftLog(id, `共 ${n} 行，本次需要翻译 ${todo.length} 行（每批 ${batchSize} 行${cfg.contextRows ? ` · 上文 ${cfg.contextRows} 行` : ''}）`);
+  })();
+  return job;
+}
 
-    // 完整稿件决定前文位置，todo 只决定待翻行；参考译文在每批开始时刷新。
-    const jobs = llmText.planJobs(segs, batchSize, cfg.contextRows, todo);
+/* ── 批量重识别（纠错机制的执行端）──────────────────────────────
+ * 输入是 reflectMod.planRegions() 产出的**互不重叠**区间（路由里还会再求一次并）。
+ * 逐段调用 startRerecognize()，共用**同一个 job 对象**：
+ *   · 每段跑完把结果追加到 job.segments（见 startRerecognize 里的 o.batch 分支）
+ *   · 全部跑完才置 done —— 写回必须一次做完，否则先写回的区间会让后面的行号错位
+ * 于是"同一稿件只重识别一遍"在服务端也成立：区间已经并过，每段音频只进一次模型。
+ */
+/* 任务是否**真的**还在跑。
+ *
+ * 为什么要这个判断：POST 的互斥检查曾经只看"任务表里有没有这个 id"，不看状态 ——
+ * 于是一个**已经跑完或失败**的任务，只要还没被 10 分钟的老化清理掉，
+ * 就会把该稿件的下一次重识别挡死，报"这个稿件已有重新识别任务在跑"（用户实测报的 bug）。
+ * 前端那边任务已经结束、按钮也恢复了，用户完全不知道为什么被拒。
+ *
+ * 除了状态，还看"最后一次心跳"：状态卡在 running 但没有心跳超过 15 分钟，
+ * 说明这个任务已经不可能再推进（进程被杀、休眠、异常退出没走到收尾），放行新任务，
+ * 别让用户永久卡住。 */
+const JOB_STALE_MS = 15 * 60 * 1000;
+function jobStillRunning(job) {
+  if (!job || job.status !== 'running') return false;
+  if (job.stage === STAGE.asrQueued) return true;
+  const beat = job.updatedAt ? Date.parse(job.updatedAt) : NaN;
+  if (Number.isFinite(beat) && Date.now() - beat > JOB_STALE_MS) return false;   // 心跳停了 → 当作死任务
+  return true;
+}
 
-    let failedBatches = 0;
-    const ctl = new AbortController();
-    draftAborts.set(id, ctl);
+/** 等一个后台作业跑完（自动后处理必须串行：下一步要读上一步的结果）。
+ *  与前端轮询同一套判定（jobStillRunning 看状态+心跳），所以"死任务"不会把自动流程挂住。 */
+async function waitJob(job, timeoutMs) {
+  const limit = Number.isFinite(timeoutMs) ? timeoutMs : 30 * 60 * 1000;
+  let activeMs = 0;
+  let lastCheck = Date.now();
+  while (jobStillRunning(job)) {
+    const now = Date.now();
+    if (job.stage !== STAGE.asrQueued) activeMs += now - lastCheck;
+    if (activeMs > limit) throw new Error('等待后台任务超时');
+    lastCheck = now;
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  if (job && job.status === 'error') throw new Error(job.error || '后台任务失败');
+  return job;
+}
+
+function startReidentifyBatch(id, regions, model) {
+  const job = {
+    batch: true,
+    regions: regions.map(r => ({ start: r.start, end: r.end })),
+    regionTotal: regions.length, regionDone: 0,
+    start: regions[0].start, end: regions[0].end,
+    status: 'running', stage: '切音频', progress: 1,
+    message: `纠错重识别：共 ${regions.length} 段 …`, error: null,
+    segments: [], startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  };
+  rerecogJobs.set(id, job);
+  // 心跳：每次读任务状态时刷新。GET /reidentify 与 startRerecognize 的 setRr 都会经过这里
+  job.touch = () => { job.updatedAt = new Date().toISOString(); };
+  (async () => {
     try {
-      for (let bi = 0; bi < jobs.length; bi++) {
-        if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
-        const idxs = jobs[bi].idxs;
-        if (source.file && subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
-          return finishDraft(id, new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译'));
+      for (let i = 0; i < regions.length; i++) {
+        /* ⚠ 段开头的这个早退**只在真的不可恢复时才该触发**。原来它是"上一段失败就整批停"，
+         *   而"上一段失败"里混着"该段没有语音"这种正常结果 —— 那会让整个第①步归零
+         *   （实测：26 段里 6 段是空档，全批被判失败）。现在单区间的空结果已被归为"跳过"
+         *   （见 startRerecognize 的 catch），能走到这里的 error 才是真问题。 */
+        checkAsrOwner(id);
+        if (job.status === 'error') return;              // 中途失败：不再往下跑
+        const r = regions[i];
+        job.regionIndex = i;
+        job.message = `纠错重识别 ${i + 1}/${regions.length} 段（${r.start.toFixed(1)}~${r.end.toFixed(1)}s）…`;
+        job.stage = '识别中'; job.progress = Math.round((i / regions.length) * 100);
+        // 复用单区间识别：同一 job、batch 模式（追加结果、不置 done）
+        startRerecognize(id, r.start, r.end, model, { job, batch: true });
+        // 等这一段真正结束（job.status 被单区间流程改成 done/error，batch 模式下
+        // 单区间不会置 done，所以这里用一个"本段完成"的标记来等）
+        const n0 = (job.segments || []).length;
+        const done0 = job.regionDone || 0;
+        // 轮询等待：简单可靠，且不会与单区间流程的内部 await 链打架
+        let t0 = Date.now();
+        // eslint-disable-next-line no-await-in-loop
+        while (job.regionDone === done0 && job.status !== 'error' && Date.now() - t0 < 30 * 60 * 1000) {
+          if (job.stage === STAGE.asrQueued) t0 = Date.now();
+          job.touch();                       // 心跳：本段还在跑，别被当成死任务
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise(res => setTimeout(res, 250));
         }
-        const t0 = Date.now();
-        const r = await translateBatch(cfg, segs, idxs, 0, path.join(projDir(id), 'llm-debug.jsonl'), null, lines, ctl.signal);
-        if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
-        if (source.file && subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
-          return finishDraft(id, new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译'));
+        if (job.status === 'error') {
+          /* ⚠ 单段失败**不再整批中断**（原来这里直接 `return`，于是整个自动后处理的第①步归零）。
+           *
+           * 实测踩到的形状：反思纠错会标出「gap」类区间 —— 那是"波形里有说话、但没识别出字幕"
+           * 的空档，重新识别时**常常真的没有可识别语音**，Python 侧于是抛
+           * 「未识别到语音内容(模型输出为空)」退出码 1。这种"这一段没内容"是**正常结果**，
+           * 不是环境坏了；把它当致命错误，用户看到的就是
+           * 「① 失败：识别失败（进程报错退出（1）：通常是 Python 依赖缺失…）」
+           * —— 指向完全错误的方向，而且其它几十段白跑了。
+           *
+           * 现在的口径：记下这一段失败（带区间与原因），清掉 job 的错误态，继续下一段；
+           * 最后在完成提示里如实报出"跳过 N 段"。真正致命的情况（模型不可用、ffmpeg 挂了）
+           * 会在每一段上重复失败，最终由"一段都没成功"体现出来，不会被这里掩盖。 */
+          job.failures = (job.failures || []);
+          job.failures.push({ start: r.start, end: r.end, error: job.error || '未知原因' });
+          try {
+            /* 日志按用户口径写人话：**没识别到语音**是正常结果，不该把 Python 的
+             * traceback 整段糊在日志里（那是排查用信息，不是给用户读的）。
+             * 其它真错误仍带原因，方便定位。 */
+            const em = String(job.error || '');
+            const noSpeech = /未识别到语音|模型输出为空|no speech|empty/i.test(em);
+            pushDraftLog(id, `[重识别] 第 ${i + 1}/${regions.length} 段`
+              + `（${r.start.toFixed(1)}~${r.end.toFixed(1)}s）`
+              + (noSpeech ? '未识别到语音，已跳过' : `失败：${em.slice(0, 200)}`));
+          } catch { /* 日志失败不影响继续 */ }
+          job.regionDone = (job.regionDone || 0) + 1;
+          job.status = 'running'; job.error = null;
+          job.progress = Math.round(((i + 1) / regions.length) * 100);
+          continue;
         }
-        if (r.texts) {
-          idxs.forEach((gi, k) => { lines[gi] = String(r.texts[k] == null ? '' : r.texts[k]); });
-          saveTranslations(id, cfg.model, lines, source.sourceKey);      // 每批立刻落盘, 可续翻
-          pushDraftLog(id, `第 ${bi + 1}/${jobs.length} 批完成（${idxs.length} 行，${((Date.now() - t0) / 1000).toFixed(1)}s）`);
+        job.progress = Math.round(((i + 1) / regions.length) * 100);
+        void n0;
+      }
+      // 全部跑完 → 排序（区间是按时间递增的，结果天然有序，保险起见排一次）
+      const segs = (job.segments || []).slice().sort((a, b) => a.start - b.start || a.end - b.end);
+      job.segments = segs;
+      job.status = 'done'; job.stage = '完毕'; job.progress = 100;
+      job.finishedAt = new Date().toISOString();
+      job.warning = (job.warnings || [])[0] || null;
+      job.message = `纠错重识别完成：${regions.length} 段 → ${segs.length} 行`
+        + ((job.failures && job.failures.length) ? `（跳过 ${job.failures.length} 段：那段没有可识别语音）` : '')
+        + (job.warning ? `（${job.warning}）` : '');
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      job.status = 'error'; job.error = msg; job.message = msg;
+      job.finishedAt = new Date().toISOString();
+    }
+  })();
+  return job;
+}
+
+/** 任务对象 → 给前端的视图（只暴露需要的字段，别把整个 job 抖出去） */
+function jobView(job) {
+  if (!job) return null;
+  return {
+    batch: !!job.batch,
+    regions: job.regions || null,
+    regionIndex: job.regionIndex | 0,
+    regionTotal: job.regionTotal | 0,
+    regionDone: job.regionDone | 0,
+    start: job.start, end: job.end,
+    status: job.status, stage: job.stage, progress: job.progress,
+    message: job.message, error: job.error, warning: job.warning || null,
+    // 批量模式下 segments 在跑完前是累加中的，前端只在 done 后写回
+    segments: job.status === 'done' ? (job.segments || []) : null,
+    finishedAt: job.finishedAt || null,
+  };
+}
+/** 纠错反思的互斥标记：同一稿件不并发反思（会重复烧 token 且结果互相覆盖） */
+const reflectBusy = new Set();
+/** 纠错重识别的任务表：与单区间共用 rerecogJobs —— 同一稿件的重识别必须串行，
+ *  否则两个任务会同时改同一份字幕。 */
+const jobRerecog = rerecogJobs;
+
+async function startTranslate(id, opts = {}) {
+  assertProjectWritable(id);
+  const cfg = translateCfgFor(id);
+  if (!llmReady(cfg)) return finishDraft(id, new Error('还没配置翻译：在主界面右上角「设置」里填接口地址、API Key 和模型名'));
+  if (draftJobs.has(id)) return;
+
+  let source, segs;
+  try { source = subtitleSource(id); segs = source.segs; } catch (e) { return finishDraft(id, e); }
+
+  draftJobs.add(id);
+  setDraft(id, { status: 'running', stage: STAGE.translate, progress: 86, message: '准备翻译…' });
+  pushDraftLog(id, `[${logTime()}] 开始翻译（模型 ${cfg.model}）`);
+
+  const usageBefore = llmUsageSnapshot();
+  const n = segs.length;
+  const cached = readTranslations(id, n, source.sourceKey) || new Array(n).fill('');
+  const lines = opts.redo ? new Array(n).fill('') : segs.map((s, i) => s.zh || cached[i] || '');
+  const todo = [];
+  for (let i = 0; i < n; i++) if (!lines[i]) todo.push(i);
+  if (!todo.length) {
+    pushDraftLog(id, '每行都已有译文，不需要重翻');
+    return finishTranslate(id, segs, lines, source);
+  }
+  const batchSize = transBatchSize(cfg);
+  pushDraftLog(id, `共 ${n} 行，本次需要翻译 ${todo.length} 行（每批 ${batchSize} 行${cfg.contextRows ? ` · 上文 ${cfg.contextRows} 行` : ''}）`);
+
+  // 完整稿件决定前文位置，todo 只决定待翻行；参考译文在每批开始时刷新。
+  const jobs = llmText.planJobs(segs, batchSize, cfg.contextRows, todo);
+
+  let failedBatches = 0;
+  const ctl = new AbortController();
+  draftAborts.set(id, ctl);
+  try {
+    for (let bi = 0; bi < jobs.length; bi++) {
+      if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
+      const idxs = jobs[bi].idxs;
+      if (source.file && subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
+        return finishDraft(id, new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译'));
+      }
+      const t0 = Date.now();
+      const r = await translateBatch(cfg, segs, idxs, 0, path.join(projDir(id), 'llm-debug.jsonl'), null, lines, ctl.signal);
+      if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
+      if (source.file && subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
+        return finishDraft(id, new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译'));
+      }
+      if (r.texts) {
+        idxs.forEach((gi, k) => { lines[gi] = String(r.texts[k] == null ? '' : r.texts[k]); });
+        saveTranslations(id, cfg.model, lines, source.sourceKey);      // 每批立刻落盘, 可续翻
+        pushDraftLog(id, `第 ${bi + 1}/${jobs.length} 批完成（${idxs.length} 行，${((Date.now() - t0) / 1000).toFixed(1)}s）`);
+      } else {
+        failedBatches++;
+        pushDraftLog(id, `[错误] 第 ${bi + 1}/${jobs.length} 批失败（${idxs.length} 行）：${r.err}`);
+        /* 接口级错误（Key/模型名/地址）对每一批都一样，继续跑只是把同一个错误撞 N 遍。
+         * 内容审核不在此列：那是这一批的台词问题，别的批照常能翻。 */
+        if (r.kind === 'http') {
+          pushDraftLog(id, `[错误] 接口配置有问题，已停下整轮翻译，改好方案后再重试（已译的行不会丢）`);
+          break;
+        }
+      }
+      saveTranslations(id, cfg.model, lines, source.sourceKey);
+      setDraft(id, {
+        stage: STAGE.translate, progress: 86 + Math.round(((bi + 1) / jobs.length) * 12),
+        message: `翻译中 … ${bi + 1}/${jobs.length} 批${failedBatches ? `（${failedBatches} 批失败）` : ''}`,
+      });
+    }
+    if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
+    if (failedBatches) pushDraftLog(id, `本轮流式结束：${failedBatches}/${jobs.length} 批未成功`);
+    pushDraftLog(id, '[用量] ' + llmUsageSince(usageBefore));
+    return finishTranslate(id, segs, lines, source);
+  } finally {
+    if (draftAborts.get(id) === ctl) draftAborts.delete(id);
+  }
+}
+
+/** 在识别后续分片时顺序处理已完成分片，识别结果仍由 ASR 主链负责写盘。 */
+function startChunkPost(id, draft, cfg, confMode) {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const terms = asrTerms().terms;
+  const splitOnComma = resegSplitOnComma();
+  const debugFile = path.join(projDir(id), 'llm-debug.jsonl');
+  const log = message => pushDraftLog(id, message);
+  const countPartWords = (part) => {
+    let n = 0;
+    for (const s of (part?.segments || [])) {
+      if (Array.isArray(s.words) && s.words.length) n += s.words.length;
+      else {
+        const txt = String(s.text || '').trim();
+        if (txt) n += txt.split(/\s+/).filter(Boolean).length;
+      }
+    }
+    return n;
+  };
+  let chunksTotal = 0;
+  let chunksRecognized = 0;
+  let chunksDone = 0;
+  let resegBatchesTotal = 0;
+  let resegBatchesDone = 0;
+  let transBatchesTotal = 0;
+  let transBatchesDone = 0;
+  let currentChunk = 0;
+  let currentStep = '';
+  const chunkWordsMap = new Map();
+  const totalLabel = () => chunksTotal ? `/${chunksTotal}` : '';
+  const job = { controller, rawParts: [], waitingForPost: false };
+  const updateStatus = () => {
+    if (!job.waitingForPost) return;
+    const totChunks = Math.max(chunksTotal, currentChunk, 1);
+    const chunkText = currentChunk ? `第 ${currentChunk}/${totChunks} 片` : `已完成 ${chunksDone}/${totChunks} 片`;
+    const parts = [chunkText];
+    let pct = 76;
+    if (currentStep === 'translate' && transBatchesTotal > 0) {
+      parts.push(`翻译第 ${transBatchesDone}/${transBatchesTotal} 批`);
+      pct = 76 + Math.round((chunksDone / totChunks) * 6);
+    } else if (resegBatchesTotal > 0) {
+      const left = Math.max(0, resegBatchesTotal - resegBatchesDone);
+      parts.push(`分句第 ${resegBatchesDone}/${resegBatchesTotal} 批（还剩 ${left} 批）`);
+      pct = 76 + Math.round((resegBatchesDone / Math.max(1, resegBatchesTotal)) * 6);
+    } else {
+      parts.push('准备分句和翻译…');
+    }
+    if (chunksDone < totChunks && chunksTotal > 0) {
+      parts.push(`剩余 ${Math.max(0, chunksTotal - chunksDone)} 片`);
+    }
+    setDraft(id, { stage: STAGE.reseg, progress: Math.min(82, Math.max(76, pct)), message: parts.join(' · ') });
+  };
+  const recordRecognized = (part, index, total) => {
+    const idx = Number.isInteger(index) ? index : chunksRecognized;
+    if (Number.isInteger(total) && total > 0) chunksTotal = total;
+    const words = countPartWords(part);
+    chunkWordsMap.set(idx, words);
+    chunksRecognized = Math.max(chunksRecognized + 1, idx + 1);
+    const tag = chunksTotal ? `（已识别 ${chunksRecognized}/${chunksTotal} 片）` : '';
+    log(`第${idx + 1}个分片识别完成 ${words}词${tag}`);
+  };
+  /* 分片断点（reseg-chunks.json）：按「片号 → 该片的批」存。
+   * 为什么需要：分片 reseg 以前没有任何检查点，一旦某片失败（或服务重启）
+   * 这一片的十几批全部作废，重跑要再来一遍；而整篇 reseg 是有检查点的，
+   * 两套口径不一致。结构照搬 reseg.json（words/sig/batches），外面多一层片号。
+   * 单独一个文件，避免和整篇的 reseg.json 互相覆盖（两者的词表不同）。 */
+  const ckPath = path.join(projDir(id), 'reseg-chunks.json');
+  const readChunkCk = () => { try { return JSON.parse(fs.readFileSync(ckPath, 'utf8')) || {}; } catch { return {}; } };
+  const queue = asrChunks.createDraftChunkPipeline({
+    signal,
+    onPhase(index, step) {
+      const idx = Number.isInteger(index) ? index : 0;
+      currentChunk = idx + 1;
+      currentStep = step;
+      if (step === 'done') {
+        chunksDone++;
+        const left = chunksTotal ? `，剩余 ${Math.max(0, chunksTotal - chunksDone)} 片` : '';
+        log(`第${idx + 1}${totalLabel()}个分片处理完成（分句与翻译已完成${left}）`);
+      }
+      updateStatus();
+    },
+    async reseg(input, index, keepTail) {
+      const idx = Number.isInteger(index) ? index : 0;
+      if (terms.length) glossaryRepair.repairSegments(input, terms);
+      if (confMode === 'off') stripConfidence(input);
+      let carry = [];
+      const onCarry = keepTail ? tail => { carry = tail; } : undefined;
+      const key = String(idx);
+      const loadCheckpoint = () => readChunkCk()[key] || null;
+      const saveCheckpoint = (bIdx, pairs, meta) => {
+        try {
+          const all = readChunkCk();
+          const ck = all[key] || {};
+          if (ck.words !== meta.words || ck.sig !== meta.sig) { ck.words = meta.words; ck.sig = meta.sig; ck.batches = {}; }
+          ck.batches = ck.batches || {};
+          ck.batches[String(bIdx)] = pairs;
+          ck.total = meta.total; ck.model = cfg.model; ck.updatedAt = new Date().toISOString();
+          all[key] = ck;
+          fs.writeFileSync(ckPath + '.tmp', JSON.stringify(all));
+          fs.renameSync(ckPath + '.tmp', ckPath);
+        } catch {}
+      };
+      const onPlan = ({ words, batches }) => {
+        resegBatchesTotal += batches;
+        const recognizedW = chunkWordsMap.get(idx) ?? words;
+        if (idx === 0) {
+          log(`第1个分片分句批次 ${resegBatchesTotal}批（${recognizedW}词） 目前${resegBatchesDone}/${resegBatchesTotal}`);
         } else {
-          failedBatches++;
-          pushDraftLog(id, `[错误] 第 ${bi + 1}/${jobs.length} 批失败（${idxs.length} 行）：${r.err}`);
-          /* 接口级错误（Key/模型名/地址）对每一批都一样，继续跑只是把同一个错误撞 N 遍。
-           * 内容审核不在此列：那是这一批的台词问题，别的批照常能翻。 */
-          if (r.kind === 'http') {
-            pushDraftLog(id, `[错误] 接口配置有问题，已停下整轮翻译，改好方案后再重试（已译的行不会丢）`);
+          log(`第${idx + 1}个分片识别完成 ${recognizedW}词 分句批次增加到${resegBatchesTotal} 目前${resegBatchesDone}/${resegBatchesTotal}`);
+        }
+        updateStatus();
+      };
+      const onProgress = (_frac, _msg, info) => {
+        resegBatchesDone++;
+        const b = info?.batch ?? 0;
+        const t = info?.total ?? 0;
+        const left = Math.max(0, resegBatchesTotal - resegBatchesDone);
+        log(`第${idx + 1}${totalLabel()}个分片 分句第${b}/${t}批（总进度 ${resegBatchesDone}/${resegBatchesTotal}，还剩 ${left}批）`);
+        updateStatus();
+      };
+      const resegLog = (m) => {
+        if (/^(切批方案：|批次 \d+\/\d+ 完成（累计 )/.test(String(m || ''))) return;
+        log(`[第${idx + 1}${totalLabel()}片] ${m}`);
+      };
+      const segments = await resegMod.resegWithLLM(
+        (messages, options) => llmChat(cfg, messages, { ...options, debugFile, signal }).then(r => r.content),
+        input, onProgress,
+        { extreme: draft.extremeReseg === true, splitOnComma, signal, onLog: resegLog, onPlan, onCarry, prompt: cfg.resegPrompt,
+          model: cfg.model, loadCheckpoint, saveCheckpoint });
+      if (confMode !== 'off') carryConfidence(input, segments.concat(carry));
+      return { segments, carry };
+    },
+    async translate(prefix, rows, index) {
+      if (!cfg.autoTranslate && !readMeta(id)?.draft?.translateQueued) return;
+      const idx = Number.isInteger(index) ? index : 0;
+      const all = prefix.concat(rows);
+      const lines = all.map(s => s.zh || '');
+      const first = prefix.length;
+      const batchSize = transBatchSize(cfg);
+      const chunkTransTotal = Math.ceil(rows.length / batchSize);
+      transBatchesTotal += chunkTransTotal;
+      log(`第${idx + 1}${totalLabel()}个分片 开始翻译（本片 ${chunkTransTotal}批，翻译批次增加到 ${transBatchesTotal}，目前 ${transBatchesDone}/${transBatchesTotal}）`);
+      updateStatus();
+      let localBatch = 0;
+      for (let start = 0; start < rows.length; start += batchSize) {
+        signal.throwIfAborted();
+        localBatch++;
+        const idxs = rows.slice(start, start + batchSize).map((_, i) => first + start + i);
+        const result = await translateBatch(cfg, all, idxs, 0, debugFile, null, lines, signal);
+        if (result.texts) idxs.forEach((rowIdx, i) => { lines[rowIdx] = all[rowIdx].zh = result.texts[i]; });
+        else log(`第${idx + 1}${totalLabel()}个分片 翻译第${localBatch}/${chunkTransTotal}批失败：${result.err}`);
+        transBatchesDone++;
+        log(`第${idx + 1}${totalLabel()}个分片 翻译第${localBatch}/${chunkTransTotal}批（总进度 ${transBatchesDone}/${transBatchesTotal}）`);
+        updateStatus();
+      }
+    },
+  });
+  /* rawParts 收的是**每片识别原样**（不经过分句/翻译）。分片里的分句失败时，
+   * 靠它把这份识别结果落盘并降级成整篇分句 —— 否则 1 小时的识别白跑。 */
+  Object.assign(job, queue, { recordRecognized, updateStatus });
+  draftChunkPosts.set(id, job);
+  return job;
+}
+
+/** 初稿语义分句：读入识别结果，补标点和切句，写回并标记 resegDone。 */
+async function runDraftReseg(id) {
+  const usageBefore = llmUsageSnapshot();
+  const cfg = translateCfgFor(id);
+  // 进度条与服务端流水线的顺序一致(识别 → 语义分句 → 说话人分离 → 翻译), 而且不许倒退:
+  // 语义分句占 76~82, 说话人分离接在 82 之后; 从当前值接着走, 绝不硬跳回 76。
+  const curDraft = (readMeta(id) || {}).draft || {};
+  const extreme = curDraft.extremeReseg === true;
+  const base = Math.max(76, Math.min(Number(curDraft.progress) || 0, 80));
+  const span = Math.max(1, 82 - base);
+  setDraft(id, { status: 'running', stage: STAGE.reseg, progress: base, message: '语义分句中 …', error: null, failedStage: '' });
+  pushDraftLog(id, `[${logTime()}] 开始语义分句（${extreme ? '极端断句' : '按句末标点切句'}）`);
+  const p = path.join(projDir(id), 'asr.json');
+  const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+  const before = (data.segments || []).length;
+  // 断点续跑：每批成功就落盘 reseg.json（词表指纹对得上才复用）。重试 / 服务重启后跳过做过的批次 ——
+  // 1.2 万词 = 52 批，重跑一遍要几分钟、几十次模型调用，以前每次重试都从第 1 批从头来。
+  const ckPath = path.join(projDir(id), 'reseg.json');
+  const loadCheckpoint = () => { try { return JSON.parse(fs.readFileSync(ckPath, 'utf8')); } catch { return null; } };
+  const saveCheckpoint = (idx, pairs, meta) => {
+    try {
+      const ck = loadCheckpoint() || {};
+      /* 只有词表或断句模式变了才作废：批次下标是相对词表的，标点在词表里的位置仍然成立。
+       * 换模型不作废 —— resegWithLLM 复用断点时也不看模型，在这里清空会把本轮刚跳过的
+       * 几十批一起丢掉（跳过的批次不回写），下一轮只剩本轮新做的几批，又从头跑。 */
+      if (ck.words !== meta.words || ck.sig !== meta.sig) {
+        ck.words = meta.words; ck.sig = meta.sig; ck.batches = {};
+      }
+      ck.model = cfg.model;
+      ck.batches = ck.batches || {};
+      ck.batches[String(idx)] = pairs;
+      ck.total = meta.total; ck.updatedAt = new Date().toISOString();
+      fs.writeFileSync(ckPath + '.tmp', JSON.stringify(ck));
+      fs.renameSync(ckPath + '.tmp', ckPath);
+    } catch {}
+  };
+  const stats = {};
+  const ctl = new AbortController();
+  draftAborts.set(id, ctl);
+  let segs2;
+  try {
+    segs2 = await resegMod.resegWithLLM(
+      // chat 注入: 带上诊断转储文件, 并把 llmChat 的新返回形状(content+元数据)拆成纯文本给 reseg
+      (messages, o) => llmChat(cfg, messages, Object.assign({ debugFile: path.join(projDir(id), 'llm-debug.jsonl'), signal: ctl.signal }, o))
+        .then(r => r.content),
+      data.segments || [],
+      (frac, msg) => setDraft(id, { stage: STAGE.reseg, progress: base + Math.round((frac || 0) * span), message: msg || '语义分句中 …' }),
+      {
+        extreme, splitOnComma: resegSplitOnComma(),
+        prompt: cfg.resegPrompt,
+        model: cfg.model,
+        signal: ctl.signal,
+        stats, loadCheckpoint, saveCheckpoint,
+        onLog: (m) => pushDraftLog(id, `[${logTime()}] [分句] ${m}`),
+      });
+  } finally {
+    if (draftAborts.get(id) === ctl) draftAborts.delete(id);
+  }
+  if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
+  // 分句会重建句子（丢掉 confidence），这里把原句的置信度按时间重叠搬过去 ——
+  // 否则 asr.json 分句后没有逐句置信度，ASS 注释写不出来，界面也看不到。
+  {
+    const carried = carryConfidence(data.segments, segs2);
+    pushDraftLog(id, `[分句] 置信度已随分句迁移到 ${carried} 行`);
+  }
+  data.segments = segs2;
+  const tmp = p + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data));
+  fs.renameSync(tmp, p);
+  // 成功的分句批次才会写回识别结果。
+  const stamp1 = '[' + logTime() + '] ';
+  if (stats.salvaged && stats.salvaged.length) pushDraftLog(id, stamp1 + `[分句] ${stats.salvaged.length} 批标点密度异常，已只保留句末标点`);
+  const meta = readMeta(id);
+  if (meta && meta.draft) { meta.draft.resegDone = true; writeMeta(meta); }
+  pushDraftLog(id, stamp1 + `语义分句完成：${before} 行 → ${segs2.length} 行`);
+  pushDraftLog(id, '[用量] ' + llmUsageSince(usageBefore));
+}
+
+/** 识别之后的两步收尾（模块级, retryDraft 也走这里）:
+ *  勾了「区分说话人」且分离模型就绪（且没被跳过）→ 先分离再生成字幕; 否则直接生成。 */
+function continueDraftAfterAsr(id, wordLevel, opts = {}) {
+  const meta0 = readMeta(id);
+  const d0 = (meta0 && meta0.draft) || {};
+  if (modelById(d0.modelId)?.engine === 'vibevoice') {
+    // 原生句级时间与说话人已在 CUDA 上得到，不再调用独立分离模型。
+    meta0.draft.wordLevel = false;
+    meta0.draft.resegDone = true;
+    meta0.draft.diarizeDone = true;
+    writeMeta(meta0);
+    return buildDraftSubtitle(id, false, opts);
+  }
+  const wantSpk = !!d0.speakers && diarizeReady() && !d0.diarizeSkipped;
+
+  const stamp = () => '[' + logTime() + '] ';
+  const cfgLLM = castEnabled() ? translateCfgFor(id) : null;
+  const castUsable = () => llmReady(cfgLLM);
+  // 注意: llmChat 返回的是 { content, finishReason, ... } —— 必须取 .content（分句那边也是这么用的）
+  const llmCall = (msgs) => llmChat(cfgLLM, msgs, { jsonMode: true, maxTokens: 1200 }).then((r) => r.content);
+
+  if (wantSpk) {
+    const wav = path.join(projDir(id), 'audio.wav');
+    // ① 阵容推断（说话人分离**之前**）: 用 LLM 判断有几个人物 → 作为 SPK 数传给 diarize.py。
+    //    diarize.py 的 num_clusters 是**强制**聚类数, 不传就永远按 6 人分（2 人视频会被硬拆）。
+    const pre = castUsable()
+      ? cast.inferCast({
+          source: meta0.source,
+          userCount: Number(d0.speakerCount) || 0,
+          systemPrompt: castPromptCfg(),
+          call: llmCall,
+          log: (m) => pushDraftLog(id, stamp() + m),
+        }).catch((e) => ({ characters: [], speakerCount: Number(d0.speakerCount) || 0, error: String((e && e.message) || e) }))
+      : Promise.resolve({ characters: [], speakerCount: Number(d0.speakerCount) || 0, error: '' });
+
+    pre.then((cs) => {
+      if (cs && cs.characters && cs.characters.length) {
+        const m1 = readMeta(id);
+        if (m1 && m1.draft) {
+          m1.draft.cast = { characters: cs.characters, map: {}, extra: [], at: new Date().toISOString(), source: 'llm' };
+          m1.draft.speakerCount = cs.speakerCount;
+          writeMeta(m1);
+        }
+        setDraft(id, { cast: ((readMeta(id) || {}).draft || {}).cast || null });
+        pushDraftLog(id, stamp() + '说话人分离按 ' + cs.speakerCount + ' 人');
+      }
+      const spkCount = (cs && Number(cs.speakerCount)) || Number(d0.speakerCount) || 0;
+      setDraft(id, { stage: STAGE.diarize, progress: 82, message: '区分说话人中 …' });
+      return runDiarize(id, wav, (pct, msg, detail) => setDraft(id, {
+        stage: STAGE.diarize, progress: 82 + Math.round((pct || 0) * 0.03),
+        message: msg || '区分说话人中 …', diarizeProgress: detail,
+      }), spkCount,
+        (m) => pushDraftLog(id, stamp() + m));
+    }).then((r) => safeDraftStep(id, async () => {
+      let segs = [];
+      try {
+        const d = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr.json'), 'utf8'));
+        assignSpeakers(d.segments || [], r.regions || []);
+        const tmp = path.join(projDir(id), 'asr.json') + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(d));
+        fs.renameSync(tmp, path.join(projDir(id), 'asr.json'));
+        segs = d.segments || [];
+      } catch (e) { return finishDraft(id, e); }
+
+      // ② SPK → 真实角色名（分离**之后**）: 把每个 SPK 的台词样本喂给 LLM。
+      //    没映射上的保留 SPKn（识别出的说话人比人物多时就是这种）。
+      const m2 = readMeta(id);
+      const saved = (m2 && m2.draft && m2.draft.cast) || null;
+      if (castUsable() && saved && Array.isArray(saved.characters) && saved.characters.length && segs.length) {
+        setDraft(id, { stage: STAGE.cast, progress: 86, message: '分角色中 …' });
+        try {
+          const mr = await cast.mapSpeakers({
+            source: m2.source, characters: saved.characters, segments: segs,
+            call: llmCall, log: (m) => pushDraftLog(id, stamp() + m),
+          });
+          const m3 = readMeta(id);
+          if (m3 && m3.draft) {
+            m3.draft.cast = Object.assign({}, saved, {
+              map: mr.map || {}, extra: mr.extra || [], unlisted: mr.unlisted || [],
+              mappedAt: new Date().toISOString(),
+            });
+            writeMeta(m3);
+          }
+          if (mr.error) pushDraftLog(id, stamp() + '[分角色] ' + mr.error + '（这些说话人保留 SPK 编号）');
+        } catch (e) {
+          // 分角色失败绝不影响出稿
+          pushDraftLog(id, stamp() + '[分角色] 失败: ' + ((e && e.message) || e) + '（保留 SPK 编号）');
+        }
+      }
+      buildDraftSubtitle(id, wordLevel, opts);
+    })).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
+    return;
+  }
+  // 不做说话人分离: 没有 SPK 可分, 直接出稿（也不白花一次模型调用）
+  buildDraftSubtitle(id, wordLevel, opts);
+}
+
+/* ── 长音频分片（云端与本地共用）────────────────────────────────────
+ *  为什么要分片：云端免费接口对长音频容易超时/限流（几小时基本必挂）；本地 whisper 对长音频也不友好
+ *  （显存占用大、出错重来代价高）。做法：25 分钟一片，切点优先落在静音中点，片间不重叠，
+ *  每片的时间戳加回片起点后合并。云端片间随机等 10~15 秒（模拟人类节奏，降低风控概率），本地不等。
+ *  短视频（≤ 25 分钟 + 1 分钟）完全走原路径：不做静音检测、不切片，行为与以前一致。 */
+const CHUNK_MIN_SEC = asrChunks.CHUNK_SEC + asrChunks.MIN_TAIL_SEC;
+
+/* 静音检测与切片都用 editor/audio-slice.js（真 ffmpeg）—— 抽出去是为了让
+   tools/chunk_probe.mjs 能跑**同一份实现**做离线验证，而不是在探针里另抄一遍。 */
+/* durationSec: 音频总时长 —— 交给 parseSilences 收尾"末尾未闭合的静音"(不传时按 open+0.5 兜底) */
+const detectSilences = (wav, durationSec) => audioSlice.detectSilences(FFMPEG, wav, undefined, durationSec);
+// Detect only near-digital silence before skipping full blocks. The regular silence
+// scan also includes quiet audio and is used for cut points.
+const detectMutedAudio = (wav, durationSec) => audioSlice.detectSilences(
+  FFMPEG, wav, undefined, durationSec, { nearDigital: true });
+const isMutedRange = ({ start, end }, muted) => muted.some(s => s.start <= start && s.end >= end);
+const sliceAudio = (wav, start, end, out, asMp3) => audioSlice.sliceAudio(FFMPEG, wav, start, end, out, asMp3);
+/** 分片数据落盘（用户要的「返回分片数据」）：projects/<id>/asr-chunks.json + 草稿摘要 */
+function writeChunkReport(id, info) {
+  try {
+    const rec = {
+      createdAt: new Date().toISOString(),
+      engine: info.engine || '',
+      duration: info.duration,
+      chunkSec: info.chunkSec ?? asrChunks.CHUNK_SEC,
+      source: info.source || 'nominal',            // silence = 按静音切 / nominal = 名义切点
+      silenceCount: info.silenceCount || 0,
+      chunks: (info.plan || []).map((c, i) => Object.assign({}, c, (info.perChunk && info.perChunk[i]) || {})),
+    };
+    fs.writeFileSync(path.join(projDir(id), 'asr-chunks.json'), JSON.stringify(rec, null, 2));
+    const meta = readMeta(id);
+    if (meta && meta.draft) {
+      meta.draft.chunks = { count: rec.chunks.length, chunkSec: rec.chunkSec, source: rec.source };
+      writeMeta(meta);
+    }
+    return rec;
+  } catch { return null; }
+}
+
+/** 云端分片：逐片转 mp3 → 逐片走云端（每片各自享受必剪↔剪映回退）→ 片间随机等 10~15 秒 → 合并 */
+function transcribeCloudChunked(o) {
+  const id = o.id;
+  const cloudLog = (m) => pushDraftLog(id, '[' + logTime() + '] ' + m);
+  const tmp = [];
+  let used = null;
+  cloudLog('[分片] 音频 ' + Math.round(o.duration / 60) + ' 分钟 → 切 ' + o.plan.length + ' 片（每片约 '
+    + Math.round(asrChunks.CHUNK_SEC / 60) + ' 分钟，' + (o.source === 'silence' ? '按静音切' : '按固定时长切')
+    + '），片间随机等 10~15 秒');
+  return asrChunks.runChunks({
+    chunks: o.plan, signal: o.ctl.signal, log: cloudLog,
+    waitBetweenMs: () => asrChunks.randomWaitMs(),          // 云端: 片间 10~15 秒随机
+    /* 同时留一份识别原样：分片里的分句失败时要能降级成整篇分句，
+     * 不能把这一小时的识别结果一起丢掉（见 finishAsr 的 catch）。 */
+    onPart: (part, index, total) => {
+      const post = draftChunkPosts.get(id);
+      if (!post) return;
+      post.rawParts.push(part);
+      post.recordRecognized?.(part, index, total);
+      post.enqueue(part, index, total);
+    },
+    onProgress: (done, total) => setDraft(id, {
+      stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45),
+      message: done < total ? ('已完成 ' + done + '/' + total + ' 片，准备第 ' + (done + 1) + ' 片…') : ('已识别 ' + done + '/' + total + ' 片'),
+    }),
+    runOne: async (c) => {
+      const mp3 = path.join(os.tmpdir(), 'ss-chunk-' + process.pid + '-' + c.index + '-' + Date.now().toString(36) + '.mp3');
+      tmp.push(mp3);
+      await sliceAudio(o.wav, c.start, c.end, mp3, true);
+      let mb = 0; try { mb = fs.statSync(mp3).size / 1048576; } catch {}
+      cloudLog('第 ' + (c.index + 1) + '/' + o.plan.length + ' 片已转 mp3（' + mb.toFixed(1) + ' MB），开始上传');
+      const r = await transcribeCloud({
+        engine: o.engine, audioPath: mp3, signal: o.ctl.signal, log: cloudLog,
+        onProgress: (pct, msg) => setDraft(id, {
+          stage: STAGE.asr,
+          progress: 30 + Math.round(((c.index + (Number(pct) || 0) / 100) / o.plan.length) * 45),
+          message: '第 ' + (c.index + 1) + '/' + o.plan.length + ' 片：' + msg,
+        }),
+      });
+      used = r;
+      return r;
+    },
+  }).then((r) => {
+    const segments = asrChunks.mergeChunkSegments(r.parts);
+    writeChunkReport(id, { engine: o.engine, duration: o.duration, plan: o.plan, perChunk: r.perChunk, silenceCount: o.silenceCount, source: o.source });
+    cloudLog('[分片] 合并完成：' + segments.length + ' 句（分片数据见 asr-chunks.json）');
+    return { segments, used };
+  }).finally(() => { for (const f of tmp) { try { fs.unlinkSync(f); } catch {} } });
+}
+
+/** 本地分片：逐片切片 → 逐片识别（片间不等候）→ 合并。runOne(slicePath, chunk) 返回该片的 {segments} */
+function transcribeLocalChunked(o) {
+  const id = o.id;
+  const lg = (m) => pushDraftLog(id, '[' + logTime() + '] ' + m);
+  const tmp = [];
+  lg('[分片] 音频 ' + Math.round(o.duration / 60) + ' 分钟 → 切 ' + o.plan.length + ' 片（每片约 '
+    + Math.round(asrChunks.CHUNK_SEC / 60) + ' 分钟，' + (o.source === 'silence' ? '按静音切' : '按固定时长切')
+    + '）；本地识别片间不等候');
+  return asrChunks.runChunks({
+    chunks: o.plan, log: lg, waitBetweenMs: null,            // 本地: 片间不等候
+    /* 同时留一份识别原样：分片里的分句失败时要能降级成整篇分句，
+     * 不能把这一小时的识别结果一起丢掉（见 finishAsr 的 catch）。 */
+    onPart: (part, index, total) => {
+      const post = draftChunkPosts.get(id);
+      if (!post) return;
+      post.rawParts.push(part);
+      post.recordRecognized?.(part, index, total);
+      post.enqueue(part, index, total);
+    },
+    onProgress: (done, total) => setDraft(id, {
+      stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45),
+      message: done < total ? ('已完成 ' + done + '/' + total + ' 片，准备第 ' + (done + 1) + ' 片…') : ('已识别 ' + done + '/' + total + ' 片'),
+    }),
+    runOne: async (c) => {
+      checkAsrOwner(id);
+      const slice = path.join(os.tmpdir(), 'ss-slice-' + process.pid + '-' + c.index + '-' + Date.now().toString(36) + '.wav');
+      tmp.push(slice);
+      await sliceAudio(o.wav, c.start, c.end, slice, false);
+      checkAsrOwner(id);
+      return await o.runOne(slice, c);
+    },
+  }).then((r) => {
+    const segments = asrChunks.mergeChunkSegments(r.parts);
+    writeChunkReport(id, { engine: o.engine, duration: o.duration, plan: o.plan, perChunk: r.perChunk, silenceCount: o.silenceCount, source: o.source });
+    lg('[分片] 合并完成：' + segments.length + ' 句（分片数据见 asr-chunks.json）');
+    return { segments };
+  }).finally(() => { for (const f of tmp) { try { fs.unlinkSync(f); } catch {} } });
+}
+
+/** 两个云端引擎都只收 flac/aac/m4a/mp3/wav；而项目里的 audio.wav 是 16k 单声道 PCM（1 小时 ≈ 115MB），
+ *  上传太费流量：统一转成 16kHz 单声道 64kbps mp3（1 小时 ≈ 28MB），上传完即删。 */
+function toCloudAudio(wav) {
+  return new Promise((resolve, reject) => {
+    const out = path.join(os.tmpdir(), `ss-cloud-${process.pid}-${Date.now().toString(36)}.mp3`);
+    const p = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', '-i', wav,
+      '-vn', '-ac', '1', '-ar', '16000', '-b:a', '64k', out], { windowsHide: true });
+    const t = setTimeout(() => { try { p.kill(); } catch {} }, 30 * 60 * 1000);
+    let err = '';
+    p.stderr.on('data', d => { if (err.length < 800) err += String(d); });
+    p.on('error', e => { clearTimeout(t); reject(new Error('ffmpeg 不可用: ' + e.message)); });
+    p.on('close', c => {
+      clearTimeout(t);
+      if (c !== 0) return reject(new Error('音频转 mp3 失败: ' + err.slice(-200)));
+      try { if (!fs.statSync(out).size) throw new Error('空文件'); }
+      catch (e) { return reject(new Error('音频转 mp3 结果异常: ' + e.message)); }
+      resolve(out);
+    });
+  });
+}
+
+/* ── 云端引擎表 + 「互为备份」的调用 ──────────────────────────────
+ * 免费云端服务普遍限次/限流，所以两个云端引擎(必剪 / 剪映)互为备份：选中的那个失败就自动换另一个重试。
+ * 只做「云端 → 云端」的回退 —— 本地模型可能没装/没 GPU，而且**本地任务绝不该被悄悄改成上传**；
+ * 用户主动取消(abort)也不回退。 */
+const CLOUD_ASR = [
+  { engine: 'bcut', modelId: 'bcut-asr', name: '必剪 ASR', where: 'bilibili 服务器', client: bcutAsr },
+  { engine: 'capcut', modelId: 'capcut-asr', name: '剪映 ASR', where: '字节跳动服务器', client: capcutAsr },
+];
+
+async function requestOpenAiClip(key, bytes, signal) {
+  const form = new FormData();
+  form.set('model', 'gpt-transcribe');
+  form.append('languages[]', 'en');
+  form.set('file', new Blob([bytes], { type: 'audio/mpeg' }), 'audio.mp3');
+  const timeout = AbortSignal.timeout(120000);
+  const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: form, redirect: 'error',
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  const result = await response.json().catch(() => null);
+  const header = response.headers.get('x-request-id') || '';
+  const requestId = /^req_[a-zA-Z0-9_-]{1,124}$/.test(header) ? header : null;
+  const failure = (message, fatal = false) => Object.assign(new Error(message), {
+    fatal, httpStatus: response.status, requestId,
+  });
+  if (response.status === 401 || response.status === 403) throw failure('OpenAI API Key 无效或项目没有转录权限', true);
+  if (response.status === 429 && ['insufficient_quota', 'credit_balance_exhausted'].includes(result?.error?.code)) {
+    throw failure('OpenAI API 余额不足，请检查绑定项目的额度', true);
+  }
+  if (response.status === 429) {
+    const raw = response.headers.get('retry-after');
+    const seconds = raw && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : (Date.parse(raw) - Date.now()) / 1000;
+    const retryAfterMs = Number.isFinite(seconds) ? Math.max(0, Math.min(seconds * 1000, 60000)) : 1000;
+    throw Object.assign(failure('OpenAI API 请求过于频繁，请稍后重试'), { retryAfterMs });
+  }
+  if (!response.ok) throw failure(`OpenAI 转录请求失败（HTTP ${response.status}）`);
+  if (typeof result?.text !== 'string') throw failure('OpenAI 转录结果格式无效');
+  return {
+    text: result.text.trim(),
+    requestId,
+    usageSeconds: Number.isFinite(result.usage?.seconds) ? result.usage.seconds : null,
+  };
+}
+
+async function recoverOpenAiChunk({ id, wav, start, end, signal, onMessage, attempts, models }) {
+  const range = openAiChunkRange({ start, end });
+  const check = () => { checkAsrOwner(id); signal?.throwIfAborted(); };
+  const log = m => { pushDraftLog(id, m); onMessage(m); };
+  const dir = await fs.promises.mkdtemp(path.join(projDir(id), '.asr-recovery-'));
+  const pcm = path.join(dir, 'audio.wav');
+  try {
+    check();
+    if (models.length) await sliceAudio(wav, start, end, pcm, false);
+    for (const model of models) {
+      check();
+      log(range + ' 尝试 ' + model.name);
+      const release = await acquireAsrSlot(model, id, () => onMessage(ASR_WAITING_MESSAGE));
+      try {
+        check();
+        const r = await runLocalClip(model, pcm, dir, end - start, { word: false }, p => trackProjProc(id, p), signal);
+        const text = (r.segments || []).map(s => typeof s?.text === 'string' ? s.text.trim() : '').filter(Boolean).join(' ');
+        attempts.push({ model: model.id, textChars: text.length });
+        if (text) return { text, model: model.id };
+      } catch (e) {
+        check();
+        attempts.push({ model: model.id, failed: true });
+        log(range + ' ' + model.name + ' 识别失败');
+      } finally { release(); }
+    }
+    return null;
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+  }
+}
+
+function openAiChunkRange({ start, end }) {
+  return '[' + asrChunks.fmtT(start) + '–' + asrChunks.fmtT(end) + ']';
+}
+
+const OPENAI_UPLOAD_CONCURRENCY = 6;
+const OPENAI_MAX_ATTEMPTS = 3;
+
+async function transcribeOpenAiAudio(id, wav, duration, signal, onProgress, isDraft = false) {
+  const settings = readAsrSettings();
+  const key = openAiAsrKey(settings);
+  if (!key) throw new Error(OPENAI_ASR_KEY_MISSING);
+  const fallback = openAiFallbackConfig(settings.openAiAsrFallback);
+  if (!(duration > 0 && Number.isFinite(duration))) {
+    duration = await new Promise(resolve => probeDuration(wav, resolve));
+  }
+  if (!(duration > 0 && Number.isFinite(duration))) throw new Error('无法确定音频时长');
+  checkAsrOwner(id);
+  signal?.throwIfAborted();
+  const { OPENAI_CHUNK_SEC, OPENAI_MIN_CHUNK_SEC } = asrChunks;
+  const [silences, muted] = await Promise.all([
+    duration >= OPENAI_CHUNK_SEC + OPENAI_MIN_CHUNK_SEC ? detectSilences(wav, duration) : [],
+    detectMutedAudio(wav, duration),
+  ]);
+  const plan = asrChunks.planOpenAiChunks(duration, silences);
+  const perChunk = [];
+  const report = { engine: 'openai-asr', duration, chunkSec: OPENAI_CHUNK_SEC, plan, perChunk,
+    source: plan.some(c => c.cut === 'silence') ? 'silence' : 'nominal', silenceCount: silences.length };
+  const cacheFile = path.join(projDir(id), 'openai-partial.json');
+  const stat = await fs.promises.stat(wav);
+  const signature = JSON.stringify([stat.size, stat.mtimeMs, plan]);
+  let saved = [];
+  if (isDraft) {
+    try {
+      const cache = JSON.parse(await fs.promises.readFile(cacheFile, 'utf8'));
+      if (cache.signature === signature && Array.isArray(cache.blocks)) saved = cache.blocks;
+    } catch {}
+  }
+  const check = () => { checkAsrOwner(id); signal?.throwIfAborted(); };
+  const pending = () => plan.filter(c => !perChunk[c.index].silence && !saved[c.index]?.text);
+  const checkpoint = () => {
+    if (!isDraft || signal?.aborted || shuttingDown || deletedProjects.has(id)) return;
+    writeChunkReport(id, report);
+    fs.writeFileSync(cacheFile + '.tmp', JSON.stringify({ signature, blocks: saved }));
+    fs.renameSync(cacheFile + '.tmp', cacheFile);
+  };
+  for (const { index, start, end } of plan) {
+    const block = saved[index];
+    if (isMutedRange({ start, end }, muted)) {
+      saved[index] = null;
+      perChunk[index] = { seconds: +(end - start).toFixed(3), attempts: [], segments: 0, textChars: 0, silence: true };
+      pushDraftLog(id, 'OpenAI 跳过静音分块 ' + openAiChunkRange({ start, end }));
+    } else if (block?.text && block.detail?.model) {
+      perChunk[index] = block.detail;
+    } else {
+      saved[index] = null;
+      perChunk[index] = { seconds: +(end - start).toFixed(3), attempts: [], segments: 0, textChars: 0 };
+    }
+  }
+  const saveResult = ({ index }, { text, model }) => {
+    const detail = perChunk[index];
+    Object.assign(detail, { model, segments: 1, textChars: text.length });
+    saved[index] = { text, detail };
+  };
+  const log = m => pushDraftLog(id, m);
+  const clips = await fs.promises.mkdtemp(path.join(projDir(id), '.asr-openai-'));
+  try {
+    for (let round = 1; round <= OPENAI_MAX_ATTEMPTS; round++) {
+      const roundChunks = pending();
+      if (!roundChunks.length) break;
+      check();
+      let cursor = 0, done = 0, stop = null, retryAt = 0;
+      const progress = () => onProgress(
+        ((round - 1) + done / roundChunks.length) / OPENAI_MAX_ATTEMPTS * 80,
+        `OpenAI 并行识别第 ${round}/${OPENAI_MAX_ATTEMPTS} 轮 · ${done}/${roundChunks.length} 块`);
+      progress();
+      const worker = async () => {
+        while (!stop && cursor < roundChunks.length) {
+          const chunk = roundChunks[cursor++];
+          const { index, start, end } = chunk;
+          const detail = perChunk[index], range = openAiChunkRange(chunk);
+          const mp3 = path.join(clips, index + '.mp3');
+          try {
+            check();
+            if (!fs.existsSync(mp3)) await sliceAudio(wav, start, end, mp3, true);
+            check();
+            const bytes = await fs.promises.readFile(mp3);
+            if (bytes.length > 25_000_000) throw new Error('OpenAI 单个音频文件不能超过 25 MB');
+            const { text, requestId, usageSeconds } = await requestOpenAiClip(key, bytes, signal);
+            check();
+            detail.attempts.push({ model: 'gpt-transcribe', textChars: text.length, requestId, usageSeconds });
+            Object.assign(detail, { requestId, usageSeconds });
+            if (text) {
+              saveResult(chunk, { text, model: 'gpt-transcribe' });
+              try { fs.unlinkSync(mp3); } catch {}
+            } else {
+              log('OpenAI 未返回转录文本 ' + range + '（' + round + '/' + OPENAI_MAX_ATTEMPTS + '）' + (requestId ? ' ' + requestId : ''));
+            }
+          } catch (error) {
+            try { check(); } catch (cancelled) { stop ||= cancelled; return; }
+            // Persist only the HTTP code, request ID and a safe error label.
+            const reason = error.httpStatus ? error.message : (error.name === 'TimeoutError' ? 'OpenAI 请求超时' : 'OpenAI 音频分块处理或网络请求失败');
+            detail.attempts.push({ model: 'gpt-transcribe', failed: true, reason,
+              httpStatus: error.httpStatus ?? null, requestId: error.requestId ?? null });
+            Object.assign(detail, { requestId: error.requestId ?? null, usageSeconds: null });
+            log('OpenAI 转录失败 ' + range + '（' + round + '/' + OPENAI_MAX_ATTEMPTS + '） ' + reason);
+            // The slice may have failed after writing a partial MP3.
+            if (!error.httpStatus) { try { fs.unlinkSync(mp3); } catch {} }
+            if (error.retryAfterMs) retryAt = Math.max(retryAt, Date.now() + error.retryAfterMs);
+            if (error.fatal) { detail.failed = true; stop ||= error; }
+          }
+          done++;
+          if (!stop) progress();
+        }
+      };
+      const settled = await Promise.allSettled(Array.from(
+        { length: Math.min(OPENAI_UPLOAD_CONCURRENCY, roundChunks.length) }, worker));
+      check();
+      checkpoint();
+      if (stop) throw stop;
+      for (const outcome of settled) if (outcome.status === 'rejected') throw outcome.reason;
+      if (round < OPENAI_MAX_ATTEMPTS && retryAt > Date.now()) {
+        await require('node:timers/promises').setTimeout(Math.max(0, retryAt - Date.now()), undefined, { signal });
+      }
+    }
+    const remaining = pending();
+    const models = fallback.enabled && remaining.length
+      ? fallback.order.map(modelById).filter(model =>
+        modelAllowedForUser(model) && modelReady(model.id) && !asrGpuGateError(model))
+      : [];
+    for (const [i, chunk] of (models.length ? remaining : []).entries()) {
+      check();
+      const { index, start, end } = chunk;
+      const pct = 80 + i / remaining.length * 20;
+      const say = msg => onProgress(pct, `本地补识别 ${i + 1}/${remaining.length} 块 · ${msg}`);
+      const detail = perChunk[index];
+      try {
+        const result = await recoverOpenAiChunk({ id, wav, start, end, signal, onMessage: say, attempts: detail.attempts, models });
+        if (result) {
+          saveResult(chunk, result);
+          log('分块补识别成功：' + result.model + ' ' + openAiChunkRange(chunk));
+        } else detail.failed = true;
+      } catch (error) {
+        check();
+        detail.failed = true;
+        log(openAiChunkRange(chunk) + ' 本地补识别失败');
+      }
+    }
+    const failed = pending();
+    for (const { index } of failed) perChunk[index].failed = true;
+    checkpoint();
+    if (failed.length) {
+      const ranges = failed.slice(0, 4).map(openAiChunkRange).join(' ');
+      const more = failed.length > 4 ? ' 等 ' + failed.length + ' 块' : '';
+      const message = fallback.enabled ? '所有可用模型均未返回转录文本，请重试识别'
+        : 'OpenAI 未返回转录文本，本地回退已关闭，请重试识别';
+      throw new Error(ranges + more + ' ' + message);
+    }
+    return {
+      segments: plan.filter(c => !perChunk[c.index].silence)
+        .map(({ index, start, end }) => ({ start, end, text: saved[index].text, words: [] })),
+      chunkReport: report,
+    };
+  } finally {
+    await fs.promises.rm(clips, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+  }
+}
+
+async function transcribeCloud({ engine, audioPath, log, onProgress, signal }) {
+  const primary = CLOUD_ASR.find(x => x.engine === engine) || CLOUD_ASR[0];
+  const order = [primary, ...CLOUD_ASR.filter(x => x !== primary)];
+  let lastErr = null;
+  for (let i = 0; i < order.length; i++) {
+    const c = order[i];
+    try {
+      if (i === 0) log(`[提示] ${c.name}：音频会上传到${c.where}（机密素材请换本地模型）`);
+      else {
+        log(`[备份引擎] 改用「${c.name}」重试（前一个失败：${lastErr ? lastErr.message : '未知'}）`);
+        onProgress(32, `改用「${c.name}」重试 …`);
+      }
+      const r = await c.client.transcribe({ audioPath, signal, log, onProgress });
+      return { segments: r.segments, engine: c.engine, modelId: c.modelId, name: c.name, fallback: i > 0 };
+    } catch (e) {
+      if (signal && signal.aborted) throw e;          // 用户取消: 不换引擎
+      lastErr = e;
+      log(`[失败] ${c.name}：${e.message}`);
+    }
+  }
+  throw lastErr || new Error('云端识别失败（两个引擎都没成功）');
+}
+
+/** 为一个已经存在、还没有字幕的项目启动初稿流水线。
+ *  与「新建项目」不同：视频/音频通常已经在项目里，能直接进 ASR；没有音频才补 prepare。
+ *  只允许无字幕项目 —— 批量功能不应覆盖已有稿件。 */
+async function startDraftForExisting(id, options) {
+  assertProjectWritable(id);
+  const o = options || {};
+  const meta = readMeta(id);
+  if (!meta) throw new Error('项目不存在');
+  if (meta.subtitle && meta.subtitle.file) throw new Error('项目已有字幕');
+  if (meta.draft && meta.draft.status === 'running') throw new Error('项目正在处理中');
+  const vp = String((meta.video && meta.video.path) || '');
+  if (!vp || !fs.existsSync(vp)) throw new Error('视频文件不存在');
+  const model = (o.modelId && modelById(String(o.modelId))) || resolveAsrModel();
+  if (!model) throw new Error('没有可用的语音识别模型');
+  if (!draftAllowedOf(model)) throw new Error('「' + model.name + '」只能用于重新识别，不能创建初稿');
+  const plan = await draftOutputPlan(model, o);
+  const wantSpeakers = !!o.speakers && !!plan.wordLevel;
+  const speakerCount = Math.max(1, Math.min(12, parseInt(o.speakerCount, 10) || 6));
+  const now = new Date().toISOString();
+  meta.draft = {
+    status: 'running', stage: STAGE.extract, progress: 3, message: '准备创建初稿…',
+    wordLevel: plan.wordLevel, align: plan.align, lines: 0, words: 0,
+    translated: false, needTranslate: false,
+    extremeReseg: o.extremeReseg === true,
+    ...draftKaraokeOptions(o, plan.wordLevel),
+    modelId: model.id, engine: model.engine || '',
+    speakers: wantSpeakers, speakerCount: wantSpeakers ? speakerCount : 0,
+    confidence: CONFIDENCE_MODES.includes(o.confidence) ? o.confidence : null,
+    startedAt: now, error: null,
+  };
+  if (o.autoPost) meta.autoPost = true;
+  writeMeta(meta);
+  pushDraftLog(id, '[' + logTime() + '] 批量创建初稿：' + (meta.name || id));
+  const prepared = meta.prepare && meta.prepare.status === 'done'
+    && fs.existsSync(path.join(projDir(id), 'audio.wav'));
+  pendingAsr.set(id, { wordLevel: plan.wordLevel, align: plan.align });
+  if (prepared) {
+    pendingAsr.delete(id);
+    safeDraftStep(id, () => startDraftAsr(id, plan.wordLevel, plan.align));
+  } else if (meta.prepare && meta.prepare.status === 'running') {
+    /* 已有 prepare 在跑：finishPrepare 会读 pendingAsr 接着识别。 */
+  } else {
+    startPrepare(id, vp, 'raw');
+  }
+  return readMeta(id);
+}
+
+/** 串行批处理：一次只跑一个项目的初稿；进度存在内存，前端按 job id 轮询。 */
+function startBatchDraftJob(ids, options) {
+  const list = [...new Set(ids)].slice(0, 50);
+  const active = [...batchDraftJobs.values()].some(j => j.status === 'running');
+  if (active) throw new Error('已有一个批量创建初稿任务在跑，等它结束再开始');
+  const job = {
+    id: 'bd-' + Date.now().toString(36) + '-' + (++batchDraftSeq).toString(36),
+    status: 'running', total: list.length, done: 0, failed: 0,
+    current: '', startedAt: new Date().toISOString(), finishedAt: '',
+    items: list.map(id => {
+      const m = readMeta(id);
+      return { id, name: (m && m.name) || id, status: 'pending', error: '' };
+    }),
+  };
+  batchDraftJobs.set(job.id, job);
+  (async () => {
+    for (const item of job.items) {
+      if (job.canceled) { item.status = 'canceled'; continue; }
+      job.current = item.id;
+      try {
+        const meta = readMeta(item.id);
+        item.name = (meta && meta.name) || item.id;
+        await startDraftForExisting(item.id, options);
+        item.status = 'running';
+        const deadline = Date.now() + 6 * 3600 * 1000;
+        while (Date.now() < deadline && !job.canceled) {
+          await new Promise(r => setTimeout(r, 1500));
+          const m = readMeta(item.id);
+          const d = m && m.draft;
+          if (!d || d.status !== 'running') {
+            item.status = d ? (d.status || 'error') : 'error';
+            item.error = (d && d.error) || (d ? '' : '项目或任务已消失');
             break;
           }
         }
-        saveTranslations(id, cfg.model, lines, source.sourceKey);
-        setDraft(id, {
-          stage: STAGE.translate, progress: 86 + Math.round(((bi + 1) / jobs.length) * 12),
-          message: `翻译中 … ${bi + 1}/${jobs.length} 批${failedBatches ? `（${failedBatches} 批失败）` : ''}`,
-        });
+        if (item.status === 'running') { item.status = 'error'; item.error = '等待初稿完成超时'; }
+      } catch (e) {
+        item.status = 'error';
+        item.error = String((e && e.message) || e);
       }
-      if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
-      if (failedBatches) pushDraftLog(id, `本轮流式结束：${failedBatches}/${jobs.length} 批未成功`);
-      pushDraftLog(id, '[用量] ' + llmUsageSince(usageBefore));
-      return finishTranslate(id, segs, lines, source);
-    } finally {
-      if (draftAborts.get(id) === ctl) draftAborts.delete(id);
+      job.done++;
+      if (item.status === 'error') job.failed++;
+      job.current = '';
     }
+    job.status = job.canceled ? 'canceled' : 'done';
+    job.finishedAt = new Date().toISOString();
+    setTimeout(() => batchDraftJobs.delete(job.id), 10 * 60 * 1000).unref?.();
+  })().catch(e => {
+    job.status = 'error';
+    job.error = String((e && e.message) || e);
+    job.finishedAt = new Date().toISOString();
+  });
+  return job;
+}
+
+async function startDraftAsr(id, wordLevel, align) {
+  agentStoppedIds.delete(id);
+  const meta0 = readMeta(id) || {};
+  const wantId = meta0.draft && meta0.draft.modelId;
+  const want = wantId ? modelById(wantId) : null;
+  if (want?.engine === 'openai-asr' && !openAiAsrKey()) return finishDraft(id, new Error(OPENAI_ASR_KEY_MISSING));
+  // 停用：VibeVoice 不再预检；旧稿件里的 vibevoice modelId 会走 resolveDraftModel 的可用模型回退。
+  // if (want?.engine === 'vibevoice') {
+  //   draftJobs.add(id);
+  //   await probeVibeVoice();
+  //   if (!readMeta(id) || !draftJobs.has(id)) return;
+  // }
+  // 硬拦: 只能重新识别的模型(如 multitalker)不许拿来创建初稿
+  if (want && !draftAllowedOf(want)) {
+    return finishDraft(id, new Error('「' + want.name + '」只能用于重新识别，不能创建初稿。到「设置 → 识别模型」给初稿换一个模型'));
+  }
+  const model = resolveDraftModel(meta0);
+  if (!model) return finishDraft(id, new Error('语音识别模型不可用，先到设置里下载，或换一个已经装好的模型'));
+  draftJobs.add(id);
+  if (model.requiresAlignment) {
+    if (!(await draftAlignerReady(model))) return finishDraft(id, new Error(draftAlignerMissingHint(model)));
+    checkAsrOwner(id);
+    align = true;
+    wordLevel = true;
+    Object.assign(meta0.draft, { align, wordLevel });
+    setDraft(id, { align, wordLevel });
+  }
+  // GPU 硬校验: ASR 必须跑在 GPU 上, 不做 CPU 兜底
+  const gpuGate = asrGpuGateError(model);
+  if (gpuGate) {
+    pushDraftLog(id, `[${logTime()}] [GPU 校验失败] ${gpuGate}`);
+    return finishDraft(id, new Error(gpuGate));
+  }
+  const mdir = modelDirFor(model.id);
+  const mp = modelParamsFor(model);
+  // 逐句置信度：项目级设置优先，没表态就跟随全局。算一次，三处 spawn 与常驻服务共用。
+  const confMode = asrConfidenceFor(meta0);   // off | fast | full
+  const releaseAsr = await acquireAsrSlot(model, id, () => {
+    setDraft(id, { status: 'running', stage: STAGE.asrQueued, progress: 28, message: ASR_WAITING_MESSAGE });
+  });
+  draftAsrSlots.set(id, releaseAsr);
+  checkAsrOwner(id);
+  const wav = path.join(projDir(id), 'audio.wav');
+  const outJson = path.join(projDir(id), 'asr.json');
+  try { fs.unlinkSync(draftLogFile(id)); } catch {}
+  try { fs.unlinkSync(outJson); } catch {}
+  try { fs.unlinkSync(path.join(projDir(id), 'vocals.wav')); } catch {}
+  try { updateMeta(id, m => { if (m.vocals) delete m.vocals; }); } catch {}
+  // 换任务/重试时, 精确清掉本项目遗留的识别进程(实测重复启动会双跑抢资源)
+  killDraftProc(id);
+  const whisperControl = ['faster-whisper', 'whisperx'].includes(model.engine) ? new AbortController() : null;
+  if (whisperControl) draftAborts.set(id, whisperControl);
+  const whisperOptions = {
+    signal: whisperControl?.signal,
+    register: p => draftProcs.set(id, p),
+    onLog: message => pushDraftLog(id, message),
+    mdxState: {},
+  };
+  /* 任务级「逐词」优先：勾了逐词就必须让引擎输出词级时间，不能被模型参数里残留的
+   * wordTimestamps=false 压制。否则 XXL 只给句级时间，toSegments 会按词数把整段均分
+   * （每词等长、首尾相接），逐词高亮和句首都变成假值 —— 2026-11-30 定位。 */
+  const effectiveWordTimestamps = wordLevel || mp.wordTimestamps !== false;
+  setDraft(id, { status: 'running', stage: STAGE.asr, progress: 30, message: '启动识别引擎…' });
+  // 长音频 → 先规划分片（静音优先）。短视频不走这里：不做静音检测、不切片，行为与以前完全一致。
+  const durSec = Number(meta0.duration) || Number(meta0.prepare && meta0.prepare.duration) || 0;
+  let chunkPlan = null, chunkSilences = [];
+  if (durSec > CHUNK_MIN_SEC && model.engine !== 'openai-asr') {
+    setDraft(id, { stage: STAGE.asr, progress: 30, message: '分析静音，准备分片 …' });
+    pushDraftLog(id, '[' + logTime() + '] [分片] 音频较长（' + Math.round(durSec / 60) + ' 分钟），先找静音切点 …');
+    chunkSilences = await detectSilences(wav, durSec);
+    if (whisperOptions.signal?.aborted) return;
+    checkAsrOwner(id);
+    const plan1 = asrChunks.planAudioChunks({ duration: durSec, silences: chunkSilences });
+    chunkPlan = plan1.length > 1 ? plan1 : null;
+    pushDraftLog(id, '[' + logTime() + '] [分片] 找到 ' + chunkSilences.length + ' 段静音 → '
+      + (chunkPlan ? chunkPlan.length + ' 片' : '不需要分片'));
+  }
+  if (model.engine === 'vibevoice' && chunkPlan) {
+    // VibeVoice 官方路径支持长音频；在显存允许的前提下保留整段上下文，
+    // 避免通用分片破坏其说话人和时间轴解析。
+    pushDraftLog(id, '[' + logTime() + '] [提示] VibeVoice 保留整段音频上下文，不使用通用分片');
+    chunkPlan = null;
+  }
+  // Engines with a separate whole-file aligner need its word times before semantic work.
+  const needsWholeAlignment = align && !['qwen', 'whisperx'].includes(model.engine);
+  const canStream = chunkPlan && !needsWholeAlignment && (!mp.language || ['en', 'auto'].includes(mp.language));
+  const streamCfg = canStream ? translateCfgFor(id) : null;
+  const chunkPost = streamCfg?.provider !== 'nllb-local' && llmReady(streamCfg)
+    ? startChunkPost(id, meta0.draft || {}, streamCfg, confMode) : null;
+  pushDraftLog(id, `[${logTime()}] 开始语音识别（模型：${model.name}，逐词：${wordLevel ? '开' : '关'}）`);
+  if (model.engine === 'whisper.cpp') {
+    // GPU 校验已在上面的 asrGpuGateError 通过: 走到这里必然有 Vulkan 运行库
+    pushDraftLog(id, `[${logTime()}] [提示] whisper.cpp GPU·Vulkan 推理`);
+  }
+  if (isCrispEngine(model.engine)) {
+    // 这条不硬要求 GPU: 有 Vulkan 就走 GPU, 起不来 runCrispAsr 会自动退 CPU（见那里的注释）
+    const tip = model.crispBackend === 'qwen3' ? 'Qwen3·Vulkan' : (model.crispBackend === 'whisper' ? 'Whisper·Vulkan' : 'Parakeet');
+    pushDraftLog(id, `[${logTime()}] [提示] CrispASR/${tip} 推理：${crispasrVulkanOk() ? '检测到 Vulkan，走 GPU' : '未检测到 Vulkan，将走 CPU（较慢）'}`);
+  }
+  if (model.engine === 'vibevoice') {
+    pushDraftLog(id, `[${logTime()}] [提示] VibeVoice NF4 4bit · CUDA 推理（CPU/NPU/offload 已禁用）`);
+  }
+  if (model.engine === 'faster-whisper') {
+    pushDraftLog(id, `[${logTime()}] [提示] Faster-Whisper-XXL · CUDA · MDX 人声分离 ${mp.vocalExtract ? '开' : '关'}`
+      + ` · VAD ${mp.vad ? '开（' + mp.vadMethod + ' / 阈值 ' + mp.vadThreshold + '）' : '关'}`
+      + ` · 逐词时间戳 ${effectiveWordTimestamps ? '开' : '关'}`);
   }
 
-  /** 在识别后续分片时顺序处理已完成分片，识别结果仍由 ASR 主链负责写盘。 */
-  function startChunkPost(id, draft, cfg, confMode) {
-    const controller = new AbortController();
-    const signal = controller.signal;
-    const terms = asrTerms().terms;
-    const splitOnComma = resegSplitOnComma();
-    const debugFile = path.join(projDir(id), 'llm-debug.jsonl');
-    const log = message => pushDraftLog(id, message);
-    const countPartWords = (part) => {
-      let n = 0;
-      for (const s of (part?.segments || [])) {
-        if (Array.isArray(s.words) && s.words.length) n += s.words.length;
-        else {
-          const txt = String(s.text || '').trim();
-          if (txt) n += txt.split(/\s+/).filter(Boolean).length;
-        }
-      }
-      return n;
-    };
-    let chunksTotal = 0;
-    let chunksRecognized = 0;
-    let chunksDone = 0;
-    let resegBatchesTotal = 0;
-    let resegBatchesDone = 0;
-    let transBatchesTotal = 0;
-    let transBatchesDone = 0;
-    let currentChunk = 0;
-    let currentStep = '';
-    const chunkWordsMap = new Map();
-    const totalLabel = () => chunksTotal ? `/${chunksTotal}` : '';
-    const job = { controller, rawParts: [], waitingForPost: false };
-    const updateStatus = () => {
-      if (!job.waitingForPost) return;
-      const totChunks = Math.max(chunksTotal, currentChunk, 1);
-      const chunkText = currentChunk ? `第 ${currentChunk}/${totChunks} 片` : `已完成 ${chunksDone}/${totChunks} 片`;
-      const parts = [chunkText];
-      let pct = 76;
-      if (currentStep === 'translate' && transBatchesTotal > 0) {
-        parts.push(`翻译第 ${transBatchesDone}/${transBatchesTotal} 批`);
-        pct = 76 + Math.round((chunksDone / totChunks) * 6);
-      } else if (resegBatchesTotal > 0) {
-        const left = Math.max(0, resegBatchesTotal - resegBatchesDone);
-        parts.push(`分句第 ${resegBatchesDone}/${resegBatchesTotal} 批（还剩 ${left} 批）`);
-        pct = 76 + Math.round((resegBatchesDone / Math.max(1, resegBatchesTotal)) * 6);
-      } else {
-        parts.push('准备分句和翻译…');
-      }
-      if (chunksDone < totChunks && chunksTotal > 0) {
-        parts.push(`剩余 ${Math.max(0, chunksTotal - chunksDone)} 片`);
-      }
-      setDraft(id, { stage: STAGE.reseg, progress: Math.min(82, Math.max(76, pct)), message: parts.join(' · ') });
-    };
-    const recordRecognized = (part, index, total) => {
-      const idx = Number.isInteger(index) ? index : chunksRecognized;
-      if (Number.isInteger(total) && total > 0) chunksTotal = total;
-      const words = countPartWords(part);
-      chunkWordsMap.set(idx, words);
-      chunksRecognized = Math.max(chunksRecognized + 1, idx + 1);
-      const tag = chunksTotal ? `（已识别 ${chunksRecognized}/${chunksTotal} 片）` : '';
-      log(`第${idx + 1}个分片识别完成 ${words}词${tag}`);
-    };
-    /* 分片断点（reseg-chunks.json）：按「片号 → 该片的批」存。
-     * 为什么需要：分片 reseg 以前没有任何检查点，一旦某片失败（或服务重启）
-     * 这一片的十几批全部作废，重跑要再来一遍；而整篇 reseg 是有检查点的，
-     * 两套口径不一致。结构照搬 reseg.json（words/sig/batches），外面多一层片号。
-     * 单独一个文件，避免和整篇的 reseg.json 互相覆盖（两者的词表不同）。 */
-    const ckPath = path.join(projDir(id), 'reseg-chunks.json');
-    const readChunkCk = () => { try { return JSON.parse(fs.readFileSync(ckPath, 'utf8')) || {}; } catch { return {}; } };
-    const queue = asrChunks.createDraftChunkPipeline({
-      signal,
-      onPhase(index, step) {
-        const idx = Number.isInteger(index) ? index : 0;
-        currentChunk = idx + 1;
-        currentStep = step;
-        if (step === 'done') {
-          chunksDone++;
-          const left = chunksTotal ? `，剩余 ${Math.max(0, chunksTotal - chunksDone)} 片` : '';
-          log(`第${idx + 1}${totalLabel()}个分片处理完成（分句与翻译已完成${left}）`);
-        }
-        updateStatus();
-      },
-      async reseg(input, index, keepTail) {
-        const idx = Number.isInteger(index) ? index : 0;
-        if (terms.length) glossaryRepair.repairSegments(input, terms);
-        if (confMode === 'off') stripConfidence(input);
-        let carry = [];
-        const onCarry = keepTail ? tail => { carry = tail; } : undefined;
-        const key = String(idx);
-        const loadCheckpoint = () => readChunkCk()[key] || null;
-        const saveCheckpoint = (bIdx, pairs, meta) => {
-          try {
-            const all = readChunkCk();
-            const ck = all[key] || {};
-            if (ck.words !== meta.words || ck.sig !== meta.sig) { ck.words = meta.words; ck.sig = meta.sig; ck.batches = {}; }
-            ck.batches = ck.batches || {};
-            ck.batches[String(bIdx)] = pairs;
-            ck.total = meta.total; ck.model = cfg.model; ck.updatedAt = new Date().toISOString();
-            all[key] = ck;
-            fs.writeFileSync(ckPath + '.tmp', JSON.stringify(all));
-            fs.renameSync(ckPath + '.tmp', ckPath);
-          } catch {}
-        };
-        const onPlan = ({ words, batches }) => {
-          resegBatchesTotal += batches;
-          const recognizedW = chunkWordsMap.get(idx) ?? words;
-          if (idx === 0) {
-            log(`第1个分片分句批次 ${resegBatchesTotal}批（${recognizedW}词） 目前${resegBatchesDone}/${resegBatchesTotal}`);
-          } else {
-            log(`第${idx + 1}个分片识别完成 ${recognizedW}词 分句批次增加到${resegBatchesTotal} 目前${resegBatchesDone}/${resegBatchesTotal}`);
-          }
-          updateStatus();
-        };
-        const onProgress = (_frac, _msg, info) => {
-          resegBatchesDone++;
-          const b = info?.batch ?? 0;
-          const t = info?.total ?? 0;
-          const left = Math.max(0, resegBatchesTotal - resegBatchesDone);
-          log(`第${idx + 1}${totalLabel()}个分片 分句第${b}/${t}批（总进度 ${resegBatchesDone}/${resegBatchesTotal}，还剩 ${left}批）`);
-          updateStatus();
-        };
-        const resegLog = (m) => {
-          if (/^(切批方案：|批次 \d+\/\d+ 完成（累计 )/.test(String(m || ''))) return;
-          log(`[第${idx + 1}${totalLabel()}片] ${m}`);
-        };
-        const segments = await resegMod.resegWithLLM(
-          (messages, options) => llmChat(cfg, messages, { ...options, debugFile, signal }).then(r => r.content),
-          input, onProgress,
-          { extreme: draft.extremeReseg === true, splitOnComma, signal, onLog: resegLog, onPlan, onCarry, prompt: cfg.resegPrompt,
-            model: cfg.model, loadCheckpoint, saveCheckpoint });
-        if (confMode !== 'off') carryConfidence(input, segments.concat(carry));
-        return { segments, carry };
-      },
-      async translate(prefix, rows, index) {
-        if (!cfg.autoTranslate && !readMeta(id)?.draft?.translateQueued) return;
-        const idx = Number.isInteger(index) ? index : 0;
-        const all = prefix.concat(rows);
-        const lines = all.map(s => s.zh || '');
-        const first = prefix.length;
-        const batchSize = transBatchSize(cfg);
-        const chunkTransTotal = Math.ceil(rows.length / batchSize);
-        transBatchesTotal += chunkTransTotal;
-        log(`第${idx + 1}${totalLabel()}个分片 开始翻译（本片 ${chunkTransTotal}批，翻译批次增加到 ${transBatchesTotal}，目前 ${transBatchesDone}/${transBatchesTotal}）`);
-        updateStatus();
-        let localBatch = 0;
-        for (let start = 0; start < rows.length; start += batchSize) {
-          signal.throwIfAborted();
-          localBatch++;
-          const idxs = rows.slice(start, start + batchSize).map((_, i) => first + start + i);
-          const result = await translateBatch(cfg, all, idxs, 0, debugFile, null, lines, signal);
-          if (result.texts) idxs.forEach((rowIdx, i) => { lines[rowIdx] = all[rowIdx].zh = result.texts[i]; });
-          else log(`第${idx + 1}${totalLabel()}个分片 翻译第${localBatch}/${chunkTransTotal}批失败：${result.err}`);
-          transBatchesDone++;
-          log(`第${idx + 1}${totalLabel()}个分片 翻译第${localBatch}/${chunkTransTotal}批（总进度 ${transBatchesDone}/${transBatchesTotal}）`);
-          updateStatus();
-        }
-      },
-    });
-    /* rawParts 收的是**每片识别原样**（不经过分句/翻译）。分片里的分句失败时，
-     * 靠它把这份识别结果落盘并降级成整篇分句 —— 否则 1 小时的识别白跑。 */
-    Object.assign(job, queue, { recordRecognized, updateStatus });
-    draftChunkPosts.set(id, job);
-    return job;
-  }
-
-  /** 初稿语义分句：读入识别结果，补标点和切句，写回并标记 resegDone。 */
-  async function runDraftReseg(id) {
-    const usageBefore = llmUsageSnapshot();
-    const cfg = translateCfgFor(id);
-    // 进度条与服务端流水线的顺序一致(识别 → 语义分句 → 说话人分离 → 翻译), 而且不许倒退:
-    // 语义分句占 76~82, 说话人分离接在 82 之后; 从当前值接着走, 绝不硬跳回 76。
-    const curDraft = (readMeta(id) || {}).draft || {};
-    const extreme = curDraft.extremeReseg === true;
-    const base = Math.max(76, Math.min(Number(curDraft.progress) || 0, 80));
-    const span = Math.max(1, 82 - base);
-    setDraft(id, { status: 'running', stage: STAGE.reseg, progress: base, message: '语义分句中 …', error: null, failedStage: '' });
-    pushDraftLog(id, `[${logTime()}] 开始语义分句（${extreme ? '极端断句' : '按句末标点切句'}）`);
-    const p = path.join(projDir(id), 'asr.json');
-    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
-    const before = (data.segments || []).length;
-    // 断点续跑：每批成功就落盘 reseg.json（词表指纹对得上才复用）。重试 / 服务重启后跳过做过的批次 ——
-    // 1.2 万词 = 52 批，重跑一遍要几分钟、几十次模型调用，以前每次重试都从第 1 批从头来。
-    const ckPath = path.join(projDir(id), 'reseg.json');
-    const loadCheckpoint = () => { try { return JSON.parse(fs.readFileSync(ckPath, 'utf8')); } catch { return null; } };
-    const saveCheckpoint = (idx, pairs, meta) => {
+  // 识别完成后的收尾三段式: reseg(语义分句) → diarize(区分说话人) → 生成字幕 ——
+  // 顺序就是这样: **先把行切开, 再往这些行上标说话人**（进度浮层的步骤条同一顺序）。
+  // 三步都与识别引擎无关: 分离跑在音频上, 任何引擎都能配;
+  // 语义分句**所有引擎都做**, 没配 LLM 就直接失败停在这里, 不会跳过它往下走。
+  const finishAsr = async () => {
+    if (chunkPost) {
+      if (deletedProjects.has(id) || shuttingDown) return;
+      releaseDraftAsrSlot(id);
+      const signal = chunkPost.controller.signal;
+      chunkPost.waitingForPost = true;
+      setDraft(id, { stage: STAGE.reseg, progress: 76, message: '等待分片分句和翻译…' });
+      chunkPost.updateStatus?.();
       try {
-        const ck = loadCheckpoint() || {};
-        /* 只有词表或断句模式变了才作废：批次下标是相对词表的，标点在词表里的位置仍然成立。
-         * 换模型不作废 —— resegWithLLM 复用断点时也不看模型，在这里清空会把本轮刚跳过的
-         * 几十批一起丢掉（跳过的批次不回写），下一轮只剩本轮新做的几批，又从头跑。 */
-        if (ck.words !== meta.words || ck.sig !== meta.sig) {
-          ck.words = meta.words; ck.sig = meta.sig; ck.batches = {};
+        const segments = await chunkPost.finish();
+        signal.throwIfAborted();
+        if (!segments.length) throw new Error('识别结果为空');
+        fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments }));
+        fs.renameSync(outJson + '.tmp', outJson);
+        setDraft(id, { resegDone: true });
+        draftChunkPosts.delete(id);
+        return continueDraftAfterAsr(id, wordLevel);
+      } catch (error) {
+        if (signal.aborted) return;
+        /* 分片里的分句/翻译失败，不该把这一小时的识别结果一起丢掉：
+         * 先把**识别原样**落盘，再降级成整篇语义分句（那条路有检查点、可续跑）。
+         * 以前这里直接 finishDraft(error)，asr.json 没写 → 用户点重试又得从头识别。 */
+        const raw = asrChunks.mergeChunkSegments(chunkPost.rawParts || []);
+        if (raw.length) {
+          try {
+            // 与整段路径同口径：术语表拼写修复 + 关置信度档的摘除
+            const terms = asrTerms().terms;
+            if (terms.length) {
+              const n0 = glossaryRepair.repairSegments(raw, terms);
+              if (n0) pushDraftLog(id, `[${logTime()}] [术语] 按术语表修正 ${n0} 个词`);
+            }
+            if (confMode === 'off') stripConfidence(raw);
+            fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: raw }));
+            fs.renameSync(outJson + '.tmp', outJson);
+            draftChunkPosts.delete(id);
+            pushDraftLog(id, `[分片] ${(error && error.message) || error} —— 已保留识别原样，改走整篇语义分句`);
+            setDraft(id, { resegDone: false });
+            await runDraftReseg(id);
+            return continueDraftAfterAsr(id, wordLevel);
+          } catch (fallbackError) {
+            return finishDraft(id, fallbackError);
+          }
         }
-        ck.model = cfg.model;
-        ck.batches = ck.batches || {};
-        ck.batches[String(idx)] = pairs;
-        ck.total = meta.total; ck.updatedAt = new Date().toISOString();
-        fs.writeFileSync(ckPath + '.tmp', JSON.stringify(ck));
-        fs.renameSync(ckPath + '.tmp', ckPath);
-      } catch {}
+        return finishDraft(id, error);
+      }
+    }
+
+    if (deletedProjects.has(id) || shuttingDown) return finishDraft(id, new Error('语音识别任务已取消'));
+    if (meta0.draft && meta0.draft.align && !['qwen', 'whisperx'].includes(model.engine)) {
+      try { await alignDraftAsrJson(id, !!model.requiresAlignment); }
+      catch (e) { draftJobs.delete(id); return finishDraft(id, new Error('对齐失败：' + ((e && e.message) || e))); }
+    }
+    releaseDraftAsrSlot(id);
+    if (deletedProjects.has(id) || shuttingDown) return finishDraft(id, new Error('语音识别任务已取消'));
+    if (model.engine === 'vibevoice') {
+      pushDraftLog(id, '[VibeVoice] 保留原生句级时间戳与说话人；该模型不提供逐词时间戳');
+      return continueDraftAfterAsr(id, false);
+    }
+    /* 术语表拼写修复（所有本地/云端引擎共用）：只按用户术语表做**受限**编辑距离替换，
+     * 不动时间轴、不增删词。实测 10 分钟素材：Parakeet 11.02% → 10.62%，
+     * Whisper large-v2 7.74% → 7.23%。没有术语表时什么都不做。 */
+    try {
+      const terms = asrTerms().terms;
+      if (terms.length) {
+        const p0 = outJson;
+        const d0 = JSON.parse(fs.readFileSync(p0, 'utf8'));
+        const n0 = glossaryRepair.repairSegments(d0.segments || [], terms);
+        if (n0) {
+          fs.writeFileSync(p0 + '.tmp', JSON.stringify(d0));
+          fs.renameSync(p0 + '.tmp', p0);
+          pushDraftLog(id, `[${logTime()}] [术语] 按术语表修正 ${n0} 个词`);
+        }
+      }
+    } catch (e) {
+      pushDraftLog(id, `[${logTime()}] [术语] 修复失败（不影响识别）：${(e && e.message) || e}`);
+    }
+    // off 档：在往下走之前把逐句置信度摘掉。
+    // 这里是所有识别路径的汇合点（本地/分片/整段/whisper.cpp/云端），
+    // 而且**在语义分句之前** —— 于是 ASS 里不会写 SubFabricConfidence 注释，
+    // 界面也就没有徽标可显示，"关"是彻底的。
+    // worker 那边只是不重跑稳定性（--tta 0）；token 概率与音频质量是解码时白送的，
+    // 让 worker 为它们再跑一遍反而更麻烦，所以"丢弃"这一步放在服务端做。
+    if (confMode === 'off') {
+      try {
+        const p = outJson;
+        const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+        const n = stripConfidence(d.segments);
+        fs.writeFileSync(p + '.tmp', JSON.stringify(d));
+        fs.renameSync(p + '.tmp', p);
+        pushDraftLog(id, `[${logTime()}] [置信度] 已关闭：不生成逐句置信度（省掉稳定性重跑，识别更快）`);
+        if (n) pushDraftLog(id, `[${logTime()}] [置信度] 已丢弃 ${n} 行的置信度数据`);
+      } catch (e) {
+        pushDraftLog(id, `[${logTime()}] [置信度] 丢弃失败（不影响识别）：${(e && e.message) || e}`);
+      }
+    }
+    // 逐词语义分句需要 LLM 配置。
+    if (!llmReady(translateCfgFor(id))) {
+      setDraft(id, { stage: STAGE.reseg, message: '语义分句需要 LLM …', error: null, failedStage: '' });
+      pushDraftLog(id, `[${logTime()}] [错误] 没配置 LLM，语义分句走不了，流水线停在这一步`);
+      return finishDraft(id, new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再点「重试」'));
+    }
+    runDraftReseg(id)
+      .then(() => continueDraftAfterAsr(id, wordLevel))
+      .catch(e => { draftJobs.delete(id); finishDraft(id, e); });
+  };
+
+  // ── VibeVoice 引擎: Transformers + 4bit bitsandbytes，整段 CUDA 识别 ──
+  if (model.engine === 'vibevoice') {
+    const ea = asrEngineArgs(model);
+    const args = [ea.script, ...asrArgsFor(ea, mdir, wav, outJson, confMode)];
+    const proc = spawn(vibevoicePython(), args, { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
+    draftProcs.set(id, proc);
+    let pyErr = '', buffer = '', settled = false;
+    const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 60 * 60 * 1000);
+    const sink = chunk => {
+      buffer += String(chunk);
+      let at;
+      while ((at = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, at).trim(); buffer = buffer.slice(at + 1);
+        if (!line.startsWith('{')) { if (line) pushDraftLog(id, '[vibevoice] ' + line.slice(0, 300)); continue; }
+        let event; try { event = JSON.parse(line); } catch { continue; }
+        if (event.type === 'progress') setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(Number(event.pct || 0) * 0.45), message: event.msg || 'VibeVoice CUDA 识别中…' });
+        else if (event.type === 'log') pushDraftLog(id, '[' + logTime() + '] ' + event.msg);
+        else if (event.type === 'error') { pyErr = event.msg || ''; pushDraftLog(id, '[错误] ' + pyErr); }
+      }
     };
-    const stats = {};
+    proc.stdout.on('data', sink); proc.stderr.on('data', sink);
+    proc.on('error', error => { if (settled) return; settled = true; clearTimeout(timer); draftJobs.delete(id); finishDraft(id, new Error('无法启动 VibeVoice CUDA 进程: ' + error.message)); });
+    proc.on('close', code => {
+      if (settled) return; settled = true;
+      clearTimeout(timer);
+      let parsed = null; try { parsed = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
+      if (code !== 0 || !parsed || !Array.isArray(parsed.segments)) {
+        draftJobs.delete(id); return finishDraft(id, new Error('VibeVoice 识别失败（' + (pyErr || asrExitHint(code)) + '）'));
+      }
+      finishAsr();
+    });
+    return;
+  }
+
+  const saveProjectVocals = (srcWav, engine) => {
+    if (!srcWav || !fs.existsSync(srcWav)) return false;
+    const dst = path.join(projDir(id), 'vocals.wav');
+    if (path.resolve(srcWav) !== path.resolve(dst)) {
+      const tmp = dst + '.' + crypto.randomUUID() + '.tmp';
+      fs.copyFileSync(srcWav, tmp);
+      fs.renameSync(tmp, dst);
+    }
+    const bytes = fs.statSync(dst).size;
+    updateMeta(id, m => { m.vocals = { file: 'vocals.wav', bytes, engine: engine || '' }; });
+    return true;
+  };
+  const concatProjectVocals = async (chunkFiles, engine) => {
+    const files = (chunkFiles || []).filter(f => f && fs.existsSync(f));
+    if (!files.length || files.length !== (chunkFiles || []).length) return false;
+    if (files.length === 1) return saveProjectVocals(files[0], engine);
+    const listPath = path.join(projDir(id), '.vocals.concat-' + crypto.randomUUID() + '.txt');
+    const outTmp = path.join(projDir(id), 'vocals.' + crypto.randomUUID() + '.tmp.wav');
+    try {
+      const body = files.map(f => "file '" + f.replace(/'/g, "'\\''") + "'").join('\n');
+      fs.writeFileSync(listPath, body, 'utf8');
+      await new Promise((resolve, reject) => {
+        const p = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0',
+          '-i', listPath, '-c:a', 'pcm_s16le', '-y', outTmp], { windowsHide: true });
+        p.on('error', reject);
+        p.on('close', code => code === 0 ? resolve() : reject(new Error('ffmpeg concat exit ' + code)));
+      });
+      return saveProjectVocals(outTmp, engine);
+    } catch {
+      return false;
+    } finally {
+      try { fs.unlinkSync(listPath); } catch {}
+      try { fs.unlinkSync(outTmp); } catch {}
+    }
+  };
+
+  // ── Faster-Whisper-XXL 引擎: Whisper large-v2 + VAD + MDX 人声分离, 结果转成 asr.json ──
+  if (model.engine === 'faster-whisper') {
+    const fwMsg = (pct, secs) => {
+      const p = Number.isFinite(Number(pct)) && Number(pct) >= 0 ? Number(pct) : 0;
+      const t = (secs != null) ? '（本片已运行 ' + Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒）' : '';
+      return { p, t };
+    };
+    const wantVocals = mp.vocalExtract !== false;
+    if (chunkPlan) {
+      const chunkVocals = wantVocals ? new Array(chunkPlan.length).fill('') : [];
+      const cleanupChunkVocals = () => { for (const f of chunkVocals) { if (f) try { fs.unlinkSync(f); } catch {} } };
+      transcribeLocalChunked({
+        id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
+        silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
+        runOne: (slice, c) => {
+          const vSlice = wantVocals ? path.join(projDir(id), `.vocals.chunk-${c.index}.wav`) : '';
+          if (wantVocals) chunkVocals[c.index] = vSlice;
+          return runFasterWhisper(slice, mdir, (pct, secs) => {
+            const { p, t } = fwMsg(pct, secs);
+            setDraft(id, {
+              stage: STAGE.asr,
+              progress: 30 + Math.round(((c.index + p / 100) / chunkPlan.length) * 45),
+              message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：Whisper large-v2·CUDA·人声分离 … ' + p + '% ' + t,
+            });
+          }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id), saveVocalsPath: vSlice });
+        },
+      }).then(async (r) => {
+        try {
+          if (whisperOptions.signal.aborted) return;
+          if (wantVocals) await concatProjectVocals(chunkVocals, model.engine);
+          try {
+            fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
+            fs.renameSync(outJson + '.tmp', outJson);
+          } catch (e) { return finishDraft(id, e); }
+          pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
+            + ' 行（' + chunkPlan.length + ' 片合并）');
+          finishAsr();
+        } finally { cleanupChunkVocals(); }
+      }).catch((e) => { cleanupChunkVocals(); if (!whisperOptions.signal.aborted) finishDraft(id, e); });
+      return;
+    }
+    const vocalsOut = wantVocals ? path.join(projDir(id), 'vocals.wav') : '';
+    runFasterWhisper(wav, mdir, (pct, secs) => {
+      const { p, t } = fwMsg(pct, secs);
+      setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(p * 0.45), message: `识别中（Whisper large-v2·CUDA·人声分离）… ${p}% ${t}` });
+    }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id), saveVocalsPath: vocalsOut }).then(r => {
+      if (whisperOptions.signal.aborted) return;
+      if (vocalsOut && fs.existsSync(vocalsOut)) {
+        try { saveProjectVocals(vocalsOut, model.engine); } catch {}
+      }
+      try {
+        fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
+        fs.renameSync(outJson + '.tmp', outJson);
+      } catch (e) { return finishDraft(id, e); }
+      pushDraftLog(id, `[${logTime()}] 识别完成 ${r.segments.length} 行`);
+      finishAsr();
+    }).catch(e => { if (!whisperOptions.signal.aborted) finishDraft(id, e); });
+    return;
+  }
+
+  // ── Qwen3-ASR + ForceAligner: 独立 CUDA worker（内部 150s 分块） ──
+  if (model.engine === 'qwen') {
+    const ea = asrEngineArgs(model);
+    if (align) ea.extra.push('--aligner', modelDirFor('qwen3-forced-aligner-0.6b'));
+    const args = [ea.script, ...asrArgsFor(ea, mdir, wav, outJson, confMode)];
+    const proc = spawn(qwenPython(), args, { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
+    draftProcs.set(id, proc);
+    let err = '', buf = '', settled = false;
+    const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 2 * 60 * 60 * 1000);
+    const sink = (chunk) => {
+      buf += String(chunk);
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line) continue;
+        pushDraftLog(id, '[qwen] ' + line.slice(0, 300));
+        const m = line.match(/^分块\s+(\d+)\s*\/\s*(\d+)/);
+        if (m) {
+          setDraft(id, { stage: STAGE.asr,
+            progress: 30 + Math.round((Number(m[1]) / Math.max(1, Number(m[2]))) * 45),
+            message: 'Qwen3 识别分块 ' + m[1] + '/' + m[2] + '…' });
+        }
+      }
+    };
+    proc.stdout.on('data', sink); proc.stderr.on('data', sink);
+    proc.on('error', (error) => {
+      if (settled) return; settled = true; clearTimeout(timer); draftJobs.delete(id);
+      finishDraft(id, new Error('无法启动 Qwen3 CUDA 进程: ' + error.message));
+    });
+    proc.on('close', (code) => {
+      if (settled) return; settled = true; clearTimeout(timer);
+      if (code !== 0) {
+        draftJobs.delete(id);
+        return finishDraft(id, new Error(err || ('Qwen3 识别进程异常退出（' + asrExitHint(code) + '）')));
+      }
+      let parsed = null;
+      try { parsed = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
+      if (!parsed || !Array.isArray(parsed.segments) || !parsed.segments.length) {
+        draftJobs.delete(id);
+        return finishDraft(id, new Error('Qwen3 结果读不出来或没有字幕段'));
+      }
+      finishAsr();
+    });
+    return;
+  }
+
+  // ── whisper.cpp 引擎: whisper-cli(词级用 -ml 1 -sow), 结果转成 asr.json ──
+  if (model.engine === 'whisper.cpp') {
+    const bin = path.join(mdir, model.files[0]);
+    if (chunkPlan) {
+      transcribeLocalChunked({
+        id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
+        silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
+        runOne: (slice, c) => runWhisperCpp(bin, slice, (pct, secs) => {
+          const t = (secs != null) ? '（本片已运行 ' + Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒）' : '';
+          setDraft(id, {
+            stage: STAGE.asr,
+            progress: 30 + Math.round(((c.index + (Number(pct) || 0) / 100) / chunkPlan.length) * 45),
+            message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：whisper.cpp·GPU·Vulkan … ' + pct + '% ' + t,
+          });
+        }, Object.assign({}, mp, { register: p => draftProcs.set(id, p) })),
+      }).then((r) => {
+        try {
+          fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
+          fs.renameSync(outJson + '.tmp', outJson);
+        } catch (e) { return finishDraft(id, e); }
+        pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
+          + ' 行（' + chunkPlan.length + ' 片合并）');
+        finishAsr();
+      }).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
+      return;
+    }
+    runWhisperCpp(bin, wav, (pct, secs) => {
+      const t = (secs != null) ? `（已运行 ${Math.floor(secs / 60)} 分 ${secs % 60} 秒）` : '';
+      setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(pct * 0.45), message: `识别中（whisper.cpp·GPU·Vulkan）… ${pct}% ${t}` });
+    }, Object.assign({}, mp, { register: p => draftProcs.set(id, p) })).then(r => {
+      try {
+        fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
+        fs.renameSync(outJson + '.tmp', outJson);
+      } catch (e) { return finishDraft(id, e); }
+      pushDraftLog(id, `[${logTime()}] 识别完成 ${r.segments.length} 行`);
+      finishAsr();
+    }).catch(e => { draftJobs.delete(id); finishDraft(id, e); });
+    return;
+  }
+
+  // ── crispasr 引擎: Parakeet / Whisper / Qwen（Vulkan/CPU）—— 长音频分片, 短片单次 ──
+  if (isCrispEngine(model.engine)) {
+    const bin = path.join(mdir, model.crispModelFile || model.files[0]);
+    const label = model.crispBackend === 'qwen3' ? 'Qwen3·Vulkan' : (model.crispBackend === 'whisper' ? 'Whisper·Vulkan' : 'Parakeet·Vulkan');
+    const onLog = (m) => pushDraftLog(id, '[' + logTime() + '] [提示] ' + m);
+    if (chunkPlan) {
+      transcribeLocalChunked({
+        id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
+        silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
+        runOne: (slice, c) => runCrispAsr(bin, slice, (pct, secs) => {
+          const t = (secs != null) ? '（本片已运行 ' + Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒）' : '';
+          setDraft(id, {
+            stage: STAGE.asr,
+            progress: 30 + Math.round(((c.index + (Number(pct) || 0) / 100) / chunkPlan.length) * 45),
+            message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：' + label + ' … ' + pct + '% ' + t,
+          });
+        }, crispOptionsFor(model, mdir, { register: p => draftProcs.set(id, p), onLog })),
+      }).then((r) => {
+        try {
+          fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
+          fs.renameSync(outJson + '.tmp', outJson);
+        } catch (e) { return finishDraft(id, e); }
+        pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
+          + ' 行（' + chunkPlan.length + ' 片合并）');
+        finishAsr();
+      }).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
+      return;
+    }
+    runCrispAsr(bin, wav, (pct, secs) => {
+      const t = (secs != null) ? `（已运行 ${Math.floor(secs / 60)} 分 ${secs % 60} 秒）` : '';
+      setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(pct * 0.45), message: `识别中（${label}）… ${pct}% ${t}` });
+    }, crispOptionsFor(model, mdir, { register: p => draftProcs.set(id, p), onLog })).then(r => {
+      if (r.cpuFallback) pushDraftLog(id, `[${logTime()}] [提示] 已改用 CPU 模式完成识别（未启用 GPU 加速）`);
+      try {
+        fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
+        fs.renameSync(outJson + '.tmp', outJson);
+      } catch (e) { return finishDraft(id, e); }
+      pushDraftLog(id, `[${logTime()}] 识别完成 ${r.segments.length} 行`);
+      finishAsr();
+    }).catch(e => { draftJobs.delete(id); finishDraft(id, e); });
+    return;
+  }
+
+  // ── 云端引擎(必剪 / 剪映): 没有本地模型、没有子进程, 走"转 mp3 → 上传 → 提交 → 轮询" ──
+  // 取消靠 AbortController(见 killDraftProc); 两个引擎互为备份(转 mp3 只做一次, 失败换引擎直接复用)。
+  if (model.engine === 'openai-asr') {
     const ctl = new AbortController();
     draftAborts.set(id, ctl);
-    let segs2;
-    try {
-      segs2 = await resegMod.resegWithLLM(
-        // chat 注入: 带上诊断转储文件, 并把 llmChat 的新返回形状(content+元数据)拆成纯文本给 reseg
-        (messages, o) => llmChat(cfg, messages, Object.assign({ debugFile: path.join(projDir(id), 'llm-debug.jsonl'), signal: ctl.signal }, o))
-          .then(r => r.content),
-        data.segments || [],
-        (frac, msg) => setDraft(id, { stage: STAGE.reseg, progress: base + Math.round((frac || 0) * span), message: msg || '语义分句中 …' }),
-        {
-          extreme, splitOnComma: resegSplitOnComma(),
-          prompt: cfg.resegPrompt,
-          model: cfg.model,
-          signal: ctl.signal,
-          stats, loadCheckpoint, saveCheckpoint,
-          onLog: (m) => pushDraftLog(id, `[${logTime()}] [分句] ${m}`),
-        });
-    } finally {
-      if (draftAborts.get(id) === ctl) draftAborts.delete(id);
-    }
-    if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
-    // 分句会重建句子（丢掉 confidence），这里把原句的置信度按时间重叠搬过去 ——
-    // 否则 asr.json 分句后没有逐句置信度，ASS 注释写不出来，界面也看不到。
-    {
-      const carried = carryConfidence(data.segments, segs2);
-      pushDraftLog(id, `[分句] 置信度已随分句迁移到 ${carried} 行`);
-    }
-    data.segments = segs2;
-    const tmp = p + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(data));
-    fs.renameSync(tmp, p);
-    // 成功的分句批次才会写回识别结果。
-    const stamp1 = '[' + logTime() + '] ';
-    if (stats.salvaged && stats.salvaged.length) pushDraftLog(id, stamp1 + `[分句] ${stats.salvaged.length} 批标点密度异常，已只保留句末标点`);
-    const meta = readMeta(id);
-    if (meta && meta.draft) { meta.draft.resegDone = true; writeMeta(meta); }
-    pushDraftLog(id, stamp1 + `语义分句完成：${before} 行 → ${segs2.length} 行`);
-    pushDraftLog(id, '[用量] ' + llmUsageSince(usageBefore));
-  }
-
-  /** 识别之后的两步收尾（模块级, retryDraft 也走这里）:
-   *  勾了「区分说话人」且分离模型就绪（且没被跳过）→ 先分离再生成字幕; 否则直接生成。 */
-  function continueDraftAfterAsr(id, wordLevel, opts = {}) {
-    const meta0 = readMeta(id);
-    const d0 = (meta0 && meta0.draft) || {};
-    if (modelById(d0.modelId)?.engine === 'vibevoice') {
-      // 原生句级时间与说话人已在 CUDA 上得到，不再调用独立分离模型。
-      meta0.draft.wordLevel = false;
-      meta0.draft.resegDone = true;
-      meta0.draft.diarizeDone = true;
-      writeMeta(meta0);
-      return buildDraftSubtitle(id, false, opts);
-    }
-    const wantSpk = !!d0.speakers && diarizeReady() && !d0.diarizeSkipped;
-
-    const stamp = () => '[' + logTime() + '] ';
-    const cfgLLM = castEnabled() ? translateCfgFor(id) : null;
-    const castUsable = () => llmReady(cfgLLM);
-    // 注意: llmChat 返回的是 { content, finishReason, ... } —— 必须取 .content（分句那边也是这么用的）
-    const llmCall = (msgs) => llmChat(cfgLLM, msgs, { jsonMode: true, maxTokens: 1200 }).then((r) => r.content);
-
-    if (wantSpk) {
-      const wav = path.join(projDir(id), 'audio.wav');
-      // ① 阵容推断（说话人分离**之前**）: 用 LLM 判断有几个人物 → 作为 SPK 数传给 diarize.py。
-      //    diarize.py 的 num_clusters 是**强制**聚类数, 不传就永远按 6 人分（2 人视频会被硬拆）。
-      const pre = castUsable()
-        ? cast.inferCast({
-            source: meta0.source,
-            userCount: Number(d0.speakerCount) || 0,
-            systemPrompt: castPromptCfg(),
-            call: llmCall,
-            log: (m) => pushDraftLog(id, stamp() + m),
-          }).catch((e) => ({ characters: [], speakerCount: Number(d0.speakerCount) || 0, error: String((e && e.message) || e) }))
-        : Promise.resolve({ characters: [], speakerCount: Number(d0.speakerCount) || 0, error: '' });
-
-      pre.then((cs) => {
-        if (cs && cs.characters && cs.characters.length) {
-          const m1 = readMeta(id);
-          if (m1 && m1.draft) {
-            m1.draft.cast = { characters: cs.characters, map: {}, extra: [], at: new Date().toISOString(), source: 'llm' };
-            m1.draft.speakerCount = cs.speakerCount;
-            writeMeta(m1);
-          }
-          setDraft(id, { cast: ((readMeta(id) || {}).draft || {}).cast || null });
-          pushDraftLog(id, stamp() + '说话人分离按 ' + cs.speakerCount + ' 人');
-        }
-        const spkCount = (cs && Number(cs.speakerCount)) || Number(d0.speakerCount) || 0;
-        setDraft(id, { stage: STAGE.diarize, progress: 82, message: '区分说话人中 …' });
-        return runDiarize(id, wav, (pct, msg, detail) => setDraft(id, {
-          stage: STAGE.diarize, progress: 82 + Math.round((pct || 0) * 0.03),
-          message: msg || '区分说话人中 …', diarizeProgress: detail,
-        }), spkCount,
-          (m) => pushDraftLog(id, stamp() + m));
-      }).then((r) => safeDraftStep(id, async () => {
-        let segs = [];
-        try {
-          const d = JSON.parse(fs.readFileSync(path.join(projDir(id), 'asr.json'), 'utf8'));
-          assignSpeakers(d.segments || [], r.regions || []);
-          const tmp = path.join(projDir(id), 'asr.json') + '.tmp';
-          fs.writeFileSync(tmp, JSON.stringify(d));
-          fs.renameSync(tmp, path.join(projDir(id), 'asr.json'));
-          segs = d.segments || [];
-        } catch (e) { return finishDraft(id, e); }
-
-        // ② SPK → 真实角色名（分离**之后**）: 把每个 SPK 的台词样本喂给 LLM。
-        //    没映射上的保留 SPKn（识别出的说话人比人物多时就是这种）。
-        const m2 = readMeta(id);
-        const saved = (m2 && m2.draft && m2.draft.cast) || null;
-        if (castUsable() && saved && Array.isArray(saved.characters) && saved.characters.length && segs.length) {
-          setDraft(id, { stage: STAGE.cast, progress: 86, message: '分角色中 …' });
-          try {
-            const mr = await cast.mapSpeakers({
-              source: m2.source, characters: saved.characters, segments: segs,
-              call: llmCall, log: (m) => pushDraftLog(id, stamp() + m),
-            });
-            const m3 = readMeta(id);
-            if (m3 && m3.draft) {
-              m3.draft.cast = Object.assign({}, saved, {
-                map: mr.map || {}, extra: mr.extra || [], unlisted: mr.unlisted || [],
-                mappedAt: new Date().toISOString(),
-              });
-              writeMeta(m3);
-            }
-            if (mr.error) pushDraftLog(id, stamp() + '[分角色] ' + mr.error + '（这些说话人保留 SPK 编号）');
-          } catch (e) {
-            // 分角色失败绝不影响出稿
-            pushDraftLog(id, stamp() + '[分角色] 失败: ' + ((e && e.message) || e) + '（保留 SPK 编号）');
-          }
-        }
-        buildDraftSubtitle(id, wordLevel, opts);
-      })).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
-      return;
-    }
-    // 不做说话人分离: 没有 SPK 可分, 直接出稿（也不白花一次模型调用）
-    buildDraftSubtitle(id, wordLevel, opts);
-  }
-
-  /* ── 长音频分片（云端与本地共用）────────────────────────────────────
-   *  为什么要分片：云端免费接口对长音频容易超时/限流（几小时基本必挂）；本地 whisper 对长音频也不友好
-   *  （显存占用大、出错重来代价高）。做法：25 分钟一片，切点优先落在静音中点，片间不重叠，
-   *  每片的时间戳加回片起点后合并。云端片间随机等 10~15 秒（模拟人类节奏，降低风控概率），本地不等。
-   *  短视频（≤ 25 分钟 + 1 分钟）完全走原路径：不做静音检测、不切片，行为与以前一致。 */
-  const CHUNK_MIN_SEC = asrChunks.CHUNK_SEC + asrChunks.MIN_TAIL_SEC;
-
-  /* 静音检测与切片都用 editor/audio-slice.js（真 ffmpeg）—— 抽出去是为了让
-     tools/chunk_probe.mjs 能跑**同一份实现**做离线验证，而不是在探针里另抄一遍。 */
-  /* durationSec: 音频总时长 —— 交给 parseSilences 收尾"末尾未闭合的静音"(不传时按 open+0.5 兜底) */
-  const detectSilences = (wav, durationSec) => audioSlice.detectSilences(FFMPEG, wav, undefined, durationSec);
-  // Detect only near-digital silence before skipping full blocks. The regular silence
-  // scan also includes quiet audio and is used for cut points.
-  const detectMutedAudio = (wav, durationSec) => audioSlice.detectSilences(
-    FFMPEG, wav, undefined, durationSec, { nearDigital: true });
-  const isMutedRange = ({ start, end }, muted) => muted.some(s => s.start <= start && s.end >= end);
-  const sliceAudio = (wav, start, end, out, asMp3) => audioSlice.sliceAudio(FFMPEG, wav, start, end, out, asMp3);
-  /** 分片数据落盘（用户要的「返回分片数据」）：projects/<id>/asr-chunks.json + 草稿摘要 */
-  function writeChunkReport(id, info) {
-    try {
-      const rec = {
-        createdAt: new Date().toISOString(),
-        engine: info.engine || '',
-        duration: info.duration,
-        chunkSec: info.chunkSec ?? asrChunks.CHUNK_SEC,
-        source: info.source || 'nominal',            // silence = 按静音切 / nominal = 名义切点
-        silenceCount: info.silenceCount || 0,
-        chunks: (info.plan || []).map((c, i) => Object.assign({}, c, (info.perChunk && info.perChunk[i]) || {})),
-      };
-      fs.writeFileSync(path.join(projDir(id), 'asr-chunks.json'), JSON.stringify(rec, null, 2));
-      const meta = readMeta(id);
-      if (meta && meta.draft) {
-        meta.draft.chunks = { count: rec.chunks.length, chunkSec: rec.chunkSec, source: rec.source };
-        writeMeta(meta);
-      }
-      return rec;
-    } catch { return null; }
-  }
-
-  /** 云端分片：逐片转 mp3 → 逐片走云端（每片各自享受必剪↔剪映回退）→ 片间随机等 10~15 秒 → 合并 */
-  function transcribeCloudChunked(o) {
-    const id = o.id;
-    const cloudLog = (m) => pushDraftLog(id, '[' + logTime() + '] ' + m);
-    const tmp = [];
-    let used = null;
-    cloudLog('[分片] 音频 ' + Math.round(o.duration / 60) + ' 分钟 → 切 ' + o.plan.length + ' 片（每片约 '
-      + Math.round(asrChunks.CHUNK_SEC / 60) + ' 分钟，' + (o.source === 'silence' ? '按静音切' : '按固定时长切')
-      + '），片间随机等 10~15 秒');
-    return asrChunks.runChunks({
-      chunks: o.plan, signal: o.ctl.signal, log: cloudLog,
-      waitBetweenMs: () => asrChunks.randomWaitMs(),          // 云端: 片间 10~15 秒随机
-      /* 同时留一份识别原样：分片里的分句失败时要能降级成整篇分句，
-       * 不能把这一小时的识别结果一起丢掉（见 finishAsr 的 catch）。 */
-      onPart: (part, index, total) => {
-        const post = draftChunkPosts.get(id);
-        if (!post) return;
-        post.rawParts.push(part);
-        post.recordRecognized?.(part, index, total);
-        post.enqueue(part, index, total);
-      },
-      onProgress: (done, total) => setDraft(id, {
-        stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45),
-        message: done < total ? ('已完成 ' + done + '/' + total + ' 片，准备第 ' + (done + 1) + ' 片…') : ('已识别 ' + done + '/' + total + ' 片'),
-      }),
-      runOne: async (c) => {
-        const mp3 = path.join(os.tmpdir(), 'ss-chunk-' + process.pid + '-' + c.index + '-' + Date.now().toString(36) + '.mp3');
-        tmp.push(mp3);
-        await sliceAudio(o.wav, c.start, c.end, mp3, true);
-        let mb = 0; try { mb = fs.statSync(mp3).size / 1048576; } catch {}
-        cloudLog('第 ' + (c.index + 1) + '/' + o.plan.length + ' 片已转 mp3（' + mb.toFixed(1) + ' MB），开始上传');
-        const r = await transcribeCloud({
-          engine: o.engine, audioPath: mp3, signal: o.ctl.signal, log: cloudLog,
-          onProgress: (pct, msg) => setDraft(id, {
-            stage: STAGE.asr,
-            progress: 30 + Math.round(((c.index + (Number(pct) || 0) / 100) / o.plan.length) * 45),
-            message: '第 ' + (c.index + 1) + '/' + o.plan.length + ' 片：' + msg,
-          }),
-        });
-        used = r;
-        return r;
-      },
-    }).then((r) => {
-      const segments = asrChunks.mergeChunkSegments(r.parts);
-      writeChunkReport(id, { engine: o.engine, duration: o.duration, plan: o.plan, perChunk: r.perChunk, silenceCount: o.silenceCount, source: o.source });
-      cloudLog('[分片] 合并完成：' + segments.length + ' 句（分片数据见 asr-chunks.json）');
-      return { segments, used };
-    }).finally(() => { for (const f of tmp) { try { fs.unlinkSync(f); } catch {} } });
-  }
-
-  /** 本地分片：逐片切片 → 逐片识别（片间不等候）→ 合并。runOne(slicePath, chunk) 返回该片的 {segments} */
-  function transcribeLocalChunked(o) {
-    const id = o.id;
-    const lg = (m) => pushDraftLog(id, '[' + logTime() + '] ' + m);
-    const tmp = [];
-    lg('[分片] 音频 ' + Math.round(o.duration / 60) + ' 分钟 → 切 ' + o.plan.length + ' 片（每片约 '
-      + Math.round(asrChunks.CHUNK_SEC / 60) + ' 分钟，' + (o.source === 'silence' ? '按静音切' : '按固定时长切')
-      + '）；本地识别片间不等候');
-    return asrChunks.runChunks({
-      chunks: o.plan, log: lg, waitBetweenMs: null,            // 本地: 片间不等候
-      /* 同时留一份识别原样：分片里的分句失败时要能降级成整篇分句，
-       * 不能把这一小时的识别结果一起丢掉（见 finishAsr 的 catch）。 */
-      onPart: (part, index, total) => {
-        const post = draftChunkPosts.get(id);
-        if (!post) return;
-        post.rawParts.push(part);
-        post.recordRecognized?.(part, index, total);
-        post.enqueue(part, index, total);
-      },
-      onProgress: (done, total) => setDraft(id, {
-        stage: STAGE.asr, progress: 30 + Math.round((done / total) * 45),
-        message: done < total ? ('已完成 ' + done + '/' + total + ' 片，准备第 ' + (done + 1) + ' 片…') : ('已识别 ' + done + '/' + total + ' 片'),
-      }),
-      runOne: async (c) => {
-        checkAsrOwner(id);
-        const slice = path.join(os.tmpdir(), 'ss-slice-' + process.pid + '-' + c.index + '-' + Date.now().toString(36) + '.wav');
-        tmp.push(slice);
-        await sliceAudio(o.wav, c.start, c.end, slice, false);
-        checkAsrOwner(id);
-        return await o.runOne(slice, c);
-      },
-    }).then((r) => {
-      const segments = asrChunks.mergeChunkSegments(r.parts);
-      writeChunkReport(id, { engine: o.engine, duration: o.duration, plan: o.plan, perChunk: r.perChunk, silenceCount: o.silenceCount, source: o.source });
-      lg('[分片] 合并完成：' + segments.length + ' 句（分片数据见 asr-chunks.json）');
-      return { segments };
-    }).finally(() => { for (const f of tmp) { try { fs.unlinkSync(f); } catch {} } });
-  }
-
-  /** 两个云端引擎都只收 flac/aac/m4a/mp3/wav；而项目里的 audio.wav 是 16k 单声道 PCM（1 小时 ≈ 115MB），
-   *  上传太费流量：统一转成 16kHz 单声道 64kbps mp3（1 小时 ≈ 28MB），上传完即删。 */
-  function toCloudAudio(wav) {
-    return new Promise((resolve, reject) => {
-      const out = path.join(os.tmpdir(), `ss-cloud-${process.pid}-${Date.now().toString(36)}.mp3`);
-      const p = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', '-i', wav,
-        '-vn', '-ac', '1', '-ar', '16000', '-b:a', '64k', out], { windowsHide: true });
-      const t = setTimeout(() => { try { p.kill(); } catch {} }, 30 * 60 * 1000);
-      let err = '';
-      p.stderr.on('data', d => { if (err.length < 800) err += String(d); });
-      p.on('error', e => { clearTimeout(t); reject(new Error('ffmpeg 不可用: ' + e.message)); });
-      p.on('close', c => {
-        clearTimeout(t);
-        if (c !== 0) return reject(new Error('音频转 mp3 失败: ' + err.slice(-200)));
-        try { if (!fs.statSync(out).size) throw new Error('空文件'); }
-        catch (e) { return reject(new Error('音频转 mp3 结果异常: ' + e.message)); }
-        resolve(out);
-      });
-    });
-  }
-
-  /* ── 云端引擎表 + 「互为备份」的调用 ──────────────────────────────
-   * 免费云端服务普遍限次/限流，所以两个云端引擎(必剪 / 剪映)互为备份：选中的那个失败就自动换另一个重试。
-   * 只做「云端 → 云端」的回退 —— 本地模型可能没装/没 GPU，而且**本地任务绝不该被悄悄改成上传**；
-   * 用户主动取消(abort)也不回退。 */
-  const CLOUD_ASR = [
-    { engine: 'bcut', modelId: 'bcut-asr', name: '必剪 ASR', where: 'bilibili 服务器', client: bcutAsr },
-    { engine: 'capcut', modelId: 'capcut-asr', name: '剪映 ASR', where: '字节跳动服务器', client: capcutAsr },
-  ];
-
-  async function requestOpenAiClip(key, bytes, signal) {
-    const form = new FormData();
-    form.set('model', 'gpt-transcribe');
-    form.append('languages[]', 'en');
-    form.set('file', new Blob([bytes], { type: 'audio/mpeg' }), 'audio.mp3');
-    const timeout = AbortSignal.timeout(120000);
-    const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: form, redirect: 'error',
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
-    const result = await response.json().catch(() => null);
-    const header = response.headers.get('x-request-id') || '';
-    const requestId = /^req_[a-zA-Z0-9_-]{1,124}$/.test(header) ? header : null;
-    const failure = (message, fatal = false) => Object.assign(new Error(message), {
-      fatal, httpStatus: response.status, requestId,
-    });
-    if (response.status === 401 || response.status === 403) throw failure('OpenAI API Key 无效或项目没有转录权限', true);
-    if (response.status === 429 && ['insufficient_quota', 'credit_balance_exhausted'].includes(result?.error?.code)) {
-      throw failure('OpenAI API 余额不足，请检查绑定项目的额度', true);
-    }
-    if (response.status === 429) {
-      const raw = response.headers.get('retry-after');
-      const seconds = raw && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : (Date.parse(raw) - Date.now()) / 1000;
-      const retryAfterMs = Number.isFinite(seconds) ? Math.max(0, Math.min(seconds * 1000, 60000)) : 1000;
-      throw Object.assign(failure('OpenAI API 请求过于频繁，请稍后重试'), { retryAfterMs });
-    }
-    if (!response.ok) throw failure(`OpenAI 转录请求失败（HTTP ${response.status}）`);
-    if (typeof result?.text !== 'string') throw failure('OpenAI 转录结果格式无效');
-    return {
-      text: result.text.trim(),
-      requestId,
-      usageSeconds: Number.isFinite(result.usage?.seconds) ? result.usage.seconds : null,
-    };
-  }
-
-  async function recoverOpenAiChunk({ id, wav, start, end, signal, onMessage, attempts, models }) {
-    const range = openAiChunkRange({ start, end });
-    const check = () => { checkAsrOwner(id); signal?.throwIfAborted(); };
-    const log = m => { pushDraftLog(id, m); onMessage(m); };
-    const dir = await fs.promises.mkdtemp(path.join(projDir(id), '.asr-recovery-'));
-    const pcm = path.join(dir, 'audio.wav');
-    try {
-      check();
-      if (models.length) await sliceAudio(wav, start, end, pcm, false);
-      for (const model of models) {
-        check();
-        log(range + ' 尝试 ' + model.name);
-        const release = await acquireAsrSlot(model, id, () => onMessage(ASR_WAITING_MESSAGE));
-        try {
-          check();
-          const r = await runLocalClip(model, pcm, dir, end - start, { word: false }, p => trackProjProc(id, p), signal);
-          const text = (r.segments || []).map(s => typeof s?.text === 'string' ? s.text.trim() : '').filter(Boolean).join(' ');
-          attempts.push({ model: model.id, textChars: text.length });
-          if (text) return { text, model: model.id };
-        } catch (e) {
-          check();
-          attempts.push({ model: model.id, failed: true });
-          log(range + ' ' + model.name + ' 识别失败');
-        } finally { release(); }
-      }
-      return null;
-    } finally {
-      await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
-    }
-  }
-
-  function openAiChunkRange({ start, end }) {
-    return '[' + asrChunks.fmtT(start) + '–' + asrChunks.fmtT(end) + ']';
-  }
-
-  const OPENAI_UPLOAD_CONCURRENCY = 6;
-  const OPENAI_MAX_ATTEMPTS = 3;
-
-  async function transcribeOpenAiAudio(id, wav, duration, signal, onProgress, isDraft = false) {
-    const settings = readAsrSettings();
-    const key = openAiAsrKey(settings);
-    if (!key) throw new Error(OPENAI_ASR_KEY_MISSING);
-    const fallback = openAiFallbackConfig(settings.openAiAsrFallback);
-    if (!(duration > 0 && Number.isFinite(duration))) {
-      duration = await new Promise(resolve => probeDuration(wav, resolve));
-    }
-    if (!(duration > 0 && Number.isFinite(duration))) throw new Error('无法确定音频时长');
+    pushDraftLog(id, 'OpenAI GPT-Transcribe：音频分块上传至 OpenAI，按量计费');
+    const result = await transcribeOpenAiAudio(id, wav, durSec, ctl.signal, (pct, msg) => {
+      setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(pct * 0.45), message: msg });
+    }, true);
     checkAsrOwner(id);
-    signal?.throwIfAborted();
-    const { OPENAI_CHUNK_SEC, OPENAI_MIN_CHUNK_SEC } = asrChunks;
-    const [silences, muted] = await Promise.all([
-      duration >= OPENAI_CHUNK_SEC + OPENAI_MIN_CHUNK_SEC ? detectSilences(wav, duration) : [],
-      detectMutedAudio(wav, duration),
-    ]);
-    const plan = asrChunks.planOpenAiChunks(duration, silences);
-    const perChunk = [];
-    const report = { engine: 'openai-asr', duration, chunkSec: OPENAI_CHUNK_SEC, plan, perChunk,
-      source: plan.some(c => c.cut === 'silence') ? 'silence' : 'nominal', silenceCount: silences.length };
-    const cacheFile = path.join(projDir(id), 'openai-partial.json');
-    const stat = await fs.promises.stat(wav);
-    const signature = JSON.stringify([stat.size, stat.mtimeMs, plan]);
-    let saved = [];
-    if (isDraft) {
-      try {
-        const cache = JSON.parse(await fs.promises.readFile(cacheFile, 'utf8'));
-        if (cache.signature === signature && Array.isArray(cache.blocks)) saved = cache.blocks;
-      } catch {}
-    }
-    const check = () => { checkAsrOwner(id); signal?.throwIfAborted(); };
-    const pending = () => plan.filter(c => !perChunk[c.index].silence && !saved[c.index]?.text);
-    const checkpoint = () => {
-      if (!isDraft || signal?.aborted || shuttingDown || deletedProjects.has(id)) return;
-      writeChunkReport(id, report);
-      fs.writeFileSync(cacheFile + '.tmp', JSON.stringify({ signature, blocks: saved }));
-      fs.renameSync(cacheFile + '.tmp', cacheFile);
-    };
-    for (const { index, start, end } of plan) {
-      const block = saved[index];
-      if (isMutedRange({ start, end }, muted)) {
-        saved[index] = null;
-        perChunk[index] = { seconds: +(end - start).toFixed(3), attempts: [], segments: 0, textChars: 0, silence: true };
-        pushDraftLog(id, 'OpenAI 跳过静音分块 ' + openAiChunkRange({ start, end }));
-      } else if (block?.text && block.detail?.model) {
-        perChunk[index] = block.detail;
-      } else {
-        saved[index] = null;
-        perChunk[index] = { seconds: +(end - start).toFixed(3), attempts: [], segments: 0, textChars: 0 };
-      }
-    }
-    const saveResult = ({ index }, { text, model }) => {
-      const detail = perChunk[index];
-      Object.assign(detail, { model, segments: 1, textChars: text.length });
-      saved[index] = { text, detail };
-    };
-    const log = m => pushDraftLog(id, m);
-    const clips = await fs.promises.mkdtemp(path.join(projDir(id), '.asr-openai-'));
-    try {
-      for (let round = 1; round <= OPENAI_MAX_ATTEMPTS; round++) {
-        const roundChunks = pending();
-        if (!roundChunks.length) break;
-        check();
-        let cursor = 0, done = 0, stop = null, retryAt = 0;
-        const progress = () => onProgress(
-          ((round - 1) + done / roundChunks.length) / OPENAI_MAX_ATTEMPTS * 80,
-          `OpenAI 并行识别第 ${round}/${OPENAI_MAX_ATTEMPTS} 轮 · ${done}/${roundChunks.length} 块`);
-        progress();
-        const worker = async () => {
-          while (!stop && cursor < roundChunks.length) {
-            const chunk = roundChunks[cursor++];
-            const { index, start, end } = chunk;
-            const detail = perChunk[index], range = openAiChunkRange(chunk);
-            const mp3 = path.join(clips, index + '.mp3');
-            try {
-              check();
-              if (!fs.existsSync(mp3)) await sliceAudio(wav, start, end, mp3, true);
-              check();
-              const bytes = await fs.promises.readFile(mp3);
-              if (bytes.length > 25_000_000) throw new Error('OpenAI 单个音频文件不能超过 25 MB');
-              const { text, requestId, usageSeconds } = await requestOpenAiClip(key, bytes, signal);
-              check();
-              detail.attempts.push({ model: 'gpt-transcribe', textChars: text.length, requestId, usageSeconds });
-              Object.assign(detail, { requestId, usageSeconds });
-              if (text) {
-                saveResult(chunk, { text, model: 'gpt-transcribe' });
-                try { fs.unlinkSync(mp3); } catch {}
-              } else {
-                log('OpenAI 未返回转录文本 ' + range + '（' + round + '/' + OPENAI_MAX_ATTEMPTS + '）' + (requestId ? ' ' + requestId : ''));
-              }
-            } catch (error) {
-              try { check(); } catch (cancelled) { stop ||= cancelled; return; }
-              // Persist only the HTTP code, request ID and a safe error label.
-              const reason = error.httpStatus ? error.message : (error.name === 'TimeoutError' ? 'OpenAI 请求超时' : 'OpenAI 音频分块处理或网络请求失败');
-              detail.attempts.push({ model: 'gpt-transcribe', failed: true, reason,
-                httpStatus: error.httpStatus ?? null, requestId: error.requestId ?? null });
-              Object.assign(detail, { requestId: error.requestId ?? null, usageSeconds: null });
-              log('OpenAI 转录失败 ' + range + '（' + round + '/' + OPENAI_MAX_ATTEMPTS + '） ' + reason);
-              // The slice may have failed after writing a partial MP3.
-              if (!error.httpStatus) { try { fs.unlinkSync(mp3); } catch {} }
-              if (error.retryAfterMs) retryAt = Math.max(retryAt, Date.now() + error.retryAfterMs);
-              if (error.fatal) { detail.failed = true; stop ||= error; }
-            }
-            done++;
-            if (!stop) progress();
-          }
-        };
-        const settled = await Promise.allSettled(Array.from(
-          { length: Math.min(OPENAI_UPLOAD_CONCURRENCY, roundChunks.length) }, worker));
-        check();
-        checkpoint();
-        if (stop) throw stop;
-        for (const outcome of settled) if (outcome.status === 'rejected') throw outcome.reason;
-        if (round < OPENAI_MAX_ATTEMPTS && retryAt > Date.now()) {
-          await require('node:timers/promises').setTimeout(Math.max(0, retryAt - Date.now()), undefined, { signal });
-        }
-      }
-      const remaining = pending();
-      const models = fallback.enabled && remaining.length
-        ? fallback.order.map(modelById).filter(model =>
-          modelAllowedForUser(model) && modelReady(model.id) && !asrGpuGateError(model))
-        : [];
-      for (const [i, chunk] of (models.length ? remaining : []).entries()) {
-        check();
-        const { index, start, end } = chunk;
-        const pct = 80 + i / remaining.length * 20;
-        const say = msg => onProgress(pct, `本地补识别 ${i + 1}/${remaining.length} 块 · ${msg}`);
-        const detail = perChunk[index];
-        try {
-          const result = await recoverOpenAiChunk({ id, wav, start, end, signal, onMessage: say, attempts: detail.attempts, models });
-          if (result) {
-            saveResult(chunk, result);
-            log('分块补识别成功：' + result.model + ' ' + openAiChunkRange(chunk));
-          } else detail.failed = true;
-        } catch (error) {
-          check();
-          detail.failed = true;
-          log(openAiChunkRange(chunk) + ' 本地补识别失败');
-        }
-      }
-      const failed = pending();
-      for (const { index } of failed) perChunk[index].failed = true;
-      checkpoint();
-      if (failed.length) {
-        const ranges = failed.slice(0, 4).map(openAiChunkRange).join(' ');
-        const more = failed.length > 4 ? ' 等 ' + failed.length + ' 块' : '';
-        const message = fallback.enabled ? '所有可用模型均未返回转录文本，请重试识别'
-          : 'OpenAI 未返回转录文本，本地回退已关闭，请重试识别';
-        throw new Error(ranges + more + ' ' + message);
-      }
-      return {
-        segments: plan.filter(c => !perChunk[c.index].silence)
-          .map(({ index, start, end }) => ({ start, end, text: saved[index].text, words: [] })),
-        chunkReport: report,
-      };
-    } finally {
-      await fs.promises.rm(clips, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
-    }
+    writeChunkReport(id, result.chunkReport);
+    if (!result.segments.length) throw new Error('OpenAI 没有识别到语音');
+    fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: result.segments }));
+    fs.renameSync(outJson + '.tmp', outJson);
+    try { fs.unlinkSync(path.join(projDir(id), 'openai-partial.json')); } catch {}
+    draftAborts.delete(id);
+    return finishAsr();
   }
-
-  async function transcribeCloud({ engine, audioPath, log, onProgress, signal }) {
-    const primary = CLOUD_ASR.find(x => x.engine === engine) || CLOUD_ASR[0];
-    const order = [primary, ...CLOUD_ASR.filter(x => x !== primary)];
-    let lastErr = null;
-    for (let i = 0; i < order.length; i++) {
-      const c = order[i];
-      try {
-        if (i === 0) log(`[提示] ${c.name}：音频会上传到${c.where}（机密素材请换本地模型）`);
-        else {
-          log(`[备份引擎] 改用「${c.name}」重试（前一个失败：${lastErr ? lastErr.message : '未知'}）`);
-          onProgress(32, `改用「${c.name}」重试 …`);
-        }
-        const r = await c.client.transcribe({ audioPath, signal, log, onProgress });
-        return { segments: r.segments, engine: c.engine, modelId: c.modelId, name: c.name, fallback: i > 0 };
-      } catch (e) {
-        if (signal && signal.aborted) throw e;          // 用户取消: 不换引擎
-        lastErr = e;
-        log(`[失败] ${c.name}：${e.message}`);
-      }
-    }
-    throw lastErr || new Error('云端识别失败（两个引擎都没成功）');
-  }
-
-  /** 为一个已经存在、还没有字幕的项目启动初稿流水线。
-   *  与「新建项目」不同：视频/音频通常已经在项目里，能直接进 ASR；没有音频才补 prepare。
-   *  只允许无字幕项目 —— 批量功能不应覆盖已有稿件。 */
-  async function startDraftForExisting(id, options) {
-    assertProjectWritable(id);
-    const o = options || {};
-    const meta = readMeta(id);
-    if (!meta) throw new Error('项目不存在');
-    if (meta.subtitle && meta.subtitle.file) throw new Error('项目已有字幕');
-    if (meta.draft && meta.draft.status === 'running') throw new Error('项目正在处理中');
-    const vp = String((meta.video && meta.video.path) || '');
-    if (!vp || !fs.existsSync(vp)) throw new Error('视频文件不存在');
-    const model = (o.modelId && modelById(String(o.modelId))) || resolveAsrModel();
-    if (!model) throw new Error('没有可用的语音识别模型');
-    if (!draftAllowedOf(model)) throw new Error('「' + model.name + '」只能用于重新识别，不能创建初稿');
-    const plan = await draftOutputPlan(model, o);
-    const wantSpeakers = !!o.speakers && !!plan.wordLevel;
-    const speakerCount = Math.max(1, Math.min(12, parseInt(o.speakerCount, 10) || 6));
-    const now = new Date().toISOString();
-    meta.draft = {
-      status: 'running', stage: STAGE.extract, progress: 3, message: '准备创建初稿…',
-      wordLevel: plan.wordLevel, align: plan.align, lines: 0, words: 0,
-      translated: false, needTranslate: false,
-      extremeReseg: o.extremeReseg === true,
-      ...draftKaraokeOptions(o, plan.wordLevel),
-      modelId: model.id, engine: model.engine || '',
-      speakers: wantSpeakers, speakerCount: wantSpeakers ? speakerCount : 0,
-      confidence: CONFIDENCE_MODES.includes(o.confidence) ? o.confidence : null,
-      startedAt: now, error: null,
-    };
-    if (o.autoPost) meta.autoPost = true;
-    writeMeta(meta);
-    pushDraftLog(id, '[' + logTime() + '] 批量创建初稿：' + (meta.name || id));
-    const prepared = meta.prepare && meta.prepare.status === 'done'
-      && fs.existsSync(path.join(projDir(id), 'audio.wav'));
-    pendingAsr.set(id, { wordLevel: plan.wordLevel, align: plan.align });
-    if (prepared) {
-      pendingAsr.delete(id);
-      safeDraftStep(id, () => startDraftAsr(id, plan.wordLevel, plan.align));
-    } else if (meta.prepare && meta.prepare.status === 'running') {
-      /* 已有 prepare 在跑：finishPrepare 会读 pendingAsr 接着识别。 */
-    } else {
-      startPrepare(id, vp, 'raw');
-    }
-    return readMeta(id);
-  }
-
-  /** 串行批处理：一次只跑一个项目的初稿；进度存在内存，前端按 job id 轮询。 */
-  function startBatchDraftJob(ids, options) {
-    const list = [...new Set(ids)].slice(0, 50);
-    const active = [...batchDraftJobs.values()].some(j => j.status === 'running');
-    if (active) throw new Error('已有一个批量创建初稿任务在跑，等它结束再开始');
-    const job = {
-      id: 'bd-' + Date.now().toString(36) + '-' + (++batchDraftSeq).toString(36),
-      status: 'running', total: list.length, done: 0, failed: 0,
-      current: '', startedAt: new Date().toISOString(), finishedAt: '',
-      items: list.map(id => {
-        const m = readMeta(id);
-        return { id, name: (m && m.name) || id, status: 'pending', error: '' };
-      }),
-    };
-    batchDraftJobs.set(job.id, job);
-    (async () => {
-      for (const item of job.items) {
-        if (job.canceled) { item.status = 'canceled'; continue; }
-        job.current = item.id;
-        try {
-          const meta = readMeta(item.id);
-          item.name = (meta && meta.name) || item.id;
-          await startDraftForExisting(item.id, options);
-          item.status = 'running';
-          const deadline = Date.now() + 6 * 3600 * 1000;
-          while (Date.now() < deadline && !job.canceled) {
-            await new Promise(r => setTimeout(r, 1500));
-            const m = readMeta(item.id);
-            const d = m && m.draft;
-            if (!d || d.status !== 'running') {
-              item.status = d ? (d.status || 'error') : 'error';
-              item.error = (d && d.error) || (d ? '' : '项目或任务已消失');
-              break;
-            }
-          }
-          if (item.status === 'running') { item.status = 'error'; item.error = '等待初稿完成超时'; }
-        } catch (e) {
-          item.status = 'error';
-          item.error = String((e && e.message) || e);
-        }
-        job.done++;
-        if (item.status === 'error') job.failed++;
-        job.current = '';
-      }
-      job.status = job.canceled ? 'canceled' : 'done';
-      job.finishedAt = new Date().toISOString();
-      setTimeout(() => batchDraftJobs.delete(job.id), 10 * 60 * 1000).unref?.();
-    })().catch(e => {
-      job.status = 'error';
-      job.error = String((e && e.message) || e);
-      job.finishedAt = new Date().toISOString();
-    });
-    return job;
-  }
-
-  async function startDraftAsr(id, wordLevel, align) {
-    agentStoppedIds.delete(id);
-    const meta0 = readMeta(id) || {};
-    const wantId = meta0.draft && meta0.draft.modelId;
-    const want = wantId ? modelById(wantId) : null;
-    if (want?.engine === 'openai-asr' && !openAiAsrKey()) return finishDraft(id, new Error(OPENAI_ASR_KEY_MISSING));
-    // 停用：VibeVoice 不再预检；旧稿件里的 vibevoice modelId 会走 resolveDraftModel 的可用模型回退。
-    // if (want?.engine === 'vibevoice') {
-    //   draftJobs.add(id);
-    //   await probeVibeVoice();
-    //   if (!readMeta(id) || !draftJobs.has(id)) return;
-    // }
-    // 硬拦: 只能重新识别的模型(如 multitalker)不许拿来创建初稿
-    if (want && !draftAllowedOf(want)) {
-      return finishDraft(id, new Error('「' + want.name + '」只能用于重新识别，不能创建初稿。到「设置 → 识别模型」给初稿换一个模型'));
-    }
-    const model = resolveDraftModel(meta0);
-    if (!model) return finishDraft(id, new Error('语音识别模型不可用，先到设置里下载，或换一个已经装好的模型'));
-    draftJobs.add(id);
-    if (model.requiresAlignment) {
-      if (!(await draftAlignerReady(model))) return finishDraft(id, new Error(draftAlignerMissingHint(model)));
-      checkAsrOwner(id);
-      align = true;
-      wordLevel = true;
-      Object.assign(meta0.draft, { align, wordLevel });
-      setDraft(id, { align, wordLevel });
-    }
-    // GPU 硬校验: ASR 必须跑在 GPU 上, 不做 CPU 兜底
-    const gpuGate = asrGpuGateError(model);
-    if (gpuGate) {
-      pushDraftLog(id, `[${logTime()}] [GPU 校验失败] ${gpuGate}`);
-      return finishDraft(id, new Error(gpuGate));
-    }
-    const mdir = modelDirFor(model.id);
-    const mp = modelParamsFor(model);
-    // 逐句置信度：项目级设置优先，没表态就跟随全局。算一次，三处 spawn 与常驻服务共用。
-    const confMode = asrConfidenceFor(meta0);   // off | fast | full
-    const releaseAsr = await acquireAsrSlot(model, id, () => {
-      setDraft(id, { status: 'running', stage: STAGE.asrQueued, progress: 28, message: ASR_WAITING_MESSAGE });
-    });
-    draftAsrSlots.set(id, releaseAsr);
-    checkAsrOwner(id);
-    const wav = path.join(projDir(id), 'audio.wav');
-    const outJson = path.join(projDir(id), 'asr.json');
-    try { fs.unlinkSync(draftLogFile(id)); } catch {}
-    try { fs.unlinkSync(outJson); } catch {}
-    try { fs.unlinkSync(path.join(projDir(id), 'vocals.wav')); } catch {}
-    try { updateMeta(id, m => { if (m.vocals) delete m.vocals; }); } catch {}
-    // 换任务/重试时, 精确清掉本项目遗留的识别进程(实测重复启动会双跑抢资源)
-    killDraftProc(id);
-    const whisperControl = ['faster-whisper', 'whisperx'].includes(model.engine) ? new AbortController() : null;
-    if (whisperControl) draftAborts.set(id, whisperControl);
-    const whisperOptions = {
-      signal: whisperControl?.signal,
-      register: p => draftProcs.set(id, p),
-      onLog: message => pushDraftLog(id, message),
-      mdxState: {},
-    };
-    /* 任务级「逐词」优先：勾了逐词就必须让引擎输出词级时间，不能被模型参数里残留的
-     * wordTimestamps=false 压制。否则 XXL 只给句级时间，toSegments 会按词数把整段均分
-     * （每词等长、首尾相接），逐词高亮和句首都变成假值 —— 2026-11-30 定位。 */
-    const effectiveWordTimestamps = wordLevel || mp.wordTimestamps !== false;
-    setDraft(id, { status: 'running', stage: STAGE.asr, progress: 30, message: '启动识别引擎…' });
-    // 长音频 → 先规划分片（静音优先）。短视频不走这里：不做静音检测、不切片，行为与以前完全一致。
-    const durSec = Number(meta0.duration) || Number(meta0.prepare && meta0.prepare.duration) || 0;
-    let chunkPlan = null, chunkSilences = [];
-    if (durSec > CHUNK_MIN_SEC && model.engine !== 'openai-asr') {
-      setDraft(id, { stage: STAGE.asr, progress: 30, message: '分析静音，准备分片 …' });
-      pushDraftLog(id, '[' + logTime() + '] [分片] 音频较长（' + Math.round(durSec / 60) + ' 分钟），先找静音切点 …');
-      chunkSilences = await detectSilences(wav, durSec);
-      if (whisperOptions.signal?.aborted) return;
-      checkAsrOwner(id);
-      const plan1 = asrChunks.planAudioChunks({ duration: durSec, silences: chunkSilences });
-      chunkPlan = plan1.length > 1 ? plan1 : null;
-      pushDraftLog(id, '[' + logTime() + '] [分片] 找到 ' + chunkSilences.length + ' 段静音 → '
-        + (chunkPlan ? chunkPlan.length + ' 片' : '不需要分片'));
-    }
-    if (model.engine === 'vibevoice' && chunkPlan) {
-      // VibeVoice 官方路径支持长音频；在显存允许的前提下保留整段上下文，
-      // 避免通用分片破坏其说话人和时间轴解析。
-      pushDraftLog(id, '[' + logTime() + '] [提示] VibeVoice 保留整段音频上下文，不使用通用分片');
-      chunkPlan = null;
-    }
-    // Engines with a separate whole-file aligner need its word times before semantic work.
-    const needsWholeAlignment = align && !['qwen', 'whisperx'].includes(model.engine);
-    const canStream = chunkPlan && !needsWholeAlignment && (!mp.language || ['en', 'auto'].includes(mp.language));
-    const streamCfg = canStream ? translateCfgFor(id) : null;
-    const chunkPost = streamCfg?.provider !== 'nllb-local' && llmReady(streamCfg)
-      ? startChunkPost(id, meta0.draft || {}, streamCfg, confMode) : null;
-    pushDraftLog(id, `[${logTime()}] 开始语音识别（模型：${model.name}，逐词：${wordLevel ? '开' : '关'}）`);
-    if (model.engine === 'whisper.cpp') {
-      // GPU 校验已在上面的 asrGpuGateError 通过: 走到这里必然有 Vulkan 运行库
-      pushDraftLog(id, `[${logTime()}] [提示] whisper.cpp GPU·Vulkan 推理`);
-    }
-    if (isCrispEngine(model.engine)) {
-      // 这条不硬要求 GPU: 有 Vulkan 就走 GPU, 起不来 runCrispAsr 会自动退 CPU（见那里的注释）
-      const tip = model.crispBackend === 'qwen3' ? 'Qwen3·Vulkan' : (model.crispBackend === 'whisper' ? 'Whisper·Vulkan' : 'Parakeet');
-      pushDraftLog(id, `[${logTime()}] [提示] CrispASR/${tip} 推理：${crispasrVulkanOk() ? '检测到 Vulkan，走 GPU' : '未检测到 Vulkan，将走 CPU（较慢）'}`);
-    }
-    if (model.engine === 'vibevoice') {
-      pushDraftLog(id, `[${logTime()}] [提示] VibeVoice NF4 4bit · CUDA 推理（CPU/NPU/offload 已禁用）`);
-    }
-    if (model.engine === 'faster-whisper') {
-      pushDraftLog(id, `[${logTime()}] [提示] Faster-Whisper-XXL · CUDA · MDX 人声分离 ${mp.vocalExtract ? '开' : '关'}`
-        + ` · VAD ${mp.vad ? '开（' + mp.vadMethod + ' / 阈值 ' + mp.vadThreshold + '）' : '关'}`
-        + ` · 逐词时间戳 ${effectiveWordTimestamps ? '开' : '关'}`);
-    }
-
-    // 识别完成后的收尾三段式: reseg(语义分句) → diarize(区分说话人) → 生成字幕 ——
-    // 顺序就是这样: **先把行切开, 再往这些行上标说话人**（进度浮层的步骤条同一顺序）。
-    // 三步都与识别引擎无关: 分离跑在音频上, 任何引擎都能配;
-    // 语义分句**所有引擎都做**, 没配 LLM 就直接失败停在这里, 不会跳过它往下走。
-    const finishAsr = async () => {
-      if (chunkPost) {
-        if (deletedProjects.has(id) || shuttingDown) return;
-        releaseDraftAsrSlot(id);
-        const signal = chunkPost.controller.signal;
-        chunkPost.waitingForPost = true;
-        setDraft(id, { stage: STAGE.reseg, progress: 76, message: '等待分片分句和翻译…' });
-        chunkPost.updateStatus?.();
-        try {
-          const segments = await chunkPost.finish();
-          signal.throwIfAborted();
-          if (!segments.length) throw new Error('识别结果为空');
-          fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments }));
-          fs.renameSync(outJson + '.tmp', outJson);
-          setDraft(id, { resegDone: true });
-          draftChunkPosts.delete(id);
-          return continueDraftAfterAsr(id, wordLevel);
-        } catch (error) {
-          if (signal.aborted) return;
-          /* 分片里的分句/翻译失败，不该把这一小时的识别结果一起丢掉：
-           * 先把**识别原样**落盘，再降级成整篇语义分句（那条路有检查点、可续跑）。
-           * 以前这里直接 finishDraft(error)，asr.json 没写 → 用户点重试又得从头识别。 */
-          const raw = asrChunks.mergeChunkSegments(chunkPost.rawParts || []);
-          if (raw.length) {
-            try {
-              // 与整段路径同口径：术语表拼写修复 + 关置信度档的摘除
-              const terms = asrTerms().terms;
-              if (terms.length) {
-                const n0 = glossaryRepair.repairSegments(raw, terms);
-                if (n0) pushDraftLog(id, `[${logTime()}] [术语] 按术语表修正 ${n0} 个词`);
-              }
-              if (confMode === 'off') stripConfidence(raw);
-              fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: raw }));
-              fs.renameSync(outJson + '.tmp', outJson);
-              draftChunkPosts.delete(id);
-              pushDraftLog(id, `[分片] ${(error && error.message) || error} —— 已保留识别原样，改走整篇语义分句`);
-              setDraft(id, { resegDone: false });
-              await runDraftReseg(id);
-              return continueDraftAfterAsr(id, wordLevel);
-            } catch (fallbackError) {
-              return finishDraft(id, fallbackError);
-            }
-          }
-          return finishDraft(id, error);
-        }
-      }
-
-      if (deletedProjects.has(id) || shuttingDown) return finishDraft(id, new Error('语音识别任务已取消'));
-      if (meta0.draft && meta0.draft.align && !['qwen', 'whisperx'].includes(model.engine)) {
-        try { await alignDraftAsrJson(id, !!model.requiresAlignment); }
-        catch (e) { draftJobs.delete(id); return finishDraft(id, new Error('对齐失败：' + ((e && e.message) || e))); }
-      }
-      releaseDraftAsrSlot(id);
-      if (deletedProjects.has(id) || shuttingDown) return finishDraft(id, new Error('语音识别任务已取消'));
-      if (model.engine === 'vibevoice') {
-        pushDraftLog(id, '[VibeVoice] 保留原生句级时间戳与说话人；该模型不提供逐词时间戳');
-        return continueDraftAfterAsr(id, false);
-      }
-      /* 术语表拼写修复（所有本地/云端引擎共用）：只按用户术语表做**受限**编辑距离替换，
-       * 不动时间轴、不增删词。实测 10 分钟素材：Parakeet 11.02% → 10.62%，
-       * Whisper large-v2 7.74% → 7.23%。没有术语表时什么都不做。 */
-      try {
-        const terms = asrTerms().terms;
-        if (terms.length) {
-          const p0 = outJson;
-          const d0 = JSON.parse(fs.readFileSync(p0, 'utf8'));
-          const n0 = glossaryRepair.repairSegments(d0.segments || [], terms);
-          if (n0) {
-            fs.writeFileSync(p0 + '.tmp', JSON.stringify(d0));
-            fs.renameSync(p0 + '.tmp', p0);
-            pushDraftLog(id, `[${logTime()}] [术语] 按术语表修正 ${n0} 个词`);
-          }
-        }
-      } catch (e) {
-        pushDraftLog(id, `[${logTime()}] [术语] 修复失败（不影响识别）：${(e && e.message) || e}`);
-      }
-      // off 档：在往下走之前把逐句置信度摘掉。
-      // 这里是所有识别路径的汇合点（本地/分片/整段/whisper.cpp/云端），
-      // 而且**在语义分句之前** —— 于是 ASS 里不会写 SubFabricConfidence 注释，
-      // 界面也就没有徽标可显示，"关"是彻底的。
-      // worker 那边只是不重跑稳定性（--tta 0）；token 概率与音频质量是解码时白送的，
-      // 让 worker 为它们再跑一遍反而更麻烦，所以"丢弃"这一步放在服务端做。
-      if (confMode === 'off') {
-        try {
-          const p = outJson;
-          const d = JSON.parse(fs.readFileSync(p, 'utf8'));
-          const n = stripConfidence(d.segments);
-          fs.writeFileSync(p + '.tmp', JSON.stringify(d));
-          fs.renameSync(p + '.tmp', p);
-          pushDraftLog(id, `[${logTime()}] [置信度] 已关闭：不生成逐句置信度（省掉稳定性重跑，识别更快）`);
-          if (n) pushDraftLog(id, `[${logTime()}] [置信度] 已丢弃 ${n} 行的置信度数据`);
-        } catch (e) {
-          pushDraftLog(id, `[${logTime()}] [置信度] 丢弃失败（不影响识别）：${(e && e.message) || e}`);
-        }
-      }
-      // 逐词语义分句需要 LLM 配置。
-      if (!llmReady(translateCfgFor(id))) {
-        setDraft(id, { stage: STAGE.reseg, message: '语义分句需要 LLM …', error: null, failedStage: '' });
-        pushDraftLog(id, `[${logTime()}] [错误] 没配置 LLM，语义分句走不了，流水线停在这一步`);
-        return finishDraft(id, new Error('没配置 LLM：语义分句走不了，先在右上角「设置」里填接口地址、API Key 和模型名，再点「重试」'));
-      }
-      runDraftReseg(id)
-        .then(() => continueDraftAfterAsr(id, wordLevel))
-        .catch(e => { draftJobs.delete(id); finishDraft(id, e); });
-    };
-
-    // ── VibeVoice 引擎: Transformers + 4bit bitsandbytes，整段 CUDA 识别 ──
-    if (model.engine === 'vibevoice') {
-      const ea = asrEngineArgs(model);
-      const args = [ea.script, ...asrArgsFor(ea, mdir, wav, outJson, confMode)];
-      const proc = spawn(vibevoicePython(), args, { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
-      draftProcs.set(id, proc);
-      let pyErr = '', buffer = '', settled = false;
-      const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 60 * 60 * 1000);
-      const sink = chunk => {
-        buffer += String(chunk);
-        let at;
-        while ((at = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, at).trim(); buffer = buffer.slice(at + 1);
-          if (!line.startsWith('{')) { if (line) pushDraftLog(id, '[vibevoice] ' + line.slice(0, 300)); continue; }
-          let event; try { event = JSON.parse(line); } catch { continue; }
-          if (event.type === 'progress') setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(Number(event.pct || 0) * 0.45), message: event.msg || 'VibeVoice CUDA 识别中…' });
-          else if (event.type === 'log') pushDraftLog(id, '[' + logTime() + '] ' + event.msg);
-          else if (event.type === 'error') { pyErr = event.msg || ''; pushDraftLog(id, '[错误] ' + pyErr); }
-        }
-      };
-      proc.stdout.on('data', sink); proc.stderr.on('data', sink);
-      proc.on('error', error => { if (settled) return; settled = true; clearTimeout(timer); draftJobs.delete(id); finishDraft(id, new Error('无法启动 VibeVoice CUDA 进程: ' + error.message)); });
-      proc.on('close', code => {
-        if (settled) return; settled = true;
-        clearTimeout(timer);
-        let parsed = null; try { parsed = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
-        if (code !== 0 || !parsed || !Array.isArray(parsed.segments)) {
-          draftJobs.delete(id); return finishDraft(id, new Error('VibeVoice 识别失败（' + (pyErr || asrExitHint(code)) + '）'));
-        }
-        finishAsr();
-      });
-      return;
-    }
-
-    const saveProjectVocals = (srcWav, engine) => {
-      if (!srcWav || !fs.existsSync(srcWav)) return false;
-      const dst = path.join(projDir(id), 'vocals.wav');
-      if (path.resolve(srcWav) !== path.resolve(dst)) {
-        const tmp = dst + '.' + crypto.randomUUID() + '.tmp';
-        fs.copyFileSync(srcWav, tmp);
-        fs.renameSync(tmp, dst);
-      }
-      const bytes = fs.statSync(dst).size;
-      updateMeta(id, m => { m.vocals = { file: 'vocals.wav', bytes, engine: engine || '' }; });
-      return true;
-    };
-    const concatProjectVocals = async (chunkFiles, engine) => {
-      const files = (chunkFiles || []).filter(f => f && fs.existsSync(f));
-      if (!files.length || files.length !== (chunkFiles || []).length) return false;
-      if (files.length === 1) return saveProjectVocals(files[0], engine);
-      const listPath = path.join(projDir(id), '.vocals.concat-' + crypto.randomUUID() + '.txt');
-      const outTmp = path.join(projDir(id), 'vocals.' + crypto.randomUUID() + '.tmp.wav');
-      try {
-        const body = files.map(f => "file '" + f.replace(/'/g, "'\\''") + "'").join('\n');
-        fs.writeFileSync(listPath, body, 'utf8');
-        await new Promise((resolve, reject) => {
-          const p = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0',
-            '-i', listPath, '-c:a', 'pcm_s16le', '-y', outTmp], { windowsHide: true });
-          p.on('error', reject);
-          p.on('close', code => code === 0 ? resolve() : reject(new Error('ffmpeg concat exit ' + code)));
-        });
-        return saveProjectVocals(outTmp, engine);
-      } catch {
-        return false;
-      } finally {
-        try { fs.unlinkSync(listPath); } catch {}
-        try { fs.unlinkSync(outTmp); } catch {}
-      }
-    };
-
-    // ── Faster-Whisper-XXL 引擎: Whisper large-v2 + VAD + MDX 人声分离, 结果转成 asr.json ──
-    if (model.engine === 'faster-whisper') {
-      const fwMsg = (pct, secs) => {
-        const p = Number.isFinite(Number(pct)) && Number(pct) >= 0 ? Number(pct) : 0;
-        const t = (secs != null) ? '（本片已运行 ' + Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒）' : '';
-        return { p, t };
-      };
-      const wantVocals = mp.vocalExtract !== false;
-      if (chunkPlan) {
-        const chunkVocals = wantVocals ? new Array(chunkPlan.length).fill('') : [];
-        const cleanupChunkVocals = () => { for (const f of chunkVocals) { if (f) try { fs.unlinkSync(f); } catch {} } };
-        transcribeLocalChunked({
-          id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
-          silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
-          runOne: (slice, c) => {
-            const vSlice = wantVocals ? path.join(projDir(id), `.vocals.chunk-${c.index}.wav`) : '';
-            if (wantVocals) chunkVocals[c.index] = vSlice;
-            return runFasterWhisper(slice, mdir, (pct, secs) => {
-              const { p, t } = fwMsg(pct, secs);
-              setDraft(id, {
-                stage: STAGE.asr,
-                progress: 30 + Math.round(((c.index + p / 100) / chunkPlan.length) * 45),
-                message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：Whisper large-v2·CUDA·人声分离 … ' + p + '% ' + t,
-              });
-            }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id), saveVocalsPath: vSlice });
-          },
-        }).then(async (r) => {
-          try {
-            if (whisperOptions.signal.aborted) return;
-            if (wantVocals) await concatProjectVocals(chunkVocals, model.engine);
-            try {
-              fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
-              fs.renameSync(outJson + '.tmp', outJson);
-            } catch (e) { return finishDraft(id, e); }
-            pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
-              + ' 行（' + chunkPlan.length + ' 片合并）');
-            finishAsr();
-          } finally { cleanupChunkVocals(); }
-        }).catch((e) => { cleanupChunkVocals(); if (!whisperOptions.signal.aborted) finishDraft(id, e); });
-        return;
-      }
-      const vocalsOut = wantVocals ? path.join(projDir(id), 'vocals.wav') : '';
-      runFasterWhisper(wav, mdir, (pct, secs) => {
-        const { p, t } = fwMsg(pct, secs);
-        setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(p * 0.45), message: `识别中（Whisper large-v2·CUDA·人声分离）… ${p}% ${t}` });
-      }, { ...mp, ...whisperOptions, wordTimestamps: effectiveWordTimestamps, outRoot: projDir(id), saveVocalsPath: vocalsOut }).then(r => {
-        if (whisperOptions.signal.aborted) return;
-        if (vocalsOut && fs.existsSync(vocalsOut)) {
-          try { saveProjectVocals(vocalsOut, model.engine); } catch {}
-        }
-        try {
-          fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
-          fs.renameSync(outJson + '.tmp', outJson);
-        } catch (e) { return finishDraft(id, e); }
-        pushDraftLog(id, `[${logTime()}] 识别完成 ${r.segments.length} 行`);
-        finishAsr();
-      }).catch(e => { if (!whisperOptions.signal.aborted) finishDraft(id, e); });
-      return;
-    }
-
-    // ── Qwen3-ASR + ForceAligner: 独立 CUDA worker（内部 150s 分块） ──
-    if (model.engine === 'qwen') {
-      const ea = asrEngineArgs(model);
-      if (align) ea.extra.push('--aligner', modelDirFor('qwen3-forced-aligner-0.6b'));
-      const args = [ea.script, ...asrArgsFor(ea, mdir, wav, outJson, confMode)];
-      const proc = spawn(qwenPython(), args, { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
-      draftProcs.set(id, proc);
-      let err = '', buf = '', settled = false;
-      const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 2 * 60 * 60 * 1000);
-      const sink = (chunk) => {
-        buf += String(chunk);
-        let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (!line) continue;
-          pushDraftLog(id, '[qwen] ' + line.slice(0, 300));
-          const m = line.match(/^分块\s+(\d+)\s*\/\s*(\d+)/);
-          if (m) {
-            setDraft(id, { stage: STAGE.asr,
-              progress: 30 + Math.round((Number(m[1]) / Math.max(1, Number(m[2]))) * 45),
-              message: 'Qwen3 识别分块 ' + m[1] + '/' + m[2] + '…' });
-          }
-        }
-      };
-      proc.stdout.on('data', sink); proc.stderr.on('data', sink);
-      proc.on('error', (error) => {
-        if (settled) return; settled = true; clearTimeout(timer); draftJobs.delete(id);
-        finishDraft(id, new Error('无法启动 Qwen3 CUDA 进程: ' + error.message));
-      });
-      proc.on('close', (code) => {
-        if (settled) return; settled = true; clearTimeout(timer);
-        if (code !== 0) {
-          draftJobs.delete(id);
-          return finishDraft(id, new Error(err || ('Qwen3 识别进程异常退出（' + asrExitHint(code) + '）')));
-        }
-        let parsed = null;
-        try { parsed = JSON.parse(fs.readFileSync(outJson, 'utf8')); } catch {}
-        if (!parsed || !Array.isArray(parsed.segments) || !parsed.segments.length) {
-          draftJobs.delete(id);
-          return finishDraft(id, new Error('Qwen3 结果读不出来或没有字幕段'));
-        }
-        finishAsr();
-      });
-      return;
-    }
-
-    // ── whisper.cpp 引擎: whisper-cli(词级用 -ml 1 -sow), 结果转成 asr.json ──
-    if (model.engine === 'whisper.cpp') {
-      const bin = path.join(mdir, model.files[0]);
-      if (chunkPlan) {
-        transcribeLocalChunked({
-          id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
-          silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
-          runOne: (slice, c) => runWhisperCpp(bin, slice, (pct, secs) => {
-            const t = (secs != null) ? '（本片已运行 ' + Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒）' : '';
-            setDraft(id, {
-              stage: STAGE.asr,
-              progress: 30 + Math.round(((c.index + (Number(pct) || 0) / 100) / chunkPlan.length) * 45),
-              message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：whisper.cpp·GPU·Vulkan … ' + pct + '% ' + t,
-            });
-          }, Object.assign({}, mp, { register: p => draftProcs.set(id, p) })),
-        }).then((r) => {
-          try {
-            fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
-            fs.renameSync(outJson + '.tmp', outJson);
-          } catch (e) { return finishDraft(id, e); }
-          pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
-            + ' 行（' + chunkPlan.length + ' 片合并）');
-          finishAsr();
-        }).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
-        return;
-      }
-      runWhisperCpp(bin, wav, (pct, secs) => {
-        const t = (secs != null) ? `（已运行 ${Math.floor(secs / 60)} 分 ${secs % 60} 秒）` : '';
-        setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(pct * 0.45), message: `识别中（whisper.cpp·GPU·Vulkan）… ${pct}% ${t}` });
-      }, Object.assign({}, mp, { register: p => draftProcs.set(id, p) })).then(r => {
-        try {
-          fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
-          fs.renameSync(outJson + '.tmp', outJson);
-        } catch (e) { return finishDraft(id, e); }
-        pushDraftLog(id, `[${logTime()}] 识别完成 ${r.segments.length} 行`);
-        finishAsr();
-      }).catch(e => { draftJobs.delete(id); finishDraft(id, e); });
-      return;
-    }
-
-    // ── crispasr 引擎: Parakeet / Whisper / Qwen（Vulkan/CPU）—— 长音频分片, 短片单次 ──
-    if (isCrispEngine(model.engine)) {
-      const bin = path.join(mdir, model.crispModelFile || model.files[0]);
-      const label = model.crispBackend === 'qwen3' ? 'Qwen3·Vulkan' : (model.crispBackend === 'whisper' ? 'Whisper·Vulkan' : 'Parakeet·Vulkan');
-      const onLog = (m) => pushDraftLog(id, '[' + logTime() + '] [提示] ' + m);
-      if (chunkPlan) {
-        transcribeLocalChunked({
-          id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
-          silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
-          runOne: (slice, c) => runCrispAsr(bin, slice, (pct, secs) => {
-            const t = (secs != null) ? '（本片已运行 ' + Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒）' : '';
-            setDraft(id, {
-              stage: STAGE.asr,
-              progress: 30 + Math.round(((c.index + (Number(pct) || 0) / 100) / chunkPlan.length) * 45),
-              message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：' + label + ' … ' + pct + '% ' + t,
-            });
-          }, crispOptionsFor(model, mdir, { register: p => draftProcs.set(id, p), onLog })),
-        }).then((r) => {
-          try {
-            fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
-            fs.renameSync(outJson + '.tmp', outJson);
-          } catch (e) { return finishDraft(id, e); }
-          pushDraftLog(id, '[' + logTime() + '] 识别完成 ' + r.segments.length
-            + ' 行（' + chunkPlan.length + ' 片合并）');
-          finishAsr();
-        }).catch((e) => { draftJobs.delete(id); finishDraft(id, e); });
-        return;
-      }
-      runCrispAsr(bin, wav, (pct, secs) => {
-        const t = (secs != null) ? `（已运行 ${Math.floor(secs / 60)} 分 ${secs % 60} 秒）` : '';
-        setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(pct * 0.45), message: `识别中（${label}）… ${pct}% ${t}` });
-      }, crispOptionsFor(model, mdir, { register: p => draftProcs.set(id, p), onLog })).then(r => {
-        if (r.cpuFallback) pushDraftLog(id, `[${logTime()}] [提示] 已改用 CPU 模式完成识别（未启用 GPU 加速）`);
-        try {
-          fs.writeFileSync(outJson + '.tmp', JSON.stringify(r));
-          fs.renameSync(outJson + '.tmp', outJson);
-        } catch (e) { return finishDraft(id, e); }
-        pushDraftLog(id, `[${logTime()}] 识别完成 ${r.segments.length} 行`);
-        finishAsr();
-      }).catch(e => { draftJobs.delete(id); finishDraft(id, e); });
-      return;
-    }
-
-    // ── 云端引擎(必剪 / 剪映): 没有本地模型、没有子进程, 走"转 mp3 → 上传 → 提交 → 轮询" ──
-    // 取消靠 AbortController(见 killDraftProc); 两个引擎互为备份(转 mp3 只做一次, 失败换引擎直接复用)。
-    if (model.engine === 'openai-asr') {
-      const ctl = new AbortController();
-      draftAborts.set(id, ctl);
-      pushDraftLog(id, 'OpenAI GPT-Transcribe：音频分块上传至 OpenAI，按量计费');
-      const result = await transcribeOpenAiAudio(id, wav, durSec, ctl.signal, (pct, msg) => {
-        setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(pct * 0.45), message: msg });
-      }, true);
-      checkAsrOwner(id);
-      writeChunkReport(id, result.chunkReport);
-      if (!result.segments.length) throw new Error('OpenAI 没有识别到语音');
-      fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: result.segments }));
-      fs.renameSync(outJson + '.tmp', outJson);
-      try { fs.unlinkSync(path.join(projDir(id), 'openai-partial.json')); } catch {}
+  if (model.cloud && chunkPlan) {
+    const ctl = new AbortController();
+    draftAborts.set(id, ctl);
+    transcribeCloudChunked({
+      id, engine: model.engine, wav, plan: chunkPlan, ctl, duration: durSec,
+      silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
+    }).then((r) => {
       draftAborts.delete(id);
-      return finishAsr();
-    }
-    if (model.cloud && chunkPlan) {
-      const ctl = new AbortController();
-      draftAborts.set(id, ctl);
-      transcribeCloudChunked({
-        id, engine: model.engine, wav, plan: chunkPlan, ctl, duration: durSec,
-        silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
-      }).then((r) => {
+      const segments = r.segments || [];
+      if (!segments.length) {
+        return finishDraft(id, new Error(((r.used && r.used.name) || '云端识别')
+          + ' 没有识别到语音。音频可能是纯音乐或静音，也可能这一段没人说话'));
+      }
+      try {
+        fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments }));
+        fs.renameSync(outJson + '.tmp', outJson);
+        const meta1 = readMeta(id);
+        if (meta1 && meta1.draft && r.used) {
+          meta1.draft.usedModelId = r.used.modelId;
+          meta1.draft.engine = r.used.engine;
+          writeMeta(meta1);
+        }
+      } catch (e) { return finishDraft(id, e); }
+      finishAsr();
+    }).catch((e) => { draftAborts.delete(id); draftJobs.delete(id); finishDraft(id, e); });
+    return;
+  }
+
+  if (model.cloud) {
+    const ctl = new AbortController();
+    draftAborts.set(id, ctl);
+    const cloudLog = (m) => pushDraftLog(id, `[${logTime()}] ${m}`);
+    // 云端客户端报的是它自己的绝对刻度(最后到 86); 这里映射进本流水线的 ASR 段(30~75) ——
+    // 后面还排着语义分句(76~82)与说话人分离(82~86), ASR 不能提前跑到 86。
+    const cloudProg = (pct, msg) => setDraft(id, {
+      stage: STAGE.asr, progress: 30 + Math.round((Number(pct) || 0) * 0.45), message: msg,
+    });
+    toCloudAudio(wav)
+      .then(async (mp3) => {
+        let mb = 0;
+        try { mb = fs.statSync(mp3).size / 1048576; } catch {}
+        cloudLog(`已转 mp3（${mb.toFixed(1)} MB），开始上传`);
+        try {
+          return await transcribeCloud({
+            engine: model.engine, audioPath: mp3, signal: ctl.signal,
+            log: cloudLog, onProgress: cloudProg,
+          });
+        } finally { try { fs.unlinkSync(mp3); } catch {} }   // 传完/失败都要清临时 mp3
+      })
+      .then((used) => {
         draftAborts.delete(id);
-        const segments = r.segments || [];
-        if (!segments.length) {
-          return finishDraft(id, new Error(((r.used && r.used.name) || '云端识别')
-            + ' 没有识别到语音。音频可能是纯音乐或静音，也可能这一段没人说话'));
+        if (!used.segments.length) {
+          return finishDraft(id, new Error(`${used.name} 没有识别到语音。音频可能是纯音乐或静音，也可能这一段没人说话`));
         }
         try {
-          fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments }));
+          fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: used.segments }));
           fs.renameSync(outJson + '.tmp', outJson);
+          // 记下**实际**用的引擎(可能是备份引擎): ASS 头署名与重试都用它
           const meta1 = readMeta(id);
-          if (meta1 && meta1.draft && r.used) {
-            meta1.draft.usedModelId = r.used.modelId;
-            meta1.draft.engine = r.used.engine;
-            writeMeta(meta1);
-          }
+          if (meta1 && meta1.draft) { meta1.draft.usedModelId = used.modelId; meta1.draft.engine = used.engine; writeMeta(meta1); }
         } catch (e) { return finishDraft(id, e); }
-        finishAsr();
-      }).catch((e) => { draftAborts.delete(id); draftJobs.delete(id); finishDraft(id, e); });
-      return;
-    }
-
-    if (model.cloud) {
-      const ctl = new AbortController();
-      draftAborts.set(id, ctl);
-      const cloudLog = (m) => pushDraftLog(id, `[${logTime()}] ${m}`);
-      // 云端客户端报的是它自己的绝对刻度(最后到 86); 这里映射进本流水线的 ASR 段(30~75) ——
-      // 后面还排着语义分句(76~82)与说话人分离(82~86), ASR 不能提前跑到 86。
-      const cloudProg = (pct, msg) => setDraft(id, {
-        stage: STAGE.asr, progress: 30 + Math.round((Number(pct) || 0) * 0.45), message: msg,
-      });
-      toCloudAudio(wav)
-        .then(async (mp3) => {
-          let mb = 0;
-          try { mb = fs.statSync(mp3).size / 1048576; } catch {}
-          cloudLog(`已转 mp3（${mb.toFixed(1)} MB），开始上传`);
-          try {
-            return await transcribeCloud({
-              engine: model.engine, audioPath: mp3, signal: ctl.signal,
-              log: cloudLog, onProgress: cloudProg,
-            });
-          } finally { try { fs.unlinkSync(mp3); } catch {} }   // 传完/失败都要清临时 mp3
-        })
-        .then((used) => {
-          draftAborts.delete(id);
-          if (!used.segments.length) {
-            return finishDraft(id, new Error(`${used.name} 没有识别到语音。音频可能是纯音乐或静音，也可能这一段没人说话`));
-          }
-          try {
-            fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: used.segments }));
-            fs.renameSync(outJson + '.tmp', outJson);
-            // 记下**实际**用的引擎(可能是备份引擎): ASS 头署名与重试都用它
-            const meta1 = readMeta(id);
-            if (meta1 && meta1.draft) { meta1.draft.usedModelId = used.modelId; meta1.draft.engine = used.engine; writeMeta(meta1); }
-          } catch (e) { return finishDraft(id, e); }
-          finishAsr();                                   // 云端断句也照样过语义分句
-        })
-        .catch((e) => {
-          draftAborts.delete(id);
-          draftJobs.delete(id);
-          finishDraft(id, e);
-        });
-      return;
-    }
-
-    // ── sherpa-onnx / Qwen3 引擎: 通用 Python worker ──
-    // 预检通过才 spawn: 给远程用户可操作的修复指引, 而不是一句「异常退出(9009)」
-    const precheck = model.engine === 'whisper-npu'
-      ? Promise.resolve({ ok: true, msg: 'OpenVINO GenAI · Intel NPU' })
-      : model.engine === 'qwen' || model.engine === 'whisperx'
-      ? Promise.resolve({ ok: true, msg: model.name + ' CUDA 运行时（已通过设置页标记校验）' })
-      : probePython(model.engine);
-    precheck.then(pre => {
-      if (whisperOptions.signal?.aborted) return;
-      checkAsrOwner(id);
-      const ts = () => logTime();
-      const pyExe = asrEngineArgs(model).python || ASR_PY;
-      if (!pre.ok) {
-        pushDraftLog(id, `[${ts()}] [预检失败] ${pre.msg}`);
-        pushDraftLog(id, `[${ts()}] [修复方法] ① 安装 Python 3.10~3.12（python.org，安装时勾选 Add python.exe to PATH）`);
-        pushDraftLog(id, `[${ts()}] [修复方法] ② 在程序目录 asr\\ 下执行: py -3.12 -m venv .venv`);
-        pushDraftLog(id, `[${ts()}] [修复方法] ③ asr\\.venv\\Scripts\\pip.exe install -r requirements.txt`);
-        draftJobs.delete(id);
-        return finishDraft(id, new Error('语音识别需要 Python 环境。到「设置 → 识别模型 → Python 环境」点「安装」（详见日志：' + pre.msg + '）'));
-      }
-      pushDraftLog(id, `[${ts()}] Python: ${pyExe}${pre.msg ? '（' + pre.msg + '）' : ''}`);
-      pushDraftLog(id, `[${ts()}] [提示] ${model.name} · ${model.engine === 'whisper-npu' ? 'Intel NPU' : 'GPU·CUDA（已通过 GPU 校验）'}`);
-
-      if (chunkPlan) {
-        // 本地 sherpa: 逐片切片 → 逐片跑 asr.py → 合并。片间不等候（本地没有限流问题）。
-        const wxVocals = model.engine === 'whisperx' && mp.vocalExtract !== false;
-        const wxChunkVocals = wxVocals ? new Array(chunkPlan.length).fill('') : [];
-        const cleanupWxChunkVocals = () => { for (const f of wxChunkVocals) { if (f) try { fs.unlinkSync(f); } catch {} } };
-        const runOneSlice = (slice, c) => new Promise((resolve, reject) => {
-          const outP = path.join(projDir(id), 'asr.chunk' + c.index + '.json');
-          let sliceErr = '', sbuf = '';
-          const ea = asrEngineArgs(model);
-          let prepared = null;
-          let pr = null;
-          const launch = async () => {
-            whisperOptions.signal?.throwIfAborted();
-            if (wxVocals) {
-              pushDraftLog(id, `[${ts()}] [MDX] 第 ${c.index + 1}/${chunkPlan.length} 片先做人声分离…`);
-              prepared = await prepareWhisperxMdxAudio(slice, mdir, pct => {
-                setDraft(id, { stage: STAGE.asr,
-                  progress: 30 + Math.round(((c.index + Math.min(100, Number(pct) || 0) / 100) / chunkPlan.length) * 45),
-                  message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：MDX 人声分离…', });
-              }, whisperOptions);
-              if (prepared && prepared.audio && fs.existsSync(prepared.audio)) {
-                const vSlice = path.join(projDir(id), `.vocals.chunk-${c.index}.wav`);
-                try { fs.copyFileSync(prepared.audio, vSlice); wxChunkVocals[c.index] = vSlice; } catch {}
-              }
-            }
-            whisperOptions.signal?.throwIfAborted();
-            checkAsrOwner(id);
-            const asrArgs = [ea.script,
-                             ...asrArgsFor(ea, mdir, prepared ? prepared.audio : slice, outP, confMode)];
-            pr = spawn(pyExe, asrArgs,
-              { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
-            draftProcs.set(id, pr);
-          };
-          const sink2 = (chunk) => {
-            sbuf += String(chunk);
-            let i;
-            while ((i = sbuf.indexOf('\n')) >= 0) {
-              const line = sbuf.slice(0, i).trim();
-              sbuf = sbuf.slice(i + 1);
-              if (!line) continue;
-              const clean = line.replace(/\0/g, '').replace(/\x1b\[[0-9;]*m/g, '');
-              if (!line.startsWith('{')) { if (clean.trim()) pushDraftLog(id, '[py] ' + clean); continue; }
-              let o; try { o = JSON.parse(line); } catch { continue; }
-              if (o.type === 'progress') {
-                setDraft(id, {
-                  stage: STAGE.asr,
-                  progress: 30 + Math.round(((c.index + (Number(o.pct) || 0) / 100) / chunkPlan.length) * 45),
-                  message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：' + (o.msg || ''),
-                });
-              } else if (o.type === 'log') {
-                pushDraftLog(id, '[' + logTime() + '] ' + o.msg);
-              } else if (o.type === 'error') {
-                sliceErr = o.msg;
-                pushDraftLog(id, '[错误] ' + o.msg);
-              }
-            }
-          };
-          launch().then(() => {
-            pr.stderr.on('data', sink2);
-            pr.stdout.on('data', sink2);
-            pr.on('error', e => {
-              if (prepared) prepared.cleanup();
-              reject(new Error('无法启动识别进程（Python: ' + pyExe + '）: ' + e.message));
-            });
-            pr.on('close', (code) => {
-              let parsed = null;
-              try { parsed = JSON.parse(fs.readFileSync(outP, 'utf8')); } catch {}
-              try { fs.unlinkSync(outP); } catch {}
-              if (prepared) prepared.cleanup();
-              if (code !== 0) return reject(new Error(sliceErr || ('识别进程异常退出（' + asrExitHint(code) + '）')));
-              if (!parsed) return reject(new Error('这一片的识别结果读不出来（' + outP + '）'));
-              resolve(parsed);
-            });
-          }).catch(e => {
-            if (prepared) prepared.cleanup();
-            reject(e);
-          });
-        });
-        transcribeLocalChunked({
-          id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
-          silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
-          runOne: runOneSlice,
-        }).then(async (r) => {
-          try {
-            if (whisperOptions.signal?.aborted) return;
-            if (wxVocals) await concatProjectVocals(wxChunkVocals, model.engine);
-            try {
-              fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
-              fs.renameSync(outJson + '.tmp', outJson);
-            } catch (e) { return finishDraft(id, e); }
-            finishAsr();
-          } finally { cleanupWxChunkVocals(); }
-        }).catch((e) => { cleanupWxChunkVocals(); if (!whisperOptions.signal?.aborted) finishDraft(id, e); });
-        return;
-      }
-      let lastErr = '', buf = '';
-      const ea = asrEngineArgs(model);
-      let prepared = null;
-      let proc = null;
-      const launch = async () => {
-        whisperOptions.signal?.throwIfAborted();
-        if (model.engine === 'whisperx' && mp.vocalExtract !== false) {
-          pushDraftLog(id, `[${ts()}] [MDX] 先做人声分离，再启动 WhisperX…`);
-          prepared = await prepareWhisperxMdxAudio(wav, mdir, pct => {
-            setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round((Number(pct) || 0) * 0.2), message: 'MDX 人声分离…' });
-          }, whisperOptions);
-          if (prepared && prepared.audio) {
-            try { saveProjectVocals(prepared.audio, model.engine); } catch {}
-          }
-        }
-        whisperOptions.signal?.throwIfAborted();
-        checkAsrOwner(id);
-        const asrArgs = [ea.script,
-                         ...asrArgsFor(ea, mdir, prepared ? prepared.audio : wav, outJson, confMode)];
-        proc = spawn(pyExe, asrArgs,
-          { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
-        draftProcs.set(id, proc);
-      };
-
-      const sink = (chunk) => {
-        buf += String(chunk);
-        let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (!line) continue;
-          // 非 JSON 行(Python traceback / Store 占位提示 / onnxruntime C++ 报错)原样进日志;
-          // 顺手清掉 UTF-16 残留的 \0 和 ANSI 颜色码(onnxruntime 的 C++ 输出混着来, 不清没法看)
-          const clean = line.replace(/\0/g, '').replace(/\x1b\[[0-9;]*m/g, '');
-          if (!line.startsWith('{')) { if (clean.trim()) pushDraftLog(id, `[py] ${clean}`); continue; }
-          let o; try { o = JSON.parse(line); } catch { if (clean.trim()) pushDraftLog(id, `[py] ${clean}`); continue; }
-          if (o.type === 'progress') {
-            setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(o.pct * 0.55), message: o.msg });
-          } else if (o.type === 'log') {
-            pushDraftLog(id, `[${logTime()}] ${o.msg}`);
-          } else if (o.type === 'error') {
-            lastErr = o.msg;
-            pushDraftLog(id, `[错误] ${o.msg}`);
-          }
-        }
-      };
-      launch().then(() => {
-        proc.stderr.on('data', sink);
-        proc.stdout.on('data', sink);
-        let spawnError;
-        proc.on('error', e => { spawnError = e; });
-        proc.on('close', (code) => {
-          if (prepared) prepared.cleanup();
-          if (whisperOptions.signal?.aborted) return;
-          if (spawnError) return finishDraft(id, new Error('无法启动识别进程（Python: ' + pyExe + '）: ' + spawnError.message));
-          if (code !== 0) { draftJobs.delete(id); return finishDraft(id, new Error(lastErr || ('识别进程异常退出（' + asrExitHint(code) + '）'))); }
-          finishAsr();
-        });
-      }).catch(e => {
-        if (prepared) prepared.cleanup();
-        if (whisperOptions.signal?.aborted) return;
+        finishAsr();                                   // 云端断句也照样过语义分句
+      })
+      .catch((e) => {
+        draftAborts.delete(id);
         draftJobs.delete(id);
         finishDraft(id, e);
       });
-    }).catch(e => finishDraft(id, e));
+    return;
   }
 
-  /** 逐文件深删目录: 项目删除已由 UI 二次确认, 逐个 unlink 以兼容
-   *  会拦截"批量递归删除"的 fs 代理环境(rmSync 递归整目录会被强制要求确认)。
-   *  project.json **最后删**: 万一有文件被外部进程占着(未登记的子进程/杀毒扫描),
-   *  让删除失败时项目仍留在列表里、可以再删一次 —— 而不是"元数据没了、目录还占着盘"的僵尸态
-   *  (实测旧顺序就是: 删除报错 + 项目从列表消失 + 目录仍在磁盘上)。 */
-  function rmDirDeep(dir) {
-    if (!fs.existsSync(dir)) return;
-    const entries = fs.readdirSync(dir, { withFileTypes: true })
-      .sort((a, b) => (a.name === 'project.json' ? 1 : 0) - (b.name === 'project.json' ? 1 : 0));
-    for (const f of entries) {
-      const p = path.join(dir, f.name);
-      if (f.isDirectory()) rmDirDeep(p);
-      else { try { fs.unlinkSync(p); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+  // ── sherpa-onnx / Qwen3 引擎: 通用 Python worker ──
+  // 预检通过才 spawn: 给远程用户可操作的修复指引, 而不是一句「异常退出(9009)」
+  const precheck = model.engine === 'whisper-npu'
+    ? Promise.resolve({ ok: true, msg: 'OpenVINO GenAI · Intel NPU' })
+    : model.engine === 'qwen' || model.engine === 'whisperx'
+    ? Promise.resolve({ ok: true, msg: model.name + ' CUDA 运行时（已通过设置页标记校验）' })
+    : probePython(model.engine);
+  precheck.then(pre => {
+    if (whisperOptions.signal?.aborted) return;
+    checkAsrOwner(id);
+    const ts = () => logTime();
+    const pyExe = asrEngineArgs(model).python || ASR_PY;
+    if (!pre.ok) {
+      pushDraftLog(id, `[${ts()}] [预检失败] ${pre.msg}`);
+      pushDraftLog(id, `[${ts()}] [修复方法] ① 安装 Python 3.10~3.12（python.org，安装时勾选 Add python.exe to PATH）`);
+      pushDraftLog(id, `[${ts()}] [修复方法] ② 在程序目录 asr\\ 下执行: py -3.12 -m venv .venv`);
+      pushDraftLog(id, `[${ts()}] [修复方法] ③ asr\\.venv\\Scripts\\pip.exe install -r requirements.txt`);
+      draftJobs.delete(id);
+      return finishDraft(id, new Error('语音识别需要 Python 环境。到「设置 → 识别模型 → Python 环境」点「安装」（详见日志：' + pre.msg + '）'));
     }
-    fs.rmdirSync(dir);
-  }
+    pushDraftLog(id, `[${ts()}] Python: ${pyExe}${pre.msg ? '（' + pre.msg + '）' : ''}`);
+    pushDraftLog(id, `[${ts()}] [提示] ${model.name} · ${model.engine === 'whisper-npu' ? 'Intel NPU' : 'GPU·CUDA（已通过 GPU 校验）'}`);
 
-  /** 删除项目目录(带重试): 杀进程与系统释放文件句柄之间有几十~几百毫秒窗口,
-   *  第一次 unlink 可能仍撞 EBUSY(实测: 下载中被占文件的错误码就是 EBUSY)—— 
-   *  每 250ms 重试一次, 最多 8 次(约 2 秒), 仍失败才把错误报给用户。 */
-  function removeProjectDir(id, cb) {
-    let tries = 0;
-    const attempt = () => {
-      try { rmDirDeep(projDir(id)); return cb(null); }
-      catch (e) {
-        const code = e && e.code;
-        if (++tries < 8 && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES')) return void setTimeout(attempt, 250);
-        return cb(e);
+    if (chunkPlan) {
+      // 本地 sherpa: 逐片切片 → 逐片跑 asr.py → 合并。片间不等候（本地没有限流问题）。
+      const wxVocals = model.engine === 'whisperx' && mp.vocalExtract !== false;
+      const wxChunkVocals = wxVocals ? new Array(chunkPlan.length).fill('') : [];
+      const cleanupWxChunkVocals = () => { for (const f of wxChunkVocals) { if (f) try { fs.unlinkSync(f); } catch {} } };
+      const runOneSlice = (slice, c) => new Promise((resolve, reject) => {
+        const outP = path.join(projDir(id), 'asr.chunk' + c.index + '.json');
+        let sliceErr = '', sbuf = '';
+        const ea = asrEngineArgs(model);
+        let prepared = null;
+        let pr = null;
+        const launch = async () => {
+          whisperOptions.signal?.throwIfAborted();
+          if (wxVocals) {
+            pushDraftLog(id, `[${ts()}] [MDX] 第 ${c.index + 1}/${chunkPlan.length} 片先做人声分离…`);
+            prepared = await prepareWhisperxMdxAudio(slice, mdir, pct => {
+              setDraft(id, { stage: STAGE.asr,
+                progress: 30 + Math.round(((c.index + Math.min(100, Number(pct) || 0) / 100) / chunkPlan.length) * 45),
+                message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：MDX 人声分离…', });
+            }, whisperOptions);
+            if (prepared && prepared.audio && fs.existsSync(prepared.audio)) {
+              const vSlice = path.join(projDir(id), `.vocals.chunk-${c.index}.wav`);
+              try { fs.copyFileSync(prepared.audio, vSlice); wxChunkVocals[c.index] = vSlice; } catch {}
+            }
+          }
+          whisperOptions.signal?.throwIfAborted();
+          checkAsrOwner(id);
+          const asrArgs = [ea.script,
+                           ...asrArgsFor(ea, mdir, prepared ? prepared.audio : slice, outP, confMode)];
+          pr = spawn(pyExe, asrArgs,
+            { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
+          draftProcs.set(id, pr);
+        };
+        const sink2 = (chunk) => {
+          sbuf += String(chunk);
+          let i;
+          while ((i = sbuf.indexOf('\n')) >= 0) {
+            const line = sbuf.slice(0, i).trim();
+            sbuf = sbuf.slice(i + 1);
+            if (!line) continue;
+            const clean = line.replace(/\0/g, '').replace(/\x1b\[[0-9;]*m/g, '');
+            if (!line.startsWith('{')) { if (clean.trim()) pushDraftLog(id, '[py] ' + clean); continue; }
+            let o; try { o = JSON.parse(line); } catch { continue; }
+            if (o.type === 'progress') {
+              setDraft(id, {
+                stage: STAGE.asr,
+                progress: 30 + Math.round(((c.index + (Number(o.pct) || 0) / 100) / chunkPlan.length) * 45),
+                message: '第 ' + (c.index + 1) + '/' + chunkPlan.length + ' 片：' + (o.msg || ''),
+              });
+            } else if (o.type === 'log') {
+              pushDraftLog(id, '[' + logTime() + '] ' + o.msg);
+            } else if (o.type === 'error') {
+              sliceErr = o.msg;
+              pushDraftLog(id, '[错误] ' + o.msg);
+            }
+          }
+        };
+        launch().then(() => {
+          pr.stderr.on('data', sink2);
+          pr.stdout.on('data', sink2);
+          pr.on('error', e => {
+            if (prepared) prepared.cleanup();
+            reject(new Error('无法启动识别进程（Python: ' + pyExe + '）: ' + e.message));
+          });
+          pr.on('close', (code) => {
+            let parsed = null;
+            try { parsed = JSON.parse(fs.readFileSync(outP, 'utf8')); } catch {}
+            try { fs.unlinkSync(outP); } catch {}
+            if (prepared) prepared.cleanup();
+            if (code !== 0) return reject(new Error(sliceErr || ('识别进程异常退出（' + asrExitHint(code) + '）')));
+            if (!parsed) return reject(new Error('这一片的识别结果读不出来（' + outP + '）'));
+            resolve(parsed);
+          });
+        }).catch(e => {
+          if (prepared) prepared.cleanup();
+          reject(e);
+        });
+      });
+      transcribeLocalChunked({
+        id, wav, plan: chunkPlan, duration: durSec, engine: model.engine,
+        silenceCount: chunkSilences.length, source: chunkSilences.length ? 'silence' : 'nominal',
+        runOne: runOneSlice,
+      }).then(async (r) => {
+        try {
+          if (whisperOptions.signal?.aborted) return;
+          if (wxVocals) await concatProjectVocals(wxChunkVocals, model.engine);
+          try {
+            fs.writeFileSync(outJson + '.tmp', JSON.stringify({ segments: r.segments }));
+            fs.renameSync(outJson + '.tmp', outJson);
+          } catch (e) { return finishDraft(id, e); }
+          finishAsr();
+        } finally { cleanupWxChunkVocals(); }
+      }).catch((e) => { cleanupWxChunkVocals(); if (!whisperOptions.signal?.aborted) finishDraft(id, e); });
+      return;
+    }
+    let lastErr = '', buf = '';
+    const ea = asrEngineArgs(model);
+    let prepared = null;
+    let proc = null;
+    const launch = async () => {
+      whisperOptions.signal?.throwIfAborted();
+      if (model.engine === 'whisperx' && mp.vocalExtract !== false) {
+        pushDraftLog(id, `[${ts()}] [MDX] 先做人声分离，再启动 WhisperX…`);
+        prepared = await prepareWhisperxMdxAudio(wav, mdir, pct => {
+          setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round((Number(pct) || 0) * 0.2), message: 'MDX 人声分离…' });
+        }, whisperOptions);
+        if (prepared && prepared.audio) {
+          try { saveProjectVocals(prepared.audio, model.engine); } catch {}
+        }
+      }
+      whisperOptions.signal?.throwIfAborted();
+      checkAsrOwner(id);
+      const asrArgs = [ea.script,
+                       ...asrArgsFor(ea, mdir, prepared ? prepared.audio : wav, outJson, confMode)];
+      proc = spawn(pyExe, asrArgs,
+        { windowsHide: true, cwd: ASR_DIR, env: pySpawnEnv() });
+      draftProcs.set(id, proc);
+    };
+
+    const sink = (chunk) => {
+      buf += String(chunk);
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line) continue;
+        // 非 JSON 行(Python traceback / Store 占位提示 / onnxruntime C++ 报错)原样进日志;
+        // 顺手清掉 UTF-16 残留的 \0 和 ANSI 颜色码(onnxruntime 的 C++ 输出混着来, 不清没法看)
+        const clean = line.replace(/\0/g, '').replace(/\x1b\[[0-9;]*m/g, '');
+        if (!line.startsWith('{')) { if (clean.trim()) pushDraftLog(id, `[py] ${clean}`); continue; }
+        let o; try { o = JSON.parse(line); } catch { if (clean.trim()) pushDraftLog(id, `[py] ${clean}`); continue; }
+        if (o.type === 'progress') {
+          setDraft(id, { stage: STAGE.asr, progress: 30 + Math.round(o.pct * 0.55), message: o.msg });
+        } else if (o.type === 'log') {
+          pushDraftLog(id, `[${logTime()}] ${o.msg}`);
+        } else if (o.type === 'error') {
+          lastErr = o.msg;
+          pushDraftLog(id, `[错误] ${o.msg}`);
+        }
       }
     };
-    attempt();
-  }
+    launch().then(() => {
+      proc.stderr.on('data', sink);
+      proc.stdout.on('data', sink);
+      let spawnError;
+      proc.on('error', e => { spawnError = e; });
+      proc.on('close', (code) => {
+        if (prepared) prepared.cleanup();
+        if (whisperOptions.signal?.aborted) return;
+        if (spawnError) return finishDraft(id, new Error('无法启动识别进程（Python: ' + pyExe + '）: ' + spawnError.message));
+        if (code !== 0) { draftJobs.delete(id); return finishDraft(id, new Error(lastErr || ('识别进程异常退出（' + asrExitHint(code) + '）'))); }
+        finishAsr();
+      });
+    }).catch(e => {
+      if (prepared) prepared.cleanup();
+      if (whisperOptions.signal?.aborted) return;
+      draftJobs.delete(id);
+      finishDraft(id, e);
+    });
+  }).catch(e => finishDraft(id, e));
+}
 
-  /** 把选择器返回的原始文本规整成一个**真实存在**的路径。
-   *  实测该对话框的返回值会带脏东西（用户报过 `...生肉.mp4` 后面粘上 `10000 46000000` 之类
-   *  的杂物），而脏路径的典型表现就是「文件明明在，却报不存在」。这里做两层收尾：
-   *  ① 去掉 BOM / NUL / 首尾空白；② 若整串不是已存在的文件，就从后往前找**存在的最长前缀**
-   *  —— 只在真的命中磁盘上的文件时才采纳，所以不会凭空猜出一个错路径。
-   *  目录不做前缀回溯（父目录必然存在，回溯会把用户选错成上级目录）。
-   */
-  function normalizePickedPath(raw, wantDir) {
-    const s = String(raw || '').replace(/\uFEFF/g, '').replace(/\u0000/g, '').trim();
-    if (!s) return null;
-    const ok = (p) => {
-      try { const st = fs.statSync(p); return wantDir ? st.isDirectory() : st.isFile(); }
-      catch { return false; }
-    };
-    if (ok(s)) return s;
-    if (wantDir) return null;
-    for (let i = s.length - 1; i > 2; i--) {
-      const cand = s.slice(0, i).replace(/[\s\u0000]+$/, '');
-      if (cand.length > 2 && ok(cand)) return cand;
+/** 逐文件深删目录: 项目删除已由 UI 二次确认, 逐个 unlink 以兼容
+ *  会拦截"批量递归删除"的 fs 代理环境(rmSync 递归整目录会被强制要求确认)。
+ *  project.json **最后删**: 万一有文件被外部进程占着(未登记的子进程/杀毒扫描),
+ *  让删除失败时项目仍留在列表里、可以再删一次 —— 而不是"元数据没了、目录还占着盘"的僵尸态
+ *  (实测旧顺序就是: 删除报错 + 项目从列表消失 + 目录仍在磁盘上)。 */
+function rmDirDeep(dir) {
+  if (!fs.existsSync(dir)) return;
+  const entries = fs.readdirSync(dir, { withFileTypes: true })
+    .sort((a, b) => (a.name === 'project.json' ? 1 : 0) - (b.name === 'project.json' ? 1 : 0));
+  for (const f of entries) {
+    const p = path.join(dir, f.name);
+    if (f.isDirectory()) rmDirDeep(p);
+    else { try { fs.unlinkSync(p); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+  }
+  fs.rmdirSync(dir);
+}
+
+/** 删除项目目录(带重试): 杀进程与系统释放文件句柄之间有几十~几百毫秒窗口,
+ *  第一次 unlink 可能仍撞 EBUSY(实测: 下载中被占文件的错误码就是 EBUSY)——
+ *  每 250ms 重试一次, 最多 8 次(约 2 秒), 仍失败才把错误报给用户。 */
+function removeProjectDir(id, cb) {
+  let tries = 0;
+  const attempt = () => {
+    try { rmDirDeep(projDir(id)); return cb(null); }
+    catch (e) {
+      const code = e && e.code;
+      if (++tries < 8 && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES')) return void setTimeout(attempt, 250);
+      return cb(e);
     }
-    return null;
-  }
+  };
+  attempt();
+}
 
-  /** 原生「打开文件 / 选择文件夹」对话框(Windows PowerShell)。
-   *
-   *  结果经**临时文件**回传，不走 stdout —— 这是关键：PowerShell 的 stdout 会混入
-   *  对话框自身的输出与编码差异（实测同一脚本换个启动方式就变成 UTF-16LE 带 BOM，
-   *  Node 按 UTF-8 解出来是夹着 NUL 的乱码）。直接拼接 stdout 字符串就是这样坏掉的。
-   */
-  function nativePick(kind, cb, purpose = '') {
-    const isFolder = kind === 'folder';
-    const filter = kind === 'python'
-      ? 'Python|python.exe|Executable|*.exe|All files|*.*'
-      : (kind === 'audio'
-        ? 'Audio/Video|*.wav;*.mp3;*.m4a;*.flac;*.mp4;*.mkv;*.mov;*.webm|All files|*.*'
-        : (kind === 'video'
-          ? 'Video|*.mp4;*.m4v;*.webm;*.mkv;*.avi;*.mov|All files|*.*'
-          : 'Subtitle|*.srt;*.ass;*.ssa|All files|*.*'));
-    const title = isFolder ? (purpose === 'video-export' ? '选择导出视频保存目录' : '选择文件夹')
-      : kind === 'python' ? '选择 Python 解释器（python.exe）'
-      : (kind === 'audio' ? '选择测试用音频/视频'
-        : (kind === 'video' ? 'Select video file' : 'Select subtitle file'));
-    const tmp = path.join(os.tmpdir(), `kass-pick-${process.pid}-${Date.now().toString(36)}.txt`);
-    const tmpPs = tmp.replace(/'/g, "''");
-    /* 对话框层级（2026-10-24 第二版）：
-     *   ① 不能让对话框 **TopMost** —— 上一版把属主设成 TopMost，owned 对话框跟着置顶，
-     *      结果压在所有应用之上、像全屏一样挡住别的工作（用户实测）。
-     *   ② 也不能让属主**隐藏** —— 隐藏窗口当不了前台窗口，后台进程又被前台锁拦住，
-     *      对话框会开在浏览器后面（最初的问题）。
-     *   所以：属主是真实 Show() 的 1×1、近乎透明、屏幕中心、**普通（非 topmost）** 窗口，
-     *   先把本线程挂到前台线程抢一次激活；对话框出现后再由 Timer 按本进程 PID、属主与
-     *   #32770 类找到它（文件夹标题由系统本地化，不能按文件选择器标题查找），再补一次
-     *   SetForegroundWindow，必要时把上次遗留的最大化状态还原成普通窗口
-     *   （最大化时不能拖动）。这样它只像浏览器自己的文件框那样浮在应用上层，不会压住别的 app。 */
-    const fgMembers = [
-      '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
-      '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
-      '[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
-      '[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);',
-      '[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();',
-      'public delegate bool EnumWindowProc(IntPtr hWnd, IntPtr lParam);',
-      '[DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowProc callback, IntPtr lParam);',
-      '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
-      '[DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint command);',
-      '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder name, int size);',
-      '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SetWindowText(IntPtr hWnd, string title);',
-      'public static IntPtr FindDialog(uint processId, IntPtr owner) { IntPtr found = IntPtr.Zero; EnumWindows((h, p) => { uint id; GetWindowThreadProcessId(h, out id); if (id != processId || !IsWindowVisible(h) || GetWindow(h, 4) != owner) return true; var name = new System.Text.StringBuilder(256); GetClassName(h, name, name.Capacity); if (name.ToString() != "#32770") return true; found = h; return false; }, IntPtr.Zero); return found; }',
-      '[DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);',
-      '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);',
-    ].join(' ');
-    const ps = [
-      '$ErrorActionPreference = "Stop"',
-      'Add-Type -AssemblyName System.Windows.Forms | Out-Null',
-      'Add-Type -AssemblyName System.Drawing | Out-Null',
-      `Add-Type -Namespace Kass -Name FG -MemberDefinition '${fgMembers}' | Out-Null`,
-      '$form = New-Object System.Windows.Forms.Form',
-      '$form.TopMost = $false',
-      '$form.Opacity = 0.01',
-      '$form.ShowInTaskbar = $false',
-      '$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None',
-      '$wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea',
-      '$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual',
-      '$form.Location = [System.Drawing.Point]::new([int]($wa.Left + $wa.Width / 2), [int]($wa.Top + $wa.Height / 2))',
-      '$form.Size = [System.Drawing.Size]::new(1, 1)',
-      isFolder ? '$d = New-Object System.Windows.Forms.FolderBrowserDialog'
-               : '$d = New-Object System.Windows.Forms.OpenFileDialog',
-      isFolder ? `$d.Description = '${title}'`
-               : `$d.Title = '${title}'`,
-      isFolder ? '$d.ShowNewFolderButton = $true' : `$d.Filter = '${filter}'`,
-      ...(isFolder ? [] : ['$d.CheckFileExists = $true']),
-      '$form.Show()',
-      '$null = $form.CreateControl()',                       // 确保句柄已创建
-      '$fg = [Kass.FG]::GetForegroundWindow()',
-      '$fgPid = [uint32]0',
-      '$fgTid = [uint32]0',
-      'if ($fg -ne [IntPtr]::Zero) { $fgTid = [Kass.FG]::GetWindowThreadProcessId($fg, [ref]$fgPid) }',
-      '$myTid = [Kass.FG]::GetCurrentThreadId()',
-      'if ($fgTid -ne 0 -and $fgTid -ne $myTid) { $null = [Kass.FG]::AttachThreadInput($myTid, $fgTid, $true) }',
-      '$null = [Kass.FG]::SetForegroundWindow($form.Handle)',
-      'if ($fgTid -ne 0 -and $fgTid -ne $myTid) { $null = [Kass.FG]::AttachThreadInput($myTid, $fgTid, $false) }',
-      '$null = $form.Activate()',
-      // 对话框出现后补前台激活；它会在打开后 ~150ms 套用"上次最大化"的状态，所以 Timer
-      // 持续 ~2.4s：每次发现被最大化就还原成普通窗口（最大化时拖不动），并补一次前台激活。
-      '$tick = 0',
-      '$timer = New-Object System.Windows.Forms.Timer',
-      '$timer.Interval = 60',
-      `$timer.Add_Tick({ try { $script:tick++; $dlg = [Kass.FG]::FindDialog([uint32]$PID, $form.Handle); if ($dlg -ne [IntPtr]::Zero) { $null = [Kass.FG]::SetWindowText($dlg, '${title}'); if ([Kass.FG]::IsZoomed($dlg)) { $null = [Kass.FG]::ShowWindow($dlg, 9) }; $fg2 = [Kass.FG]::GetForegroundWindow(); $fg2Pid = [uint32]0; $fg2Tid = [uint32]0; if ($fg2 -ne [IntPtr]::Zero) { $fg2Tid = [Kass.FG]::GetWindowThreadProcessId($fg2, [ref]$fg2Pid) }; $myTid2 = [Kass.FG]::GetCurrentThreadId(); if ($fg2Tid -ne 0 -and $fg2Tid -ne $myTid2) { $null = [Kass.FG]::AttachThreadInput($myTid2, $fg2Tid, $true) }; $null = [Kass.FG]::SetForegroundWindow($dlg); if ($fg2Tid -ne 0 -and $fg2Tid -ne $myTid2) { $null = [Kass.FG]::AttachThreadInput($myTid2, $fg2Tid, $false) } }; if ($script:tick -ge 40) { $timer.Stop() } } catch { } })`,
-      '$timer.Start()',
-      '$r = $d.ShowDialog($form)',
-      '$timer.Stop()',
-      '$form.Close()',
-      `$p = if ($r -eq [System.Windows.Forms.DialogResult]::OK) { ${isFolder ? '$d.SelectedPath' : '$d.FileName'} } else { '' }`,
-      // 显式 UTF-8 无 BOM 写盘, 与 Node 侧的读取编码对齐
-      `[System.IO.File]::WriteAllText('${tmpPs}', $p, (New-Object System.Text.UTF8Encoding($false)))`,
-    ].join('\n');
-
-    const cleanup = () => { try { fs.unlinkSync(tmp); } catch {} };
-    const p = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', ps], { windowsHide: true });
-    let errText = '';
-    let settled = false;
-    const finish = (r) => { if (!settled) { settled = true; clearTimeout(timer); cb(r); } };
-    p.stdout.on('data', () => {});                     // 丢弃: 只看临时文件
-    p.stderr.on('data', d => { if (errText.length < 1500) errText += String(d); });
-    // **不能无限等**: 某些环境(服务/计划任务/无交互桌面会话)里 WinForms ShowDialog 永远不可见也不返回,
-    // 用户视角就是"点浏览没反应"。35s 还没结果就按 cancelled 返回, 前端会自动降级到浏览器选文件。
-    const timer = setTimeout(() => { try { p.kill(); } catch {} finish({ cancelled: true, fallback: true, error: '系统对话框未能打开（已超时）' }); }, 35 * 1000);
-    p.on('error', () => {
-      cleanup();
-      finish({ cancelled: true, fallback: true, error: '无法打开系统对话框' });
-    });
-    p.on('close', () => {
-      let raw = '';
-      try { raw = fs.readFileSync(tmp, 'utf8'); } catch {}
-      cleanup();
-      if (!raw.trim() && errText.trim()) {
-        return finish({ cancelled: true, fallback: true, error: '系统对话框出错: ' + errText.trim().slice(0, 300) });
-      }
-      if (!raw.trim()) return finish({ cancelled: true });
-      const resolved = normalizePickedPath(raw, isFolder);
-      if (!resolved) {
-        return finish({ cancelled: true, error: '对话框返回的路径无法解析（' + raw.trim().slice(0, 200) + '）' });
-      }
-      if (kind === 'video') MEDIA_ALLOW.add(mediaKey(resolved));   // 用户亲手选的视频登记进 /api/media 白名单
-      finish({ path: resolved, name: path.basename(resolved) });
-    });
+/** 把选择器返回的原始文本规整成一个**真实存在**的路径。
+ *  实测该对话框的返回值会带脏东西（用户报过 `...生肉.mp4` 后面粘上 `10000 46000000` 之类
+ *  的杂物），而脏路径的典型表现就是「文件明明在，却报不存在」。这里做两层收尾：
+ *  ① 去掉 BOM / NUL / 首尾空白；② 若整串不是已存在的文件，就从后往前找**存在的最长前缀**
+ *  —— 只在真的命中磁盘上的文件时才采纳，所以不会凭空猜出一个错路径。
+ *  目录不做前缀回溯（父目录必然存在，回溯会把用户选错成上级目录）。
+ */
+function normalizePickedPath(raw, wantDir) {
+  const s = String(raw || '').replace(/\uFEFF/g, '').replace(/\u0000/g, '').trim();
+  if (!s) return null;
+  const ok = (p) => {
+    try { const st = fs.statSync(p); return wantDir ? st.isDirectory() : st.isFile(); }
+    catch { return false; }
+  };
+  if (ok(s)) return s;
+  if (wantDir) return null;
+  for (let i = s.length - 1; i > 2; i--) {
+    const cand = s.slice(0, i).replace(/[\s\u0000]+$/, '');
+    if (cand.length > 2 && ok(cand)) return cand;
   }
+  return null;
+}
+
+/** 原生「打开文件 / 选择文件夹」对话框(Windows PowerShell)。
+ *
+ *  结果经**临时文件**回传，不走 stdout —— 这是关键：PowerShell 的 stdout 会混入
+ *  对话框自身的输出与编码差异（实测同一脚本换个启动方式就变成 UTF-16LE 带 BOM，
+ *  Node 按 UTF-8 解出来是夹着 NUL 的乱码）。直接拼接 stdout 字符串就是这样坏掉的。
+ */
+function nativePick(kind, cb, purpose = '') {
+  const isFolder = kind === 'folder';
+  const filter = kind === 'python'
+    ? 'Python|python.exe|Executable|*.exe|All files|*.*'
+    : (kind === 'audio'
+      ? 'Audio/Video|*.wav;*.mp3;*.m4a;*.flac;*.mp4;*.mkv;*.mov;*.webm|All files|*.*'
+      : (kind === 'video'
+        ? 'Video|*.mp4;*.m4v;*.webm;*.mkv;*.avi;*.mov|All files|*.*'
+        : 'Subtitle|*.srt;*.ass;*.ssa|All files|*.*'));
+  const title = isFolder ? (purpose === 'video-export' ? '选择导出视频保存目录' : '选择文件夹')
+    : kind === 'python' ? '选择 Python 解释器（python.exe）'
+    : (kind === 'audio' ? '选择测试用音频/视频'
+      : (kind === 'video' ? 'Select video file' : 'Select subtitle file'));
+  const tmp = path.join(os.tmpdir(), `kass-pick-${process.pid}-${Date.now().toString(36)}.txt`);
+  const tmpPs = tmp.replace(/'/g, "''");
+  /* 对话框层级（2026-10-24 第二版）：
+   *   ① 不能让对话框 **TopMost** —— 上一版把属主设成 TopMost，owned 对话框跟着置顶，
+   *      结果压在所有应用之上、像全屏一样挡住别的工作（用户实测）。
+   *   ② 也不能让属主**隐藏** —— 隐藏窗口当不了前台窗口，后台进程又被前台锁拦住，
+   *      对话框会开在浏览器后面（最初的问题）。
+   *   所以：属主是真实 Show() 的 1×1、近乎透明、屏幕中心、**普通（非 topmost）** 窗口，
+   *   先把本线程挂到前台线程抢一次激活；对话框出现后再由 Timer 按本进程 PID、属主与
+   *   #32770 类找到它（文件夹标题由系统本地化，不能按文件选择器标题查找），再补一次
+   *   SetForegroundWindow，必要时把上次遗留的最大化状态还原成普通窗口
+   *   （最大化时不能拖动）。这样它只像浏览器自己的文件框那样浮在应用上层，不会压住别的 app。 */
+  const fgMembers = [
+    '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+    '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+    '[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);',
+    '[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();',
+    'public delegate bool EnumWindowProc(IntPtr hWnd, IntPtr lParam);',
+    '[DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowProc callback, IntPtr lParam);',
+    '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+    '[DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint command);',
+    '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder name, int size);',
+    '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SetWindowText(IntPtr hWnd, string title);',
+    'public static IntPtr FindDialog(uint processId, IntPtr owner) { IntPtr found = IntPtr.Zero; EnumWindows((h, p) => { uint id; GetWindowThreadProcessId(h, out id); if (id != processId || !IsWindowVisible(h) || GetWindow(h, 4) != owner) return true; var name = new System.Text.StringBuilder(256); GetClassName(h, name, name.Capacity); if (name.ToString() != "#32770") return true; found = h; return false; }, IntPtr.Zero); return found; }',
+    '[DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);',
+    '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);',
+  ].join(' ');
+  const ps = [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -AssemblyName System.Windows.Forms | Out-Null',
+    'Add-Type -AssemblyName System.Drawing | Out-Null',
+    `Add-Type -Namespace Kass -Name FG -MemberDefinition '${fgMembers}' | Out-Null`,
+    '$form = New-Object System.Windows.Forms.Form',
+    '$form.TopMost = $false',
+    '$form.Opacity = 0.01',
+    '$form.ShowInTaskbar = $false',
+    '$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None',
+    '$wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea',
+    '$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual',
+    '$form.Location = [System.Drawing.Point]::new([int]($wa.Left + $wa.Width / 2), [int]($wa.Top + $wa.Height / 2))',
+    '$form.Size = [System.Drawing.Size]::new(1, 1)',
+    isFolder ? '$d = New-Object System.Windows.Forms.FolderBrowserDialog'
+             : '$d = New-Object System.Windows.Forms.OpenFileDialog',
+    isFolder ? `$d.Description = '${title}'`
+             : `$d.Title = '${title}'`,
+    isFolder ? '$d.ShowNewFolderButton = $true' : `$d.Filter = '${filter}'`,
+    ...(isFolder ? [] : ['$d.CheckFileExists = $true']),
+    '$form.Show()',
+    '$null = $form.CreateControl()',                       // 确保句柄已创建
+    '$fg = [Kass.FG]::GetForegroundWindow()',
+    '$fgPid = [uint32]0',
+    '$fgTid = [uint32]0',
+    'if ($fg -ne [IntPtr]::Zero) { $fgTid = [Kass.FG]::GetWindowThreadProcessId($fg, [ref]$fgPid) }',
+    '$myTid = [Kass.FG]::GetCurrentThreadId()',
+    'if ($fgTid -ne 0 -and $fgTid -ne $myTid) { $null = [Kass.FG]::AttachThreadInput($myTid, $fgTid, $true) }',
+    '$null = [Kass.FG]::SetForegroundWindow($form.Handle)',
+    'if ($fgTid -ne 0 -and $fgTid -ne $myTid) { $null = [Kass.FG]::AttachThreadInput($myTid, $fgTid, $false) }',
+    '$null = $form.Activate()',
+    // 对话框出现后补前台激活；它会在打开后 ~150ms 套用"上次最大化"的状态，所以 Timer
+    // 持续 ~2.4s：每次发现被最大化就还原成普通窗口（最大化时拖不动），并补一次前台激活。
+    '$tick = 0',
+    '$timer = New-Object System.Windows.Forms.Timer',
+    '$timer.Interval = 60',
+    `$timer.Add_Tick({ try { $script:tick++; $dlg = [Kass.FG]::FindDialog([uint32]$PID, $form.Handle); if ($dlg -ne [IntPtr]::Zero) { $null = [Kass.FG]::SetWindowText($dlg, '${title}'); if ([Kass.FG]::IsZoomed($dlg)) { $null = [Kass.FG]::ShowWindow($dlg, 9) }; $fg2 = [Kass.FG]::GetForegroundWindow(); $fg2Pid = [uint32]0; $fg2Tid = [uint32]0; if ($fg2 -ne [IntPtr]::Zero) { $fg2Tid = [Kass.FG]::GetWindowThreadProcessId($fg2, [ref]$fg2Pid) }; $myTid2 = [Kass.FG]::GetCurrentThreadId(); if ($fg2Tid -ne 0 -and $fg2Tid -ne $myTid2) { $null = [Kass.FG]::AttachThreadInput($myTid2, $fg2Tid, $true) }; $null = [Kass.FG]::SetForegroundWindow($dlg); if ($fg2Tid -ne 0 -and $fg2Tid -ne $myTid2) { $null = [Kass.FG]::AttachThreadInput($myTid2, $fg2Tid, $false) } }; if ($script:tick -ge 40) { $timer.Stop() } } catch { } })`,
+    '$timer.Start()',
+    '$r = $d.ShowDialog($form)',
+    '$timer.Stop()',
+    '$form.Close()',
+    `$p = if ($r -eq [System.Windows.Forms.DialogResult]::OK) { ${isFolder ? '$d.SelectedPath' : '$d.FileName'} } else { '' }`,
+    // 显式 UTF-8 无 BOM 写盘, 与 Node 侧的读取编码对齐
+    `[System.IO.File]::WriteAllText('${tmpPs}', $p, (New-Object System.Text.UTF8Encoding($false)))`,
+  ].join('\n');
+
+  const cleanup = () => { try { fs.unlinkSync(tmp); } catch {} };
+  const p = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', ps], { windowsHide: true });
+  let errText = '';
+  let settled = false;
+  const finish = (r) => { if (!settled) { settled = true; clearTimeout(timer); cb(r); } };
+  p.stdout.on('data', () => {});                     // 丢弃: 只看临时文件
+  p.stderr.on('data', d => { if (errText.length < 1500) errText += String(d); });
+  // **不能无限等**: 某些环境(服务/计划任务/无交互桌面会话)里 WinForms ShowDialog 永远不可见也不返回,
+  // 用户视角就是"点浏览没反应"。35s 还没结果就按 cancelled 返回, 前端会自动降级到浏览器选文件。
+  const timer = setTimeout(() => { try { p.kill(); } catch {} finish({ cancelled: true, fallback: true, error: '系统对话框未能打开（已超时）' }); }, 35 * 1000);
+  p.on('error', () => {
+    cleanup();
+    finish({ cancelled: true, fallback: true, error: '无法打开系统对话框' });
+  });
+  p.on('close', () => {
+    let raw = '';
+    try { raw = fs.readFileSync(tmp, 'utf8'); } catch {}
+    cleanup();
+    if (!raw.trim() && errText.trim()) {
+      return finish({ cancelled: true, fallback: true, error: '系统对话框出错: ' + errText.trim().slice(0, 300) });
+    }
+    if (!raw.trim()) return finish({ cancelled: true });
+    const resolved = normalizePickedPath(raw, isFolder);
+    if (!resolved) {
+      return finish({ cancelled: true, error: '对话框返回的路径无法解析（' + raw.trim().slice(0, 200) + '）' });
+    }
+    if (kind === 'video') MEDIA_ALLOW.add(mediaKey(resolved));   // 用户亲手选的视频登记进 /api/media 白名单
+    finish({ path: resolved, name: path.basename(resolved) });
+  });
+}
 
 /* 路由段: 波形/峰值/上传视频 —— 前缀命中即全权处理, 段内保持原 handleRequest 的 if 链与书写顺序。 */
 function handleWaveRoutes(req, res, u) {
@@ -12364,7 +12440,9 @@ function handleFetchRoutes(req, res, u) {
           const check = await biliLoginCheck(cookie);
           if (res.destroyed) return;
           if (!check.isLogin || desktopBiliLoginState !== 'pending') return sendJson(res, 409, { ok: false });
-          patchFetchSettings({ biliCookie: '', biliCookieEnc: secretStore.encrypt(cookie), biliCookieSavedAt: new Date().toISOString() });
+          const biliCookieEnc = await secretStore.encrypt(cookie);
+          if (res.destroyed || desktopBiliLoginState !== 'pending') return sendJson(res, 409, { ok: false });
+          patchFetchSettings({ biliCookie: '', biliCookieEnc, biliCookieSavedAt: new Date().toISOString() });
           return sendJson(res, 200, { ok: true });
         } catch { if (!res.destroyed) return sendJson(res, 500, { ok: false }); }
       });
@@ -12449,7 +12527,7 @@ function handleFetchRoutes(req, res, u) {
         let text;
         try { text = raw.trim() ? normalizeYoutubeCookies(raw) : ''; }
         catch (e) { return sendJson(res, 400, { error: e.message }); }
-        patch.youtubeCookiesEnc = text ? secretStore.encrypt(text) : '';
+        patch.youtubeCookiesEnc = text ? await secretStore.encrypt(text) : '';
         patch.youtubeCookiesSavedAt = text ? new Date().toISOString() : '';
       }
       if (d.quality !== undefined) patch.quality = String(d.quality || 'best');
@@ -12461,7 +12539,7 @@ function handleFetchRoutes(req, res, u) {
         const rawIn = String(d.biliCookie || '').trim();        // 空字符串 = 清除
         newCookie = normalizeBiliCookie(rawIn);
         cookieFixed = !!rawIn && rawIn !== newCookie;           // 只贴了值 → 补成 SESSDATA=
-        try { patch.biliCookieEnc = newCookie ? secretStore.encrypt(newCookie) : ''; }
+        try { patch.biliCookieEnc = newCookie ? await secretStore.encrypt(newCookie) : ''; }
         catch (e) { return sendJson(res, 500, { error: 'Cookie 加密失败: ' + ((e && e.message) || e) }); }
         patch.biliCookie = '';                                  // ★ 明文绝不落盘
         patch.biliCookieSavedAt = newCookie ? new Date().toISOString() : '';
@@ -12508,7 +12586,7 @@ function handleAsrRoutes(req, res, u) {
     }
   }
   if (pathname === '/api/asr/openai-key' && req.method === 'POST') {
-    return readBody(req, res, 16 * 1024, (_err, body) => {
+    return readBody(req, res, 16 * 1024, async (_err, body) => {
       let input;
       try { input = JSON.parse(body.toString('utf8')); } catch {}
       const key = typeof input?.apiKey === 'string' ? input.apiKey.trim() : '';
@@ -12516,12 +12594,12 @@ function handleAsrRoutes(req, res, u) {
       if (clear ? !!key : !/^[!-~]{1,8192}$/.test(key)) {
         return sendJson(res, 400, { error: '请填写有效的 OpenAI API Key' });
       }
+      let encrypted;
+      try { if (!clear) encrypted = await secretStore.encrypt(key); }
+      catch { return sendJson(res, 500, { error: 'OpenAI API Key 加密失败' }); }
       const settings = readAsrSettings();
       if (clear) delete settings.openAiAsrKeyEnc;
-      else {
-        try { settings.openAiAsrKeyEnc = secretStore.encrypt(key); }
-        catch { return sendJson(res, 500, { error: 'OpenAI API Key 加密失败' }); }
-      }
+      else settings.openAiAsrKeyEnc = encrypted;
       writeAsrSettings(settings);
       return sendJson(res, 200, { hasKey: !clear });
     });
@@ -12920,10 +12998,13 @@ function handleAsrRoutes(req, res, u) {
       };
     };
     if (req.method === 'GET') return sendJson(res, 200, view());
-    return readBody(req, res, 16 * 1024, (err, body) => {
+    return readBody(req, res, 16 * 1024, async (err, body) => {
       if (err) return sendJson(res, 400, { error: String(err.message) });
       let p;
       try { p = JSON.parse(body.toString('utf8')) || {}; } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+      let encrypted = '';
+      try { if (p.apiKey !== undefined) encrypted = await protectLlmKey({ apiKey: p.apiKey }); }
+      catch { return sendJson(res, 500, { error: '凭证加密失败，设置未保存' }); }
       const s = readAsrSettings();
       const cur = Object.assign({}, s.correct);
       if (p.mode !== undefined) {
@@ -12937,8 +13018,7 @@ function handleAsrRoutes(req, res, u) {
       if (p.baseUrl !== undefined) cur.baseUrl = String(p.baseUrl || '').trim();
       if (p.model !== undefined) cur.model = String(p.model || '').trim();
       if (p.apiKey !== undefined) {
-        try { updateLlmKey(cur, { apiKey: p.apiKey, apiKeyClear: !String(p.apiKey || '').trim() }); }
-        catch { return sendJson(res, 500, { error: '凭证加密失败，设置未保存' }); }
+        updateLlmKey(cur, { apiKey: p.apiKey, apiKeyClear: !String(p.apiKey || '').trim() }, encrypted);
       }
       /* 「跟随字幕翻译的模型」是**显式开关**，不是靠空值推断。
        * 早期只处理 `=== true`，于是前端的 `useTranslate:false` 被完全忽略 ——
@@ -13627,7 +13707,7 @@ function handleLlmRoutes(req, res, u) {
   }
 
   if (pathname === '/api/translate/config' && req.method === 'POST') {
-    return readBody(req, res, 256 * 1024, (err, body) => {
+    return readBody(req, res, 256 * 1024, async (err, body) => {
       let p = {};
       try { p = JSON.parse(body.toString('utf8')) || {}; } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
       const keep = {};
@@ -13635,7 +13715,7 @@ function handleLlmRoutes(req, res, u) {
         if (Object.prototype.hasOwnProperty.call(p, k)) keep[k] = p[k];
       }
       let c;
-      try { c = saveTranslateCfg(keep); }
+      try { c = await saveTranslateCfg(keep); }
       catch { return sendJson(res, 500, { error: '模型设置保存失败' }); }
       return sendJson(res, 200, { cfg: translateCfgPublic(c), ready: llmReady(c) });
     });
@@ -13839,14 +13919,34 @@ function handleStorageRoutes(req, res, u) {
   return sendJson(res, 404, { error: 'not found' });
 }
 
-/* 路由段: 诊断上报/媒体流白名单 —— 前缀命中即全权处理, 段内保持原 handleRequest 的 if 链与书写顺序。 */
+// 诊断只保留最后一份。顺序写入同目录临时文件再替换，失败不破坏旧快照。
+let diagWrite = Promise.resolve();
+let pendingDiags = 0;
+async function saveDiagnostic(body) {
+  if (linkedPath(LOG_DIR, ROOT)) throw Error('拒绝写入链接目录');
+  const file = path.join(LOG_DIR, 'diag.json');
+  const tmp = file + '.' + crypto.randomUUID() + '.tmp';
+  try {
+    await fs.promises.writeFile(tmp, body, { flag: 'wx', mode: 0o600 });
+    await fs.promises.rename(tmp, file);
+  } finally {
+    await fs.promises.unlink(tmp).catch(() => {});
+  }
+}
+
+/* 路由段: 诊断上报/媒体流白名单 */
 function handleDiagRoutes(req, res, u) {
   const pathname = u.pathname;
-  /* 前端诊断上报: 页面把布局/运行状态快照回传, 落到 .diag.json 供排查(不影响任何功能) */
   if (pathname === '/api/diag' && req.method === 'POST') {
-    return readBody(req, res, 128 * 1024, (err, body) => {
-      try { fs.writeFileSync(path.join(ROOT, '.diag.json'), body.toString('utf8')); } catch {}
-      console.log('[diag] 收到前端诊断快照 (' + body.length + ' 字节)');
+    return readBody(req, res, 128 * 1024, async (err, body) => {
+      try { JSON.parse(body.toString('utf8')); } catch { return sendJson(res, 400, { error: '诊断快照格式无效' }); }
+      if (pendingDiags >= 8) return sendJson(res, 429, { error: '诊断快照写入繁忙' });
+      pendingDiags++;
+      const write = diagWrite.then(() => saveDiagnostic(body));
+      diagWrite = write.catch(() => {});
+      try { await write; }
+      catch { return sendJson(res, 500, { error: '无法保存诊断快照' }); }
+      finally { pendingDiags--; }
       sendJson(res, 200, { ok: true });
     });
   }
@@ -13876,13 +13976,17 @@ function handleDiagRoutes(req, res, u) {
   if (pathname === '/api/media' && (req.method === 'GET' || req.method === 'HEAD')) {
     const p = u.searchParams.get('path') || '';
     const full = path.normalize(p);
-    if (!mediaAllowed(full)) {
-      return send(res, 403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' }, 'forbidden: video path not registered');
+    const reject = () => send(res, 403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' }, 'forbidden: video path');
+    if (!path.isAbsolute(full) || !mediaAllowed(full)) return reject();
+    let stat;
+    try {
+      if (linkedPath(full)) return reject();
+      stat = fs.lstatSync(full);
+    } catch { /* 已移动或无读取权限 */ }
+    if (!stat?.isFile() || !VIDEO_EXTS.includes(path.extname(full).toLowerCase())) {
+      return send(res, 404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' }, 'video not found');
     }
-    let ok = false;
-    try { ok = fs.statSync(full).isFile() && VIDEO_EXTS.includes(path.extname(full).toLowerCase()); } catch {}
-    if (!ok) return send(res, 404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' }, 'video not found: ' + p);
-    return serveFile(req, res, full, { media: true });   // serveFile 自带 Range + 缓存验证器
+    return serveFile(req, res, full, { media: true, verifiedStat: stat });
   }
 
   // 前缀命中但没有匹配的 method/路径组合: 与原静态回落同为 404(原来落到 serveFile)
@@ -16153,7 +16257,8 @@ function collabLocalVideo(meta) {
   const input = meta.video?.path;
   if (typeof input !== 'string' || !path.isAbsolute(input) || !VIDEO_EXTS.includes(path.extname(input).toLowerCase())) return null;
   try {
-    const file = fs.realpathSync(input);
+    if (linkedPath(input)) return null;
+    const file = fs.realpathSync.native(input);
     const ext = path.extname(file).toLowerCase();
     if (!VIDEO_EXTS.includes(ext)) return null;
     const identity = fs.statSync(file, { bigint: true });
@@ -16254,7 +16359,7 @@ function handleCollabRoutes(req, res, u) {
     const adapter = lan ? collabDiscovery.adapters().find(item => item.address === data.adapter) : null;
     if (lan && !adapter) return sendJson(res, 400, { error: '当前网卡地址不可用，请重新选择' });
     const roomName = typeof data.roomName === 'string' ? data.roomName.trim() : '';
-    if (roomName.length > 48 || /[\u0000-\u001f\u007f]/.test(roomName)) {
+    if (roomName && !collabDiscovery.validRoomName(roomName)) {
       return sendJson(res, 400, { error: '房间名称最多 48 字，且不能包含控制字符' });
     }
     const playbackSource = onlinePlaybackSource(meta.playbackSource);
@@ -16324,7 +16429,8 @@ function handleAgentRoutes(req, res, u) {
   return sendJson(res, 404, { error: 'not found' });
 }
 
-function handleRequest(req, res) {
+async function handleRequest(req, res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   if (!LOOPBACK_HOST_RE.test(String(req.headers.host || '').trim())) {
     return send(res, 403, { 'Content-Type': 'text/plain; charset=utf-8' }, 'forbidden: host');
   }
@@ -16336,6 +16442,10 @@ function handleRequest(req, res) {
     if ((origin && !allowedOrigin(origin)) || (!origin && UNSAFE_METHODS.has(req.method) && !nativeAuthorized(req) && !agentAllowed)) {
       return send(res, 403, { 'Content-Type': 'text/plain; charset=utf-8' }, 'forbidden: origin');
     }
+  }
+  if (/^\/api\/(?:asr|analyze|translate|cast|mt|fetch|projects|collab|agent)\b/.test(pathname)) {
+    await prepareCredentials();
+    if (req.aborted || res.destroyed) return;
   }
   if (!guardProjectWrites(req, res, pathname)) return;
 
@@ -16374,11 +16484,26 @@ function invokeRequest(req, res, handler) {
   catch (e) { requestError(req, res, e); return Promise.resolve(); }
 }
 const server = http.createServer((req, res) => { invokeRequest(req, res, () => handleRequest(req, res)); });
-process.on('uncaughtException', (e) => {
-  console.error('[uncaught]', (e && e.stack) || e);      // 记日志但不让进程死掉(本地工具优先可用)
-});
-process.on('unhandledRejection', (e) => {
-  console.error('[unhandledRejection]', (e && e.stack) || e);
+function clearAgentSession() {
+  try {
+    const cur = JSON.parse(fs.readFileSync(AGENT_SESSION_FILE, 'utf8'));
+    if (cur && cur.pid === process.pid) fs.unlinkSync(AGENT_SESSION_FILE);
+  } catch {}
+}
+
+// 路由错误由 invokeRequest 处理。真正未捕获的异常只作同步收尾，保留 Node 非零退出语义。
+// 不运行普通 shutdown 的延迟保存，不记录可能含凭据的异常消息或请求正文。
+process.on('uncaughtExceptionMonitor', (error, origin) => {
+  clearAgentSession();
+  try {
+    const frames = String(error?.stack || '').split('\n').filter(line => /^\s+at /.test(line)).slice(0, 12);
+    fs.appendFileSync(CONSOLE_LOG, '[' + new Date().toISOString() + '] [fatal] ' + origin + '\n' + frames.join('\n') + '\n');
+  } catch {}
+  try {
+    const owned = new Set(CHILDREN);
+    for (const procs of projProcs.values()) for (const proc of procs) owned.add(proc);
+    for (const proc of owned) if (proc.exitCode === null && proc.signalCode === null) killProc(proc);
+  } catch {}
 });
 
 server.listen(PORT, HOST, () => {
@@ -16432,10 +16557,7 @@ let shuttingDown = false;
 function shutdown(reason) {
   if (shuttingDown) return;
   shuttingDown = true;
-  try {
-    const cur = JSON.parse(fs.readFileSync(AGENT_SESSION_FILE, 'utf8'));
-    if (cur && cur.pid === process.pid) fs.unlinkSync(AGENT_SESSION_FILE);
-  } catch {}
+  clearAgentSession();
   for (const job of draftChunkPosts.values()) job.controller.abort();
   collabRoom?.listener?.close();
   cancelAsrWaiters();

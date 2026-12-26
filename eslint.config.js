@@ -10,7 +10,7 @@
  *   npx eslint editor/ tools/            # 全部检查
  *   npx eslint editor/ tools/ --fix      # 自动修可修的
  *   npx eslint editor/js/editor.js       # 单文件
- * 说明：项目无 package.json，需先 `npm i -D eslint@9`（node_modules/ 已在 .gitignore）。
+ * 说明：根目录不安装依赖，使用 `npx --yes eslint@9 editor/ tools/ tests/ desktop/`。
  */
 export default [
   { ignores: ['desktop/node_modules/**', 'desktop/dist/**', 'build/**'] },
@@ -96,6 +96,7 @@ export default [
   {
     files: [
       'desktop/**/*.cjs',
+      'editor/agent-cli.js', 'editor/net-proxy.js',
       'editor/server.js', 'editor/collab-session.js', 'editor/collab-loopback.js', 'editor/collab-discovery.js', 'editor/asr-chunks.js', 'editor/ass-sentences.js', 'editor/audio-slice.js',
       'editor/bcut-asr.js', 'editor/capcut-asr.js', 'editor/cast.js', 'editor/fonts.js',
       'editor/glued-words.js', 'editor/k-line.js', 'editor/llm-text.js', 'editor/project-pack.js',

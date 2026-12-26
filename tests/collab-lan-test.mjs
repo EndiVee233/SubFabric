@@ -6,7 +6,15 @@ import { createSocket } from 'node:dgram';
 import { createRequire } from 'node:module';
 import { isolatedServer } from './helpers/isolated-server.mjs';
 
-const { adapters } = createRequire(import.meta.url)('../editor/collab-discovery.js');
+const { adapters, belongsTo, validRoomName } = createRequire(import.meta.url)('../editor/collab-discovery.js');
+const lan = { address: '192.168.50.4', netmask: '255.255.255.0' };
+assert.equal(belongsTo('192.168.50.6', lan), true);
+assert.equal(belongsTo('192.168.51.6', lan), false);
+assert.equal(belongsTo('192.168.50.invalid', lan), false);
+assert.equal(validRoomName('字幕校对 🎬'), true);
+for (const name of ['', '  ', 'a'.repeat(49), 'a\nb', 'a\u202eb', '\u2066room', {}, null]) {
+  assert.equal(validRoomName(name), false);
+}
 const interfaces = adapters();
 const adapter = interfaces.find(item => item.address.startsWith('192.168.')) || interfaces[0];
 if (!adapter) {
@@ -36,6 +44,7 @@ try {
     body: JSON.stringify({ projectId: id, revision: hash, roomName: '测试房间', ...details })
   });
   assert.equal((await open({ adapter: '192.168.250.251' })).status, 400);
+  assert.equal((await open({ adapter: adapter.address, roomName: '伪装\u202e' })).status, 400);
   const response = await open({ adapter: adapter.address });
   assert.equal(response.status, 200, await response.clone().text());
   const { inviteUrl, hostUrl } = await response.json();

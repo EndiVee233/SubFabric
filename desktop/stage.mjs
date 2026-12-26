@@ -5,80 +5,134 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { sourcePath, digest, safePath } = require('./security.cjs');
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const output = path.join(root, 'build/electron-stage');
-fs.mkdirSync(output, { recursive: true });
-const pkg = JSON.parse(fs.readFileSync(path.join(root, 'desktop/package.json'), 'utf8'));
-const server = fs.readFileSync(path.join(root, 'editor/server.js'), 'utf8');
-const appVersion = /const APP_VERSION = '([^']+)'/.exec(server)?.[1];
-const fileVersion = /const APP_FILE_VERSION = '([^']+)'/.exec(server)?.[1];
-if (pkg.version !== '1.5.20-beta.13' || appVersion !== 'beta 1.5.20.13' || fileVersion !== '1.5.20.13') throw Error('Desktop/server version mismatch');
-/* NSIS 包名是版本号第五处：artifactName 硬编码文件版本，漏改会让 Electron 包停在旧版本号。 */
-const expectedArtifact = `SubFabric-${fileVersion}-setup.\${ext}`;
-if (pkg.build?.win?.artifactName !== expectedArtifact) throw Error(`win.artifactName must be ${expectedArtifact}, got ${pkg.build?.win?.artifactName}`);
-if (pkg.build.buildVersion !== fileVersion || pkg.build.buildNumber !== fileVersion.split('.').at(-1)) throw Error('Windows PE buildVersion/buildNumber must match APP_FILE_VERSION');
-function scanPayloadDirs(baseRoot) {
-  const out = [];
-  const walk = (dir) => {
-    for (const ent of fs.readdirSync(path.join(baseRoot, dir), { withFileTypes: true })) {
-      if (ent.name.startsWith('.')) continue;
-      const rel = dir + '/' + ent.name;
-      if (ent.isDirectory()) {
-        if (rel === 'editor/vendor' || rel === 'editor/scripts' || /^(?:asr\/(?:runtime-|models|__pycache__|faster-whisper|bin))/.test(rel)) continue;
-        walk(rel);
-      } else {
-        if (rel === 'asr/settings.json' || /\.(?:bak|orig|pyc|tmp|log)/i.test(ent.name)) continue;
-        out.push(rel);
+const script = fileURLToPath(import.meta.url);
+const root = path.resolve(path.dirname(script), '..');
+const vendor = new Map([
+  ['editor/vendor/subtitles-octopus.js', 50000],
+  ['editor/vendor/subtitles-octopus-worker.js', 300000],
+  ['editor/vendor/subtitles-octopus-worker.wasm', 2000000],
+  ['editor/vendor/fonts/NotoSansCJKsc-Regular.otf', 10000000],
+]);
+
+export function desktopVersion(pkg, server, lock) {
+  const appVersion = /^const APP_VERSION\s*=\s*['"]([^'"]+)['"];/m.exec(server)?.[1];
+  const fileVersion = /^const APP_FILE_VERSION\s*=\s*['"]([^'"]+)['"];/m.exec(server)?.[1];
+  const parts = fileVersion?.split('.');
+  if (parts?.length !== 4 || !parts.every(p => /^(0|[1-9]\d*)$/.test(p) && Number(p) <= 65535)) {
+    throw Error('APP_FILE_VERSION 必须是四段 Windows 文件版本号');
+  }
+  const build = parts.pop();
+  const version = parts.join('.');
+  const beta = appVersion === 'beta ' + fileVersion;
+  if (!beta && appVersion !== version && appVersion !== fileVersion) throw Error('APP_VERSION 与 APP_FILE_VERSION 不一致');
+  const npm = beta ? version + '-beta.' + build : version;
+  if (pkg.version !== npm) throw Error('desktop/package.json version 应为 ' + npm);
+  if (lock.version !== npm || lock.packages?.['']?.version !== npm) throw Error('desktop/package-lock.json version 应为 ' + npm);
+  if (pkg.build?.buildVersion !== fileVersion || pkg.build.buildNumber !== build) throw Error('buildVersion/buildNumber 与 APP_FILE_VERSION 不一致');
+  const artifact = 'SubFabric-' + fileVersion + '-setup.${ext}';
+  if (pkg.build.win?.artifactName !== artifact) throw Error('win.artifactName 应为 ' + artifact);
+  return { appVersion, fileVersion };
+}
+
+// 只看源码所在的固定目录。ZIP 源码没有 .git，也不能递归遍历整个 asr 或 editor。
+function archiveSources(base) {
+  const paths = [];
+  for (const dir of ['editor', 'editor/js', 'editor/css', 'editor/lang', 'editor/themes', 'editor/assets', 'editor/scripts', 'asr', 'asr/fetch']) {
+    const folder = safePath(base, dir);
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      if (entry.isDirectory()) continue;
+      const relative = dir + '/' + entry.name;
+      try { sourcePath(relative); } catch { continue; }
+      paths.push(relative);
+    }
+  }
+  return paths;
+}
+
+function trackedSources(base) {
+  if (!fs.existsSync(path.join(base, '.git'))) return archiveSources(base);
+  // 在检出目录中 Git 读取失败应终止，不能扩大到任意未跟踪文件。
+  return execFileSync('git', ['-C', base, 'ls-files', '-z', '--', 'editor', 'asr'],
+    { encoding: 'utf8', windowsHide: true, timeout: 15000 }).split('\0').filter(Boolean)
+    .filter(p => !p.startsWith('editor/scripts/') || p === 'editor/scripts/7z.exe' || p === 'editor/scripts/7z-README.txt');
+}
+
+// 旧索引只补由已知入口引用的白名单源码。Set 迭代会继续检查新加入的依赖。
+export function payloadSources(base, initial = trackedSources(base)) {
+  const paths = new Set([...initial, 'editor/server.js', 'editor/studio.html', 'editor/collab.html',
+    'editor/assets/app-logo.png', 'editor/scripts/7z.exe', 'editor/scripts/7z-README.txt']);
+  const folded = new Set();
+  for (const relative of paths) {
+    sourcePath(relative);
+    if (folded.has(relative.toLowerCase())) throw Error('重复的 Windows 文件名 ' + relative);
+    folded.add(relative.toLowerCase());
+    const file = safePath(base, relative);
+    if (!fs.statSync(file).isFile()) throw Error('载荷文件不存在 ' + relative);
+    if (!/\.(js|html)$/.test(relative) || vendor.has(relative)) continue;
+    const text = fs.readFileSync(file, 'utf8');
+    const refs = relative.endsWith('.html')
+      ? /<(?:script|link)\b[^>]*?\b(?:src|href)=["']((?:\.\/)?(?:js|css)\/[\w-]+\.(?:js|css))["']/gi
+      : /(?:\b(?:require|import)\s*\(\s*|\b(?:from|import)\s*)["'](\.{1,2}\/[\w./-]+\.js)["']/g;
+    for (const [, ref] of text.matchAll(refs)) paths.add(path.posix.join(path.posix.dirname(relative), ref));
+    if (relative === 'editor/collab-loopback.js') {
+      // 房间资源用 /room.js 等虚拟路径，磁盘路径由独立 HTTP 服务的映射表给出。
+      for (const [, resource] of text.matchAll(/['"](editor\/(?:js|css)\/[\w-]+\.(?:js|css))['"]/g)) paths.add(resource);
+    }
+    if (relative === 'editor/server.js') {
+      for (const [, fetchDir, name] of text.matchAll(/\bpath\.join\(ASR_DIR,\s*(?:['"](fetch)['"],\s*)?['"](\w+\.py)['"]\)/g)) {
+        paths.add((fetchDir ? 'asr/fetch/' : 'asr/') + name);
       }
     }
-  };
-  walk('editor'); walk('asr');
-  out.push('editor/scripts/7z.exe', 'editor/scripts/7z-README.txt');
-  return out;
+  }
+  return [...paths].sort();
 }
-let tracked;
-try {
-  tracked = execFileSync('git', ['-C', root, 'ls-files', '-z', 'editor', 'asr'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split('\0').filter(Boolean);
-} catch {
-  tracked = scanPayloadDirs(root);
+
+export function nodeRuntime(output, override = process.env.SUBFABRIC_NODE) {
+  const supported = v => /^v22\.(\d+)\.\d+$/.test(v) && Number(v.split('.')[1]) >= 12;
+  const target = safePath(output, process.platform === 'win32' ? 'node.exe' : 'node');
+  let node = override || process.execPath;
+  // 默认 Node 不合适时只复用本次工程已暂存、摘要与清单一致的 22.x，显式指定的路径优先。
+  if (!override && !supported(process.version) && fs.existsSync(target)) {
+    const manifest = safePath(output, 'manifest.json');
+    if (fs.existsSync(manifest)) {
+      const old = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+      if (old.format === 1 && supported(old.nodeVersion) && old.nodeSha256 === digest(target)) node = target;
+    }
+  }
+  const nodeVersion = execFileSync(node, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 10000 }).trim();
+  if (!supported(nodeVersion)) throw Error('检测到 ' + nodeVersion + '，随包需 Node 22.12+（22.x）。请将 SUBFABRIC_NODE 指向符合版本的 node 可执行文件。');
+  return { node, nodeVersion, target };
 }
-const paths = tracked.filter(p => !p.startsWith('editor/scripts/') || p === 'editor/scripts/7z.exe' || p === 'editor/scripts/7z-README.txt');
-// This workspace preserves its pre-existing index; explicitly include modules added after
-// the index snapshot until Git tracks them (collab family, poor-mode, subtitle-scheme modules).
-if (!paths.includes('asr/whisperx_asr.py')) paths.push('asr/whisperx_asr.py');
-if (!paths.includes('asr/whisper_npu.py')) paths.push('asr/whisper_npu.py');
-for (const file of ['editor/js/style-preset.js', 'editor/js/log-import.js', 'editor/js/workload.js', 'editor/js/workload-panel.js',
-  'editor/collab-session.js', 'editor/collab-loopback.js', 'editor/collab-discovery.js', 'editor/collab.html', 'editor/css/collab.css',
-  'editor/js/collab-portal.js', 'editor/js/collab-room.js', 'editor/js/poor-mode.js', 'editor/js/effect-schemes.js',
-  'editor/js/subtitle-scheme-preview.js', 'editor/js/project-open.js', 'editor/agent-cli.js', 'editor/net-proxy.js',
-  // 当前工作区的 Git 索引仍是旧快照；下面这些是远端已有但本地 ls-files 看不到的运行模块。
-  // 少任何一个都会让全新安装后的后端 require 失败（旧安装因残留文件碰巧能跑）。
-  'asr/fetch/README.md', 'asr/qwen_align.py', 'asr/qwen_asr.py',
-  'editor/asr-params.js', 'editor/faster-whisper.js', 'editor/glossary-merge.js', 'editor/glossary-repair.js',
-  'editor/js/glass-contrast.js', 'editor/js/glossary-review.js', 'editor/js/monet.js', 'editor/js/storage.js',
-  'editor/js/welcome-boot.js', 'editor/js/welcome-model.js', 'editor/js/zip.js',
-  'editor/realign-batch.js', 'editor/srt-ass.js', 'editor/storage-scan.js']) {
-  if (!paths.includes(file)) paths.push(file);
+
+function stage() {
+  const output = safePath(root, 'build/electron-stage');
+  const read = relative => fs.readFileSync(safePath(root, relative), 'utf8');
+  const { appVersion, fileVersion } = desktopVersion(JSON.parse(read('desktop/package.json')),
+    read('editor/server.js'), JSON.parse(read('desktop/package-lock.json')));
+  const { node, nodeVersion, target } = nodeRuntime(output);
+  const paths = new Set(payloadSources(root));
+  for (const [relative, minimum] of vendor) {
+    const src = safePath(root, relative);
+    if (!fs.existsSync(src) || !fs.statSync(src).isFile() || fs.statSync(src).size < minimum) {
+      throw Error('缺少渲染资源 ' + relative + '，请运行 node editor/scripts/fetch-vendor.js');
+    }
+    paths.add(relative);
+  }
+  // 先验证所有输入输出路径。保留旧 stage，builder.cjs 只打包本次清单里的文件。
+  const payload = safePath(output, 'payload');
+  const manifestPath = safePath(output, 'manifest.json');
+  const entries = [...paths].sort().map(relative => ({
+    relative: sourcePath(relative), src: safePath(root, relative), dst: safePath(payload, relative),
+  }));
+  const files = entries.map(({ relative, src, dst }) => {
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst);
+    return { path: relative, sha256: digest(dst) };
+  });
+  if (path.relative(node, target)) fs.copyFileSync(node, target);
+  const manifest = { format: 1, appVersion, fileVersion, nodeVersion, nodeSha256: digest(target), files };
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  console.log(JSON.stringify({ stagedFiles: files.length, nodeVersion, appVersion, output }));
 }
-const vendor = ['editor/vendor/subtitles-octopus.js', 'editor/vendor/subtitles-octopus-worker.js', 'editor/vendor/subtitles-octopus-worker.wasm', 'editor/vendor/fonts/NotoSansCJKsc-Regular.otf'];
-paths.push(...vendor);
-const minima = [50000, 300000, 2000000, 10000000];
-for (let i = 0; i < vendor.length; i++) if (!fs.existsSync(path.join(root, vendor[i])) || fs.statSync(path.join(root, vendor[i])).size < minima[i]) throw Error('Missing renderer dependency: ' + vendor[i] + '; run node editor/scripts/fetch-vendor.js');
-const payload = path.join(output, 'payload');
-// Do not delete previous staging files. builder.cjs packages only manifest-listed paths.
-fs.mkdirSync(payload, { recursive: true });
-const files = [];
-for (const relative of paths.sort()) {
-  sourcePath(relative);
-  const src = safePath(root, relative), dst = safePath(payload, relative);
-  fs.mkdirSync(path.dirname(dst), { recursive: true }); fs.copyFileSync(src, dst);
-  files.push({ path: relative, sha256: digest(dst) });
-}
-const node = process.env.SUBFABRIC_NODE || process.execPath;
-const nodeVersion = execFileSync(node, ['--version'], { encoding: 'utf8' }).trim();
-if (!/^v22\./.test(nodeVersion) || Number(nodeVersion.split('.')[1]) < 12) throw Error('Build with Node 22.12+ or set SUBFABRIC_NODE');
-const targetNode = path.join(output, process.platform === 'win32' ? 'node.exe' : 'node');
-fs.copyFileSync(node, targetNode);
-const manifest = { format: 1, appVersion, fileVersion, nodeVersion, nodeSha256: digest(targetNode), files };
-fs.writeFileSync(path.join(output, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-console.log(JSON.stringify({ stagedFiles: files.length, nodeVersion, appVersion, output }));
+
+if (process.argv[1] && !path.relative(process.argv[1], script)) stage();

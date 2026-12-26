@@ -14,8 +14,9 @@ line-length = 120
 
 # 运行时下载的目录不在仓库里，但本机存在时别去扫（体积大且非本项目代码）
 extend-exclude = [
-  "asr/runtime-python", "asr/models", "asr/whisper.cpp", "asr/crispasr",
+  "asr/runtime-*", "asr/models", "asr/whisper.cpp", "asr/crispasr", "asr/faster-whisper-xxl",
   "asr/ytdlp", "asr/.venv", "editor/vendor", "build", "outputs", "projects",
+  "./_test", "./output", "./tmp", "./cache",
 ]
 
 [lint]

@@ -1,59 +1,122 @@
-/* 敏感值落盘保护单测: node tests/secret-store-test.mjs
- * 覆盖: AES 往返 / DPAPI 优先但不可用时退 AES / 密文里不出现明文 / 明文兼容 / 密文损坏报错 */
-'use strict';
-import { createRequire } from 'module';
-const require_ = createRequire(import.meta.url);
-const S = require_('../editor/secret-store.js');
+// 仅使用临时目录和合成凭据，既不读取真实设置，也不在工作区创建密钥。
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { createRequire } from 'node:module';
+import { isolatedServer } from './helpers/isolated-server.mjs';
 
-let pass = 0, fail = 0;
-const ok = (c, n, extra) => { if (c) { pass++; console.log('  ok  ' + n); } else { fail++; console.log('FAIL  ' + n + (extra != null ? ' :: ' + extra : '')); } };
+const require = createRequire(import.meta.url);
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-secret-'));
+const source = new URL('../editor/secret-store.js', import.meta.url);
+const file = path.join(root, 'editor', 'secret-store.js');
+const secret = 'synthetic-subfabric-key-凭据-🎬';
+try {
+  fs.mkdirSync(path.dirname(file));
+  fs.copyFileSync(source, file);
+  const S = require(file);
+  assert.equal(await S.encrypt(''), '');
+  assert.equal(S.decrypt(''), '');
+  assert.equal(S.decrypt('legacy plaintext'), 'legacy plaintext');
+  const pending = S.encrypt(secret);
+  assert.equal(typeof pending.then, 'function');
+  const first = await pending;
+  const second = await S.encrypt(secret);
+  assert.notEqual(first, second);
+  assert.ok(S.isEncrypted(first));
+  assert.ok(!first.includes(secret));
+  assert.ok(first.startsWith(process.platform === 'win32' ? 'dpapi:' : 'aes:v2:'));
+  assert.equal(S.decrypt(first), secret);
+  const prefix = first.split(':').slice(0, -1).join(':') + ':';
+  const bytes = Buffer.from(first.slice(prefix.length), 'base64');
+  bytes[bytes.length - 1] ^= 1;
+  const damaged = prefix + bytes.toString('base64');
+  await S.preload([]);
+  assert.throws(() => S.decrypt(first));
+  await S.preload([first, first, second, damaged, 'dpapi:!', 'aes:bad']);
+  assert.equal(S.decrypt(first), secret);
+  assert.equal(S.decrypt(second), secret);
+  for (const value of [damaged, 'dpapi:!', 'aes:bad']) assert.throws(() => S.decrypt(value));
+  if (process.platform !== 'win32') {
+    const key = path.join(root, 'asr/.secret-key');
+    assert.equal(fs.statSync(key).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(key).size, 32);
+    fs.chmodSync(key, 0o644);
+    await assert.rejects(S.encrypt('requires-private-key'));
+    fs.chmodSync(key, 0o600);
+  }
 
-const SECRET = 'ac87ca47%2C1806119310%2C8b687%2A91CjBdFFu6xh85n-qW9bEpg_kl6A8Gn4kob5cKqsWlPTtS0JhbBEvtSxwnwgtdrKL';
-const CJK = '中文也要能往返 ✅ SESSDATA=' + SECRET;
+  // 兼容旧版写出的 aes:。测试只生成此临时凭据，不从安装目录读取任何值。
+  const material = [os.hostname(), os.userInfo().username, 'SubFabric', 'bili-cookie-v1'].join('|');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', crypto.scryptSync(material, 'subfabric-secret-salt', 32), iv);
+  const data = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
+  const legacy = 'aes:' + Buffer.concat([iv, cipher.getAuthTag(), data]).toString('base64');
+  await S.preload([legacy]);
+  assert.equal(S.decrypt(legacy), secret);
 
-/* ── AES 兜底路径（纯内置 crypto，不依赖 DPAPI） ── */
-{
-  const c = S.aesEncrypt(SECRET);
-  ok(c.startsWith('aes:'), 'aesEncrypt 带 aes: 前缀', c.slice(0, 12));
-  ok(S.aesDecrypt(c) === SECRET, 'AES 往返一致');
-  ok(S.aesDecrypt(S.aesEncrypt(CJK)) === CJK, '中文/emoji 也能往返');
-  ok(S.aesEncrypt(SECRET) !== c, '每次密文都不同（随机 IV）');
-  ok(S.aesDecrypt(S.aesEncrypt(SECRET)) === SECRET, '不同密文解出同一明文');
-  ok(S.isEncrypted(c), 'isEncrypted 认 aes:');
-}
+  // 受控 Windows 进程替身验证单次批量调用、异步响应、失败不降级和错误脱敏。
+  const mod = { exports: {} };
+  let calls = 0;
+  const child = { execFile(exe, args, opts, done) {
+    calls++;
+    assert.ok(!args.join(' ').includes(secret));
+    assert.equal(opts.windowsHide, true);
+    assert.equal(opts.timeout, 10000);
+    return { stdin: { on() {}, end(input) {
+      setTimeout(() => {
+        if (args.at(-1).includes('::Unprotect')) done(null, input.trim().split('\n').map(() => Buffer.from(secret).toString('base64')).join('\n'));
+        else done(Error('private diagnostic ' + secret));
+      }, 10);
+    } } };
+  } };
+  vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
+    module: mod, __dirname: path.dirname(file), Buffer,
+    process: { platform: 'win32', env: { SystemRoot: 'Windows' } },
+    require: name => name === 'node:child_process' ? child : require(name),
+  });
+  const fake = mod.exports;
+  const unlock = fake.preload(['dpapi:YQ==','dpapi:Yg==','dpapi:YQ==']);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.throws(() => fake.decrypt('dpapi:YQ=='));
+  await unlock;
+  assert.equal(calls, 1);
+  assert.equal(fake.decrypt('dpapi:Yg=='), secret);
+  await assert.rejects(fake.encrypt(secret), e => !e.message.includes(secret) && /未保存/.test(e.message));
+  assert.equal(fake.backend(), 'dpapi');
+  assert.equal(calls, 2);
 
-/* ── 默认入口：Windows 走 DPAPI，拿不到就退 AES —— 两条路都必须能往返 ── */
-{
-  const e = S.encrypt(SECRET);
-  ok(S.isEncrypted(e), 'encrypt 产出密文', e.slice(0, 20));
-  ok(S.decrypt(e) === SECRET, 'decrypt(encrypt(x)) === x（后端=' + S.backend() + '）');
-  ok(S.decrypt(e) === SECRET, '第二次解密走缓存', S.backend());
-  ok(S.decrypt(S.encrypt(CJK)) === CJK, '中文往返（默认入口）');
-  ok(S.encrypt('') === '' && S.decrypt('') === '', '空值安全');
-  ok(S.decrypt(SECRET) === SECRET, '传进明文（老配置）原样返回');
-  ok(!S.isEncrypted(SECRET), '明文不算密文');
-}
-
-/* ── 关键：落盘内容里绝不能出现明文（否则"密文保存"就是空话） ── */
-{
-  const e = S.encrypt('SESSDATA=' + SECRET + '; bili_jct=abcdef0123456789');
-  ok(e.indexOf('SESSDATA') < 0 && e.indexOf(SECRET.slice(0, 16)) < 0, '密文里搜不到明文片段', e.slice(0, 24));
-  ok(e.indexOf('bili_jct') < 0, '密文里搜不到键名');
-}
-
-/* ── 损坏的密文要报错，不能悄悄给个空串 ── */
-{
-  let threw = false;
-  try { S.aesDecrypt('aes:' + Buffer.from('garbage-not-valid-ciphertext').toString('base64')); } catch { threw = true; }
-  ok(threw, '损坏的 AES 密文 → 抛错');
-
-  const good = S.aesEncrypt(SECRET);
-  const raw = Buffer.from(good.slice(4), 'base64');
-  raw[raw.length - 1] ^= 0xff;                      // 篡改最后一个字节（GCM 会校验 tag）
-  let threw2 = false;
-  try { S.aesDecrypt('aes:' + raw.toString('base64')); } catch { threw2 = true; }
-  ok(threw2, '被篡改的密文 → 认证失败抛错');
-}
-
-console.log(`\n${pass} passed, ${fail} failed`);
-process.exit(fail ? 1 : 0);
+  const srv = await isolatedServer({
+    prepare(dir) {
+      fs.writeFileSync(path.join(dir, 'asr/settings.json'), JSON.stringify({
+        translate: { apiKeyEnc: legacy, model: 'fixture-model' }, correct: { apiKey: 'old-test-value' },
+      }));
+    },
+  });
+  try {
+    const cfg = await (await srv.call('/api/translate/config')).json();
+    assert.equal(cfg.cfg.hasKey, true);
+    assert.ok(!JSON.stringify(cfg).includes(secret));
+    const read = () => JSON.parse(fs.readFileSync(path.join(srv.root, 'asr/settings.json'), 'utf8'));
+    const migrated = read();
+    assert.ok(!S.isLegacy(migrated.translate.apiKeyEnc));
+    assert.ok(S.isEncrypted(migrated.correct.apiKeyEnc));
+    assert.equal(migrated.correct.apiKey, undefined);
+    const post = (url, body) => srv.call(url, { method: 'POST', body: JSON.stringify(body) });
+    const [asr, translate] = await Promise.all([
+      post('/api/asr/openai-key', { apiKey: 'synthetic-ASR-credential' }),
+      post('/api/translate/config', { apiKey: 'synthetic-translation-credential', model: 'changed' }),
+    ]);
+    assert.equal(asr.status, 200);
+    assert.equal(translate.status, 200);
+    const after = read();
+    assert.ok(S.isEncrypted(after.openAiAsrKeyEnc));
+    assert.ok(S.isEncrypted(after.translate.apiKeyEnc));
+    assert.equal(after.translate.model, 'changed');
+    assert.ok(!JSON.stringify(after).includes('synthetic-'));
+    assert.ok(!srv.output().includes('synthetic-'));
+  } finally { await srv.close(); }
+} finally { fs.rmSync(root, { recursive: true, force: true }); }
+console.log('secret-store: async protection, batch unlock, integrity, migration, safe failure and concurrent settings passed');
