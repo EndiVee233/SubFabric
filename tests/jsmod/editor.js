@@ -720,7 +720,7 @@ export class EditorPanel {
         <button type="button" class="role-delete" title="删除角色" aria-label="删除角色 ${escapeHtml(r.name)}">×</button>
       </div>`;
     });
-    cards.push(`<div class="role-card role-add" style="--role-i:${this._roles.length}" data-act="add" title="添加一个新角色(如 译者注)">＋ 添加角色</div>`);
+    cards.push(`<div class="role-card role-add" style="--role-i:${this._roles.length}" data-act="add" title="添加一个新角色(如 译者注)"><span class="role-add-label">添加角色</span></div>`);
     el.innerHTML = cards.join('');
     el.querySelectorAll('.role-card').forEach(card => {
       if (card.dataset.act === 'add') {

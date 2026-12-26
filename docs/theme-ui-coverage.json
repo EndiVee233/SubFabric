@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "d97b8995a52efc5b3cae3095d368762ecfdb298d31b109775a95d0d70f2f95e6",
+      "sha256": "fdbe803f08dc0f7897451d0bc5101244dba7c24e2459702d8cc92ebf8580164c",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -718,7 +718,7 @@
     },
     {
       "file": "editor/js/editor.js",
-      "sha256": "82f345c2182745ec6f842642e5e92d561286fdee14a0cf03bf5f1e7522d97c38",
+      "sha256": "22b783122f3fd8e6c54f271ca1c81d2753c724b7419700708e144e4ef9c6ecee",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
@@ -789,7 +789,7 @@
     },
     {
       "file": "editor/js/effect-schemes.js",
-      "sha256": "b51dab4797a1294b39e27e4a20171c09e7b20a3ad97f71a2b6615e60216e2b65",
+      "sha256": "44ba43ab82921dc753f19705c89d413ecab1afa04c5b0534a246dafad7b17cf1",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
@@ -1402,7 +1402,7 @@
     },
     {
       "file": "editor/js/postprocess.js",
-      "sha256": "6e0b1a6e48ddb7f3692f6a65928ae204755002bd6e6e38ac68e5966287373cee",
+      "sha256": "aadf51e488d0fa4dc66ca8568b3a8216064f1bf565ae6321ccf168047f7ce29d",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],

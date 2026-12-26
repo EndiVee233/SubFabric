@@ -935,10 +935,12 @@ function placeOverlap(map, doc, group, positions, compact, active, wordFollowRol
         for (const c of ev.text.replace(/\{[^}]*\}/g, '')) {
           width += /[^\x00-\x7f]/.test(c) ? 1 : /[ ilI.,'!]/.test(c) ? 0.31 : /[mwMW]/.test(c) ? 0.88 : 0.55;
         }
-        const fontSize = fontSizes.get(ev);
-        const scale = Math.min(+style.scalex || 100, Math.floor(doc.playResX * 92 / (width * (fontSize ?? +style.fontsize))));
-        const fit = scale < (+style.scalex || 100) ? '\\fscx' + Math.max(1, scale) : '';
-        const pos = '{sfPos1}{\\pos(' + Math.round(doc.playResX / 2) + ',' + y + ')\\q2' + fit + '}';
+        // Reduce the font uniformly only when the line exceeds its safe width.
+        // Preserve the style's original ScaleX/ScaleY ratio and the compact size cap.
+        const compactSize = fontSizes.get(ev);
+        const maxSize = Math.floor(doc.playResX * 92 / (width * (+style.scalex || 100)));
+        const fontSize = maxSize < (compactSize ?? +style.fontsize) ? Math.max(1, maxSize) : compactSize;
+        const pos = '{sfPos1}{\\pos(' + Math.round(doc.playResX / 2) + ',' + y + ')\\q2}';
         map.set(positions.get(ev), { color, pos, fontSize });
       };
       if (zhBelow) {

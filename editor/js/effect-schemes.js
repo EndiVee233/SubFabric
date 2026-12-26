@@ -227,13 +227,15 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
     const preset = scheme || capturePreset();
     editId = scheme?.id || '';
     draftConfig = cloneConfig(preset.fx);
+    // Only new schemes opt in. Never change the source project's saved configuration.
+    if (!scheme) draftConfig.compactOverlap = true;
     name.value = scheme?.name || '';
     name.setCustomValidity('');
     el('st-effect-title').textContent = scheme?.name || t('添加方案');
     form.hidden = false;
     form.classList.add('open');
     syncControls(draftConfig);
-    preview.configure({ ...preset, style: scheme ? preset.style : preset.style || preview.defaultStyle });
+    preview.configure({ ...preset, fx: draftConfig, style: scheme ? preset.style : preset.style || preview.defaultStyle });
     renderList();
     form.scrollIntoView({ block: 'start' });
     name.focus({ preventScroll: true });

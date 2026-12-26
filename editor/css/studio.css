@@ -1334,6 +1334,15 @@ select.btn option { background: var(--bg-3); color: var(--text-0); }
   color: var(--text-1); font-weight: 700;
   background: transparent; border-style: dashed;
 }
+.role-add-label {
+  display: inline-flex; align-items: center; gap: .4em;
+  line-height: 1; white-space: nowrap;
+}
+.role-add-label::before {
+  content: ""; width: .75em; height: .75em;
+  background: linear-gradient(currentColor 0 0) center / 100% 2px no-repeat,
+              linear-gradient(currentColor 0 0) center / 2px 100% no-repeat;
+}
 .role-card.role-add:hover { color: var(--accent-text, var(--accent)); border-color: var(--accent); }
 
 /* ── 左下: 时间轴 (胶片 + 分轨) ─────────────── */

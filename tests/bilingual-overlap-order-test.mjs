@@ -110,6 +110,13 @@ const multi = (count, chain = false) => makeAss(Array.from({ length: count }, (_
     event(from, to, 'Chinese', 'cue' + i, '中文字幕'),
   ];
 }).flat());
+const wide = multi(2).replaceAll('First', 'Long English dialogue without horizontal compression');
+const fitted = prepareAssPresentation(wide, config, targets);
+assert.doesNotMatch(fitted, /\\fscx/i);
+const fittedRows = new AssDoc(fitted).events.filter(ev => ev.style === 'English');
+assert.equal(fittedRows.length, 2);
+assert.ok(fittedRows.every(ev => Number(ev.text.match(/\\fs(\d+)/)?.[1]) < 30));
+assert.equal(prepareAssPresentation(fitted, config, targets), fitted);
 const compactConfig = cloneConfig(config);
 compactConfig.compactOverlap = true;
 for (const count of [2, 3, 4]) {
