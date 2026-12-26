@@ -111,6 +111,18 @@ try {
       for (const [route, selector] of [['dashboard','#dashboard-view'],['home','#home-view'],['collaboration','#collab-view'],['new','#np-view'],['batch','#batch-view'],['details/p-theme-audit','#detail-view']]) {
         await go('#/' + route);
         await b.waitFor(`!document.querySelector(${JSON.stringify(selector)}).hidden`);
+        if (route === 'dashboard' && pack.id === 'material-you') {
+          const cards = await b.eval(`[...document.querySelectorAll('#sf-mu-widgets [data-kind="all"], #sf-mu-widgets [data-mu-action]')].map(el => {
+            const rect = el.getBoundingClientRect();
+            return { key: el.dataset.muAction || el.dataset.kind, visible: rect.width > 0 && rect.height > 0, x: rect.left, y: rect.top };
+          })`);
+          assert.deepEqual(cards.filter(c => c.visible).map(c => c.key), ['all', 'new', 'batch', 'settings']);
+          if (width === 1440) {
+            const [all, create, batch, settings] = cards;
+            assert.ok(all.x < create.x && create.x < batch.x && batch.x < settings.x);
+            assert.ok(Math.abs(all.y - settings.y) < 2, 'Material You shortcuts share one row');
+          }
+        }
         if (route === 'collaboration') await b.waitFor('document.querySelector("#collab-results a")?.offsetWidth > 0');
         await collect(route.split('/')[0], selector, ['dashboard','collaboration','batch'].includes(route));
       }

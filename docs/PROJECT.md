@@ -731,9 +731,9 @@
   旧的 `POST /api/projects/batch-draft` 接口与项目列表弹窗代码保留兼容，但入口已改为本页。
   `tests/batch-queue-test.mjs` 覆盖独立页、队列、全局/单条设置与串行接线；`batch-draft-api-test`
   继续覆盖旧接口。
-  **主页入口**：MY 工作台第二行固定为「全部稿件 / 新建稿件 / 批量初稿 / 全局设置」；
-  `data-kind="all"` 从 `span 2` 改为 `span 1`，让出的右侧空位放「新建稿件」，
-  原新建卡位置换成 `data-mu-action="batch"` 的「批量初稿」，点击进入 `#/batch`。
+  **主页入口**：Material You 宽屏工作台第二行依次为「全部稿件」（一列）、「新建稿件 / 批量初稿」
+  （组合卡两列）、「全局设置」（一列）。窄屏分行显示。保留首页快捷卡，侧栏去重规则只作用于旧入口。
+  批量初稿进入 #/batch，全局设置进入 #/settings。
 - **波形包络分桶（2026-10-26 修）**：`attachPeakCollector` 每桶采样数必须用**整数相位累加**
   （`phase += rate`，满 `inSr` 减掉并 flush），不能写 `dur * inSr / (dur * rate)` 再比较 `++inBucket >= spb`。
   2700.502333 这类时长会算出 `160.00000000000003`，第 160 个采样比较失败 → 实际每桶 161 采样；

@@ -81,7 +81,7 @@ assert.match(css, /sf-home-card-in var\(--sf-card-duration,\.42s\)/, 'Material p
 assert.match(studio, /function animateMaterialCueList/, 'Material editor cues have their own entrance');
 assert.match(template, /data-kind="all"[\s\S]*?data-mu-action="new"[\s\S]*?data-mu-action="batch"[\s\S]*?data-mu-action="settings"/,
   '第二行：全部稿件 / 新建稿件 / 批量初稿 / 全局设置');
-assert.match(css, /\.sf-mu-widget\[data-kind="all"\] \{ grid-column:span 2; \}/, '全部稿件与新建稿件平分第二行');
+assert.match(css, /\.sf-mu-widget\[data-kind="all"\] \{ grid-column:span 1; \}/, '宽屏全部稿件只占一列，为全局设置留出一列');
 assert.match(studio, /muAction === 'batch'[\s\S]*?btn-batch-draft/, '主页批量初稿卡打开批量弹窗');
 assert.match(studio, /\(i \* 22\)/, 'Material cue cards appear one by one every 22ms (bounce duration unchanged)');
 assert.doesNotMatch(
