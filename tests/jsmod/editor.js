@@ -414,6 +414,12 @@ export class EditorPanel {
 
   /* ─────────── Tab 切换(字幕 / 角色 / 设置) ─────────── */
   /** SRT 等格式没有角色概念 → 隐藏角色 Tab 与搜索框旁的角色筛选 */
+  setWorkspaceSplit(active) {
+    if (!!this.workspaceSplit === active) return;
+    this.workspaceSplit = active;
+    this.setRolesEnabled(!!this._rolesEnabled);
+  }
+
   setRolesEnabled(on) {
     this._rolesEnabled = !!on;
     const btn = this._tabBtns.find(b => b.dataset.tab === 'roles');
@@ -421,7 +427,7 @@ export class EditorPanel {
     if (this.roleFilterSel) this.roleFilterSel.hidden = !on;
     if (this.splitBtn) this.splitBtn.hidden = !on;
     /* 并排模式只在有角色(ASS)时成立；换到 SRT/无角色稿件时收起，偏好本身保留。 */
-    this._splitRoles = !!on && this._splitPref && this._tab === 'subs';
+    this._splitRoles = !!on && (this.workspaceSplit || this._splitPref) && this._tab === 'subs';
     this._applySplit();
     if (this._splitRoles) this._renderSplitRoles();
     if (!on && this._tab === 'roles') this.showTab('subs');
@@ -512,7 +518,7 @@ export class EditorPanel {
     this._splitPref = on;
     try { localStorage.setItem('sf-editor-split-roles', on ? '1' : '0'); } catch {}
     if (on && this._tab !== 'subs') this.showTab('subs');
-    this._splitRoles = !!(on && this._rolesEnabled && this._tab === 'subs');
+    this._splitRoles = !!((this.workspaceSplit || on) && this._rolesEnabled && this._tab === 'subs');
     this._applySplit();
     if (this._splitRoles) this._renderSplitRoles();
   }
@@ -579,7 +585,7 @@ export class EditorPanel {
     this._tab = name;
     /* 并排只在字幕页成立：切到角色/设置/日志先收起（偏好保留，回字幕页自动恢复）。
        点「角色」标签 = 看完整角色列表，不会和并排打架。 */
-    this._splitRoles = !!(this._splitPref && this._rolesEnabled && name === 'subs');
+    this._splitRoles = !!((this.workspaceSplit || this._splitPref) && this._rolesEnabled && name === 'subs');
     this._applySplit();
     const bodies = { subs: 'tab-subs', roles: 'tab-roles', settings: 'tab-settings', logs: 'tab-logs' };
     /* 新建字幕必须立刻看到输入框：跳过 .tab-body 的 260ms 入场，

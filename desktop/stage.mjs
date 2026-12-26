@@ -59,7 +59,7 @@ function trackedSources(base) {
 
 // 旧索引只补由已知入口引用的白名单源码。Set 迭代会继续检查新加入的依赖。
 export function payloadSources(base, initial = trackedSources(base)) {
-  const paths = new Set([...initial, 'editor/server.js', 'editor/studio.html', 'editor/collab.html',
+  const paths = new Set([...initial, 'editor/server.js', 'editor/studio.html', 'editor/preview.html', 'editor/collab.html',
     'editor/assets/app-logo.png', 'editor/scripts/7z.exe', 'editor/scripts/7z-README.txt']);
   const folded = new Set();
   for (const relative of paths) {

@@ -354,6 +354,95 @@ function openCollaborationRoom(room) {
   child.loadURL(room.href).catch(() => {});
 }
 
+// Studio 只能请求固定的只读预览页。网页弹窗仍一律 deny，无 preload 或 Node 桥。
+function installDisplayLayout(owner) {
+  const { screen } = require('electron');
+  const path = backend.origin + '/editor/preview.html';
+  const studio = backend.origin + '/editor/studio.html';
+  const wc = owner.webContents;
+  const isStudio = () => !wc.isDestroyed() && wc.getURL().split('#')[0] === studio;
+  const current = () => screen.getDisplayMatching(owner.getBounds()).id;
+  let active = null;
+  function publish() {
+    if (!isStudio()) return;
+    const home = current();
+    const displays = screen.getAllDisplays()
+      .map(({id, bounds, scaleFactor}, index) => ({id, number:index + 1, width: Math.round(bounds.width * scaleFactor),
+        height: Math.round(bounds.height * scaleFactor)})).filter(d => d.id !== home);
+    const state = JSON.stringify({ displays, key: active?.key || '' });
+    wc.executeJavaScript(`window.__sfScreens = ${state}; window.dispatchEvent(new Event('sf-screens'))`).catch(() => {});
+  }
+  function stop() {
+    if (!active) return;
+    const { child, fullscreen } = active;
+    active = null;
+    if (!child.isDestroyed()) child.destroy();
+    if (!owner.isDestroyed() && !fullscreen && owner.isFullScreen()) owner.setFullScreen(false);
+    publish();
+  }
+  function inspect() {
+    if (owner.isDestroyed()) return;
+    if (active && (current() !== active.home || !screen.getAllDisplays().some(d => d.id === active.id))) stop();
+    publish();
+  }
+  const changed = (_event, display, metrics) => {
+    if (active && [active.id, active.home].includes(display.id)
+      && metrics.some(key => ['bounds', 'scaleFactor', 'rotation'].includes(key))) stop();
+    inspect();
+  };
+  screen.on('display-added', inspect);
+  screen.on('display-removed', inspect);
+  screen.on('display-metrics-changed', changed);
+  owner.on('closed', () => {
+    screen.off('display-added', inspect);
+    screen.off('display-removed', inspect);
+    screen.off('display-metrics-changed', changed);
+    stop();
+  });
+  owner.on('moved', inspect);
+  for (const name of ['hide','minimize','leave-full-screen']) owner.on(name, stop);
+  wc.on('did-finish-load', publish);
+  wc.on('did-start-navigation', (_event, _url, inPlace, main) => { if (main && !inPlace) stop(); });
+  const escape = (event, input) => {
+    if (active && input.type === 'keyDown' && input.key === 'Escape') { event.preventDefault(); stop(); }
+  };
+  wc.on('before-input-event', escape);
+  return url => {
+    if (!url.startsWith(path + '#')) return false;
+    if (!isStudio()) return true;
+    const request = url.slice(path.length + 1);
+    if (request === 'stop') { stop(); return true; }
+    if (!/^#\/(editor$|project\/)/.test(new URL(wc.getURL()).hash)) return true;
+    const match = /^(-?\d+):([a-f0-9-]{36})$/.exec(request);
+    const target = match && screen.getAllDisplays().find(d => d.id === Number(match[1]) && d.id !== current());
+    if (!target || active || !owner.isVisible()) { publish(); return true; }
+    const child = new BrowserWindow({
+      ...target.bounds, show: false, frame: false, backgroundColor: '#000000',
+      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true }
+    });
+    const session = active = { child, id: target.id, home: current(), key: match[2], fullscreen: owner.isFullScreen() };
+    const finish = () => { if (active === session) stop(); };
+    for (const event of ['closed','minimize','leave-full-screen']) child.on(event, finish);
+    const preview = child.webContents;
+    preview.setWindowOpenHandler(() => ({ action: 'deny' }));
+    for (const event of ['will-navigate','will-redirect','will-attach-webview']) preview.on(event, e => e.preventDefault());
+    preview.on('render-process-gone', finish);
+    preview.on('did-start-navigation', (_event, url, inPlace, main) => {
+      if (main && !inPlace && preview.getURL()) finish();
+    });
+    preview.on('before-input-event', escape);
+    child.loadURL(path + '#' + session.key).then(() => {
+      if (active !== session) return;
+      child.setFullScreen(true);
+      child.showInactive();
+      owner.setFullScreen(true);
+      owner.focus();
+      publish();
+    }).catch(finish);
+    return true;
+  };
+}
+
 async function launch() {
   if (storageError) {
     if (smokeReport) fs.writeFileSync(smokeReport, JSON.stringify({ ok: false, error: storageError }, null, 2));
@@ -367,12 +456,14 @@ async function launch() {
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
   window = new BrowserWindow({
-    width: 1440, height: 960, minWidth: 960, minHeight: 640,
+    width: 1440, height: 960, minWidth: 640, minHeight: 640,
     title: 'SubFabric', backgroundColor: '#16181d', show: false,
     icon: path.join(dataRoot, 'editor/assets/app-logo.png'),
     webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false }
   });
+  const displayRequest = installDisplayLayout(window);
   window.webContents.setWindowOpenHandler(({ url }) => {
+    if (displayRequest(url)) return { action: 'deny' };
     const room = collaborationURL(url, backend.origin);
     if (room) openCollaborationRoom(room);
     else external(url).catch(() => {});

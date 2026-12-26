@@ -25,6 +25,7 @@ import { analyzeDamage, planRepair as planWordRepair, repairSummary } from '../r
 // 逐词 ASS 里一句英文是"每词一条 Dialogue"，一条当一行会把它拆成上千行
 // （用户实测：226 句的稿件被读成「区间内 43 行」、逐词高亮全丢）。
 import { groupAssRows } from '../ass-group.js';
+import { initDisplayLayout } from './display-layout.js';
 import { AssPlayer } from './assplayer.js';
 import { loadPostProcessConfig, savePostProcessConfig, prepareAssPresentation, stripEffectTagsSafe, cloneConfig } from './postprocess.js';
 import { initEffectSchemes } from './effect-schemes.js';
@@ -326,7 +327,7 @@ function bindSplit(el, onMove, onEnd) {
 bindSplit(document.getElementById('hsplit'), (app, dy, dx, startTl, startPw, ctx) => {
   let h = startTl - dy;
   /* 视频刚好铺满（画面宽高比 = 播放区宽高比）时的高度：吸到这条线上。 */
-  if (ctx && ctx.vh > 0 && ctx.ar > 0) {
+  if (!app.dataset.layout && ctx && ctx.vh > 0 && ctx.ar > 0) {
     const fitH = startTl + ctx.vh - ctx.vw / ctx.ar;
     if (fitH >= TLH_MIN && fitH <= TLH_MAX()) h = magSnap(h, fitH, 32);
   }
@@ -335,7 +336,7 @@ bindSplit(document.getElementById('hsplit'), (app, dy, dx, startTl, startPw, ctx
 bindSplit(document.getElementById('vsplit'), (app, dy, dx, startTl, startPw, ctx) => {
   let w = startPw - dx;
   /* 视频刚好铺满（宽度吃到刚好）时的面板宽：吸到这条线上。 */
-  if (ctx && ctx.vh > 0 && ctx.ar > 0) {
+  if (!app.dataset.layout && ctx && ctx.vh > 0 && ctx.ar > 0) {
     const fitW = ctx.vw + startPw - ctx.ar * ctx.vh;
     if (fitW >= PANEL_W_MIN && fitW <= PANEL_W_MAX) w = magSnap(w, fitW, 32);
   }
@@ -9588,6 +9589,7 @@ requestAnimationFrame(tick);
 (async function boot() {
   await initI18n();                      // 载入 lang/zh-CN.json(用户可改措辞的词典) + 应用到静态 DOM
   applyIcons();                          // 把 data-ico 声明的地方插成内联 SVG 图标
+  initDisplayLayout(panel, video, t, assPlayer, toast);
   panel.setBadge('还没打开');
   panel.setFileName('');
   timeline.setDuration(0);

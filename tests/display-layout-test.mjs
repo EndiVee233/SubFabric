@@ -1,0 +1,92 @@
+// No desktop, user profile or project required. Drive the real renderer with a slow receiver.
+import assert from 'node:assert/strict';
+import { initDisplayLayout } from '../editor/js/display-layout.js';
+
+const app = {dataset:{}, style:{setProperty(){}}};
+const menu = {setAttribute(){}, add(){}, replaceChildren(){}};
+const video = Object.assign(new EventTarget(), {
+  currentTime:2.3, paused:true, readyState:4, videoWidth:1280, videoHeight:720,
+  getBoundingClientRect:() => ({width:960,height:540}),
+});
+const worker = new EventTarget();
+const panel = {setWorkspaceSplit(value){ this.split = value; }};
+const frames = new Map(), sent = [], calls = [];
+let channel, next = 0, pixels = 'initial';
+Object.assign(globalThis, {
+  window: Object.assign(new EventTarget(), {
+    __sfScreens:{displays:[{id:9,number:2,width:2560,height:1440}]},
+    open:url => calls.push(url),
+  }),
+  innerWidth:780, innerHeight:1300, devicePixelRatio:2,
+  document:{
+    getElementById:id => id === 'app' ? app : {after(){}},
+    createElement:() => menu, querySelectorAll:() => [],
+  },
+  localStorage:{getItem:()=>null, setItem(){}},
+  Option:class {}, MutationObserver:class {observe(){} disconnect(){}},
+  requestAnimationFrame:fn => { frames.set(++next, fn); return next; },
+  cancelAnimationFrame:id => frames.delete(id),
+  BroadcastChannel:class {
+    constructor(){ channel = this; }
+    postMessage(bitmap){ sent.push(bitmap.content); }
+    close(){ this.closed = true; }
+  },
+  OffscreenCanvas:class {
+    constructor(w,h){ assert.deepEqual([w,h],[1920,1080]); this.width=w; this.height=h; }
+    getContext(){ return {canvas:this,fillRect(){},drawImage(){},save(){},scale(){},restore(){}}; }
+    transferToImageBitmap(){ return {content:pixels,close(){}}; }
+  },
+});
+const tick = time => {
+  const callbacks = [...frames.values()];
+  frames.clear();
+  for (const fn of callbacks) fn(time);
+};
+function choose(value){ menu.value=value; menu.onchange(); }
+initDisplayLayout(panel,video,s=>s,{instance:{worker}},assert.fail);
+assert.equal(app.dataset.layout,'portrait');
+assert.equal(panel.split,true);
+innerWidth = 1600;
+window.dispatchEvent(new Event('resize'));
+assert.equal(app.dataset.layout,undefined);
+assert.equal(panel.split,false);
+choose('9');
+assert.match(calls[0],/^\/editor\/preview.html#9:/);
+channel.onmessage({data:'ready'});
+assert.equal(app.dataset.layout,'dual');
+tick(10);
+for (let i=0;i<60;i++) {
+  pixels = 'seek' + i;
+  video.dispatchEvent(new Event('seeked'));
+  tick(30+i);
+}
+assert.deepEqual(sent,['initial'], 'no backlog before acknowledgement');
+channel.onmessage({data:'drawn'});
+tick(120);
+assert.equal(sent.at(-1),'seek59');
+channel.onmessage({data:'drawn'});
+tick(140);
+channel.onmessage({data:'drawn'});
+worker.dispatchEvent(new Event('message'));
+tick(160); // worker can update libass canvas after our first callback
+pixels = 'edited while paused';
+channel.onmessage({data:'drawn'});
+tick(180);
+assert.equal(sent.at(-1),pixels);
+const stale = channel;
+choose('stop');
+assert.equal(stale.closed,true);
+assert.equal(calls.at(-1),'/editor/preview.html#stop');
+assert.equal(app.dataset.layout,undefined);
+choose('9');
+channel.onmessage({data:'ready'});
+stale.onmessage({data:'closed'});
+assert.equal(app.dataset.layout,'dual');
+window.__sfScreens = {key:'',displays:[]};
+window.dispatchEvent(new Event('sf-screens'));
+assert.equal(channel.closed,true);
+assert.equal(frames.size,0);
+assert.equal(app.dataset.layout,undefined);
+assert.equal(video.currentTime,2.3);
+assert.equal(video.paused,true);
+console.log('Display layout, backpressure, paused subtitles and session recovery PASS');

@@ -1,0 +1,193 @@
+// 单一视频时钟、单一 libass、单一保存者。预览页仅消费位图，不加载编辑器。
+const previewPath = '/editor/preview.html';
+const channel = key => new globalThis.BroadcastChannel('sf-preview-' + key);
+
+if (globalThis.location?.pathname === previewPath && /^#[a-f0-9-]{36}$/.test(location.hash)) {
+  const bus = channel(location.hash.slice(1));
+  const canvas = document.querySelector('canvas');
+  const output = canvas.getContext('bitmaprenderer');
+  bus.onmessage = ({data}) => {
+    if (!(data instanceof globalThis.ImageBitmap)) return;
+    if (canvas.width !== data.width || canvas.height !== data.height) {
+      canvas.width = data.width;
+      canvas.height = data.height;
+    }
+    output.transferFromImageBitmap(data);
+    requestAnimationFrame(() => bus.postMessage('drawn'));
+  };
+  bus.postMessage('ready');
+  window.addEventListener('pagehide', () => { bus.postMessage('closed'); bus.close(); });
+}
+
+function compose(ctx, video) {
+  const {width, height} = ctx.canvas;
+  ctx.fillStyle = 'black';
+  ctx.fillRect(0, 0, width, height);
+  const box = video.getBoundingClientRect();
+  if (!box.width || !box.height) return;
+  if (video.readyState >= 2 && video.videoWidth) {
+    const scale = Math.min(width / video.videoWidth, height / video.videoHeight);
+    const w = video.videoWidth * scale, h = video.videoHeight * scale;
+    ctx.drawImage(video, (width - w) / 2, (height - h) / 2, w, h);
+  }
+  // libass 自行计算黑边和字幕安全区，按其实际画布位置合成。
+  ctx.save();
+  ctx.scale(width / box.width, height / box.height);
+  for (const layer of document.querySelectorAll('#video-stage canvas, #srt-overlay .ov-line, #danmaku-layer .dmk')) {
+    const rect = layer.getBoundingClientRect();
+    if (!rect.width || !rect.height || !layer.checkVisibility()) continue;
+    const x = rect.left - box.left, y = rect.top - box.top;
+    if (layer instanceof HTMLCanvasElement) {
+      if (layer.width && layer.height) ctx.drawImage(layer, x, y, rect.width, rect.height);
+    } else {
+      const style = getComputedStyle(layer);
+      ctx.font = style.font;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = style.color;
+      ctx.strokeStyle = 'black';
+      ctx.lineWidth = 3;
+      const args = [layer.textContent, x + rect.width / 2, y + rect.height / 2, rect.width];
+      ctx.strokeText(...args);
+      ctx.fillText(...args);
+    }
+  }
+  ctx.restore();
+}
+
+export function initDisplayLayout(panel, video, t, assPlayer, toast) {
+  if (window.androidRpc) return;
+  const app = document.getElementById('app');
+  // Octopus 在 resize 时会再次设置 canvas.width，暂停时也必须补绘最后一次清空的画布。
+  let repaint;
+  new MutationObserver(changes => {
+    if (!video.paused || !changes.some(c => c.target === assPlayer.instance?.canvas)) return;
+    clearTimeout(repaint);
+    repaint = setTimeout(() => {
+      if (video.paused && !video.seeking) assPlayer.redrawPausedFrame();
+    }, 135);
+  }).observe(video.parentElement, {subtree:true, attributes:true, attributeFilter:['width','height']});
+  const menu = document.createElement('select');
+  menu.className = 'select';
+  menu.id = 'sf-layout';
+  menu.setAttribute('aria-label', t('工作区布局'));
+  document.getElementById('btn-home').after(menu);
+  const modes = {auto:'自动布局', landscape:'横屏布局', portrait:'竖屏布局'};
+  const saved = localStorage.getItem('sf-layout');
+  let mode = Object.hasOwn(modes, saved) ? saved : 'auto';
+  let session = null;
+  function layout() {
+    const portrait = mode === 'portrait' || (mode === 'auto' && innerHeight > innerWidth);
+    const stacked = session?.ready || portrait;
+    if (stacked) app.dataset.layout = session?.ready ? 'dual' : 'portrait';
+    else delete app.dataset.layout;
+    panel.setWorkspaceSplit(!!stacked && innerWidth >= 600);
+  }
+  function options() {
+    menu.replaceChildren();
+    if (session) menu.add(new globalThis.Option(t('双屏预览'), 'active'));
+    if (session) menu.add(new globalThis.Option(t('退出双屏'), 'stop'));
+    for (const [key, label] of Object.entries(modes)) menu.add(new globalThis.Option(t(label), key));
+    if (!session) for (const d of window.__sfScreens?.displays || []) {
+      menu.add(new globalThis.Option(t('双屏预览') + ' · ' + t('显示器') + ' ' + d.number + ' (' + d.width + '×' + d.height + ')', String(d.id)));
+    }
+    menu.value = session ? 'active' : mode;
+  }
+  function stop(notify = true, failed = false) {
+    if (!session) return;
+    const old = session;
+    session = null;
+    clearTimeout(old.timer);
+    cancelAnimationFrame(old.frame);
+    old.dispose();
+    old.bus.close();
+    if (notify) window.open(previewPath + '#stop');
+    layout();
+    options();
+    if (failed) toast(t('预览连接失败，已恢复单屏'));
+  }
+  function start(display) {
+    const key = crypto.randomUUID();
+    const bus = channel(key);
+    const scale = Math.min(1, 1920 / Math.max(display.width, display.height));
+    const width = Math.round(display.width * scale), height = Math.round(display.height * scale);
+    app.style.setProperty('--preview-w', width / globalThis.devicePixelRatio + 'px');
+    app.style.setProperty('--preview-h', height / globalThis.devicePixelRatio + 'px');
+    const ctx = new OffscreenCanvas(width, height).getContext('2d', {alpha:false});
+    const state = session = {key, bus, ready:false};
+    const watchdog = () => {
+      clearTimeout(state.timer);
+      state.timer = setTimeout(() => { if (session === state) stop(true, true); }, 5000);
+    };
+    // 最多一帧在途，确认后才采最新画面。暂停时仅在 seek、字幕、弹幕变化时重绘。
+    // Octopus 收到 worker 消息后，下一次 rAF 才绘制。采两帧，覆盖回调顺序相反的情况。
+    let last = -Infinity, pending = 2, worker;
+    const refresh = () => { pending = 2; };
+    const events = ['pause','seeking','seeked','loadeddata','emptied','resize'];
+    for (const event of events) video.addEventListener(event, refresh);
+    const changes = new MutationObserver(refresh);
+    changes.observe(video.parentElement, {childList:true, subtree:true, attributes:true, characterData:true});
+    state.dispose = () => {
+      changes.disconnect();
+      worker?.removeEventListener('message', refresh);
+      for (const event of events) video.removeEventListener(event, refresh);
+    };
+    function paint(now) {
+      if (session !== state) return;
+      if (worker !== assPlayer.instance?.worker) {
+        worker?.removeEventListener('message', refresh);
+        worker = assPlayer.instance?.worker;
+        worker?.addEventListener('message', refresh);
+        refresh();
+      }
+      if (now - last < 15 || (video.paused && !pending && now - last < 1000)) {
+        state.frame = requestAnimationFrame(paint);
+        return;
+      }
+      last = now;
+      if (pending) pending--;
+      try {
+        compose(ctx, video);
+        const bitmap = ctx.canvas.transferToImageBitmap();
+        try { bus.postMessage(bitmap); } finally { bitmap.close(); }
+        watchdog();
+      } catch { stop(true, true); }
+    }
+    bus.onmessage = ({data}) => {
+      if (session !== state) return;
+      if (data === 'closed') return stop(false);
+      if (data === 'ready') {
+        state.ready = true;
+        layout();
+      } else if (data !== 'drawn') return;
+      clearTimeout(state.timer);
+      state.frame = requestAnimationFrame(paint);
+    };
+    watchdog();
+    options();
+    window.open(previewPath + '#' + display.id + ':' + key);
+  }
+  menu.onchange = () => {
+    const value = menu.value;
+    const display = window.__sfScreens?.displays.find(d => String(d.id) === value);
+    if (display && !session) return start(display);
+    if (Object.hasOwn(modes, value)) {
+      mode = value;
+      localStorage.setItem('sf-layout', mode);
+    }
+    stop();
+    layout();
+    options();
+  };
+  window.addEventListener('sf-screens', () => {
+    if (session && window.__sfScreens.key !== session.key) stop(false);
+    options();
+  });
+  window.addEventListener('resize', layout);
+  window.addEventListener('pagehide', () => stop(false));
+  new MutationObserver(() => {
+    if (document.body.dataset.workspace !== 'editor') stop();
+  }).observe(document.body, {attributes:true, attributeFilter:['data-workspace']});
+  layout();
+  options();
+}

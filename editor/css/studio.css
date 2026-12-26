@@ -8737,3 +8737,44 @@ body.sf-studio #stage-wrap {
 #collab-view [role=status] { overflow-wrap: anywhere; }
 #collab-active label { display: block; margin-top: 12px; }
 @media (max-width: 880px) { .collab-workspace-grid { grid-template-columns: 1fr; } }
+
+/* 纵向工作区。沿用原有面板和滚动容器，不重新挂载播放器或字幕输入框。 */
+.sf-studio #toolbar { overflow-x:auto; scrollbar-width:thin; }
+#sf-layout { flex:none; max-width:160px; font-size:12px; }
+.sf-studio #app[data-layout] {
+  --stage-height:min(calc(56.25vw + 64px), 47vh);
+  height:100dvh; min-height:0; grid-template-areas:none;
+  grid-template-columns:minmax(0,1fr) 8px clamp(300px,var(--panel-w),52%);
+  grid-template-rows:54px var(--stage-height) auto minmax(0,1fr) 8px min(var(--tl-h),23vh);
+}
+.sf-studio #app[data-layout=dual] { --stage-height:72px; grid-template-rows:54px 72px auto minmax(0,1fr) 8px min(var(--tl-h),38vh); }
+#app[data-layout] #toolbar { grid-area:1 / 1 / 2 / 4; }
+#app[data-layout] #stage-wrap { grid-area:2 / 1 / 3 / 4; min-height:0; }
+#app[data-layout] #editor-panel { grid-area:3 / 1 / 5 / 4; margin:0; min-height:0; }
+#app[data-layout] #hsplit { grid-area:5 / 1 / 6 / 4; }
+#app[data-layout] #timeline-panel { grid-area:6 / 1 / 7 / 4; min-height:0; }
+#app[data-layout] #vsplit { display:none; }
+#app[data-layout] #editor-panel.is-split-roles { display:contents; }
+#app[data-layout] #editor-panel.is-split-roles > #panel-tabs { grid-area:3 / 3 / 4 / 4; overflow-x:auto; }
+#app[data-layout] #editor-panel.is-split-roles > #tab-subs { grid-area:4 / 3 / 7 / 4; }
+#app[data-layout] #editor-panel.is-split-roles > #tab-roles { grid-area:3 / 1 / 5 / 2; border:0; }
+#app[data-layout] #editor-panel.is-split-roles > :is(#panel-tabs,#tab-subs,#tab-roles) {
+  background:var(--surface); min-width:0; overflow:hidden;
+}
+#app[data-layout] #editor-panel.is-split-roles #role-list {
+  grid-template-columns:repeat(auto-fill,minmax(min(148px,100%),1fr)); align-content:start;
+}
+#app[data-layout] #editor-panel.is-split-roles .role-count { display:inline; }
+#app[data-layout] #editor-panel.is-split-roles .role-add { display:flex; }
+#app[data-layout] :is(.split-role-grip,#panel-split-roles) { display:none; }
+#app[data-layout]:has(.is-split-roles) #vsplit { display:block; grid-area:3 / 2 / 7 / 3; }
+#app[data-layout]:has(.is-split-roles) :is(#hsplit,#timeline-panel) { grid-column-end:2; }
+/* 保留真实尺寸，让 libass 在唯一视频时钟上按预览分辨率绘制。 */
+#app[data-layout=dual] #video-stage {
+  inset:0 auto auto -10000px; width:var(--preview-w); height:var(--preview-h); border-radius:0;
+}
+@media(max-width:900px) {
+  #app[data-layout] .app-logo, #app[data-layout] .status-file { display:none; }
+  #app[data-layout] #sf-player { gap:5px; }
+  #app[data-layout] #sf-volume { max-width:64px; }
+}

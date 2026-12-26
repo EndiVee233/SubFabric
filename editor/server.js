@@ -352,10 +352,10 @@ function safeJoin(root, urlPath) {
 // 2026-11-02：Claude / SubFabric Classic 已从主题选择器下线，对应的主题包也不再生效
 // 提供访问（文件仍留在仓库里可随时恢复，只是没有 HTTP 入口）。
 const STATIC_RESOURCES = new Set([
-  '/editor/studio.html', '/editor/css/studio.css', '/editor/css/classic.css', '/editor/lang/zh-CN.json', '/editor/assets/app-logo.png',
+  '/editor/studio.html', '/editor/preview.html', '/editor/css/studio.css', '/editor/css/classic.css', '/editor/lang/zh-CN.json', '/editor/assets/app-logo.png',
   '/editor/assets/subtitle-preview.webm',
   ...['accent', 'ass', 'assplayer', 'color-picker', 'editor', 'font-picker', 'i18n', 'icons',
-    'karaoke', 'main', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'project-open', 'segment', 'shortcuts',
+    'karaoke', 'main', 'display-layout', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'project-open', 'segment', 'shortcuts',
     'srt', 'timeline', 'util', 'video-hover-tip', 'videoedit', 'studio', 'studio-state',
     'studio-themes', 'studio-progress', 'rim-curve', 'export-video', 'welcome-model', 'welcome-boot', 'glass-contrast',
     'monet', 'zip', 'glossary-review', 'storage', 'style-preset', 'effect-schemes', 'subtitle-scheme-preview',
@@ -699,7 +699,7 @@ function serveFile(req, res, filePath, opts) {
     let html;
     try { html = fs.readFileSync(filePath, 'utf8'); } catch { return send(res, 500, { 'Content-Type': 'text/plain; charset=utf-8' }, 'read error'); }
     const body = stampHtml(html);
-    if (filePath === path.join(ROOT, 'editor', 'studio.html')) {
+    if (filePath === path.join(ROOT, 'editor', 'studio.html') || filePath === path.join(ROOT, 'editor', 'preview.html')) {
       res.setHeader('Content-Security-Policy', studioPolicy(body));
       res.setHeader('Referrer-Policy', 'no-referrer');
       res.setHeader('X-Frame-Options', 'DENY');

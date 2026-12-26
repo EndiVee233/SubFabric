@@ -84,7 +84,8 @@
 | `editor/server.js` | 后端全部逻辑的单一文件：安全守卫、薄分发器 + 9 段路由（含 Agent 模式快捷接口）、项目系统、下载/prepare/ASR/翻译流水线、识别并发队列、退出；浏览器入口保留旧托盘，Electron 模式通过 IPC 报告就绪、转接 Windows 更新状态与指令 |
 | `editor/agent-cli.js` | 零依赖 Agent 模式 CLI：自动发现数据目录 `.agent-session.json`，支持暂停运行中任务、批量导出与校验回填分句/翻译及分句收尾（未启动服务时支持离线分句读写） |
 | `editor/net-proxy.js` | 零依赖本机代理探测（配置/环境变量/Windows 系统代理）、HTTP/HTTPS/SOCKS5 流式请求与 HuggingFace 测速切国内镜像站模块，供 `server.js` 与 `ffmpeg-tool.js` 共用 |
-| `editor/studio.html` | 唯一生产界面入口，由 `tools/templates/studio.html` 经 `node tools/generate-studio.mjs` 逐字节生成 |
+| `editor/preview.html`、`editor/js/display-layout.js` | 桌面只读预览页、单屏纵向布局和双屏画面同步，显示器和窗口由 `desktop/main.cjs` 管理 |
+| `editor/studio.html` | 主编辑器入口，由 `tools/templates/studio.html` 经 `node tools/generate-studio.mjs` 逐字节生成 |
 | `editor/css/`、`editor/js/`、`editor/lang/`、`editor/themes/`、`editor/assets/`、`editor/vendor/` | 样式、前端 ESM 模块（含 `welcome-model.js` 首次启动可见性逻辑、`workload.js` 分段工作量纯计算及 `workload-panel.js` 稿件详情卡片和图表）、`zh-CN.json` 文案、主题包 JSON、Logo、libass 资源（vendor 不入库） |
 | `editor/js/project.js`、`editor/js/studio.js`、`editor/js/storage.js` | 桌面设置的业务表单与热词自动保存、设置分类和路由、存储扫描与清理界面 |
 | `editor/js/effect-schemes.js`、`editor/js/subtitle-scheme-preview.js`、`editor/js/postprocess.js` | 桌面字幕方案管理与选择、示例视频的 libass 预览、稿件快照归一化、ASS 后处理与累计高亮展示片回读 |
@@ -106,6 +107,12 @@
 | `eslint.config.js` | ESLint 9 flat config，仅开发/CI 期使用，不是运行时依赖 |
 
 ## 3. 后端与数据流
+
+- 双屏使用同源静态预览页，复用 Studio CSP。主进程拒绝网页弹窗，仅将主编辑器的固定预览路径请求
+  映射到另一台已枚举的显示器，自己创建沙箱窗口。预览页没有项目、音源、保存者或 Node 接口。
+  主编辑器保持原播放器和 libass，合成画面后经每次打开独立的 BroadcastChannel 传送 ImageBitmap，
+  长边上限 1920 像素，上一帧确认后再取最新帧。暂停时跟踪 worker 消息和界面变化，保留低频补帧。
+  关闭预览、离开编辑器、主窗口隐藏或目标显示器断开时回到单屏，保留原有全屏状态。
 
 - `server.js` 的项目目录、操作日志辅助函数与 `projProcs` 在模块作用域。请求错误由 `invokeRequest` 处理。
   未捕获异常由 `uncaughtExceptionMonitor` 同步记录栈帧并尝试回收子进程，进程以失败状态退出。
@@ -879,6 +886,12 @@
   选区重识别使用同一规则，让字幕渲染器在这些空格处断行。网址、域名和带点的英文缩写保留原文。
 
 ## 4. 前端与主题
+
+- 编辑器工具栏「自动布局」按窗口高大于宽切换竖屏，可手选横屏、竖屏并记住单屏偏好。
+  桌面版将编辑窗口放在工作屏后，选择「双屏预览」目标屏，Esc 或「退出双屏」恢复。
+  自动竖屏和双屏复用原有播放控件、时间轴与角色面板。可用宽度至少 600 CSS px 且启用 ASS 角色时，
+  字幕页临时开启人物并排，切回横屏恢复原偏好。SRT、无角色或其他标签页使用通栏面板和底部时间轴。
+  双屏的 SRT 与备注使用文字合成，ASS 直接取原画布。画面点选编辑需回到单屏。
 
 - 项目详情页「保存信息」左侧的「返回项目库」直达 #/home。名称未保存时先确认，保存期间禁用。
 - ASS 编辑器的角色卡片和右键菜单支持删除单个角色。编辑器「设置 → 角色」可清空当前稿件的全部标注。
@@ -1914,8 +1927,8 @@
 - 公共 CSS 使用这些角色；批量队列和高级导出沿用 `--sf-radius`，增强后的批量下拉宽度同时约束
   `.sf-choice-shell`，不再只约束已隐藏的原生 select。新建页动态警告用 `--warning`。
   字幕卡辅助字使用可读次要色，Classic 的辅助字不再落到过暗的 `--dim`。
-- [theme-ui-coverage.json](theme-ui-coverage.json) 是**静态发现清单**：41 个生产模板/JS/CSS/主题/文案文件，
-  模板 849 个 DOM id、73 个动态 id/模式、246 个动态 DOM 调用位置、内容哈希与令牌引用。目录递归枚举，新增文件也进入检查；
+- [theme-ui-coverage.json](theme-ui-coverage.json) 是**静态发现清单**：54 个生产模板/JS/CSS/主题/文案文件，
+  模板 1044 个 DOM id、91 个动态 id/模式、348 个动态 DOM 调用位置、内容哈希与令牌引用。目录递归枚举，新增文件也进入检查；
   `editor/studio.html` 另与模板逐字节核对。动态位置含辅助调用和注释线索，需要按上下文理解。
   未引用候选保留用于核实；例如玻璃偏好在 JS 中读取、动态令牌不能仅凭 CSS 引用数认定为废代码。
 
@@ -1963,6 +1976,10 @@
 普通文字自动对比度断言；这些限制写入每份矩阵，不能据此宣称全量视觉通过。
 
 ## 5. 测试与验证
+
+- `node tests/run-all.mjs display-layout-test.mjs` 模拟慢副屏、暂停改字、过期会话与断屏回退。
+  真实双屏验收需在隔离桌面数据目录打开测试 ASS，核对两屏独立全屏、暂停首帧、倍速播放、
+  连续跳转落点、改字与换人物、关闭预览和 Esc 恢复后播放位置。模拟检查不能代替双屏验收。
 
 - **视频区单击、分句失败与重识别排队**（已完成且已验证，桌面源码）：隔离浏览器实测单击字幕播放/暂停，
   连续提交三区显示一紫两黄，重复提交被拒绝，失败和完成均推动下一项。模拟 HTTP 429 验证初稿与选区接口报失败，

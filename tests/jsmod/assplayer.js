@@ -252,6 +252,13 @@ export class AssPlayer {
     } catch { return false; }
   }
 
+  // resize 会清空画布，时间不变时 libass 的增量渲染会跳过该帧。
+  // 重新提供最新轨道以触发强制绘制，不改变视频时间或保存状态。
+  redrawPausedFrame() {
+    if (!this.ready || !this.video.paused || this._pendingText == null) return;
+    this.updateNow(this._pendingText);
+  }
+
   _doUpdate() {
     // worker-init 是异步的；尚未 onReady 时发 setTrack 会与 libass 初始化竞争。
     // 保留最新文本，由 onReady 再发，避免“稿件已改、视频仍停留在旧轨”。
