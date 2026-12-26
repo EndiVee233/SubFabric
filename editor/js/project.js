@@ -470,7 +470,7 @@ export function initProjects(ctx) {
     resetWorkload();
     detailProjectId = id;
     fillDetailPreview(null, false);
-    detailName.value = '';
+    detailName.defaultValue = detailName.value = '';
     detailError.textContent = '';
     detailError.hidden = true;
     $('#detail-video').textContent = '读取中…';
@@ -497,7 +497,7 @@ export function initProjects(ctx) {
       workloadProject = project;
       workloadSection.hidden = false;
     }
-    detailName.value = project.name || '';
+    detailName.defaultValue = detailName.value = project.name || '';
     $('#detail-video').textContent = project.fetching ? '正在下载…'
       : project.videoExists && project.video?.name ? project.video.name
       : project.playbackSource?.title || (project.playbackSource && '在线播放') || project.video?.name || '未关联视频';
@@ -552,7 +552,17 @@ export function initProjects(ctx) {
     }
   }
   $('#detail-back').addEventListener('click', returnFromDetails);
-  $('#detail-cancel').addEventListener('click', returnFromDetails);
+  const detailLibrary = $('#detail-cancel');
+  detailLibrary.addEventListener('click', () => {
+    if (detailSave.disabled) return;
+    const id = detailProjectId;
+    const back = () => {
+      if (id === detailProjectId && location.hash.startsWith('#/details/')) replaceRoute('#/home');
+    };
+    if (detailName.value.trim() !== detailName.defaultValue.trim()) {
+      panel.showConfirm('返回项目库', '项目名称尚未保存，确定放弃修改并返回项目库吗？', '放弃修改并返回', '取消', back);
+    } else back();
+  });
   $('#dp-close').addEventListener('click', returnFromDetails);
   detailCoverExport?.addEventListener('click', async () => {
     const id = detailProjectId;
@@ -631,7 +641,7 @@ export function initProjects(ctx) {
       return;
     }
     const oldLabel = detailSave.textContent;
-    detailSave.disabled = true;
+    detailLibrary.disabled = detailSave.disabled = true;
     detailSave.textContent = '保存中…';
     detailError.textContent = '';
     detailError.hidden = true;
@@ -652,12 +662,13 @@ export function initProjects(ctx) {
       }
       $('#detail-modified').textContent = fmtDate(result.modifiedAt) || $('#detail-modified').textContent;
       renderList();
+      detailName.defaultValue = result.name || name;
       toast('项目信息已更新');
     } catch {
       detailError.textContent = '保存失败，请检查本地服务后重试';
       detailError.hidden = false;
     } finally {
-      detailSave.disabled = false;
+      detailLibrary.disabled = detailSave.disabled = false;
       detailSave.textContent = oldLabel;
     }
   });

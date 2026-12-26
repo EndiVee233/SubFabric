@@ -786,6 +786,14 @@ select.btn option { background: var(--bg-3); color: var(--text-0); }
   box-shadow: 0 0 0 1px rgba(0,0,0,.4) inset;
 }
 .role-name { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 600; color: var(--text-0); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.role-delete {
+  flex:none; width:24px; height:24px; display:grid; place-items:center; padding:0;
+  border:0; border-radius:5px; background:transparent; color:var(--text-2);
+  font-size:18px; line-height:1; cursor:pointer;
+}
+.role-delete:is(:hover,:focus-visible) { color:var(--text-0); background:var(--surface-3); }
+#editor-panel.is-split-roles .role-delete { display:none; }
+#editor-panel.is-split-roles .role-card:is(:hover,:focus-within) .role-delete { display:grid; }
 .role-count { flex: none; font-size: 11px; color: var(--text-2); }
 
 /* ── 字幕 + 角色并排（面板宽时用） ─────────────────────────────
@@ -3855,7 +3863,6 @@ body.sf-studio { background:var(--bg); color:var(--text); font-size:13px; }
 .sf-studio [data-mu-action="batch"],
 .sf-studio [data-mu-action="settings"],
 .sf-studio .sf-widget[data-widget="settings"],
-.sf-studio #detail-cancel,
 .sf-studio #dp-close,
 .sf-studio #np-cancel { display: none; }
 /* Material You 主页：复刻上一版稿件库的三段式 hero，并保留明暗模式下的 Material 令牌。 */
@@ -4917,7 +4924,8 @@ body.sf-studio .sf-unavailable { opacity: .5; }
 /* 浅色下卡片是「20% 黑」玻璃，等价于把底色压到中灰。卡片里的小号计数（.role-count
    用的是 --text-2）叠上去对比度只有 2.35，全主题渲染检查判不合格，肉眼也确实发灰。
    这里只把这类小字提到 --text，玻璃观感与压暗参数都不动。 */
-.sf-studio[data-theme=light] .role-count { color: var(--text); }
+.sf-studio[data-theme=light] .role-count,
+.sf-studio[data-theme=light] .role-delete { color: var(--text); }
 /* 颜色选择器（.sscp）原来整块是深色写死的；浅色模式换成主题表面与描边。 */
 .sf-studio[data-theme=light] .sscp {
   color: var(--text); background: var(--surface); border-color: var(--line);
