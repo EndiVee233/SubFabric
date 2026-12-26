@@ -11,8 +11,8 @@
 
 ## 1. 快速开始
 
-- **当前源码**为 `beta 1.5.20.13`，Windows 文件版本为 `1.5.20.13`，npm 版本为 `1.5.20-beta.13`。
-  Windows x64 使用 Electron + NSIS，安装包名为 `SubFabric-1.5.20.13-setup.exe`。打包方法见 §6。
+- **当前源码**为 `beta 1.5.21.1`，Windows 文件版本为 `1.5.21.1`，npm 版本为 `1.5.21-beta.1`。
+  Windows x64 使用 Electron + NSIS，安装包名为 `SubFabric-1.5.21.1-setup.exe`。打包方法见 §6。
   SEA/Inno 旧链路冻结于 `1.5.12.1`。根目录 `PROJECT_MAP.md` 仅供历史对照。
 - **数据位置**在程序目录。覆盖安装前保留 `asr/`、`projects/`、`videos/` 和 `.profile/`。
   静默卸载默认保留数据，交互式卸载可分别选择模型与运行时、项目与视频、配置。
