@@ -3018,7 +3018,8 @@ const video = $('video');
 // 只显示这套控件，并补齐原生条上的音量和倍速能力。
 video.controls = false;
 const player = document.createElement('div'); player.id = 'sf-player';
-player.innerHTML = `<button type="button" class="btn" id="sf-play" aria-label="${t('播放 / 暂停')}">${ico('play')}</button><span id="sf-play-time">00:00</span><div id="sf-seek" class="sf-progress" data-progress-state="paused">${window.SF_PROGRESS.visual(0)}<input id="sf-seek-range" type="range" min="0" max="100" step="0.01" value="0" aria-label="${t('播放进度')}"></div><span id="sf-play-duration">00:00</span><button type="button" class="btn" id="sf-mute" aria-label="${t('静音')}" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="sf-sound-waves" d="M16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/><path class="sf-sound-muted" d="m16 9 6 6m0-6-6 6" hidden/></svg></button><input id="sf-volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="${t('音量')}"><select id="sf-rate" aria-label="${t('播放速度')}">${[0.25,0.5,0.75,1,1.25,1.5,1.75,2].map(rate => `<option value="${rate}">${rate}×</option>`).join('')}</select>`;
+const playbackRates = [0.25,0.5,0.75,1,1.25,1.5,1.75,2,3];
+player.innerHTML = `<button type="button" class="btn" id="sf-play" aria-label="${t('播放 / 暂停')}">${ico('play')}</button><span id="sf-play-time">00:00</span><div id="sf-seek" class="sf-progress" data-progress-state="paused">${window.SF_PROGRESS.visual(0)}<input id="sf-seek-range" type="range" min="0" max="100" step="0.01" value="0" aria-label="${t('播放进度')}"></div><span id="sf-play-duration">00:00</span><button type="button" class="btn" id="sf-mute" aria-label="${t('静音')}" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="sf-sound-waves" d="M16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/><path class="sf-sound-muted" d="m16 9 6 6m0-6-6 6" hidden/></svg></button><input id="sf-volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="${t('音量')}"><select id="sf-rate" aria-label="${t('播放速度')}">${playbackRates.map(rate => `<option value="${rate}">${rate}×</option>`).join('')}</select>`;
 $('stage-wrap').appendChild(player);
 // Material 主题的前后按钮只负责十秒定位；主题切换不重建播放器或丢失焦点。
 for (const [id, label, path, before] of [
@@ -3044,7 +3045,7 @@ rateToggle.setAttribute('aria-expanded', 'false'); rateToggle.setAttribute('aria
 rateToggle.innerHTML = `<span id="sf-rate-label">1×</span>${ico('chevronDown')}`;
 const rateMenu = document.createElement('div'); rateMenu.id = 'sf-rate-menu'; rateMenu.className = 'sf-rate-menu';
 rateMenu.setAttribute('role', 'menu'); rateMenu.setAttribute('aria-label', t('播放速度')); rateMenu.hidden = true;
-rateMenu.innerHTML = [0.25,0.5,0.75,1,1.25,1.5,1.75,2].map(rate => `<button type="button" role="menuitemradio" data-rate="${rate}" aria-checked="${rate === 1}" tabindex="-1"><span>${rate}×</span>${ico('check')}</button>`).join('');
+rateMenu.innerHTML = playbackRates.map(rate => `<button type="button" role="menuitemradio" data-rate="${rate}" aria-checked="${rate === 1}" tabindex="-1"><span>${rate}×</span>${ico('check')}</button>`).join('');
 rateShell.append(rateToggle, rateMenu);
 function closeRateMenu(restoreFocus = false) {
   rateMenu.hidden = true; rateToggle.setAttribute('aria-expanded', 'false');

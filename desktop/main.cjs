@@ -481,7 +481,8 @@ function installDisplayLayout(owner) {
     const target = match && screen.getAllDisplays().find(d => d.id === Number(match[1]) && d.id !== current());
     if (!target || active || !owner.isVisible()) { publish(); return true; }
     const child = new BrowserWindow({
-      ...target.bounds, show: false, frame: false, backgroundColor: '#000000',
+      // Windows 在屏幕交界处仍会合成被裁掉的标题栏。只让预览高于自己的编辑器。
+      ...target.bounds, parent: owner, show: false, frame: false, backgroundColor: '#000000',
       webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true }
     });
     const session = active = { child, id: target.id, home: current(), key: match[2], keepTaskbar: match[3] === '1', fullscreen: owner.isFullScreen() };

@@ -8779,6 +8779,11 @@ body.sf-studio #stage-wrap {
 #app[data-layout]:has(.is-split-roles) #vsplit { display:block; grid-area:3 / 2 / 7 / 3; }
 #app[data-layout]:has(.is-split-roles) :is(#hsplit,#timeline-panel) { grid-column-end:2; }
 /* 保留真实尺寸，让 libass 在唯一视频时钟上按预览分辨率绘制。 */
+/* 提示跨过播放区上沿时，让整个播放区高于工具栏的层叠上下文。 */
+#app[data-layout=dual] #stage-wrap:has(:is(#video-hover-tip,#sf-rate-menu):not([hidden])) {
+  z-index: 8;
+  overflow: visible;
+}
 #app[data-layout=dual] #video-stage {
   inset:0 auto auto -10000px; width:var(--preview-w); height:var(--preview-h); border-radius:0;
 }

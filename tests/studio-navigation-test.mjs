@@ -417,7 +417,7 @@ const rateKey = key => {
 assert.equal(rateKey('ArrowDown').defaultPrevented, true);
 assert.equal(document.activeElement, rateOption(1.25), 'keyboard opening focuses current rate');
 rateKey('ArrowDown'); assert.equal(document.activeElement, rateOption(1.5));
-rateKey('End'); assert.equal(document.activeElement, rateOption(2));
+rateKey('End'); assert.equal(document.activeElement, rateOption(3));
 rateKey('ArrowDown'); assert.equal(document.activeElement, rateOption(.25), 'arrow navigation wraps');
 rateKey('Home'); assert.equal(document.activeElement, rateOption(.25));
 rateKey('Escape');
@@ -430,7 +430,8 @@ rateToggle.click(); rateKey('Tab'); assert.equal(rateMenu.hidden, true, 'Tab lea
 rateToggle.focus(); rateKey(' ');
 assert.equal(rateMenu.hidden, false, 'Space opens menu despite player capture cancellation');
 rateKey('End'); rateKey(' ');
-assert.equal(playerVideo.playbackRate, 2, 'Space activates focused speed option');
+assert.equal(playerVideo.playbackRate, 3, 'Space activates triple speed');
+assert.equal($('sf-rate-label').textContent, '3×');
 assert.equal(rateMenu.hidden, true); assert.equal(document.activeElement, rateToggle);
 await settle();
 Object.assign(playerVideo, { duration: NaN, currentTime: 0, currentSrc: '' });
