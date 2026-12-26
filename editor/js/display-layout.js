@@ -76,7 +76,13 @@ export function initDisplayLayout(panel, video, t, assPlayer, toast) {
   menu.className = 'select';
   menu.id = 'sf-layout';
   menu.setAttribute('aria-label', t('工作区布局'));
-  document.getElementById('btn-home').after(menu);
+  const home = document.getElementById('btn-home');
+  home.after(menu);
+  // 同时覆盖原生 select 和主题生成的按钮，切换主题或缩放后仍与稿件库对齐。
+  new ResizeObserver(([entry]) => {
+    const h = entry.borderBoxSize?.[0]?.blockSize || home.offsetHeight;
+    if (h) app.style.setProperty('--sf-home-height', h + 'px');
+  }).observe(home, {box:'border-box'});
   const modes = {auto:'自动布局', landscape:'横屏布局', portrait:'竖屏布局'};
   const saved = localStorage.getItem('sf-layout');
   let mode = Object.hasOwn(modes, saved) ? saved : 'auto';

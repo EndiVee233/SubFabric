@@ -8741,6 +8741,9 @@ body.sf-studio #stage-wrap {
 /* 纵向工作区。沿用原有面板和滚动容器，不重新挂载播放器或字幕输入框。 */
 .sf-studio #toolbar { overflow-x:auto; scrollbar-width:thin; }
 #sf-layout { flex:none; max-width:160px; font-size:12px; }
+#toolbar :is(#sf-layout, #sf-layout-choice) {
+  height:var(--sf-home-height, 32px); min-height:0; padding-block:0; font-size:11px;
+}
 .sf-studio #app[data-layout] {
   --stage-height:min(calc(56.25vw + 64px), 47vh);
   height:100dvh; min-height:0; grid-template-areas:none;
@@ -8761,10 +8764,10 @@ body.sf-studio #stage-wrap {
 #app[data-layout] #vsplit { display:none; }
 #app[data-layout] #editor-panel.is-split-roles { display:contents; }
 #app[data-layout] #editor-panel.is-split-roles > #panel-tabs { grid-area:3 / 3 / 4 / 4; overflow-x:auto; }
-#app[data-layout] #editor-panel.is-split-roles > :is(#tab-subs,#tab-settings) { grid-area:4 / 3 / 7 / 4; }
+#app[data-layout] #editor-panel.is-split-roles > :is(#tab-subs,#tab-settings,#tab-logs) { grid-area:4 / 3 / 7 / 4; }
 #app[data-layout=dual] #editor-panel.is-split-roles > #tab-subs:not(.active) { display:none; }
 #app[data-layout] #editor-panel.is-split-roles > #tab-roles { grid-area:3 / 1 / 5 / 2; border:0; }
-#app[data-layout] #editor-panel.is-split-roles > :is(#panel-tabs,#tab-subs,#tab-settings,#tab-roles) {
+#app[data-layout] #editor-panel.is-split-roles > :is(#panel-tabs,#tab-subs,#tab-settings,#tab-roles,#tab-logs) {
   background:var(--surface); min-width:0; overflow:hidden;
 }
 #app[data-layout] #editor-panel.is-split-roles #role-list {

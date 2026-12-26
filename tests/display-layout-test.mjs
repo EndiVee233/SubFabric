@@ -3,19 +3,28 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { EditorPanel } from '../editor/js/editor.js';
 
+const rolesTab = {dataset:{tab:'roles'}};
+let notesHidden;
 const editor = Object.assign(Object.create(EditorPanel.prototype), {
-  _tab:'settings', _rolesEnabled:true, _tabBtns:[], _applySplitPane(){}, _renderSplitRoles(){},
+  _tab:'settings', _rolesEnabled:true, _tabBtns:[rolesTab], onDualSidebar(active){ notesHidden = active; }, _applySplitPane(){}, _renderSplitRoles(){},
 });
 editor.setWorkspaceSplit(true, false);
 assert.equal(editor._splitRoles,false);
 editor.setWorkspaceSplit(true, true);
 assert.equal(editor._splitRoles,true, 'keep the left pane on dual settings');
+assert.ok(rolesTab.hidden && notesHidden);
+editor._tab = 'logs';
+editor._applySplit();
+assert.equal(editor._splitRoles,true,'logs keep left roles and notes');
 editor.setRolesEnabled(false);
+assert.equal(notesHidden,false);
 assert.equal(editor._splitRoles,false);
 editor.setRolesEnabled(true);
 assert.equal(editor._splitRoles,true);
 editor.setWorkspaceSplit(true, false);
 assert.equal(editor._splitRoles,false, 'exit dual to portrait without resizing');
+assert.equal(rolesTab.hidden,false);
+assert.equal(notesHidden,false);
 assert.doesNotMatch(readFileSync(new URL('../editor/preview.html', import.meta.url),'utf8'),/cursor\s*:\s*none/);
 import { initDisplayLayout, timelineLimit } from '../editor/js/display-layout.js';
 
@@ -24,7 +33,7 @@ assert.equal(timelineLimit(606.5, 90.25, 40), 516, 'leave the entire first row v
 assert.equal(timelineLimit(420, 84, 96), 324, 'reserve a taller tab strip');
 assert.equal(timelineLimit(190, 92, 40), 132, 'preserve the timeline minimum');
 
-const app = {dataset:{}, style:{setProperty(){}}};
+const app = {dataset:{}, style:{setProperty(k,v){this[k]=v;}}};
 const taskbar = {id:'sf-dual-taskbar'}, taskbarRow = {};
 const prefs = new Map();
 const menu = {setAttribute(){}, add(){}, replaceChildren(){}};
@@ -47,6 +56,10 @@ Object.assign(globalThis, {
     createElement:() => menu, querySelectorAll:() => [],
   },
   localStorage:{getItem:key=>prefs.get(key), setItem:(k,v)=>prefs.set(k,v)},
+  ResizeObserver:class {
+    constructor(fn){this.fn=fn;}
+    observe(){this.fn([{borderBoxSize:[{blockSize:33.5}]}]);}
+  },
   Option:class {}, MutationObserver:class {observe(){} disconnect(){}},
   requestAnimationFrame:fn => { frames.set(++next, fn); return next; },
   cancelAnimationFrame:id => frames.delete(id),
@@ -68,6 +81,7 @@ const tick = time => {
 };
 function choose(value){ menu.value=value; menu.onchange(); }
 initDisplayLayout(panel,video,s=>s,{instance:{worker}},assert.fail);
+assert.equal(app.style['--sf-home-height'],'33.5px');
 assert.equal(app.dataset.layout,'portrait');
 assert.equal(panel.split,true);
 innerWidth = 1600;

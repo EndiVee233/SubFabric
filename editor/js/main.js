@@ -4895,7 +4895,7 @@ video.addEventListener('contextmenu', (e) => {
 
 panel.onDeleteCard = (item) => deleteItem(item);   // 字幕列表右键删除(与时间轴右键同一套逻辑)
 panel.onTabChange = (name) => {
-  pruneUnusedRoles(name === 'roles');
+  pruneUnusedRoles(name === 'roles' || panel.dualSidebar);
   if (name === 'logs' && window.__onLogsTabShown) window.__onLogsTabShown();
 };
 
@@ -8773,11 +8773,18 @@ document.getElementById('btn-oplog-more')?.addEventListener('click', () => loadO
     op: document.getElementById('log-pane-op'),
     note: document.getElementById('log-pane-note'),
   };
+  const noteTab = tabs.find(tb => tb.dataset.log === 'note');
   const show = (which) => {
+    if (which === 'note' && noteTab?.hidden) return;
     for (const tb of tabs) tb.classList.toggle('active', tb.dataset.log === which);
     for (const [k, el] of Object.entries(panes)) if (el) el.hidden = (k !== which);
     if (which === 'op') loadOpLog();                     // 只在真要看时才拉
     if (which === 'note' && window.__onNotesShown) window.__onNotesShown();
+  };
+  panel.onDualSidebar = active => {
+    if (!noteTab) return;
+    noteTab.hidden = active;
+    if (active && !panes.note.hidden) show('op');
   };
   for (const tb of tabs) tb.addEventListener('click', () => show(tb.dataset.log));
   const rf = document.getElementById('btn-oplog-refresh');

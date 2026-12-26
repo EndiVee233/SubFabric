@@ -421,24 +421,29 @@ export class EditorPanel {
     this.setRolesEnabled(!!this._rolesEnabled);
   }
 
+  get dualSidebar() {
+    return !!(this.dualWorkspace && this.workspaceSplit && this._rolesEnabled);
+  }
+
   setRolesEnabled(on) {
     this._rolesEnabled = !!on;
     const btn = this._tabBtns.find(b => b.dataset.tab === 'roles');
-    if (btn) btn.hidden = !on;
+    if (btn) btn.hidden = !on || this.dualSidebar;
+    this.onDualSidebar?.(this.dualSidebar);
     if (this.roleFilterSel) this.roleFilterSel.hidden = !on;
     if (this.splitBtn) this.splitBtn.hidden = !on;
     /* 并排模式只在有角色(ASS)时成立；换到 SRT/无角色稿件时收起，偏好本身保留。 */
     this._applySplit();
     if (this._splitRoles) this._renderSplitRoles();
-    if (!on && this._tab === 'roles') this.showTab('subs');
+    if ((!on || this.dualSidebar) && this._tab === 'roles') this.showTab('subs');
   }
 
   /** 同步「字幕 + 角色」并排的 DOM 状态（面板 grid 布局 + 按钮 aria/高亮）。 */
   _applySplit() {
-    // 双屏设置沿用字幕页分栏，避免调整时间轴高度时人物栏消失。
+    // 双屏时人物和备注常驻左侧，设置与日志只替换右栏。
     this._splitRoles = !!this._rolesEnabled && (this._tab === 'subs'
       ? !!(this.workspaceSplit || this._splitPref)
-      : !!(this.workspaceSplit && this.dualWorkspace && this._tab === 'settings'));
+      : this.dualSidebar && (this._tab === 'settings' || this._tab === 'logs'));
     if (this.panelEl) this.panelEl.classList.toggle('is-split-roles', !!this._splitRoles);
     if (this.splitBtn) {
       this.splitBtn.setAttribute('aria-pressed', String(!!this._splitRoles));
@@ -583,6 +588,10 @@ export class EditorPanel {
 
   showTab(name, opts = {}) {
     if (!['subs', 'roles', 'settings', 'logs', 'workload'].includes(name)) name = 'subs';
+    if (name === 'roles' && this.dualSidebar) {
+      this._switchSplitPane('roles');
+      return;
+    }
     if (name === 'roles' && !this._rolesEnabled) name = 'subs';
     const prevTab = this._tab;
     this._tab = name;
