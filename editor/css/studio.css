@@ -6546,7 +6546,7 @@ body[data-theme="light"] :is(#editor-panel #cue-list, .cue-measure) {
 .sf-studio[data-design=uwp] .tl-head { padding:6px 10px; border-bottom:1px solid var(--line); background:var(--surface); }
 .sf-studio[data-design=uwp] .tl-time { font:11px var(--mono,"Cascadia Mono",Consolas,monospace); color:var(--muted); }
 .sf-studio[data-design=uwp] .tl-hint { color:var(--muted); font-size:10px; }
-.sf-studio[data-design=uwp] .tl-sep { color:var(--line); }
+.sf-studio[data-design=uwp] .tl-sep { color:var(--muted); }
 .sf-studio[data-design=uwp] #timeline-panel { background:var(--surface); }
 .sf-studio[data-design=uwp] .cue-card { border-radius:2px; }
 

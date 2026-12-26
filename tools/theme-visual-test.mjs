@@ -210,7 +210,23 @@ try {
       await b.eval('if(!document.querySelector("#confirm-overlay").hidden)document.querySelector("#confirm-no").click()');
       for (const tab of ['sub','roles','settings','logs']) {
         await b.eval(`window.__panel.showTab(${JSON.stringify(tab)},{instant:true})`);
-        await collect('editor-' + tab, '#editor-panel', tab === 'sub');
+        if (tab === 'sub' && width === 900) {
+          // 竖屏的 #editor-panel 为 display:contents，实际布局盒是网格中的各子面板。
+          await collect('editor-sub', '#tab-subs', true);
+          await collect('editor-people', '#tab-roles');
+          await collect('editor-tabs', '#panel-tabs');
+          await collect('editor-timeline', '#timeline-panel');
+          assert.ok(await b.eval(`(() => {
+            const [video, people, subs, timeline] = ['#video', '#tab-roles', '#tab-subs', '#timeline-panel']
+              .map(id => document.querySelector(id).getBoundingClientRect());
+            return document.querySelector('#app').dataset.layout === 'portrait'
+              && video.width > 0 && video.height > 0 && video.bottom <= people.top
+              && people.right <= subs.left && people.bottom <= timeline.top
+              && timeline.right <= subs.left && timeline.bottom <= innerHeight && subs.bottom <= innerHeight;
+          })()`), 'Portrait preview, people, subtitles and timeline must fit together');
+        } else {
+          await collect('editor-' + tab, '#editor-panel', tab === 'sub');
+        }
         if (tab === 'sub') await checkLongChoice(b, 'sel-role-filter');
       }
       await b.eval('window.__panel.showTab("settings",{instant:true});document.querySelector("#btn-export-advanced").click()');
