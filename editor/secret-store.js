@@ -44,12 +44,17 @@ async function dpapi(protect, inputs) {
 }
 
 // 非 Windows 新凭据使用独立随机密钥，文件只允许当前用户读写。旧 aes: 只读兼容。
+let keyCreation;
+async function ensureLocalKey() {
+  await fs.promises.mkdir(path.dirname(keyPath), { recursive: true });
+  try { await fs.promises.writeFile(keyPath, crypto.randomBytes(32), { mode: 0o600, flag: 'wx' }); }
+  catch (e) { if (e.code !== 'EEXIST') throw e; }
+}
+
 async function localKey(create) {
-  if (create) {
-    await fs.promises.mkdir(path.dirname(keyPath), { recursive: true });
-    try { await fs.promises.writeFile(keyPath, crypto.randomBytes(32), { mode: 0o600, flag: 'wx' }); }
-    catch (e) { if (e.code !== 'EEXIST') throw e; }
-  }
+  // 第一次并发保存时，其他调用不能在独占创建后、写满 32 字节前读取文件。
+  if (create && !keyCreation) keyCreation = ensureLocalKey().finally(() => { keyCreation = null; });
+  if (keyCreation) await keyCreation;
   const file = await fs.promises.open(keyPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
     const stat = await file.stat();

@@ -494,7 +494,7 @@
   才补装；worker 用本地 `sent_tokenize` 实际验证，不再请求动态索引，不关闭 NLTK 的代理/SSRF 保护。
   `SUBFABRIC_WHISPERX_PYTHON` 可指定独立解释器。当前接入只使用 NVIDIA CUDA，实际启动再次校验设备。
   Electron/SEA 打包只带脚本，排除运行时；默认卸载保留数据，明确删除 ASR 数据时才清理它。
-  存储页识别该运行时，并在它作为当前/重新识别模型使用时保护；stage 显式补入新 worker，兼容本地既有索引。
+  存储页识别该运行时，并在它作为当前/重新识别模型使用时保护；stage 通过服务端的脚本引用收集 worker，兼容本地既有索引。
   接口依据 [WhisperX 3.8.6](https://github.com/m-bain/whisperX/tree/v3.8.6) 与
   [PyTorch 2.8 安装组合](https://pytorch.org/get-started/previous-versions/#v280)，未取开发版。
 
@@ -3268,7 +3268,8 @@ yt-dlp（2026.08 与 2026.10 的 Python API 都已核对同为此格式），并
   只校验并同步白名单代码/vendor，设置、项目、视频、模型与
   已下载运行时不随包复制或删除；旧版状态仅按 §3–§4 的既有流程只补缺继承，保留来源，不扩大迁移范围。关闭先冻结编辑再 flushSave，
   保存失败默认保持编辑、丢弃须明确确认；quit / IPC 断线仅回收自有进程且必须有超时。
-- **敏感值**：桌面统一走 `editor/secret-store.js`（DPAPI 密文，降级 AES）；Android 走 `LlmStore` 的 Android Keystore AES-GCM，不进命令行参数、不进日志、
+- **敏感值**：桌面统一走 `editor/secret-store.js`。Windows 的 DPAPI 不可用时拒绝写入新凭据。其他平台使用独立随机密钥和 AES-GCM。
+  Android 走 `LlmStore` 的 Android Keystore AES-GCM，不进命令行参数、不进日志、
   不回传前端；临时明文文件用完即删。文档中不写凭据、隐私或无必要本机绝对路径。
 - **不提交用户数据与大文件**：`projects/`、`asr/settings.json`、`asr/models/`、`asr/runtime-python/`、
   `editor/vendor/` 等已被 `.gitignore` 排除。

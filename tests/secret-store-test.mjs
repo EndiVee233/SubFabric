@@ -20,6 +20,12 @@ try {
   assert.equal(await S.encrypt(''), '');
   assert.equal(S.decrypt(''), '');
   assert.equal(S.decrypt('legacy plaintext'), 'legacy plaintext');
+  if (process.platform !== 'win32') {
+    const initial = await Promise.all(Array.from({ length: 16 }, (_, i) => S.encrypt(secret + i)));
+    await S.preload([]);
+    await S.preload(initial);
+    initial.forEach((stored, i) => assert.equal(S.decrypt(stored), secret + i));
+  }
   const pending = S.encrypt(secret);
   assert.equal(typeof pending.then, 'function');
   const first = await pending;
