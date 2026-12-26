@@ -42,9 +42,25 @@ editor.panelEl = {
 editor.setWorkspaceSplit(true,true);
 assert.deepEqual([...visibleBodies],['#tab-subs','#tab-settings','#tab-logs']);
 assert.ok(editor._tabBtns.every(btn => btn.disabled));
+const cues = [{start:1, end:3}];
+Object.assign(editor, {
+  items:cues, filtered:cues, _mode:'bi', _syncActiveRole(){}, _cardElAt(){}, _render(){},
+  _cardTop:()=>400, _cardH:()=>40,
+  listEl:{clientHeight:200, scrollTop:50, classList:{add(){},remove(){}}},
+});
+editor.setPlayingByTime(2,true);
+clearTimeout(editor._followFocusTimer);
+assert.equal(editor.listEl.scrollTop,320,'visible subtitles follow playback alongside logs');
+editor.listEl.clientHeight = 0;
+editor.listEl.scrollTop = 50;
+editor.setPlayingByTime(2,true);
+assert.equal(editor.listEl.scrollTop,50,'zero-height list never scrolls');
+editor.listEl.clientHeight = 200;
 assert.equal(notesHidden,false);
 editor.setRolesEnabled(true);
 assert.deepEqual([...visibleBodies],['#tab-logs']);
+editor.setPlayingByTime(2,true);
+assert.equal(editor.listEl.scrollTop,50,'hidden subtitles do not scroll on the logs tab');
 assert.ok(editor._tabBtns.every(btn => !btn.disabled));
 assert.equal(notesHidden,true);
 assert.doesNotMatch(readFileSync(new URL('../editor/preview.html', import.meta.url),'utf8'),/cursor\s*:\s*none/);

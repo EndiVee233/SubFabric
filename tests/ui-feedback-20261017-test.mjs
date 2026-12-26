@@ -90,7 +90,7 @@ console.log('\n== 5. 切回字幕页立即同步播放进度 ==');
 ok(/this\._playingT = null;/.test(editor), '记录最近播放时间');
 ok(/setPlayingByTime\(t, force = false\)/.test(editor), 'setPlayingByTime 支持强制同步');
 ok(/this\._playingT = t;/.test(editor), '每次播放 tick 都更新最近时间');
-ok(/if \(this\._tab !== 'subs' \|\| !this\.listEl\.clientHeight\) return;/.test(editor),
+ok(/if \(\(!this\.dualColumns && this\._tab !== 'subs'\) \|\| !this\.listEl\.clientHeight\) return;/.test(editor),
   '字幕页隐藏时不做滚动（否则会把 scrollTop 重置到 0）');
 ok(/if \(found === this\.playingItem && !force\) return;/.test(editor),
   '非强制时仍保留原来的轻量短路');
