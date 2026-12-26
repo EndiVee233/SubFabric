@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "f06e11807182e3d9d92f553e508897e48b298813893d981400691c5484cd01e8",
+      "sha256": "0895bc9320a5d811cfe793f6cc9fcf9d8955eae76fdc957a35c041aab2e847d8",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -2317,7 +2317,7 @@
     },
     {
       "file": "editor/js/timeline.js",
-      "sha256": "66f2b1c8be6e211afe55541b47459c7edc417711db138ea621d95ee025063ec3",
+      "sha256": "3610d634048c84fc9acf0ca509322ca0ea499daf21b17f4cec7632de108f6894",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
@@ -2334,15 +2334,15 @@
           "method": "createElement"
         },
         {
-          "line": 2387,
+          "line": 2388,
           "method": "createElement"
         },
         {
-          "line": 2431,
+          "line": 2432,
           "method": "createElement"
         },
         {
-          "line": 2454,
+          "line": 2455,
           "method": "createElement"
         }
       ],

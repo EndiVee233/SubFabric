@@ -1565,7 +1565,8 @@ export class Timeline {
     if (this._blockEnterArmed && !this._blockEnterWaveWait && !this.showFilm) {
       base = this._ensureEnterBase(W, H);
       if (base) {
-        sprites = !!(this._enterSprites || this._ensureEnterSprites(W, H));
+        // 切屏时轨道底图和字幕块必须使用同一帧的尺寸，命中缓存时只校验键。
+        sprites = !!this._ensureEnterSprites(W, H);
         if (!sprites) base = null;      // 块层失败就退回普通逐帧绘制（避免重画轨道底）
       }
     }

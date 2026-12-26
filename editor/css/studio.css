@@ -8772,16 +8772,11 @@ body.sf-studio #stage-wrap {
 #app[data-layout] #timeline-panel { grid-area:6 / 1 / 7 / 4; min-height:0; }
 #app[data-layout] #vsplit { display:none; }
 #app[data-layout=dual] #editor-panel.is-dual-columns {
-  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); grid-template-rows:auto minmax(0,1fr);
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); grid-template-rows:minmax(0,1fr);
 }
-#editor-panel.is-dual-columns > #panel-tabs {
-  grid-column:1 / -1; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0; padding-inline:0;
-}
-#editor-panel.is-dual-columns #panel-tabs .ptab:disabled {
-  opacity:1; cursor:default; color:var(--text); background:transparent; pointer-events:none;
-}
+#editor-panel.is-dual-columns > #panel-tabs { display:none; }
 #editor-panel.is-dual-columns > .tab-body {
-  grid-row:2; min-width:0; min-height:0; overflow:auto; animation:none;
+  grid-row:1; min-width:0; min-height:0; overflow:auto; animation:none;
 }
 #editor-panel.is-dual-columns > #tab-subs { grid-column:1; }
 #editor-panel.is-dual-columns > #tab-settings { grid-column:2; border-inline-start:1px solid var(--line); }
@@ -8791,8 +8786,6 @@ body.sf-studio #stage-wrap {
 .sf-studio #app[data-layout=dual]:has(.is-dual-columns #set-tracks:checked) {
   grid-template-columns:repeat(3,minmax(0,1fr));
   & #editor-panel.is-dual-columns { display:contents; }
-  & #panel-tabs { grid-row:3; }
-  & #panel-tabs [data-tab=subs] { order:1; }
   & .is-dual-columns > .tab-body { background:var(--surface); }
   & #tab-settings { grid-area:4 / 1 / 5 / 2; border-inline-start:0; }
   & #tab-logs { grid-area:4 / 2 / 5 / 3; }

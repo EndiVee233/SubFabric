@@ -63,6 +63,37 @@ assert.match(read('editor/js/main.js'), /timeline\.restartBlockEntrance\?\.\(\)/
 assert.match(read('editor/js/project.js'), /setBlockEntranceWaveExpected\?\./, '打开项目时把波形预期传给时间轴');
 
 const { Timeline } = await import('./jsmod/timeline.js');
+// Switching to dual preview during entrance must update both the bitmap and crop
+// rectangles on the first frame, even when the user never scrolls.
+{
+  const oldWindow = globalThis.window, oldDocument = globalThis.document;
+  globalThis.window = { devicePixelRatio: 2 };
+  globalThis.document = { createElement: () => ({ getContext: () => ({ setTransform() {} }) }) };
+  try {
+    const timeline = Object.assign(Object.create(Timeline.prototype), {
+      _blockEnterArmed:true, _blockEnterAt:Infinity, duration:60, viewStart:0, pxPerSec:40,
+      ctx:{drawImage() {}}, reRecogQueued:[], _followPlayback() {}, _ensureEnterBase:()=>({}),
+      _drawBlockBackdrop() {}, _drawPlayhead() {}, _drawEnterSprites() {},
+      _drawLanes(ctx, width, time, options) { options.collect.push(this._size.h); },
+    });
+    timeline._size = { w:1200, h:120 };
+    timeline.draw(0,false);
+    const first = timeline._enterSprites;
+    timeline.draw(0,false);
+    assert.equal(timeline._enterSprites, first, 'unchanged entrance reuses the layer');
+    timeline._size = { w:1000, h:480 };
+    timeline.draw(0,false);
+    assert.equal(timeline._enterSprites.height,960,'resize refreshes the block layer without scrolling');
+    assert.deepEqual(timeline._enterRects,[480]);
+    timeline.pxPerSec = 50;
+    const resized = timeline._enterSprites;
+    timeline.draw(0,false);
+    assert.notEqual(timeline._enterSprites,resized,'zoom invalidates the entrance layer');
+  } finally {
+    if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
+    if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
+  }
+}
 const progress = (state, rank) => Timeline.prototype._blockEnterProgress.call(state, rank);
 const base = () => ({ _blockEnterArmed: true, _blockEnterAt: 1000, _blockEnterNow: 1000 });
 assert.equal(progress(base(), 0), 0, '面板刚结束时第一块还未出现');
