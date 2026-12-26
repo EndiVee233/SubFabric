@@ -8771,6 +8771,22 @@ body.sf-studio #stage-wrap {
 #app[data-layout] #hsplit { grid-area:5 / 1 / 6 / 4; }
 #app[data-layout] #timeline-panel { grid-area:6 / 1 / 7 / 4; min-height:0; }
 #app[data-layout] #vsplit { display:none; }
+#app[data-layout=dual] #editor-panel.is-dual-columns {
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); grid-template-rows:auto minmax(0,1fr);
+}
+#editor-panel.is-dual-columns > #panel-tabs {
+  grid-column:1 / -1; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0; padding-inline:0;
+}
+#editor-panel.is-dual-columns #panel-tabs .ptab:disabled {
+  opacity:1; cursor:default; color:var(--text); background:transparent; pointer-events:none;
+}
+#editor-panel.is-dual-columns > .tab-body {
+  grid-row:2; min-width:0; min-height:0; overflow:auto; animation:none;
+}
+#editor-panel.is-dual-columns > #tab-subs { grid-column:1; }
+#editor-panel.is-dual-columns > #tab-settings { grid-column:2; border-inline-start:1px solid var(--line); }
+#editor-panel.is-dual-columns > #tab-settings > .tab-head { display:none; }
+#editor-panel.is-dual-columns > #tab-logs { grid-column:3; border-inline-start:1px solid var(--line); }
 #app[data-layout] #editor-panel.is-split-roles { display:contents; }
 #app[data-layout] #editor-panel.is-split-roles > #panel-tabs { grid-area:3 / 3 / 4 / 4; overflow-x:auto; }
 #app[data-layout] #editor-panel.is-split-roles > :is(#tab-subs,#tab-settings,#tab-logs) { grid-area:4 / 3 / 7 / 4; }

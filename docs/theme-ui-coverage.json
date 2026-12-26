@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "fdbe803f08dc0f7897451d0bc5101244dba7c24e2459702d8cc92ebf8580164c",
+      "sha256": "2c08a0a19b430cca4f7f00e9ac747cc9b3ce93b4de8d2626a44e2f51de684928",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -718,7 +718,7 @@
     },
     {
       "file": "editor/js/editor.js",
-      "sha256": "22b783122f3fd8e6c54f271ca1c81d2753c724b7419700708e144e4ef9c6ecee",
+      "sha256": "cb5ed642b3799d5c7107189423e0bdc632bb24cf48ace4e65eb0137cc599d14a",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
@@ -727,59 +727,59 @@
           "method": "innerHTML"
         },
         {
-          "line": 649,
+          "line": 665,
           "method": "innerHTML"
         },
         {
-          "line": 652,
+          "line": 668,
           "method": "insertAdjacentHTML"
         },
         {
-          "line": 724,
+          "line": 740,
           "method": "innerHTML"
         },
         {
-          "line": 808,
+          "line": 824,
           "method": "innerHTML"
         },
         {
-          "line": 848,
+          "line": 864,
           "method": "innerHTML"
         },
         {
-          "line": 860,
+          "line": 876,
           "method": "innerHTML"
         },
         {
-          "line": 894,
+          "line": 910,
           "method": "innerHTML"
         },
         {
-          "line": 1218,
+          "line": 1234,
           "method": "createElement"
         },
         {
-          "line": 1221,
+          "line": 1237,
           "method": "innerHTML"
         },
         {
-          "line": 1329,
+          "line": 1345,
           "method": "innerHTML"
         },
         {
-          "line": 1417,
+          "line": 1433,
           "method": "innerHTML"
         },
         {
-          "line": 1436,
+          "line": 1452,
           "method": "innerHTML"
         },
         {
-          "line": 1586,
+          "line": 1602,
           "method": "createElement"
         },
         {
-          "line": 1593,
+          "line": 1609,
           "method": "innerHTML"
         }
       ],

@@ -425,6 +425,25 @@ export class EditorPanel {
     return !!(this.dualWorkspace && this.workspaceSplit && this._rolesEnabled);
   }
 
+  get dualColumns() {
+    return !!(this.dualWorkspace && this.workspaceSplit && !this._rolesEnabled);
+  }
+
+  _syncTabVisibility() {
+    if (!this.panelEl) return;
+    const columns = this.dualColumns;
+    const entering = columns && !this.panelEl.classList.contains('is-dual-columns');
+    this.panelEl.classList.toggle('is-dual-columns', columns);
+    for (const btn of this._tabBtns) {
+      const key = btn.dataset.tab;
+      const visible = columns ? ['subs', 'settings', 'logs'].includes(key) : key === this._tab;
+      this.panelEl.querySelector('#tab-' + key)?.classList.toggle('active', visible);
+      btn.classList.toggle('active', !columns && visible);
+      btn.disabled = columns;
+    }
+    if (entering) window.__onLogsTabShown?.();
+  }
+
   setRolesEnabled(on) {
     this._rolesEnabled = !!on;
     const btn = this._tabBtns.find(b => b.dataset.tab === 'roles');
@@ -436,6 +455,7 @@ export class EditorPanel {
     this._applySplit();
     if (this._splitRoles) this._renderSplitRoles();
     if ((!on || this.dualSidebar) && this._tab === 'roles') this.showTab('subs');
+    else this._syncTabVisibility();
   }
 
   /** 同步「字幕 + 角色」并排的 DOM 状态（面板 grid 布局 + 按钮 aria/高亮）。 */
@@ -609,11 +629,7 @@ export class EditorPanel {
       if (!instantReveal || el !== targetBody) el.classList.remove('is-instant-reveal');
     }
     if (instantReveal && targetBody) targetBody.classList.add('is-instant-reveal');
-    for (const [k, id] of Object.entries(bodies)) {
-      const el = document.getElementById(id);
-      if (el) el.classList.toggle('active', k === name);
-    }
-    for (const btn of this._tabBtns) btn.classList.toggle('active', btn.dataset.tab === name);
+    this._syncTabVisibility();
     if (this.onTabChange) this.onTabChange(name);      // 离开角色栏 → 主逻辑会清掉没用过的新角色
     if (name === 'subs') {
       this._render();
@@ -1514,7 +1530,7 @@ export class EditorPanel {
     this._syncActiveRole();
     /* 字幕页隐藏时列表高度为 0：这里如果继续走滚动逻辑，会把 scrollTop 重置成 0，
      * 切回来就停在稿子开头。隐藏期间只记录 playingItem，位置留给 showTab → syncPlaying。 */
-    if (this._tab !== 'subs' || !this.listEl.clientHeight) return;
+    if ((!this.dualColumns && this._tab !== 'subs') || !this.listEl.clientHeight) return;
     // 轻量高亮: 只切 class
     const pe = this._cardElAt(prevPlaying ? this.filtered.indexOf(prevPlaying) : -1);
     if (pe) pe.classList.remove('playing');

@@ -18,6 +18,7 @@ editor._applySplit();
 assert.equal(editor._splitRoles,true,'logs keep left roles and notes');
 editor.setRolesEnabled(false);
 assert.equal(notesHidden,false);
+assert.equal(editor.dualColumns,true);
 assert.equal(editor._splitRoles,false);
 editor.setRolesEnabled(true);
 assert.equal(editor._splitRoles,true);
@@ -25,6 +26,27 @@ editor.setWorkspaceSplit(true, false);
 assert.equal(editor._splitRoles,false, 'exit dual to portrait without resizing');
 assert.equal(rolesTab.hidden,false);
 assert.equal(notesHidden,false);
+assert.equal(editor.dualColumns,false);
+editor.setRolesEnabled(false);
+assert.equal(editor.dualColumns,false, 'portrait keeps tab navigation');
+editor.setWorkspaceSplit(false, true);
+assert.equal(editor.dualColumns,false, 'narrow fallback keeps tab navigation');
+const visibleBodies = new Set();
+editor._tabBtns = ['subs','roles','settings','logs'].map(tab => ({dataset:{tab},classList:{toggle(){}}}));
+editor.panelEl = {
+  classList:{toggle(){}, contains(){ return true; }},
+  querySelector(id) {
+    return { classList:{ toggle(_,on){ if (on) visibleBodies.add(id); else visibleBodies.delete(id); } } };
+  },
+};
+editor.setWorkspaceSplit(true,true);
+assert.deepEqual([...visibleBodies],['#tab-subs','#tab-settings','#tab-logs']);
+assert.ok(editor._tabBtns.every(btn => btn.disabled));
+assert.equal(notesHidden,false);
+editor.setRolesEnabled(true);
+assert.deepEqual([...visibleBodies],['#tab-logs']);
+assert.ok(editor._tabBtns.every(btn => !btn.disabled));
+assert.equal(notesHidden,true);
 assert.doesNotMatch(readFileSync(new URL('../editor/preview.html', import.meta.url),'utf8'),/cursor\s*:\s*none/);
 import { initDisplayLayout, timelineLimit } from '../editor/js/display-layout.js';
 
