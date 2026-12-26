@@ -843,6 +843,7 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
       if (l != null) text = l;
     }
 
+    if (paired?.breaks?.size) text = insertOverlapBreaks(text, paired.breaks);
     if (paired?.pos) text = paired.pos + text;
     if (paired?.fontSize) text = '{sfSize1}{\\fs' + paired.fontSize + '}' + text;
     if (text === rawText) { outputLines[i] = line; continue; }   // 原样保留，不做任何重写
@@ -861,6 +862,70 @@ export function applyPostProcess(assText, config, styleTargets, overlapWords) {
 // Animated glow disables libass collisions. Give each simultaneous bilingual
 // pair one stable lane for its lifetime, reusing lanes only after both lines end.
 const COMPACT_OVERLAP_SCALE = 0.8;
+
+// Plan breaks in visible text so karaoke, color and glow tags never count as glyphs.
+// Explicit ASS breaks remain authored content. Only generated breaks are reversible.
+function overlapLayout(ev, style, size, playResX) {
+  const limit = playResX * .92;
+  const scale = (+style.scalex || 100) / 100;
+  const plain = ev.text.replace(/\{[^{}]*\}/g, '');
+  const breaks = new Set();
+  const wordEnds = [];
+  let total = 0, width = 0, lines = 1, space = -1, afterSpace = 0;
+  for (const { 0: c, index } of plain.matchAll(/\\[Nnh]|./gu)) {
+    if (c === '\\N' || c === '\\n') {
+      lines++; width = 0; space = -1;
+      continue;
+    }
+    const blank = /\s/.test(c);
+    const em = blank || c === '\\h' ? .3 : /[^\x00-\x7f]/.test(c) ? 1
+      : /[ilI.,'!]/.test(c) ? .31 : /[mwMW]/.test(c) ? .88 : .55;
+    const advance = (size * em + (+style.spacing || 0)) * scale;
+    if (!blank && width > 0 && width + advance > limit) {
+      // Prefer the last word boundary. Fall back to a character for unbroken runs.
+      if (space >= 0 && width - afterSpace + advance <= limit) {
+        breaks.add(space);
+        width -= afterSpace;
+      } else {
+        breaks.add(index);
+        width = 0;
+      }
+      space = -1;
+      lines++;
+    }
+    width += advance;
+    total += advance;
+    if (blank) {
+      space = index + c.length;
+      afterSpace = width;
+      wordEnds.push({ index: space, width: total });
+    }
+  }
+  // Balance a two-line sentence so a short tail doesn't occupy a whole line.
+  if (lines === 2 && breaks.size === 1) {
+    let best = Infinity;
+    for (const end of wordEnds) {
+      const longest = Math.max(end.width, total - end.width);
+      if (longest <= limit && longest < best) {
+        best = longest;
+        breaks.clear();
+        breaks.add(end.index);
+      }
+    }
+  }
+  const height = lines * Math.ceil(size * (+style.scaley || 100) / 100 + 2 * (+style.outline || 0));
+  return { height, breaks };
+}
+
+function insertOverlapBreaks(text, breaks) {
+  let index = 0;
+  return text.replace(/\{[^{}]*\}|./gu, c => {
+    if (c.startsWith('{') && c.length > 1) return c;
+    const wrap = breaks.has(index);
+    index += c.length;
+    return wrap ? '{sfWrap1}\\N' + c : c;
+  });
+}
 
 function placeOverlap(map, doc, group, positions, compact, active, wordFollowRole, zhBelow) {
   if (!active && !compact) {
@@ -914,43 +979,36 @@ function placeOverlap(map, doc, group, positions, compact, active, wordFollowRol
       lane = { height: 0, longest: 0, pairs: [] };
       lanes.push(lane);
     }
-    const height = (ev, s) => Math.ceil((fontSizes.get(ev) ?? +s.fontsize) * (+s.scaley || 100) / 100 + 2 * (+s.outline || 0));
-    const eh = height(e, es), zhHeight = height(z, zs);
+    const enLayout = overlapLayout(e, es, fontSizes.get(e) ?? +es.fontsize, doc.playResX);
+    const zhLayout = overlapLayout(z, zs, fontSizes.get(z) ?? +zs.fontsize, doc.playResX);
+    const eh = enLayout.height, zhHeight = zhLayout.height;
     if (!(eh > 0 && zhHeight > 0)) return;
     lane.height = Math.max(lane.height, eh + zhHeight);
     lane.end = Math.max(z.end, e.end);
     lane.longest = Math.max(lane.longest, lane.end - start);
-    lane.pairs.push({ z, e, zs, es, eh, zhHeight });
+    lane.pairs.push({ z, e, zs, es, enLayout, zhLayout });
   }
   let offset = 0;
   // Keep a long-running sentence at the anchor while shorter interjections change.
   for (const lane of lanes.sort((a, b) => b.longest - a.longest)) {
-    for (const { z, e, zs, es, eh, zhHeight } of lane.pairs) {
+    for (const { z, e, zs, es, enLayout, zhLayout } of lane.pairs) {
+      const eh = enLayout.height, zhHeight = zhLayout.height;
       const top = +es.alignment === 8;
       const baseMarginV = zhBelow ? (+zs.marginv || +es.marginv || 0) : (+es.marginv || 0);
       const edge = baseMarginV + offset;
-      const place = (ev, style, y, color) => {
-        // Keep long lines in their allotted band. Latin widths are estimated in em.
-        let width = 0;
-        for (const c of ev.text.replace(/\{[^}]*\}/g, '')) {
-          width += /[^\x00-\x7f]/.test(c) ? 1 : /[ ilI.,'!]/.test(c) ? 0.31 : /[mwMW]/.test(c) ? 0.88 : 0.55;
-        }
-        // Reduce the font uniformly only when the line exceeds its safe width.
-        // Preserve the style's original ScaleX/ScaleY ratio and the compact size cap.
-        const compactSize = fontSizes.get(ev);
-        const maxSize = Math.floor(doc.playResX * 92 / (width * (+style.scalex || 100)));
-        const fontSize = maxSize < (compactSize ?? +style.fontsize) ? Math.max(1, maxSize) : compactSize;
+      const place = (ev, layout, y, color) => {
+        const fontSize = fontSizes.get(ev);
         const pos = '{sfPos1}{\\pos(' + Math.round(doc.playResX / 2) + ',' + y + ')\\q2}';
-        map.set(positions.get(ev), { color, pos, fontSize });
+        map.set(positions.get(ev), { color, pos, fontSize, breaks: layout.breaks });
       };
       if (zhBelow) {
         // 中文在下、英文在上（en-top）
-        place(z, zs, top ? edge + eh : doc.playResY - edge);
-        place(e, es, top ? edge : doc.playResY - edge - zhHeight, leadingRoleColor(z.text));
+        place(z, zhLayout, top ? edge + eh : doc.playResY - edge);
+        place(e, enLayout, top ? edge : doc.playResY - edge - zhHeight, leadingRoleColor(z.text));
       } else {
         // 中文在上、英文在下（zh-top）
-        place(z, zs, top ? edge : doc.playResY - edge - eh);
-        place(e, es, top ? edge + zhHeight : doc.playResY - edge, leadingRoleColor(z.text));
+        place(z, zhLayout, top ? edge : doc.playResY - edge - eh);
+        place(e, enLayout, top ? edge + zhHeight : doc.playResY - edge, leadingRoleColor(z.text));
       }
     }
     offset += lane.height;
@@ -1013,6 +1071,7 @@ export function stripEffectTags(assText) {
   const restored = restoreKGroups(assText);
   if (restored == null) return assText;
   assText = restored.replace(/\{sfPos1\}\{\\pos\(\d+,-?\d+\)\\q2(?:\\fscx\d+)?\}/g, '')
+    .replace(/\{sfWrap1\}\\N/g, '')
     .replace(/\{sfSize1\}\{\\fs\d+\}/g, '')
     .replace(/\{sfGlow1\}\{[^{}]*\}/g, '');
   const clean = assText.replace(/\{([^{}]*)\}/g, (m, inner) => {
