@@ -19,6 +19,11 @@ if (globalThis.location?.pathname === previewPath && /^#[a-f0-9-]{36}$/.test(loc
   window.addEventListener('pagehide', () => { bus.postMessage('closed'); bus.close(); });
 }
 
+// 剩余高度包括人物区和时间轴。向下取整，避免小数缩放时切掉人物卡底边。
+export function timelineLimit(available, roleHeight, tabs) {
+  return Math.max(132, Math.floor(available - Math.max(roleHeight, tabs)));
+}
+
 function compose(ctx, video) {
   const {width, height} = ctx.canvas;
   ctx.fillStyle = 'black';

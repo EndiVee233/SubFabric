@@ -25,7 +25,7 @@ import { analyzeDamage, planRepair as planWordRepair, repairSummary } from '../r
 // 逐词 ASS 里一句英文是"每词一条 Dialogue"，一条当一行会把它拆成上千行
 // （用户实测：226 句的稿件被读成「区间内 43 行」、逐词高亮全丢）。
 import { groupAssRows } from '../ass-group.js';
-import { initDisplayLayout } from './display-layout.js';
+import { initDisplayLayout, timelineLimit } from './display-layout.js';
 import { AssPlayer } from './assplayer.js';
 import { loadPostProcessConfig, savePostProcessConfig, prepareAssPresentation, stripEffectTagsSafe, cloneConfig } from './postprocess.js';
 import { initEffectSchemes } from './effect-schemes.js';
@@ -303,7 +303,7 @@ function bindSplit(el, onMove, onEnd) {
     e.preventDefault();
     const app = document.getElementById('app');
     const cs = getComputedStyle(app);
-    const startTl = parseFloat(cs.getPropertyValue('--tl-h')) || 232;
+    const startTl = document.getElementById('timeline-panel').getBoundingClientRect().height || 232;
     const startPw = parseFloat(cs.getPropertyValue('--panel-w')) || 400;
     const x0 = e.clientX, y0 = e.clientY;
     /* 拖拽起点的画面几何：拖动过程中逐步测量会把“吸附点”带着走，所以一次定死。 */
@@ -8984,32 +8984,58 @@ if (ACC) {
 const TLH_KEY = 'ss-tl-h';
 /* 面板高度的合理区间:
  *   下限 132px —— 刻度(20) + 波形(>=24) + 字幕块(>=24) + 胶片/间距, 再矮波形与块都展不开;
- *   上限取屏幕高的 45% 且不超过 420px —— 太高则字幕块被拉得很高而内容仍只占两行,
- *   块内大片留白、逐词标记离中文行太远(反之则视频区被压得没法看)。
- * 上限用 min() 而不是固定值: 小屏上 420 可能正好, 大屏上又太占地方。 */
+ *   横屏保留原有上限。双屏和竖屏只给人物标题、内边距及一行卡片留位。 */
 const TLH_MIN = 132;
-const TLH_MAX = () => Math.max(TLH_MIN, Math.min(420, Math.round(window.innerHeight * 0.45)));
+const tlApp = document.getElementById('app');
+const tlKey = () => tlApp.dataset.layout ? TLH_KEY + '-' + tlApp.dataset.layout : TLH_KEY;
+const tlRoleList = document.getElementById('role-list');
+let reservedRoleHeight = 96;
+function TLH_MAX() {
+  if (!tlApp.dataset.layout) return Math.max(TLH_MIN, Math.min(420, Math.round(window.innerHeight * 0.45)));
+  const height = id => document.getElementById(id).getBoundingClientRect().height;
+  const padding = el => {
+    const css = getComputedStyle(el);
+    return parseFloat(css.paddingTop) + parseFloat(css.paddingBottom);
+  };
+  const available = tlApp.clientHeight - padding(tlApp) - height('toolbar') - height('stage-wrap') - height('hsplit');
+  const card = tlRoleList.querySelector('.role-card:not(.role-add)') || tlRoleList.firstElementChild;
+  if (card?.offsetHeight && document.getElementById('editor-panel').classList.contains('is-split-roles')) {
+    reservedRoleHeight = height('split-pane-head') + padding(tlRoleList) + Math.ceil(parseFloat(getComputedStyle(card).height));
+  }
+  return timelineLimit(available, reservedRoleHeight, height('panel-tabs'));
+}
 const setTlh = document.getElementById('set-tlh');
 const setTlhVal = document.getElementById('set-tlh-val');
 function setTlHeight(px, save) {
   const app = document.getElementById('app');
-  const h = Math.round(Math.max(TLH_MIN, Math.min(TLH_MAX(), px)));
+  const max = TLH_MAX();
+  const h = Math.round(Math.max(TLH_MIN, Math.min(max, px)));
   app.style.setProperty('--tl-h', h + 'px');
   if (setTlh) {
     setTlh.min = String(TLH_MIN);
-    setTlh.max = String(TLH_MAX());
+    setTlh.max = String(max);
     setTlh.value = h;
   }
   if (setTlhVal) setTlhVal.textContent = h + ' px';
-  if (save) localStorage.setItem(TLH_KEY, String(h));
+  if (save) localStorage.setItem(tlKey(), tlApp.dataset.layout && h === max ? 'max' : String(h));
   overlay.fitToVideo();
 }
 if (setTlh) setTlh.addEventListener('input', () => setTlHeight(parseFloat(setTlh.value) || 232, true));
 function applyTlHeight() {
-  const v = parseFloat(localStorage.getItem(TLH_KEY));
-  const cur = parseFloat(getComputedStyle(document.getElementById('app')).getPropertyValue('--tl-h')) || 232;
-  setTlHeight(isFinite(v) && v > 0 ? v : cur, false);
+  const saved = localStorage.getItem(tlKey()) ?? localStorage.getItem(TLH_KEY);
+  setTlHeight(saved === 'max' ? Infinity : (parseFloat(saved) || 232), false);
 }
+// 切布局、主题或角色页时重新测量。仅拖动/滑块写入偏好，窗口缩小不能覆盖原高度。
+let tlFrame;
+function scheduleTimelineFit() {
+  cancelAnimationFrame(tlFrame);
+  tlFrame = requestAnimationFrame(applyTlHeight);
+}
+const tlSizer = new ResizeObserver(scheduleTimelineFit);
+for (const id of ['app','stage-wrap','split-pane-head','panel-tabs']) tlSizer.observe(document.getElementById(id));
+new MutationObserver(scheduleTimelineFit).observe(tlApp, {attributes:true, attributeFilter:['data-layout']});
+new MutationObserver(scheduleTimelineFit).observe(tlRoleList, {childList:true, attributes:true, attributeFilter:['hidden']});
+new MutationObserver(scheduleTimelineFit).observe(document.body, {attributes:true, attributeFilter:['data-design']});
 /** 右侧字幕面板宽度：恢复上次拖 #vsplit 记住的值（刷新/重开编辑器后沿用） */
 function applyPanelWidth() {
   const v = parseFloat(localStorage.getItem(PANEL_W_KEY));

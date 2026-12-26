@@ -1,6 +1,11 @@
 // No desktop, user profile or project required. Drive the real renderer with a slow receiver.
 import assert from 'node:assert/strict';
-import { initDisplayLayout } from '../editor/js/display-layout.js';
+import { initDisplayLayout, timelineLimit } from '../editor/js/display-layout.js';
+
+assert.equal(timelineLimit(802, 86, 40), 716, 'dual screen can exceed 420px');
+assert.equal(timelineLimit(606.5, 90.25, 40), 516, 'leave the entire first row visible');
+assert.equal(timelineLimit(420, 84, 96), 324, 'reserve a taller tab strip');
+assert.equal(timelineLimit(190, 92, 40), 132, 'preserve the timeline minimum');
 
 const app = {dataset:{}, style:{setProperty(){}}};
 const menu = {setAttribute(){}, add(){}, replaceChildren(){}};
