@@ -32,7 +32,7 @@ import { loadPostProcessConfig, savePostProcessConfig, prepareAssPresentation, s
 import { initEffectSchemes } from './effect-schemes.js';
 // 字幕样式预设库：命名保存 / 导入 / 导出（样式 + 后处理特效，纯逻辑见 tests/style-preset-test.mjs）
 import {
-  makeStylePreset, presetSummary, parsePresetFile, serializePresetFile, loadPresetLibrary, savePresetLibrary,
+  schemeKBase, makeStylePreset, presetSummary, parsePresetFile, serializePresetFile, loadPresetLibrary, savePresetLibrary,
   uniquePresetName, upsertPreset, removePresetById, renamePresetById, newPresetId, cleanPresetName
 } from './style-preset.js';
 import { Timeline } from './timeline.js';
@@ -2306,7 +2306,17 @@ function setAss(text, name, options = {}) {
   // 双轨分析: 干净整句(编辑/列表/时间轴) + 词级映射; 原始逐词文档保留给视频渲染
   state.kar = analyzeKaraoke(state.assDoc);
   // 旧版曾把角色色写进英文 \2c；有未唱色元数据时，载入即统一回真正未唱色。
-  const savedKBase = state.assDoc.getScriptInfoComment(ASS_K_BASE_META);
+  let savedKBase = state.assDoc.getScriptInfoComment(ASS_K_BASE_META);
+  // 已经切换过方案的稿件可能把同色写入元数据和每句 \2c。只修带方案的逐词稿。
+  if (state.kar.wordStyle && state.assDoc.getScriptInfoComment('SubFabricSubtitleScheme')
+      && state.kar.sentences.some(s => s.karStyle === 'k' && s.style === state.kar.wordStyle)) {
+    const primary = state.assDoc.getStyle(state.kar.wordStyle)?.primarycolour;
+    const base = schemeKBase(savedKBase, savedWordColor, primary, state.postProcessConfig?.wordColorFollowRole);
+    if (base !== savedKBase) {
+      savedKBase = base;
+      state.assDoc.setScriptInfoComment(ASS_K_BASE_META, base);
+    }
+  }
   if (/^#[0-9a-f]{6}$/i.test(savedKBase)) {
     normalizeKaraokeBaseColor(state.assDoc, state.kar.sentences, savedKBase);
   }

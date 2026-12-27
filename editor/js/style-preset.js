@@ -25,7 +25,7 @@
  */
 
 import { ASS_STYLE_PRESET_KIND } from './ass.js';
-import { cloneConfig, DEFAULT_POSTPROCESS_CONFIG } from './postprocess.js';
+import { assBgrToHex, cloneConfig, DEFAULT_POSTPROCESS_CONFIG } from './postprocess.js';
 
 export const STYLE_PRESET_KIND = 'subfabric.subtitle-style-preset';
 export const STYLE_PRESET_BUNDLE_KIND = 'subfabric.subtitle-style-presets';
@@ -56,6 +56,14 @@ function styleField(track, key) {
   if (!track || !Array.isArray(track.format) || !Array.isArray(track.values)) return '';
   const i = track.format.findIndex(f => String(f).toLowerCase() === key);
   return i === -1 ? '' : String(track.values[i] == null ? '' : track.values[i]).trim();
+}
+
+// 旧方案可能同时保存白色高亮和白色未唱色，令重叠 k 行失去明暗区分。
+// 只在同色时借用普通英文底色，保留独立配色和跟随角色的后备色。
+export function schemeKBase(kBase, wordColor, primary, followRole) {
+  if (followRole || !HEX.test(kBase) || kBase.toLowerCase() !== String(wordColor).toLowerCase()) return kBase;
+  const match = /^&H(?:[\da-f]{2})?([\da-f]{6})&?$/i.exec(String(primary || '').trim());
+  return match ? assBgrToHex(match[1]) : kBase;
 }
 
 /** 样式部分的校验（与 ass.js parseAssStylePreset 同一口径，但不抛异常） */
@@ -95,7 +103,11 @@ export function makeStylePreset(src = {}) {
     updatedAt: src.updatedAt || now,
     fx: cloneConfig(src.fx || DEFAULT_POSTPROCESS_CONFIG),
   };
-  if (src.style) preset.style = src.style;
+  if (src.style) {
+    const style = src.style;
+    const base = schemeKBase(style.kBase, style.wordColor, styleField(style.tracks?.en, 'primarycolour'), preset.fx.wordColorFollowRole);
+    preset.style = base === style.kBase ? style : { ...style, kBase: base };
+  }
   if (src.order === 'zh-top' || src.order === 'en-top') preset.order = src.order;
   const scale = Number(src.overlayFontScale);
   if (Number.isFinite(scale) && scale > 0) preset.overlayFontScale = clamp(Math.round(scale * 100) / 100, 0.6, 1.8);

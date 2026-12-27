@@ -52,6 +52,26 @@ const META = { wordColor: '#ffcc00', kBase: '#ffffff', kSweep: true };
 const doc = new AssDoc(assText());
 const stylePart = assStylePresetOf(doc, TARGETS, META);
 
+// 旧方案把默认白色同时存成已唱和未唱，普通英文底色仍为灰色。
+{
+  const style = structuredClone(stylePart);
+  const en = style.tracks.en;
+  const primary = en.format.findIndex(k => k.toLowerCase() === 'primarycolour');
+  en.values[primary] = '&H009B9B9B';
+  style.wordColor = '#FFFFFF';
+  style.kBase = '#ffffff';
+  const saved = makeStylePreset({ style });
+  check('方案同色时恢复英文底色，不修改输入', saved.style.kBase === '#9b9b9b' && style.kBase === '#ffffff');
+  const reload = normalizeStylePreset({ ...saved, style }).preset;
+  check('旧方案重读也能恢复未唱色', reload.style.kBase === '#9b9b9b');
+  en.values[primary] = '&H80123456&';
+  check('忽略透明度并按 BGR 解码', makeStylePreset({ style }).style.kBase === '#563412');
+  check('跟随角色允许同色后备', makeStylePreset({ style, fx: { wordColorFollowRole: true } }).style.kBase === '#ffffff');
+  check('独立未唱色保留', makeStylePreset({ style: { ...style, kBase: '#abc123' } }).style.kBase === '#abc123');
+  en.values[primary] = 'invalid';
+  check('无效底色不猜色', makeStylePreset({ style }).style.kBase === '#ffffff');
+}
+
 /** 与 main.js 里 state.postProcessConfig 同形的一份配置 */
 function fxConfig() {
   return {
