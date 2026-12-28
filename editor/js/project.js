@@ -4920,7 +4920,7 @@ async function renderAsrModels(providedStatus = null) {
       closeDrawer();
     }
     list.hidden = !savedSchemes.length && !drawer.hidden && !drawer.inert;
-    if (drawer?.parentElement === list) list.after(drawer);
+    // 编辑时 CSS 隐藏整个列表，表单必须始终留在列表外。
     list.innerHTML = savedSchemes.length ? savedSchemes.map(item => `<div class="st-scheme${item.id === activeSchemeId ? ' cur' : ''}" data-scheme="${esc(item.id)}">
       <button type="button" class="sf-scheme-open" data-id="${esc(item.id)}" aria-expanded="${!drawer.hidden && editingSchemeId === item.id}" aria-controls="st-scheme-drawer">
         <span class="st-scheme-name">${esc(item.name)}${item.id === activeSchemeId ? '<span class="st-tag-cur">当前使用</span>' : ''}</span>
@@ -4960,10 +4960,6 @@ async function renderAsrModels(providedStatus = null) {
         finally { schemeSaving = false; button.disabled = false; }
       });
     }));
-    if (editingSchemeId && !drawer.hidden) {
-      const card = [...list.querySelectorAll('[data-scheme]')].find(card => card.dataset.scheme === editingSchemeId);
-      if (card) card.after(drawer);
-    }
   }
   function editSavedScheme(item) {
     editingSchemeId = item?.id || ''; schemeKeyClear = false;
@@ -4981,7 +4977,6 @@ async function renderAsrModels(providedStatus = null) {
     $('#st-drawer-msg').textContent = ''; $('#st-msg').textContent = '';
     glLoad(item?.glossary || '', item?.glossaryLang || '简体');
     resetModelDiscovery();
-    schemeEls.list.after(schemeEls.drawer);
     openDrawer(item?.name || '添加方案', item?.id === activeSchemeId);
     renderSavedSchemes();
     // The drawer is still expanding. Focusing with scroll would clip its heading.

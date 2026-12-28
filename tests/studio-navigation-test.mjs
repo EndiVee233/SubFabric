@@ -779,6 +779,7 @@ assert.equal($('st-key').value,'','successful save removes plaintext from DOM');
 assert.ok(schemes[0].glossary.includes('hello=你好')); assert.equal($('st-scheme-drawer').inert,true);
 assert.equal($('st-scheme-list').querySelectorAll('.st-scheme').length,1);
 $('st-scheme-list').querySelector('.sf-scheme-open').click(); await settle();
+assert.equal($('st-scheme-drawer').parentElement, $('st-scheme-list').parentElement, 'saved scheme editor stays outside the hidden list');
 assert.equal($('st-scheme-name').value,'First scheme'); assert.equal($('gl-rows').querySelector('.gl-dst').value,'你好','saved glossary restores');
 $('st-model').value='discarded-model'; await click('st-drawer-cancel'); await runTimer(320);
 assert.equal(schemes[0].model,'first-model','cancel does not mutate saved scheme');

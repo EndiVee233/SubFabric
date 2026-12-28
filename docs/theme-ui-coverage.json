@@ -1440,7 +1440,7 @@
     },
     {
       "file": "editor/js/project.js",
-      "sha256": "722cebb73b45360c07a81f6b57ea0ab684046448a9fb9de0b15c07b619e6cc70",
+      "sha256": "451dec90c5433523d298c32e354f9578e36c6a5081d177dd48db9ae55a8ae79e",
       "ids": [],
       "dynamicIds": [
         "${esc(a.id)}",
@@ -1757,39 +1757,43 @@
           "method": "innerHTML"
         },
         {
-          "line": 5045,
+          "line": 5040,
           "method": "innerHTML"
         },
         {
-          "line": 5046,
+          "line": 5041,
           "method": "innerHTML"
         },
         {
-          "line": 5061,
+          "line": 5056,
           "method": "innerHTML"
         },
         {
-          "line": 5155,
+          "line": 5150,
           "method": "createElement"
         },
         {
-          "line": 5427,
+          "line": 5422,
           "method": "innerHTML"
         },
         {
-          "line": 5429,
+          "line": 5424,
           "method": "createElement"
         },
         {
-          "line": 5431,
+          "line": 5426,
           "method": "innerHTML"
         },
         {
-          "line": 5990,
+          "line": 5985,
           "method": "innerHTML"
         },
         {
-          "line": 5994,
+          "line": 5989,
+          "method": "innerHTML"
+        },
+        {
+          "line": 6007,
           "method": "innerHTML"
         },
         {
@@ -1797,35 +1801,31 @@
           "method": "innerHTML"
         },
         {
-          "line": 6017,
+          "line": 6063,
           "method": "innerHTML"
         },
         {
-          "line": 6068,
-          "method": "innerHTML"
-        },
-        {
-          "line": 6278,
+          "line": 6273,
           "method": "createElement"
         },
         {
-          "line": 6923,
+          "line": 6918,
           "method": "innerHTML"
         },
         {
-          "line": 7064,
+          "line": 7059,
           "method": "innerHTML"
         },
         {
-          "line": 7064,
+          "line": 7059,
           "method": "innerHTML"
         },
         {
-          "line": 7361,
+          "line": 7356,
           "method": "innerHTML"
         },
         {
-          "line": 7388,
+          "line": 7383,
           "method": "innerHTML"
         }
       ],
