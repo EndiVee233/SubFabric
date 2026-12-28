@@ -11,7 +11,13 @@ export function validateHdrPreset(schema, item) {
   if (!name || name.length > 40 || /[\p{Cc}\p{Cf}]/u.test(name))
     throw Error('请输入 1 至 40 个字符的预设名');
   const defs = Object.assign({}, ...Object.values(schema.groups));
-  const values = item.values;
+  let values = item.values;
+  // A v1 file predating compensation must still contain every original field.
+  const extra = schema.groups['B站 SDR 亮度补偿'];
+  if (extra && values && typeof values === 'object' && !Array.isArray(values) &&
+      Object.keys(extra).every(k => !Object.hasOwn(values, k))) {
+    values = { ...values, ...Object.fromEntries(Object.entries(extra).map(([k, def]) => [k, def[1]])) };
+  }
   if (!values || typeof values !== 'object' || Array.isArray(values) ||
       Object.keys(values).length !== Object.keys(defs).length) throw Error('预设参数不完整或版本不兼容');
   const result = {};
@@ -762,6 +768,18 @@ const template = /* HTML */ `<style>
       flex: 1;
       min-width: 20px;
     }
+    article > .row:first-child { flex-wrap: wrap; }
+    #modes { max-width: 100%; flex-wrap: wrap; }
+    #biliNote {
+      padding: 9px 12px;
+      background: var(--active);
+      color: var(--mint);
+      font-size: 12px;
+      border-radius: 8px;
+      line-height: 1.6;
+      margin: 8px 0;
+    }
+    #hint { white-space: normal; line-height: 1.5; }
     #state {
       max-width: 38%;
       line-height: 1.35;
@@ -906,6 +924,7 @@ const template = /* HTML */ `<style>
           <small id="state" role="status"></small>
           <div class="seg push" id="modes">
             <button>原片</button><button class="on">左右对比</button><button>SDR 映射</button><button>伪色</button>
+            <button title="基于单条游戏投稿估算，可再点左右对比查看差异">B站 SDR 模拟</button>
           </div>
         </div>
         <div id="stage">
@@ -987,6 +1006,7 @@ const template = /* HTML */ `<style>
           </dialog>
         </div>
         <div id="tabs"></div>
+        <div id="biliNote" hidden></div>
         <div id="heading" class="row">
           <h3 id="title"></h3>
           <small class="push" id="counter"></small>
@@ -1068,6 +1088,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     tab = 0,
     current = library.values(initial.preset) ? initial.preset : library.builtins[0],
     mode = 1,
+    biliView = false,
     split = 0.46;
   let at = editorVideo?.currentTime || 0,
     clip,
@@ -1159,6 +1180,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     repaint(true);
     chart();
   }
+  const simulating = () => mode === 4 || (mode === 1 && biliView);
   function repaint(force = false) {
     if (!clip) return;
     const { sw, count, start } = clip.info;
@@ -1174,7 +1196,8 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
       clip.options.peak,
       mode === 3,
       $('scope').hidden ? null : density,
-      sw
+      sw,
+      simulating()
     );
     mapped.getContext('2d').putImageData(mappedImage, 0, 0);
     if (!$('scope').hidden) {
@@ -1186,13 +1209,13 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     $('seek').value = index;
     $('needle').style.left = (index / Math.max(1, count - 1)) * 100 + '%';
     if (external?.ready && external.pq === false && !external.pending) {
-      if (mode === 3) {
+      if (mode === 3 || simulating()) {
         monitorFrame(pq, mappedImage.data, clip.options.white, clip.options.peak, false, null, sw);
         sdr.getContext('2d').putImageData(mappedImage, 0, 0);
       }
       const target = external;
       target.pending = true;
-      createImageBitmap(mode === 3 ? sdr : mapped)
+      createImageBitmap(mode === 3 || simulating() ? sdr : mapped)
         .then((bitmap) => {
           if (target === external && !target.pq) target.bus.postMessage(bitmap);
           bitmap.close();
@@ -1415,9 +1438,18 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
   screens();
   checkScreens();
 
+  function biliStatus() {
+    const sim = simulating();
+    $('biliNote').hidden = !sim && !o.biliEnabled;
+    $('biliNote').textContent = [
+      sim ? '内屏模拟基于一条游戏投稿，实际转码可能不同。' : '',
+      o.biliEnabled ? '补偿已开启 · ' + o.biliStrength + '% · 将写入 HDR 成片' : '补偿关闭 · 仅模拟预览',
+    ].filter(Boolean).join(' ');
+  }
   function compare() {
+    biliStatus();
     $('legend').hidden = mode !== 3;
-    $('right').textContent = mode === 3 ? '亮度伪色' : 'PQ → SDR';
+    $('right').textContent = mode === 3 ? '亮度伪色' : biliView ? 'B站 SDR · 估算' : 'PQ → SDR';
     repaint(true);
     $('fx').style.clipPath = 'inset(0 0 0 ' + (mode === 1 ? split * 100 : mode === 0 ? 100 : 0) + '%)';
     $('split').hidden = mode !== 1;
@@ -1450,6 +1482,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
   [...$('modes').children].forEach(
     (b, i) =>
       (b.onclick = () => {
+        if (i === 4 || i === 2) biliView = i === 4;
         mode = i;
         compare();
       })
@@ -1553,6 +1586,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
         else el.value = o[k];
         el.disabled =
           (!o.independent && ['zh', 'en', 'unsung'].includes(k)) ||
+          (k.startsWith('bili') && k !== 'biliEnabled' && !o.biliEnabled) ||
           (!o.adaptive && ['percentile', 'adapt'].includes(k));
       }
     }
@@ -1568,7 +1602,9 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
       '原始 BT.709 颜色映射到 BT.2020。建议先小幅调整饱和度。',
       '启用场景、亮区或界面保护后，正式导出会先扫描视频。静态界面通过亮度和边缘估算。',
       '英文逐词高亮锁定在 ' + o.peak + ' nit，随目标峰值变化。普通字幕亮度受峰值限制。',
+      '补偿会提亮 HDR 画面。保护峰值可柔和压缩亮部，保护字幕可保持原亮度设置。英文高亮仍锁定目标峰值。',
     ][tab];
+    biliStatus();
     chart();
     schedule();
   }
@@ -1610,7 +1646,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     $('fields').closest('aside').scrollTop = 0;
     sync();
   }
-  for (let [i, label] of ['亮度', '对比度', '色彩', '场景', '字幕'].entries()) {
+  for (let [i, label] of ['亮度', '对比度', '色彩', '场景', '字幕', 'B站'].entries()) {
     let b = document.createElement('button');
     b.textContent = label;
     b.onclick = () => {

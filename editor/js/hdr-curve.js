@@ -12,6 +12,22 @@ function rec2020(r, g, b) {
 }
 const luma = ([r, g, b]) => 0.2627 * r + 0.678 * g + 0.0593 * b;
 
+// Invert the observed 0.76 midtone signal ratio in display-linear light.
+// Interpolate in log light so that even extreme zone settings stay monotone.
+export function compensateBili(nits, o) {
+  if (!o.biliEnabled || !o.biliStrength || nits <= o.black || nits >= o.peak) return nits;
+  const x = nits - o.black;
+  const zone = x < 38
+    ? o.biliDark + (o.biliMid - o.biliDark) * clip(Math.log(x / 2) / Math.log(38 / 2))
+    : o.biliMid + (o.biliBright - o.biliMid) * clip(Math.log(x / 38) / Math.log(203 / 38));
+  const gain = 0.76 ** (-2.4 * zone * o.biliStrength / 10000);
+  if (gain === 1) return nits;
+  const limit = o.peak - o.black;
+  // Smoothly taper near peak, or allow hard clipping when protection is disabled.
+  const out = o.biliPeak ? x * gain / (1 + (gain ** 2 - 1) * (x / limit) ** 2) ** 0.5 : x * gain;
+  return o.black + Math.min(limit, out);
+}
+
 // LUT input is full-range BT.709 RGB display signal, output is full-range BT.2020 PQ RGB.
 // Expand the strongest channel together with the others to avoid shifting saturated lights.
 function pixel(rgb, o, expand = true) {
@@ -29,7 +45,7 @@ function pixel(rgb, o, expand = true) {
   const u = smooth ** (1 + (o.power - 1) * (1 - o.gain / 110));
   const shoulder = u / (1 + ((1 - u) * o.protect) / 50);
   const lift = expand ? (shoulder * (1 + (o.rolloff / 100) * (1 - shoulder)) * o.strength) / 100 : 0;
-  const peak = o.black + (o.white - o.black) * tone + (o.peak - o.white) * lift;
+  const peak = compensateBili(o.black + (o.white - o.black) * tone + (o.peak - o.white) * lift, o);
   const sat =
     (o.saturation / 100) * (1 + ((o.vibrance / 100) * Math.min(...rgb)) / s) * (1 - (o.desat / 100) * lift);
   const delta = base.map((c, i) => (c - y + ((linear[i] - c) * o.gamut) / 100) * sat);

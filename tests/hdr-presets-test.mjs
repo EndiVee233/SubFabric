@@ -36,3 +36,9 @@ raw = 'broken';
 assert.throws(() => hdrPresetLibrary(hdr).save('Safe', values));
 assert.equal(raw, 'broken');
 console.log('HDR presets passed');
+
+const legacy = Object.fromEntries(Object.entries(values).filter(([k]) => !k.startsWith('bili')));
+assert.equal(Object.keys(legacy).length, 38);
+assert.deepEqual(validateHdrPreset(hdr,{...file,values:legacy}).values,values);
+assert.throws(() => validateHdrPreset(hdr,{...file,values:{...legacy,biliEnabled:true}}));
+assert.throws(() => validateHdrPreset(hdr,{...file,values:{...legacy,extra:1}}));

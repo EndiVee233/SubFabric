@@ -20,8 +20,30 @@ const srgb = Float32Array.from(
 );
 const channel = (x) => srgb[Math.min(4096, Math.max(0, Math.round(x * 4096)))];
 
+// Neutral samples from one 1000 nit game upload. Interpolate display code
+// against gamma-encoded light. This estimates a rendition, not a platform API.
+const samples = [
+  [0, 0], [0.27, 12.52], [1.4, 24.45], [3.58, 36.1], [7.27, 48.61],
+  [12.47, 60.55], [19.29, 72.77], [26.71, 85], [37.95, 97.52],
+  [50.19, 109.74], [64.42, 122.55], [84.16, 134.78], [103.41, 146.71],
+  [126.64, 158.65], [180.59, 179.9], [395.16, 214.97], [646.24, 235.21],
+  [1000, 248], [2000, 255],
+].map(([n, code]) => [n ** (1 / 2.4), code]);
+function estimate(nits) {
+  const x = nits ** (1 / 2.4);
+  for (let i = 1; i < samples.length; i++) {
+    const [hi, b] = samples[i];
+    if (x > hi) continue;
+    const [lo, a] = samples[i - 1];
+    return a + ((b - a) * (x - lo)) / (hi - lo);
+  }
+  return 255;
+}
+const biliCodes = Float32Array.from({ length: 16385 }, (_, i) => estimate(2000 * (i / 16384) ** 4));
+const biliChannel = x => biliCodes[Math.round(16384 * Math.sqrt(Math.sqrt(Math.min(1, Math.max(0, x / 2000)))))];
+
 // Reference white maps to 75% linear display white. Roll highlights into the remaining headroom.
-export function monitorFrame(rgb, bytes, white, peak, falseColor, density, width) {
+export function monitorFrame(rgb, bytes, white, peak, falseColor, density, width, bili = false) {
   const n = rgb.length / 3;
   let max = 0;
   if (density) density.fill(0);
@@ -40,6 +62,10 @@ export function monitorFrame(rgb, bytes, white, peak, falseColor, density, width
       bytes[j] = p[0];
       bytes[j + 1] = p[1];
       bytes[j + 2] = p[2];
+    } else if (bili) {
+      bytes[j] = biliChannel(1.66049 * r - 0.58764 * g - 0.07285 * b);
+      bytes[j + 1] = biliChannel(-0.12455 * r + 1.1329 * g - 0.00835 * b);
+      bytes[j + 2] = biliChannel(-0.01815 * r - 0.10058 * g + 1.11873 * b);
     } else {
       const k = y <= white ? 0.75 / white : (1 - 0.25 / (1 + 3 * (y / white - 1))) / y;
       bytes[j] = channel((1.66049 * r - 0.58764 * g - 0.07285 * b) * k);

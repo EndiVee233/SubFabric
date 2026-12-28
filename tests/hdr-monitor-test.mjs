@@ -31,3 +31,34 @@ assert.deepEqual(sample.frame(0).pq, rgb);
 assert.equal(sample.blob.type, 'video/webm');
 assert.throws(() => clipData(bytes.buffer.slice(1), info));
 console.log('PQ decoding, waveform, false color, SDR mapping and clip alignment passed');
+
+// Neutral probes and compensation use the same PQ path as the preview.
+const sim = n => {
+  const triplet = new Uint16Array(3).fill(Math.round(pq(n) * 1023));
+  const rgba = new Uint8ClampedArray(4);
+  const peak = monitorFrame(triplet, rgba, 203, 1000, false, null, 1, true);
+  assert.ok(Math.abs(peak - n) < 1 + n * 0.01);
+  assert.equal(rgba[0], rgba[2]);
+  return rgba[0];
+};
+for (const [n, code] of [[0,0], [7.27,49], [37.95,98], [126.64,159], [395.16,215], [646.24,235]])
+  assert.ok(Math.abs(sim(n) - code) <= 2);
+const base = hdr.settings({peak:1000, zh:300});
+const boosted = {...base, biliEnabled:true};
+const gray = [0.5,0.5,0.5];
+assert.ok(pixel(gray, boosted)[0] > pixel(gray, base)[0]);
+assert.deepEqual(pixel(gray, {...boosted,biliStrength:0}), pixel(gray,base));
+assert.deepEqual(pixel([1,1,1], boosted), pixel([1,1,1], base));
+for (const biliPeak of [true, false]) for (const zones of [[40,90,20],[100,0,100],[0,100,0]]) {
+  const [biliDark,biliMid,biliBright] = zones;
+  let prev = 0;
+  for (let i = 0; i <= 1024; i++) {
+    const v = pixel(Array(3).fill(i/1024), {...boosted,biliStrength:100,biliDark,biliMid,biliBright,biliPeak})[0];
+    assert.ok(v >= prev - 1e-10 && v <= pq(1000)+1e-10);
+    prev = v;
+  }
+}
+const ass = '[Events]\nFormat: Style, Text\nDialogue: Chinese,中文';
+assert.equal(hdr.mapAss(ass,boosted),hdr.mapAss(ass,base));
+assert.notEqual(hdr.mapAss(ass,{...boosted,biliSubs:false}),hdr.mapAss(ass,base));
+assert.throws(() => hdr.settings({biliDark:101}));

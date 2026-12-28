@@ -36,6 +36,15 @@ const groups = {
     unsung: ['未唱英文 (nit)', 100, 20, 300, 1], outline: ['描边黑位 (nit)', 0, 0, 100, 1],
     glow: ['微光强度 (%)', 100, 0, 200, 1],
   },
+  'B站 SDR 亮度补偿': {
+    biliEnabled: ['启用亮度补偿', false],
+    biliStrength: ['补偿强度 (%)', 75, 0, 100, 1],
+    biliDark: ['暗部补偿 (%)', 40, 0, 100, 1],
+    biliMid: ['中间调补偿 (%)', 90, 0, 100, 1],
+    biliBright: ['高光补偿 (%)', 20, 0, 100, 1],
+    biliPeak: ['保护 HDR 峰值', true],
+    biliSubs: ['保护字幕亮度', true],
+  },
 };
 const presets = {
   '自然': {}, '游戏增强': { peak: 1000, knee: 80, power: 6, saturation: 105, local: 20, desat: 10 },
@@ -54,7 +63,7 @@ function settings(input = {}) {
   }
   return result;
 }
-const {pixel,pq,rec2020,luma,clip} = require('./js/hdr-curve.js');
+const {compensateBili,pixel,pq,rec2020,luma,clip} = require('./js/hdr-curve.js');
 
 function cube(file, o, expand) {
   const lines = ['LUT_3D_SIZE 33'];
@@ -183,6 +192,10 @@ function color(hex, nits, o, target=false, floor=0) {
 }
 
 function mapAss(text,o) {
+  if (o.biliEnabled && !o.biliSubs) {
+    const lift = n => compensateBili(o.independent ? n : o.white, o);
+    o = {...o, independent:true, zh:lift(o.zh), en:lift(o.en), unsung:lift(o.unsung)};
+  }
   // libass otherwise assumes TV.601 for older scripts and alters colored highlights.
   text = /^YCbCr Matrix\s*:/im.test(text)
     ? text.replace(/^YCbCr Matrix\s*:[^\r\n]*/im,'YCbCr Matrix: None')
