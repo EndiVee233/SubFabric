@@ -37,8 +37,9 @@ const raceAbort = (promise, signal) => {
 /** 能跑常驻服务的引擎（脚本名 → 是否支持）。whisper.cpp/cloud 走自己的路径。
  *  variant 用来区分识别器构造期参数（线程数 / blank 惩罚等）：worker 启动后这些值
  *  固化在模型会话里，参数一变就必须另起一个进程，否则常驻实例会静默沿用旧设置。 */
-export function serviceKey(script, model, provider, variant = '') {
-  return `${path.basename(script)}|${model}|${provider}|${variant}`;
+export function serviceKey(script, model, provider, variant = '', python = '') {
+  const py = python ? path.resolve(String(python)) : '';
+  return `${path.basename(script)}|${model}|${provider}|${variant}|${py}`;
 }
 
 class Worker {
@@ -63,6 +64,7 @@ class Worker {
     this.active = 0;
     this.clearIdle = opts.clearIdle || clearTimeout;
     this.onExit = opts.onExit || (() => {});
+    this.onIdleCheck = opts.onIdleCheck || (() => {});
   }
 
   start() {
@@ -124,6 +126,7 @@ class Worker {
         this.onLog('[asr-serve] 就绪（模型已加载，后续识别不再重载）');
         for (const w of this.readyWaiters) w.resolve();
         this.readyWaiters = [];
+        this.onIdleCheck(this);
         continue;
       }
       const p = this.pending.get(obj.id);
@@ -132,23 +135,38 @@ class Worker {
       clearTimeout(p.timer);
       if (obj.type === 'error') p.reject(new Error(obj.msg || '识别失败'));
       else p.resolve(obj);
+      this.onIdleCheck(this);
     }
   }
 
-  waitReady(timeoutMs = 180000) {
-    if (this.closed) return Promise.reject(aborted());
+  waitReady(timeoutMs = 180000, signal = null) {
+    if (this.closed || signal?.aborted) return Promise.reject(aborted());
     if (this.ready) return Promise.resolve();
     return new Promise((resolve, reject) => {
       let waiter;
+      const cleanup = () => {
+        clearTimeout(t);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        this.readyWaiters = this.readyWaiters.filter(w => w !== waiter);
+        cleanup();
+        reject(aborted());
+        this.onIdleCheck(this);
+      };
       const t = setTimeout(() => {
         this.readyWaiters = this.readyWaiters.filter(w => w !== waiter);
+        cleanup();
         reject(new Error(`常驻识别进程 ${timeoutMs / 1000}s 内没有就绪`));
+        this.onIdleCheck(this);
       }, timeoutMs);
+      t.unref?.();
       // reject 也要存进 waiter: 进程在 ready 前崩溃时 close/error 要能逐个唤醒（见那边）
       waiter = {
-        resolve: () => { clearTimeout(t); resolve(); },
-        reject: (e) => { clearTimeout(t); reject(e); },
+        resolve: () => { cleanup(); resolve(); },
+        reject: (e) => { cleanup(); reject(e); },
       };
+      signal?.addEventListener('abort', onAbort, { once: true });
       this.readyWaiters.push(waiter);
     });
   }
@@ -156,14 +174,34 @@ class Worker {
   /** 送一次识别任务。返回 worker 的 ok 消息（含 segments）。
    *  `hotwords` 是**逐句**热词（仅作用于本次识别）：热词在 recognizer 构造时固化，
    *  worker 侧会在集合变化时重建识别器（实测 3.6s），集合没变则复用。 */
-  transcribe(job, outPath) {
+  transcribe(job, outPath, signal = null) {
+    if (this.closed || signal?.aborted) return Promise.reject(aborted());
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        this.pending.delete(id);
+        cleanup();
+        reject(aborted());
+        this.onIdleCheck(this);
+      };
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        cleanup();
         reject(new Error('常驻识别超时（30 分钟）'));
+        this.onIdleCheck(this);
       }, 30 * 60 * 1000);
-      this.pending.set(id, { resolve, reject, out: outPath, timer });
+      timer.unref?.();
+      this.pending.set(id, {
+        resolve: (v) => { cleanup(); resolve(v); },
+        reject: (e) => { cleanup(); reject(e); },
+        out: outPath,
+        timer,
+      });
+      signal?.addEventListener('abort', onAbort, { once: true });
       try {
         const req = { cmd: 'transcribe', id, audio: job.audio, tta: job.tta };
         if (Array.isArray(job.hotwords)) {
@@ -174,8 +212,8 @@ class Worker {
         }
         this.proc.stdin.write(JSON.stringify(req) + '\n');
       } catch (e) {
-        clearTimeout(timer);
         this.pending.delete(id);
+        cleanup();
         reject(new Error('写入常驻进程失败：' + e.message));
       }
     });
@@ -220,7 +258,21 @@ export class AsrService {
     this.idleMs = opts.idleMs ?? IDLE_MS;
   }
 
-  setPython(py) { this.python = py; }
+  setPython(py) {
+    if (!py || path.resolve(String(py)) === path.resolve(String(this.python || ''))) {
+      this.python = py;
+      return;
+    }
+    this.python = py;
+    // 切换解释器后，不打断正在运行的旧识别任务，但立即收掉已经空闲的旧解释器 worker。
+    for (const [key, w] of [...this.workers.entries()]) {
+      const busy = w.active > 0 || w.pending.size > 0 || w.readyWaiters.length > 0;
+      if (!busy && path.resolve(String(w.python || '')) !== path.resolve(String(py))) {
+        this.workers.delete(key);
+        w.stop();
+      }
+    }
+  }
 
   /**
    * 跑一次识别，把结果 JSON 写到 outPath（与原有 CLI 契约保持一致，调用方不用改）。
@@ -236,21 +288,22 @@ export class AsrService {
     if (!tasks) { tasks = new Set(); this.owners.set(owner, tasks); }
     tasks.add(ctl);
     const key = serviceKey(script, model, provider,
-      `${variant || ''}|threads=${Number(threads) || 0}`);
+      `${variant || ''}|threads=${Number(threads) || 0}`, this.python);
     let w = this.workers.get(key);
     if (!w) {
       w = new Worker({ key, python: this.python, script, model, provider, extra, threads, onLog: this.onLog, spawnImpl: this.spawnImpl,
         clearIdle: t => this.clock.clearTimeout(t),
-        onExit: old => { if (this.workers.get(key) === old) this.workers.delete(key); } });
+        onExit: old => { if (this.workers.get(key) === old) this.workers.delete(key); },
+        onIdleCheck: cur => { this._scheduleIdle(key, cur); } });
       this.workers.set(key, w);
     }
     if (w.idleTimer) { this.clock.clearTimeout(w.idleTimer); w.idleTimer = null; }
     w.active++;
     try {
       w.start();
-      await raceAbort(w.waitReady(), ctl.signal);
+      await raceAbort(w.waitReady(180000, ctl.signal), ctl.signal);
       if (ctl.signal.aborted || this.stopped) throw aborted();
-      const res = await raceAbort(w.transcribe({ audio, tta, hotwords, hotwordsScore }, outPath), ctl.signal);
+      const res = await raceAbort(w.transcribe({ audio, tta, hotwords, hotwordsScore }, outPath, ctl.signal), ctl.signal);
       if (ctl.signal.aborted || this.stopped) throw aborted();
       const payload = {
         duration: res.duration, language: res.language || language || 'en',

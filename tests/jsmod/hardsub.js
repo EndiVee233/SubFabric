@@ -18,9 +18,24 @@
  */
 'use strict';
 
+const hdr = require('./hdr-export.js');
 const fs = require('fs');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
+const { spawn: rawSpawn, spawnSync } = require('child_process');
+let spawnImpl = rawSpawn;
+function setSpawnImpl(fn) {
+  spawnImpl = typeof fn === 'function' ? fn : rawSpawn;
+  if (typeof hdr.setSpawnImpl === 'function') hdr.setSpawnImpl(spawnImpl);
+}
+function killTree(proc) {
+  if (!proc) return;
+  try {
+    if (process.platform === 'win32' && proc.pid) {
+      rawSpawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    }
+  } catch { /* ignore */ }
+  try { proc.kill(); } catch { /* ignore */ }
+}
 
 /* ══════════════════════════════════════════════════════════════════════
  * 硬件编码表
@@ -188,8 +203,11 @@ function probe(ffmpeg, ffprobe, { refresh = false } = {}) {
     cpu[codec] = name && { encoder: name, usable: encoderWorks(ffmpeg, name) };
   }
   const tools = checkTools(ffmpeg, ffprobe);
+  const filterList = tools.ok ? runCapture([ffmpeg,'-hide_banner','-filters']).out : '';
+  const missingHdr = ['zscale','lut3d','maskedmerge','unsharp'].filter(name =>
+    !new RegExp('\\s'+name+'\\s').test(filterList));
   probeCache = {
-    ffmpeg, ffprobe, version: tools.version || ffmpegVersion(ffmpeg),
+    missingHdr, ffmpeg, ffprobe, version: tools.version || ffmpegVersion(ffmpeg),
     // tools.ok=false 表示 ffmpeg/ffprobe 根本跑不起来（没装 / 不在 PATH / 路径写错）。
     // 此时 accelerators 全是 false、cpu 全是 null —— 别把它读成"只能 CPU"。
     tools,
@@ -360,13 +378,21 @@ function injectSacrificialCue(text, kind) {
  * 把字幕文件准备到临时目录（垫背事件注入后的副本）。
  * 原文件绝不被改写 —— 用户的稿件是资产。
  */
-function prepareSubtitle(subPath, workdir) {
+function prepareSubtitle(subPath, workdir, options) {
   const ext = path.extname(subPath).toLowerCase();
   const kind = ext === '.srt' ? 'srt' : (ext === '.vtt' ? 'vtt' : 'ass');
   const notes = [];
   let text = fs.readFileSync(subPath, 'utf8').replace(/^\uFEFF/, '');
 
   if (kind === 'ass') {
+    // DirectWrite may silently substitute Arial for the traditional LXGW family alias.
+    // Only rewrite font names in the disposable libass input, never visible dialogue.
+    const family = name => name.replace(/^(\s*@?)霞鶩文楷(?=(?: (?:Light|Regular|Medium))?\s*$)/i, '$1LXGW WenKai');
+    text = text.replace(/^([ \t]*Style:[^,\r\n]*,)([^,\r\n]+)/gim,
+      (_, prefix, name) => prefix + family(name))
+      .replace(/^Dialogue:[^\r\n]*/gim, line => line.replace(/\{[^{}\r\n]*\}/g,
+        tags => tags.replace(/\\fn([^\\}]+)/gi, (_, name) => '\\fn' + family(name))));
+    if (options) text = hdr.mapAss(text, options);
     const r = injectSacrificialEvent(text);
     text = r.text;
     if (r.inserted) notes.push('已注入垫背事件（防止首条字幕被吞）');
@@ -471,16 +497,28 @@ function pickOutputExt(videoPath) {
   return '.mkv';
 }
 
+function videoArgs(plan, media, subTmp, fontsDir) {
+  const sub = subTmp ? subFilterOpts(subTmp, fontsDir) : '';
+  if (!plan.hdr) return ['-map', '0:'+media.vIndex, '-vf', buildFilters(sub, plan.accel)];
+  const h = plan.hdr;
+  const extra = h.mask ? ['-f','rawvideo','-pixel_format','gray','-video_size','64x36','-framerate','6','-i',h.mask] : [];
+  const style = sub && !/\.ass$/i.test(subTmp)
+    ? ':force_style=PrimaryColour=&H00'+hdr.color('FFFFFF',h.o.independent?h.o.en:h.o.white,h.o) : '';
+  const graph = hdr.filters(h, media, sub+style, escapeFilterPath);
+  const tail = plan.accel==='cpu' ? '' : ',format=p010le';
+  return [...extra, '-filter_complex', graph+tail+'[hdrout]', '-map','[hdrout]',
+    '-color_primaries','bt2020','-color_trc','smpte2084','-colorspace','bt2020nc','-color_range','tv'];
+}
+
 function buildFfmpegCmd(ffmpeg, plan, media, subTmp, outPath, fontsDir, threads) {
-  const filters = buildFilters(subFilterOpts(subTmp, fontsDir), plan.accel);
   const cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-nostdin'];
   cmd.push(...plan.inputOpts);
-  cmd.push('-i', media.path, '-map', `0:${media.vIndex}`);
+  cmd.push('-i', media.path, ...videoArgs(plan, media, subTmp, fontsDir));
   if (media.audio.length) cmd.push('-map', '0:a?');
-  cmd.push('-map_metadata', '0', '-vf', filters, '-c:v', plan.encoder, ...plan.encParams);
+  cmd.push('-map_metadata', '0', '-c:v', plan.encoder, ...plan.encParams);
   cmd.push('-g', String(gopForFps(media.fps)));
   // 硬件链路不能加 pix_fmt，否则会把 hw 帧拉回内存
-  if (plan.accel === 'cpu') cmd.push('-pix_fmt', 'yuv420p');
+  if (!plan.hdr && plan.accel === 'cpu') cmd.push('-pix_fmt', 'yuv420p');
   const ext = path.extname(outPath).toLowerCase();
   if (plan.codec === 'h265' && (ext === '.mp4' || ext === '.mov')) {
     cmd.push('-tag:v', 'hvc1');            // 让 QuickTime / 手机相册能认
@@ -501,9 +539,8 @@ function buildFfmpegCmd(ffmpeg, plan, media, subTmp, outPath, fontsDir, threads)
 
 /** 用真实视频试跑 0.5 秒整条链路；硬件链路"能列出编码器但跑不动"是常态。 */
 function validateChain(ffmpeg, plan, media, subTmp, fontsDir) {
-  const filters = buildFilters(subFilterOpts(subTmp, fontsDir), plan.accel);
   const cmd = [ffmpeg, '-hide_banner', '-v', 'error', '-y', ...plan.inputOpts,
-    '-i', media.path, '-t', '0.5', '-an', '-vf', filters,
+    '-i', media.path, ...videoArgs(plan, media, subTmp, fontsDir), '-t', '0.5', '-an',
     '-c:v', plan.encoder, ...plan.encParams, '-f', 'null', '-'];
   const r = runCapture(cmd, 60000);
   if (r.code === 0) return { ok: true, error: '' };
@@ -542,6 +579,8 @@ function probeMedia(ffprobe, videoPath) {
     duration,
     width: Number(v.width) || 0,
     height: Number(v.height) || 0,
+    pixFmt: v.pix_fmt || '', range: v.color_range, matrix: v.color_space,
+    transfer: v.color_transfer, primaries: v.color_primaries,
     videoCodec: String(v.codec_name || ''),
   };
 }
@@ -562,29 +601,43 @@ function humanTime(seconds) {
  * ══════════════════════════════════════════════════════════════════════ */
 
 function runEncode(cmd, duration, onProgress, signal) {
+  if (signal && signal.aborted) {
+    return Promise.resolve({ code: -1, cancelled: true, error: '已取消' });
+  }
   return new Promise((resolve) => {
-    const proc = spawn(cmd[0], cmd.slice(1), {
+    const proc = spawnImpl(cmd[0], cmd.slice(1), {
       windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderrBuf = '';
     let outBuf = '';
     let killed = false;
+    let watchdog;
+    let settled = false;
+    const onAbort = () => {
+      killed = true;
+      killTree(proc);
+    };
+    const watch = () => {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => { stderrBuf = '压制进度超时'; killTree(proc); }, 180000);
+      watchdog.unref?.();
+    };
+    watch();
 
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      clearTimeout(watchdog);
+      if (signal) signal.removeEventListener('abort', onAbort);
       resolve(result);
     };
-    let settled = false;
 
     if (signal) {
-      signal.addEventListener('abort', () => {
-        killed = true;
-        try { proc.kill(); } catch { /* ignore */ }
-      }, { once: true });
+      signal.addEventListener('abort', onAbort, { once: true });
     }
 
     proc.stdout.on('data', (chunk) => {
+      watch();
       outBuf += chunk.toString('utf8');
       const lines = outBuf.split(/\r?\n/);
       outBuf = lines.pop() || '';
@@ -611,6 +664,8 @@ function runEncode(cmd, duration, onProgress, signal) {
 
 /* 活动任务：projectId → { variants, ... }。放模块作用域（跨请求可见）。 */
 const exportJobs = new Map();
+const exportJobTimers = new Map();
+const EXPORT_JOB_TTL_MS = 10 * 60 * 1000;
 
 function jobState(projectId) {
   return exportJobs.get(projectId) || null;
@@ -620,7 +675,25 @@ function setJob(projectId, patch) {
   const cur = exportJobs.get(projectId) || {};
   const next = Object.assign({}, cur, patch, { updatedAt: Date.now() });
   exportJobs.set(projectId, next);
+  const oldTimer = exportJobTimers.get(projectId);
+  if (oldTimer) { clearTimeout(oldTimer); exportJobTimers.delete(projectId); }
+  if (next.status && next.status !== 'running') {
+    const t = setTimeout(() => {
+      exportJobTimers.delete(projectId);
+      if (exportJobs.get(projectId) === next) exportJobs.delete(projectId);
+    }, EXPORT_JOB_TTL_MS);
+    t.unref?.();
+    exportJobTimers.set(projectId, t);
+  }
   return next;
+}
+
+function deleteJob(projectId) {
+  const oldTimer = exportJobTimers.get(projectId);
+  if (oldTimer) { clearTimeout(oldTimer); exportJobTimers.delete(projectId); }
+  const cur = exportJobs.get(projectId);
+  if (cur && cur.abort) { try { cur.abort.abort(); } catch { /* ignore */ } }
+  exportJobs.delete(projectId);
 }
 
 module.exports = {
@@ -648,9 +721,11 @@ module.exports = {
   gopForFps,
   humanTime,
   runEncode,
+  setSpawnImpl,
   exportJobs,
   jobState,
   setJob,
+  deleteJob,
   ffmpegVersion,
   listEncoders,
   encoderWorks,

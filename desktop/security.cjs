@@ -16,18 +16,44 @@ function sourcePath(relative) {
   if (!allowed) throw Error('Non-source payload path: ' + relative);
   return relative;
 }
+function win83OnlyMismatch(orig, real) {
+  if (process.platform !== 'win32') return false;
+  const a = path.resolve(orig), b = path.resolve(real);
+  const pa = path.parse(a), pb = path.parse(b);
+  if (pa.root.toLowerCase() !== pb.root.toLowerCase()) return false;
+  const sa = a.slice(pa.root.length).split(path.sep).filter(Boolean);
+  const sb = b.slice(pb.root.length).split(path.sep).filter(Boolean);
+  if (sa.length !== sb.length) return false;
+  for (let i = 0; i < sa.length; i++) {
+    if (sa[i].toLowerCase() === sb[i].toLowerCase()) continue;
+    if (sa[i].length > 12 || !/^[^~\\/:*?"<>|]{1,6}~\d{1,6}(?:\.[^.\\/:*?"<>|]{1,3})?$/i.test(sa[i])) return false;
+    const parent = path.join(pb.root, ...sb.slice(0, i));
+    const aliasPath = path.join(parent, sa[i]);
+    const realEntry = path.join(parent, sb[i]);
+    try {
+      if (fs.lstatSync(aliasPath).isSymbolicLink()) return false;
+      if (fs.readdirSync(parent).some(name => name.toLowerCase() === sa[i].toLowerCase())) return false;
+      if (fs.realpathSync.native(aliasPath).toLowerCase() !== realEntry.toLowerCase()) return false;
+    } catch { return false; }
+  }
+  return true;
+}
 function safePath(root, relative) {
   const full = path.resolve(root, relative);
   const rel = path.relative(root, full);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw Error('Path outside payload root');
-  // 某些 Windows 文件系统将 junction 报为目录。对最近存在的路径另核对系统解析结果。
+  // 某些 Windows 文件系统将 junction 报为目录。对最近存在的路径另核对系统解析结果（放行仅由 Windows 8.3 短名造成的路径差异）。
   let resolved = false;
   for (let p = full; ; p = path.dirname(p)) {
     const st = fs.lstatSync(p, { throwIfNoEntry: false });
-    if (st && (st.isSymbolicLink() || (!resolved && process.platform === 'win32' && path.relative(p, fs.realpathSync.native(p))))) {
-      throw Error('Links are not allowed: ' + p);
+    if (st) {
+      if (st.isSymbolicLink()) throw Error('Links are not allowed: ' + p);
+      if (!resolved && process.platform === 'win32') {
+        const real = fs.realpathSync.native(p);
+        if (path.relative(p, real) && !win83OnlyMismatch(p, real)) throw Error('Links are not allowed: ' + p);
+      }
+      resolved = true;
     }
-    if (st) resolved = true;
     if (p === path.dirname(p)) break;
   }
   return full;
@@ -75,4 +101,4 @@ function collaborationURL(value, studioOrigin) {
     return url;
   } catch { return null; }
 }
-module.exports = { sourcePath, safePath, digest, syncPayload, sameOrigin, externalURL, collaborationURL };
+module.exports = { sourcePath, safePath, win83OnlyMismatch, digest, syncPayload, sameOrigin, externalURL, collaborationURL };

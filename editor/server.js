@@ -165,6 +165,8 @@ function spawn(...args) {
 /* audio-slice 默认用原生 spawn(为的是能被离线探针独立复用), 这里把**登记版**注入进去 ——
  * 静音检测/切片用的 ffmpeg 也要进 CHILDREN, 否则「完全退出」后它还在后台占着。 */
 audioSlice.setSpawnImpl(spawn);
+hardsub.setSpawnImpl(spawn);
+mtLocal.setSpawnImpl(spawn);
 
 /* ── 运行日志: 环形缓冲 + SSE 推送(UI「日志」页实时显示)。
  * GUI 版 exe 无控制台, console 输出本来无处可去 —— 统一收进缓冲,
@@ -367,14 +369,38 @@ const STATIC_RESOURCES = new Set([
   '/editor/vendor/subtitles-octopus.js', '/editor/vendor/subtitles-octopus-worker.js',
   '/editor/vendor/subtitles-octopus-worker.wasm', '/editor/vendor/fonts/NotoSansCJKsc-Regular.otf',
 ]);
-// lstat 在部分 Windows 文件系统会把 junction 当成普通目录。用系统最终路径复核，
+function win83OnlyMismatch(orig, real) {
+  if (process.platform !== 'win32') return false;
+  const a = path.resolve(orig), b = path.resolve(real);
+  const pa = path.parse(a), pb = path.parse(b);
+  if (pa.root.toLowerCase() !== pb.root.toLowerCase()) return false;
+  const sa = a.slice(pa.root.length).split(path.sep).filter(Boolean);
+  const sb = b.slice(pb.root.length).split(path.sep).filter(Boolean);
+  if (sa.length !== sb.length) return false;
+  for (let i = 0; i < sa.length; i++) {
+    if (sa[i].toLowerCase() === sb[i].toLowerCase()) continue;
+    if (sa[i].length > 12 || !/^[^~\\/:*?"<>|]{1,6}~\d{1,6}(?:\.[^.\\/:*?"<>|]{1,3})?$/i.test(sa[i])) return false;
+    const parent = path.join(pb.root, ...sb.slice(0, i));
+    const aliasPath = path.join(parent, sa[i]);
+    const realEntry = path.join(parent, sb[i]);
+    try {
+      if (fs.lstatSync(aliasPath).isSymbolicLink()) return false;
+      if (fs.readdirSync(parent).some(name => name.toLowerCase() === sa[i].toLowerCase())) return false;
+      if (fs.realpathSync.native(aliasPath).toLowerCase() !== realEntry.toLowerCase()) return false;
+    } catch { return false; }
+  }
+  return true;
+}
+// lstat 在部分 Windows 文件系统会把 junction 当成普通目录。用系统最终路径复核（放行仅由 Windows 8.3 短名造成的路径差异），
 // POSIX 仍逐层拒绝链接，避免仅比较最终路径漏掉指向同目录的链接。
 function linkedPath(file, boundary = path.parse(file).root) {
   for (let p = file; ; p = path.dirname(p)) {
     if (fs.lstatSync(p).isSymbolicLink()) return true;
     if (p === boundary || p === path.dirname(p)) break;
   }
-  return process.platform === 'win32' && path.relative(file, fs.realpathSync.native(file)) !== '';
+  if (process.platform !== 'win32') return false;
+  const real = fs.realpathSync.native(file);
+  return path.relative(file, real) !== '' && !win83OnlyMismatch(file, real);
 }
 function publicResource(urlPath) {
   const file = safeJoin(ROOT, urlPath);
@@ -3378,9 +3404,13 @@ async function prepareCredentials() {
 }
 function writeAsrSettings(obj) {
   fs.mkdirSync(ASR_DIR, { recursive: true });
-  const tmp = ASR_SETTINGS + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
-  fs.renameSync(tmp, ASR_SETTINGS);
+  const tmp = ASR_SETTINGS + '.' + crypto.randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { flag: 'wx' });
+    fs.renameSync(tmp, ASR_SETTINGS);
+  } finally {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+  }
 }
 
 const OPENAI_ASR_KEY_MISSING = '请到「设置 → 语音识别 → 云端识别」填写 OpenAI API Key';
@@ -3738,7 +3768,7 @@ function netErrMsg(e, url) {
 
 const CN_MIRROR_HOSTS = new Set(['hf-mirror.com', 'mirrors.aliyun.com', 'gh-proxy.com', 'gh.con.sh']);
 
-async function downloadFileOnce(url, dest, onProgress) {
+async function downloadFileOnce(url, dest, onProgress, retried416 = false) {
   const existing = fs.existsSync(dest) ? fs.statSync(dest).size : 0;
   const headers = { 'User-Agent': 'K-ASS-Editor/1.0' };
   if (existing > 0) headers.Range = `bytes=${existing}-`;
@@ -3771,11 +3801,12 @@ async function downloadFileOnce(url, dest, onProgress) {
         throw e;
       }
     }
-    if (streamObj.status === 416 && existing > 0) {
+    if (streamObj.status === 416 && existing > 0 && !retried416) {
       streamObj.destroy();
       streamObj = null;
-      try { fs.unlinkSync(dest); } catch {}
-      return await downloadFileOnce(url, dest, onProgress);
+      clearTimeout(stallTimer);
+      try { fs.unlinkSync(dest); } catch (ue) { if (ue && ue.code !== 'ENOENT') throw ue; }
+      return await downloadFileOnce(url, dest, onProgress, true);
     }
     if (streamObj.status < 200 || (streamObj.status >= 300 && streamObj.status !== 206)) {
       throw new Error(`HTTP ${streamObj.status}`);
@@ -4410,6 +4441,8 @@ function startPyEnvSetup() {
     const prog = (pct, msg) => { const st = dlState(key); st.pct = Math.min(99, Math.round(pct)); st.msg = msg; };
     const finishOk = (msg) => {
       ASR_PY = resolvePython();      // 新解释器就位, 让后续识别立即用上
+      asrSvc.setPython(ASR_PY);
+      try { if (_localMt) { _localMt.stop(); _localMt = null; } } catch {}
       pyProbeCache = null;           // 强制下次预检重新探测
       dlState(key, { running: false, kind: 'pyenv', pct: 100, msg, error: null, modelId: 'pyenv', dir: EMBEDDED_PY.dir });
     };
@@ -4551,6 +4584,8 @@ function startPyEnvSetup() {
           // 基础环境已装好(说话人分离可用), 但 Parakeet 依赖的 CUDA 版没装上 → 明确失败, 不做 CPU 兜底。
           // 先把基础环境标记为可用, 让 diarize 立即能用; 失败状态只针对 Parakeet 的 CUDA 部分。
           ASR_PY = resolvePython();
+          asrSvc.setPython(ASR_PY);
+          try { if (_localMt) { _localMt.stop(); _localMt = null; } } catch {}
           pyProbeCache = null;
           throw new Error('CUDA 版 sherpa-onnx 安装失败: ' + String((e && e.message) || e).slice(0, 200)
             + '。基础环境已就绪（说话人分离可用），Parakeet 识别用不了（必须 CUDA GPU，不支持 CPU）。检查显卡驱动和磁盘空间后重试');
@@ -5631,12 +5666,14 @@ function mergeMetaChanges(latest, before, after) {
   }
 }
 function persistMeta(meta) {
+  if (deletedProjects.has(meta.id)) throw Object.assign(new Error('项目已删除'), { name: 'AbortError' });
   const tmp = metaPath(meta.id) + '.' + crypto.randomUUID() + '.tmp';
   try { fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), { flag: 'wx' }); fs.renameSync(tmp, metaPath(meta.id)); }
   finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
 }
 // 同步读取最新状态并提交字段变更，无 await，因而在本服务中具备串行原子语义。
 function updateMeta(id, change) {
+  if (deletedProjects.has(id)) throw Object.assign(new Error('项目已删除'), { name: 'AbortError' });
   const latest = readMeta(id);
   if (!latest) throw new Error('项目不存在');
   const result = change(latest);
@@ -10347,11 +10384,9 @@ function startReidentifyBatch(id, regions, model) {
         const done0 = job.regionDone || 0;
         // 轮询等待：简单可靠，且不会与单区间流程的内部 await 链打架
         let t0 = Date.now();
-        // eslint-disable-next-line no-await-in-loop
         while (job.regionDone === done0 && job.status !== 'error' && Date.now() - t0 < 30 * 60 * 1000) {
           if (job.stage === STAGE.asrQueued) t0 = Date.now();
           job.touch();                       // 心跳：本段还在跑，别被当成死任务
-          // eslint-disable-next-line no-await-in-loop
           await new Promise(res => setTimeout(res, 250));
         }
         if (job.status === 'error') {
@@ -12881,6 +12916,8 @@ function handleAsrRoutes(req, res, u) {
       if (p) s.pythonExe = p; else delete s.pythonExe;
       writeAsrSettings(s);
       ASR_PY = resolvePython();
+      asrSvc.setPython(ASR_PY);
+      try { if (_localMt) { _localMt.stop(); _localMt = null; } } catch {}
       // 解释器换了 → 所有预检结果作废
       pyProbeCache = null;
       pyProbeInflight = null;
@@ -13093,11 +13130,10 @@ function handleAsrRoutes(req, res, u) {
   if (pathname === '/api/asr/download' && req.method === 'POST') {
     /* 回调改成 **async** —— 只为了下面能 `await nvidiaGpu()`（见那里的注释：读缓存会误拦下载）。 */
     return readBody(req, res, 64 * 1024, async (err, body) => {
-      let p = {}, modelId = '', kind = 'model', force = false;
+      let p = {}, modelId = '', kind = 'model';
       try {
         const j = JSON.parse(body.toString('utf8')) || {};
         p = String(j.dir || '').trim(); modelId = String(j.modelId || '').trim(); kind = j.kind || 'model';
-        force = j.force === true;
       } catch {}
       if (kind === 'runtime') {
         // 停用：whisper.cpp（Whisper large-v3-turbo）运行时不再提供下载。
@@ -14443,18 +14479,33 @@ function handleProjectsRoutes(req, res, u) {
         let dir;
         try {
           dir=fs.mkdtempSync(path.join(os.tmpdir(),'sf-hdr-'));
-          let subtitle=null;
+          let subtitle=null, fontsDir='';
           if (d.burn===true) {
             const name=meta.subtitle?.file || 'subtitle.ass';
-            subtitle=safeProjectFile(id,name);
-            if (!subtitle || !fs.existsSync(subtitle)) throw Error('此项目没有可用字幕');
+            const origSub=safeProjectFile(id,name);
+            if (!origSub || !fs.existsSync(origSub)) throw Error('此项目没有可用字幕');
+            fontsDir = hardsub.findFontsDir(path.dirname(meta.video.path), path.dirname(origSub));
+            subtitle = origSub;
             if (typeof d.subtitleText==='string' && d.subtitleText.trim()) {
               const ext=path.extname(name).toLowerCase();
               subtitle=path.join(dir,'input'+(['.vtt','.srt'].includes(ext)?ext:'.ass'));
               fs.writeFileSync(subtitle,d.subtitleText);
+            } else if (/^\.(ass|ssa)$/i.test(path.extname(name))) {
+              const raw = fs.readFileSync(origSub, 'utf8');
+              let schemeCfg = null;
+              const sm = /^;\s*SubFabricSubtitleScheme\s*:\s*(.+)$/m.exec(raw);
+              if (sm) { try { schemeCfg = normalizeEffectScheme(JSON.parse(sm[1]))?.config || null; } catch {} }
+              if (!schemeCfg && meta?.effectScheme) {
+                schemeCfg = normalizeEffectScheme(meta.effectScheme)?.config || null;
+              }
+              const ordered = prepareAssPresentation(raw, schemeCfg);
+              if (ordered !== raw) {
+                subtitle = path.join(dir, 'input' + path.extname(name).toLowerCase());
+                fs.writeFileSync(subtitle, ordered, 'utf8');
+              }
             }
           }
-          const clip=await hdrExport.preview(FFMPEG,FFPROBE,meta.video.path,subtitle,options,d.at,dir,ctl.signal,hardsub);
+          const clip=await hdrExport.preview(FFMPEG,FFPROBE,meta.video.path,subtitle,options,d.at,dir,ctl.signal,hardsub,{ fontsDir });
           send(res,200,{'Content-Type':'application/octet-stream','Cache-Control':'no-store',
             'X-SF-HDR':JSON.stringify(clip.info)},clip.body);
         } catch (e) {
@@ -14568,7 +14619,7 @@ function handleProjectsRoutes(req, res, u) {
         const accel = ['auto', 'cpu', 'nvidia', 'amd', 'intel'].includes(d.accel) ? d.accel : 'auto';
         const codec = ['h264', 'h265', 'av1'].includes(d.codec) ? d.codec : 'h264';
         const quality = hardsub.clampQuality(codec, d.quality);
-        const threads = Math.max(0, Math.min(64, Number(d.threads) || 0));
+        const threads = Math.max(0, Math.min(64, Math.trunc(Number(d.threads) || 0)));
         const overwrite = !!d.overwrite;
 
         // 需要视频的几种先检查视频在不在（生肉与硬字幕都要）
@@ -14669,17 +14720,30 @@ function handleProjectsRoutes(req, res, u) {
               if (fs.existsSync(dest) && !overwrite) throw new Error('目标文件已存在：' + path.basename(dest));
               const srcSize = fs.statSync(videoPath).size;
               await new Promise((resolve, reject) => {
+                if (abort.signal.aborted) return reject(new Error('已取消'));
                 const rs = fs.createReadStream(videoPath);
                 const ws = fs.createWriteStream(dest);
-                let copied = 0;
+                let copied = 0, settled = false;
+                const done = (err) => {
+                  if (settled) return;
+                  settled = true;
+                  abort.signal.removeEventListener('abort', onAbort);
+                  if (err) reject(err); else resolve();
+                };
+                const onAbort = () => {
+                  const err = new Error('已取消');
+                  rs.destroy(err);
+                  ws.destroy(err);
+                  done(err);
+                };
+                abort.signal.addEventListener('abort', onAbort, { once: true });
                 rs.on('data', (c) => {
                   copied += c.length;
-                  if (step) step.pct = Math.max(0, Math.min(99, Math.round((copied / srcSize) * 100)));
-                  if (abort.signal.aborted) { rs.destroy(); ws.destroy(); }
+                  if (step) step.pct = srcSize > 0 ? Math.max(0, Math.min(99, Math.round((copied / srcSize) * 100))) : 99;
                 });
-                rs.on('error', reject);
-                ws.on('error', reject);
-                ws.on('finish', resolve);
+                rs.on('error', done);
+                ws.on('error', done);
+                ws.on('finish', () => done());
                 rs.pipe(ws);
               }).catch((e) => {
                 // 复制失败/取消时不要留下半截“生肉”，否则用户会把它当成完整原片。
@@ -15767,9 +15831,20 @@ function handleProjectsRoutes(req, res, u) {
       return sendJson(res, 200, { draft: metaView(meta).draft || null, log });
     }
     if (!action && req.method === 'DELETE') {
+      const deletingMeta = readMeta(id);
       deletedProjects.add(id);
       cancelAsrWaiters(id);
       subtitleCommits.delete(id);
+      agentStoppedIds.delete(id);
+      onlinePlaybackCache.delete(id);
+      hdrPreviews.get(id)?.abort();
+      hdrPreviews.delete(id);
+      hardsub.deleteJob(id);
+      const rj = realignJobs.get(id);
+      if (rj) { rj.canceled = true; if (rj.ctl) { rj.ctl.canceled = true; if (rj.ctl.child) killProc(rj.ctl.child); } realignJobs.delete(id); }
+      const dj = diarizeJobs.get(id);
+      if (dj) { dj.canceled = true; if (dj.ctl) { dj.ctl.canceled = true; if (dj.ctl.child) killProc(dj.ctl.child); } diarizeJobs.delete(id); }
+      rerecogJobs.delete(id);
       // 先停掉该项目还在跑的所有任务, 再删文件 —— 顺序不能反:
       //   ① 识别进程(draftProcs/draftAborts, 精确跟踪, 不误伤别的 python);
       //   ② 项目目录里的长任务(下载的 python、提取音频的 ffmpeg、说话人分离/选区重识别) ——
@@ -15780,11 +15855,27 @@ function handleProjectsRoutes(req, res, u) {
       killDraftProc(id);
       killProjProcs(id);
       videoDownloadJobs.delete(id);
+      if (deletingMeta?.video?.path) {
+        const key = mediaKey(deletingMeta.video.path);
+        let stillUsed = false;
+        try {
+          for (const ent of fs.readdirSync(PROJECTS_DIR, { withFileTypes: true })) {
+            if (!ent.isDirectory() || ent.name === id || !validId(ent.name)) continue;
+            const other = readMeta(ent.name);
+            if (other?.video?.path && mediaKey(other.video.path) === key) { stillUsed = true; break; }
+          }
+        } catch {}
+        if (!stillUsed) MEDIA_ALLOW.delete(key);
+        mediaMetaCache.at = 0;
+      }
       // 注意: 逐文件删除而不是 rmSync 递归 —— 部分 fs 代理环境会对"批量递归删除"
       // (条目数超阈值)强制要求确认, 把整目录 rmSync 拦下来导致「删除失败」。
       // 项目删除在 UI 上已经过用户二次确认, 这里逐个 unlink 即可正常工作。
       return removeProjectDir(id, (err) => {
-        if (err) return sendJson(res, 500, { error: '删除失败（文件正被占用，可稍后再试）: ' + String((err && err.message) || err) });
+        if (err) {
+          if (fs.existsSync(metaPath(id))) deletedProjects.delete(id);
+          return sendJson(res, 500, { error: '删除失败（文件正被占用，可稍后再试）: ' + String((err && err.message) || err) });
+        }
         return sendJson(res, 200, { ok: true });
       });
     }
@@ -15823,6 +15914,7 @@ function handleProjectsRoutes(req, res, u) {
       out.on('error', () => finish(500, { error: '写入失败(磁盘/权限?)' }));
       out.on('finish', () => {
         if (done) return;
+        if (deletedProjects.has(id)) return finish(404, { error: '项目已删除' });
         if (collabOwns(id)) return finish(409, { error: COLLAB_BUSY });
         try {
           // 同一事件循环内完成比较和提交（无 await），项目间上传不互相等待。
@@ -16639,6 +16731,9 @@ function shutdown(reason) {
   shuttingDown = true;
   clearAgentSession();
   for (const job of draftChunkPosts.values()) job.controller.abort();
+  for (const ctl of draftAborts.values()) { try { ctl.abort(); } catch {} }
+  for (const ctl of hdrPreviews.values()) { try { ctl.abort(); } catch {} }
+  for (const job of hardsub.exportJobs.values()) { try { job.abort?.abort(); } catch {} }
   collabRoom?.listener?.close();
   cancelAsrWaiters();
   console.log('[shutdown] 完全退出：' + (reason || '未注明来源'));

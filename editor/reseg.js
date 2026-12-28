@@ -198,7 +198,7 @@ function flattenWords(segs, extreme = false) {
       if (!c) {
         if (words.length) {
           const prev = words[words.length - 1];
-          prev.end = Math.max(prev.end, w.end);
+          if (Number.isFinite(w.end)) prev.end = Math.max(prev.end, w.end);
           if (punct) prev.punct = punct;
           if (asrPunct && !prev.asrPunct) prev.asrPunct = asrPunct;
         }
@@ -304,7 +304,8 @@ function parsePunctCore(content, words, lo, hi, marks = SENT_PUNCT, opts = {}) {
     if (numbered && si < src.length
       && cleanTokenText(token.slice(numbered[0].length)) === cleanTokenText(src[si].word)) token = token.slice(numbered[0].length);
     if ((/^\d+$/.test(token) || /^\d+[.):、：-]$/.test(token))
-      && si < src.length && Number(token.replace(/[.):、：-]$/, '')) === lo + si) continue;
+      && si < src.length && Number(token.replace(/[.):、：-]$/, '')) === lo + si
+      && oi + 1 < tokens.length && cleanTokenText(tokens[oi + 1]) === cleanTokenText(src[si].word)) continue;
     // 独立标点 token 贴回前一个词；模型偶尔会把句号单独换行。
     if ([...token].every(mark => marks.has(mark))) {
       if (si > 0) pairs.push([lo + si - 1, trailingPunctuation(token, marks)]);
@@ -531,9 +532,9 @@ function softFold(group) {
   if (!g.length) return [];
   const dur = g[g.length - 1].end - g[0].start;
   if (g.length <= MAX_WORDS_PER_CUE && dur <= MAX_SEC_PER_CUE) return [g];
-  // 找第一个"越界点"（超过词数或时长的位置）—— cut 是**新段的起点**，所以 head 最多 MAX_WORDS_PER_CUE 个词
+  // 找第一个"越界点"（超过词数或时长的位置）—— cut 是**新段的起点**，至少保留 1 词在 head，避免首词超长导致整段完全不折
   let cut = g.length;
-  for (let i = 0; i < g.length; i++) {
+  for (let i = 1; i < g.length; i++) {
     if (i + 1 > MAX_WORDS_PER_CUE || (g[i].end - g[0].start) > MAX_SEC_PER_CUE) { cut = i; break; }
   }
   if (cut >= g.length) return [g];
@@ -599,18 +600,19 @@ function appendTextCues(out, text, units) {
  *  都被改掉。句内词间停短、句间停长，所以看前后空档：离上一句更近就并回上一句，
  *  离下一句更近才并进下一句；首组没有上一句只能并进下一句，末组并回上一句。 */
 function mergeTinyFrags(groups) {
-  if (groups.length <= 1) return groups.slice();
+  const list = (Array.isArray(groups) ? groups : []).filter(g => Array.isArray(g) && g.length);
+  if (list.length <= 1) return list.slice();
   const isTiny = (g) => g.length < 2 && (g[g.length - 1].end - g[0].start) < 1.0;
   const out = [];
-  for (let i = 0; i < groups.length; i++) {
-    const g = groups[i];
+  for (let i = 0; i < list.length; i++) {
+    const g = list[i];
     if (!isTiny(g)) { out.push(g); continue; }
     const prev = out[out.length - 1] || null;
-    const next = groups[i + 1] || null;
+    const next = list[i + 1] || null;
     const gapPrev = prev ? g[0].start - prev[prev.length - 1].end : Infinity;
     const gapNext = next ? next[0].start - g[g.length - 1].end : Infinity;
     if (prev && (gapPrev <= gapNext || !next)) { out[out.length - 1] = prev.concat(g); continue; }
-    if (next) { groups[i + 1] = g.concat(next); continue; }
+    if (next) { list[i + 1] = g.concat(next); continue; }
     out.push(g);
   }
   return out.filter(g => g.length);
@@ -624,7 +626,12 @@ function groupsToSegments(groups) {
     text: ws.map(w => w.word).join(' ').trim(),
     words: ws[0].textBlock ? [] : ws.map(w => ({ word: w.word, start: +w.start.toFixed(3), end: +w.end.toFixed(3) })),
   }));
-  for (let i = 1; i < segs.length; i++) if (segs[i].start < segs[i - 1].end) segs[i].start = segs[i - 1].end;
+  for (let i = 1; i < segs.length; i++) {
+    if (segs[i].start < segs[i - 1].end) {
+      segs[i].start = segs[i - 1].end;
+      if (segs[i].end < segs[i].start) segs[i].end = segs[i].start;
+    }
+  }
   return segs;
 }
 

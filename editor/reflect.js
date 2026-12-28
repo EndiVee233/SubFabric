@@ -274,7 +274,7 @@ function parseFindings(raw, total, rows) {
  *
  * 返回 [findings, droppedCount]。
  */
-function mergeFindings(allFindings, total) {
+function mergeFindings(allFindings, _total) {
   const list = Array.isArray(allFindings) ? allFindings : [];
   // 1) 完全相同的 (kind, from, to) 只留置信度最高的一条，原因合并保留
   const best = new Map();

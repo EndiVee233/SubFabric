@@ -112,13 +112,9 @@
 
 ## 3. 后端与数据流
 
-- `POST /api/projects/:id/export-video/preview` 接受 at（秒）、hdr、burn 和可选 subtitleText。仅从已登记的项目取视频。60 秒超时，新请求取消该项目旧请求，最多两个项目同时预览。X-SF-HDR 响应头说明尺寸、起点、帧数和字节长度，正文依次为静音 VP9 Profile 2 WebM、10 位 G/B/R 平面和原片 RGB24 采样。断连与结束清理临时文件。
-- 视频导出新增 `hdrRaw` 与 `hdrBurn`，复用任务、取消与加速回退。按任务共享 HDR 查找表与低分辨率增益遮罩，逐份编码、自检后替换目标。仅熟肉需要字幕。详见 §11。
 
-- 硬件设置通过现有 `POST /api/asr/backends` 写入 CUDA 和 Vulkan，成功后同步本机向导选择并重读模型列表。NPU 由硬件探测决定。已停用的 `/api/asr/perf/*` 返回 410，隐藏的性能测试页不再轮询。
-- 大模型和字幕方案的编辑草稿保留在当前页面表单中。切换分类不提交，离开大模型页重新遮蔽密钥。手动保存沿用各自的写入接口，放弃已改动的表单需要确认。刷新或退出不持久化未保存的草稿。
 
-- 桌面项目包导出先提交当前行、等待 `Projects.flushSave()` 并核对稿件身份，再请求 `export-pack` 读取磁盘文件。保存失败、冲突或切换稿件时终止打包。字幕文件仍从当前编辑内容导出。
+
 
 - 字幕位置面板使用现有播放器和同源静态模块。拖动仅替换临时预览轨，批量预览只处理当前画面附近的字幕，应用时校验原文快照和事件并修改相关切片的 Text，沿用原稿保存与导出链路。
 
@@ -2456,11 +2452,14 @@ PowerShell、VBS、安装脚本的静态登记不冒充解析器或实际运行�
 - **P1，未开始**：`build/installer/start-editor.bat` / `.command` 按端口直接结束进程，未核验身份。
   范围为旧启动入口；建议复用已确认的 SubFabric 实例，未知占用时给错误并退出。需先就启动策略
   提交具体方案并确认，再用受控占用端口与真实 Windows/macOS/Linux 入口验收；本阶段未改启动行为。
-- **P1，未开始**：`tools/lib/fixture.mjs` 固定目录可覆盖既有同名夹具，remove 无创建者核对。
-  仅 `control_style_probe.mjs` 使用；建议独占建目录并记录所有权，遇既有目录拒绝。需用既有目录保留、
-  创建失败与退出清理测试验证，不在用户项目上运行旧探针。
-- **P2，进行中/待核实**：`AsrService.setPython` 只改字段、缓存键不含解释器；需核对设置热切换是否
-  会复用旧 worker，并用双解释器替身测试后决定缓存失效策略，避免改变正在运行的识别任务。
+- **P1，已完成且已验证（2026-12-28）**：`tools/lib/fixture.mjs` 现以非递归 `mkdirSync` 独占建目录并写入 `.probe-owner.json`（含 `pid` 与随机 `nonce`），`removeProbeProject` 校验目录位于 `projects/` 内且所有权标记匹配后才删除；由 `tests/audit-fixes-test.mjs` 覆盖。
+- **P2，已完成且已验证（2026-12-28）**：`AsrService.serviceKey` 已纳入规范化 Python 解释器路径，`setPython()` 切换解释器后自动回收已空闲的旧解释器 worker（不打断在途识别），`editor/server.js` 三处 `ASR_PY = resolvePython()` 均同步调用 `asrSvc.setPython(ASR_PY)` 并重置 `_localMt`，并修复 `transcribe`/`waitReady` 取消后残留 pending 与 30 分钟定时器导致多 GB worker 永不回收的问题；由 `tests/audit-fixes-test.mjs` 覆盖。
+- **全仓深度代码质量审查与修复（2026-12-28，已完成且已验证：Node 全量 + Python 全量 + ESLint + 桌面 staging）**：
+  - **Windows 8.3 短路径误判与安全边界**：修复 `desktop/security.cjs`（`safePath`）、`desktop/migration.cjs`（`assertRealFile`）与 `editor/server.js`（`linkedPath`）将 Windows 8.3 短名（如 `C:\Users\USERNAME~1\AppData\Local\Temp`）误报为符号链接/junction 的缺陷，仍严格拒绝真实符号链接与 NTFS junction（含 8.3 风格命名的同级 junction）；同步修复 `welcomeContinue` 对 `applyAccel` 的前向引用回归，并更新 `docs/theme-ui-coverage.json` 与 `docs/theme-literal-exceptions.json`（登记 `editor/js/hdr-studio.js` 暗房调色区字面量）。
+  - **后台任务生命周期、资源清理与安全加固**：修复 `POST /api/projects/:id/export-video` 取消生肉复制时流销毁不带错导致 Promise 永不结算/泄漏临时目录/锁死后续导出的问题；将 `hardsub.js`、`hdr-export.js`、`mt-local.js` 接入受控 `spawn` 跟踪，补齐 `shutdown()` 与 `DELETE /api/projects/:id` 对 `draftAborts`/`hdrPreviews`/`hardsub.exportJobs`/`realignJobs`/`diarizeJobs`/`rerecogJobs`/`MEDIA_ALLOW` 的回收与终态 TTL；修补 `updateMeta`/`persistMeta`/字幕保存与删除项目的竞态、`downloadFileOnce` 416 无限递归、`writeAsrSettings` 原子临时文件；`net-proxy.js` 增加非 HTTP(S) 拦截、禁止 HTTPS→HTTP 降级与外部→回环/链路地址 SSRF 重定向、跨源不区分大小写清除敏感头及 303→GET；`agent-cli.js` 离线模式增加项目 ID 边界校验、`--atomic`/严格 `pairs`/极端断句提示与回环 origin 校验；`collab-loopback.js` 避免被拒认领永久耗尽 50 条上限；`secret-store.js` 非 Windows 密钥原子创建。
+  - **HDR/PQ 预览与桌面 Electron 修复**：修复 `hdr-export.js` `analyse()` 写错时提前关 FD 的竞态、`preview()` 保留原项目 `fonts/`、遵循 `o.independent`、校验偶数宽高、`filters()` `setpts=PTS-STARTPTS` 及 `mapAss()` 短十六进制 `&H0` 轮廓提亮；修复 `display-layout.js` 将 `AbortError` 误判 `decode-failed` 永久降级 10bit PQ 的问题；修复 `export-video.js` 关闭/切稿轮询泄漏与 `hdr-studio.js` 切页重复触发 FFmpeg 渲染、`ImageBitmap` 释放及减弱动效响应；修复 `desktop/main.cjs` HDR 子弹窗 `Esc` 拦截与结构体清零、`desktop/migration.cjs` 补齐 `.secret-key`/Whisper 运行时迁移与末响应刷出后再关连接、`desktop/bilibili-login.cjs` 已销毁窗口 `.focus()` 异常、`desktop/backend.cjs` 剥离 `SUBFABRIC_AGENT_TOKEN`、`desktop/stage.mjs` 与 `desktop/update.cjs` 原子写盘。
+  - **纯逻辑模块与 Python 侧修复**：修复 `asr/asr.py` CUDA 稳定性误比对 `enumerate` 下标与 `--tta > 0` 双倍洁净解码；修复 `asr/confidence.py` `audio_quality` 长音频 `float64` 广播 OOM、`edit_align` 长序列回退线性空间 `SequenceMatcher` 与非有限值防护；修复 `asr/asr_npu.py` `--manifest` 误拦 `out`、`_recognize_one` 丢弃稳定性、`_enc_cache` 异常残留与固定 TTA 种子；修复 `asr/common.py`、`asr/qwen_align.py`、`asr/qwen_asr.py`、`asr/diarize.py`、`asr/whisper_npu.py` 及 `asr/fetch/`（`fetch_cli.py`/`bilibili.py`/`ytdlp.py`/`selector.py`/`bili_format.py`）；修复 `editor/glossary-repair.js`、`realign-batch.js`、`reseg.js`、`srt-ass.js`、`llm-text.js`、`asr-chunks.js`、`glossary-merge.js`、`fonts.js`、`project-pack.js` 与 `eslint.config.js`/`ruff.toml`。
+  - **本次验证**：新增 `tests/audit-fixes-test.mjs`（16 组）与 `tests/audit-fixes-test.py`（6 项，已入 CI）；Node 全量回归复跑 247/261 通过（13 partial、0 failed、2 excluded，修复前为 14 failed），Python 17 组单测全通，ESLint 9 为 0 error / 20 warning（较基线减 6 项），`npm --prefix desktop run stage`（135 文件）与 `electron-backend-smoke` 通过；未运行真实 GPU/NPU 模型推理、真机 GUI 交互或 NSIS 打包。
 - `APP_FILE_VERSION` 由 `build_exe.py` 文本读取；停用引擎 schema/函数、双引擎回滚实现、
   测试直接取用的 `textOnTranslucent`、旧工具引用的 `settingsVisit` 均保留。`k-line.js` 与编辑器的
   序列化场景不同，未机械合并；主题 ZIP 内置回退承担旧服务兼容，也未仅因相似就删除。

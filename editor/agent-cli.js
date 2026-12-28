@@ -2,6 +2,7 @@
 /* SubFabric Agent 模式 CLI：自动发现本机运行中的 SubFabric 会话（.agent-session.json），
  * 支持暂停运行中任务、批量导出剩余分句/翻译任务、批量校验回填及分句收尾。
  * 服务未运行时，list / status / export / import 仍可离线直接读写项目断点文件。 */
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -9,6 +10,25 @@ const EDITOR_DIR = __dirname;
 const DEFAULT_DATA_DIR = path.resolve(EDITOR_DIR, '..');
 const resegMod = require(path.join(EDITOR_DIR, 'reseg.js'));
 const llmText = require(path.join(EDITOR_DIR, 'llm-text.js'));
+const PROJECT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function safeOfflineProjectDir(dataDir, id) {
+  if (typeof id !== 'string' || !PROJECT_ID_RE.test(id)) throw new Error('无效的项目 ID');
+  const projectsRoot = path.resolve(dataDir, 'projects');
+  const projDir = path.resolve(projectsRoot, id);
+  const rel = path.relative(projectsRoot, projDir);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('无效的项目路径');
+  return projDir;
+}
+
+function isLoopbackOrigin(origin) {
+  try {
+    const u = new URL(String(origin || ''));
+    if (u.protocol !== 'http:') return false;
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+  } catch { return false; }
+}
 
 function parseArgs(argv) {
   const flags = {};
@@ -40,6 +60,7 @@ function pidAlive(pid) {
 async function discoverSession(dataDir) {
   const session = readJsonSafe(path.join(dataDir, '.agent-session.json'));
   if (!session || !session.origin || !session.token) return null;
+  if (!isLoopbackOrigin(session.origin)) return null;
   if (!pidAlive(Number(session.pid))) return null;
   try {
     const r = await fetch(session.origin + '/api/agent/info', {
@@ -111,7 +132,7 @@ function offlineList(dataDir) {
 }
 
 function offlineExport(dataDir, id, flags) {
-  const projDir = path.join(dataDir, 'projects', id);
+  const projDir = safeOfflineProjectDir(dataDir, id);
   const meta = readJsonSafe(path.join(projDir, 'project.json'));
   if (!meta) throw new Error('项目不存在');
   const stage = flags.stage && flags.stage !== 'auto' ? flags.stage : 'reseg';
@@ -136,18 +157,21 @@ function offlineExport(dataDir, id, flags) {
       user: resegMod.buildResegUserMessage(st.words, lo, hi),
     });
   }
+  const sysPrompt = resegMod.DEFAULT_RESEG_PROMPT
+    + (st.extreme ? ' Semicolons, colons and dashes may mark natural boundaries as well.' : '')
+    + ' ' + resegMod.RESEG_CONTEXT_RULES;
   return {
     ok: true, offline: true, done: remainingBatches === 0, stage: 'reseg',
     totalWords: st.words.length, totalBatches: st.batches.length,
     doneBatches: st.batches.length - remainingBatches, remainingBatches,
     sig: st.sig, extreme: st.extreme,
-    system: resegMod.DEFAULT_RESEG_PROMPT + ' ' + resegMod.RESEG_CONTEXT_RULES,
+    system: sysPrompt,
     batches,
   };
 }
 
 function offlineImport(dataDir, id, payload) {
-  const projDir = path.join(dataDir, 'projects', id);
+  const projDir = safeOfflineProjectDir(dataDir, id);
   const meta = readJsonSafe(path.join(projDir, 'project.json'));
   if (!meta) throw new Error('项目不存在');
   const st = offlineResegState(projDir, meta);
@@ -157,40 +181,56 @@ function offlineImport(dataDir, id, payload) {
     : Object.entries(payload.batches || {}).map(([k, v]) => Array.isArray(v) ? { batchIndex: Number(k), pairs: v } : { batchIndex: Number(k), text: String(v || '') });
   if (!entries.length) throw new Error('缺少分句回填数据（items / batches）');
 
-  const ck = (st.ck && st.ck.sig === st.sig && st.ck.words === st.words.length) ? st.ck : { batches: {} };
+  const atomic = !!payload.atomic;
+  const ck = (st.ck && st.ck.sig === st.sig && st.ck.words === st.words.length) ? JSON.parse(JSON.stringify(st.ck)) : { batches: {} };
   ck.words = st.words.length; ck.sig = st.sig; ck.batches = ck.batches || {};
   ck.total = st.batches.length; ck.model = String(payload.model || ck.model || 'agent-mode');
   const failed = [];
-  let importedCount = 0;
+  const accepted = [];
 
   for (const ent of entries) {
     const b = ent.batchIndex;
     if (!Number.isInteger(b) || b < 0 || b >= st.batches.length) { failed.push({ batchIndex: b, error: '批号越界' }); continue; }
     const [lo, hi] = st.batches[b];
     let pairs = Array.isArray(ent.pairs) ? ent.pairs : null;
-    if (!pairs) {
+    let fromExplicitPairs = false;
+    if (pairs) {
+      fromExplicitPairs = true;
+    } else {
       const exact = resegMod.parsePunctCore(String(ent.text || ''), st.words, lo, hi, st.marks);
       pairs = exact.pairs || (resegMod.parsePunctReply(String(ent.text || ''), st.words.length, st.marks) || []).filter(([i]) => i >= lo && i < hi);
     }
     if (!pairs || !pairs.length) { failed.push({ batchIndex: b, error: '未解析到本批可用的标点' }); continue; }
     let clean = pairs.filter(p => Array.isArray(p) && Number.isInteger(p[0]) && p[0] >= lo && p[0] < hi && st.marks.has(p[1]));
+    if (fromExplicitPairs && clean.length !== pairs.length) {
+      failed.push({ batchIndex: b, error: '标点对含越界或非法标记' });
+      continue;
+    }
     if (!clean.length) { failed.push({ batchIndex: b, error: '标点不在本批范围内' }); continue; }
     if (!st.extreme && !llmText.punctPairsSane(clean, hi - lo)) {
       const only = clean.filter(p => p[1] !== ',');
       if (only.length && llmText.punctPairsSane(only, hi - lo)) clean = only;
       else { failed.push({ batchIndex: b, error: '标点密度异常' }); continue; }
     }
-    ck.batches[String(b)] = clean;
-    importedCount++;
+    accepted.push([String(b), clean]);
   }
-  ck.updatedAt = new Date().toISOString();
-  const ckPath = path.join(projDir, 'reseg.json');
-  fs.writeFileSync(ckPath + '.tmp', JSON.stringify(ck));
-  fs.renameSync(ckPath + '.tmp', ckPath);
+  const willWrite = accepted.length > 0 && (!atomic || failed.length === 0);
+  if (willWrite) {
+    for (const [k, clean] of accepted) ck.batches[k] = clean;
+    ck.updatedAt = new Date().toISOString();
+    const ckPath = path.join(projDir, 'reseg.json');
+    const tmpPath = `${ckPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(ck));
+      fs.renameSync(tmpPath, ckPath);
+    } finally {
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+    }
+  }
   const stAfter = offlineResegState(projDir, meta);
   const doneBatches = stAfter.usable.filter(Boolean).length;
   return {
-    ok: failed.length === 0, offline: true, stage: 'reseg', importedCount,
+    ok: failed.length === 0, offline: true, stage: 'reseg', importedCount: willWrite ? accepted.length : 0,
     totalBatches: stAfter.batches.length, doneBatches,
     remainingBatches: stAfter.batches.length - doneBatches,
     done: doneBatches === stAfter.batches.length, failed,
@@ -251,7 +291,7 @@ async function main() {
 
   if (cmd === 'status') {
     if (session) { writeOutput(await callOnline(session, 'GET', `/api/projects/${enc}/agent-status`), flags); return; }
-    const projDir = path.join(dataDir, 'projects', id);
+    const projDir = safeOfflineProjectDir(dataDir, id);
     const meta = readJsonSafe(path.join(projDir, 'project.json'));
     if (!meta) throw new Error('项目不存在');
     const st = offlineResegState(projDir, meta);

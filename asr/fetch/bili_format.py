@@ -189,8 +189,10 @@ def build_video_selector(quality_order: Optional[List[int]] = None,
             for codec in codecs:
                 parts.append(f"bestvideo[quality={qn}]{_CODEC_FILTERS[codec]}+{audio}")
             parts.append(f"bestvideo[quality={qn}]+{audio}")
-    # 上述组合都不可用时，仍限制在用户给定的画质档位内
+    # 上述组合都不可用时，仍限制在用户给定的画质档位内并保留编码偏好
     for qn in qualities:
+        for codec in codecs:
+            parts.append(f"bestvideo[quality={qn}]{_CODEC_FILTERS[codec]}+bestaudio")
         parts.append(f"bestvideo[quality={qn}]+bestaudio")
     if height_cap:
         # 带高度上限的兜底（只降不升）：SubFabric 默认/数字档用，绝不回退到更高的画质

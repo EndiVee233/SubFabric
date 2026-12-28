@@ -7,9 +7,10 @@ const crypto = require('node:crypto');
 // Only user-owned state is migrated. Application source and packaged runtimes are never
 // copied over a new installation. Sources stay in place as a rollback path.
 const WORKSPACE_STATE = [
-  'asr/settings.json', 'asr/perf-result.json', 'asr/.qwen-runtime-ok.json',
-  'asr/models', 'asr/runtime-python', 'asr/runtime-vibevoice', 'asr/whisper.cpp',
-  'asr/crispasr', 'asr/faster-whisper-xxl', 'asr/ytdlp', 'asr/logs', 'asr/.venv',
+  'asr/settings.json', 'asr/.secret-key', 'asr/perf-result.json', 'asr/.qwen-runtime-ok.json',
+  'asr/models', 'asr/runtime-python', 'asr/runtime-vibevoice', 'asr/runtime-whisperx',
+  'asr/runtime-whisper-npu', 'asr/whisper.cpp', 'asr/crispasr', 'asr/faster-whisper-xxl',
+  'asr/ytdlp', 'asr/logs', 'asr/.venv',
   'projects', 'videos', 'logs', 'samples', 'tools/ffmpeg'
 ];
 const PROFILE_STATE = ['Local Storage/leveldb', 'Preferences', 'Secure Preferences'];
@@ -25,9 +26,14 @@ function inside(root, target) {
   const relative = path.relative(path.resolve(root), path.resolve(target));
   return !!relative && !relative.startsWith('..') && !path.isAbsolute(relative);
 }
+const { win83OnlyMismatch } = require('./security.cjs');
 function assertRealFile(file) {
   const stat = fs.lstatSync(file);
-  if (stat.isSymbolicLink() || (process.platform === 'win32' && path.relative(file, fs.realpathSync.native(file)))) throw Error('Migration links are not allowed: ' + file);
+  if (stat.isSymbolicLink()) throw Error('Migration links are not allowed: ' + file);
+  if (process.platform === 'win32') {
+    const real = fs.realpathSync.native(file);
+    if (path.relative(file, real) && !win83OnlyMismatch(file, real)) throw Error('Migration links are not allowed: ' + file);
+  }
   return stat;
 }
 async function copyMissing(source, destination, options = {}) {
@@ -138,9 +144,13 @@ function readReport(dataRoot) {
 function writeReport(dataRoot, patch) {
   const report = { ...readReport(dataRoot), ...patch, updatedAt: new Date().toISOString() };
   const file = path.join(dataRoot, '.migration-v1.json');
-  const temp = file + '.tmp';
-  fs.writeFileSync(temp, JSON.stringify(report, null, 2) + '\n');
-  fs.renameSync(temp, file);
+  const temp = `${file}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(report, null, 2) + '\n');
+    fs.renameSync(temp, file);
+  } finally {
+    try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {}
+  }
   return report;
 }
 function migrationPage() {
@@ -210,8 +220,9 @@ async function importLegacyBrowserState({ ports = LEGACY_PORTS, openExternal, ti
           states.set(origin, values);
           const index = ports.indexOf(port);
           const next = ports[index + 1];
+          const doneAll = states.size === ports.length;
+          if (doneAll) res.once('finish', () => setImmediate(finish));
           send(200, { ok: true, next: next ? 'http://127.0.0.1:' + next + route : null });
-          if (states.size === ports.length) finish();
         } catch (error) { if (!res.headersSent) send(400, { error: error.message }); }
       });
       await listen(server, port);

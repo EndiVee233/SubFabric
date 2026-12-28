@@ -127,7 +127,11 @@ function startCollabLoopback({ session, readAsset, onClose, adapter, roomName = 
       if (approvedClaims().some(claim => overlaps(claim.range, range))) return 'claim_overlap';
       if (Array.from(claims.values()).some(claim => claim.memberId === actor.id && claim.status === 'pending' &&
           claim.requested.start === requested.start && claim.requested.end === requested.end)) return 'claim_duplicate';
-      if (claims.size >= 50) return 'claim_limit';
+      const activeClaims = Array.from(claims.values()).filter(c => c.status !== 'rejected').length;
+      if (activeClaims >= 50) return 'claim_limit';
+      // 限制历史已拒绝申请条目数量，防止长期房间内被拒记录无限增长
+      const rejected = Array.from(claims.values()).filter(c => c.status === 'rejected');
+      while (rejected.length >= 50) claims.delete(rejected.shift().id);
       const id = String(++claimSequence);
       claims.set(id, { id, memberId: actor.id, requested, status: 'pending' });
       claimChanged();

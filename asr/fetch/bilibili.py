@@ -111,6 +111,8 @@ def set_part(url: str, part: int = 1) -> str:
     规则：**链接里已经写了 ?p= 就以链接为准**（用户直接贴带分P的链接是最明确的意图）；
     链接没写才用 part（默认 1 —— p=1 本来就是默认行为，不必往 URL 上加参数）。
     """
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
     u = str(url or "").strip()
     try:
         n = int(part or 0)
@@ -118,7 +120,10 @@ def set_part(url: str, part: int = 1) -> str:
         n = 0
     if not u or n <= 1 or part_of(u) > 1:
         return u
-    return u + ("&" if "?" in u else "?") + "p=%d" % n
+    sp = urlsplit(u)
+    q = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k.lower() != "p"]
+    q.append(("p", str(n)))
+    return urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(q), sp.fragment))
 
 
 

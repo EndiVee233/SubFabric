@@ -2,7 +2,9 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn: rawSpawn } = require('node:child_process');
+let spawnImpl = rawSpawn;
+function setSpawnImpl(fn) { spawnImpl = typeof fn === 'function' ? fn : rawSpawn; }
 
 // Served by /capabilities. [label, default, min, max, step] or [label, boolean].
 const groups = {
@@ -103,14 +105,14 @@ function frameMask(frame, prev, o) {
 }
 async function analyse(ffmpeg, m, o, file, signal, note, seek) {
   signal.throwIfAborted();
-  const out = fs.openSync(file, 'wx');
-  let prev, tail = Buffer.alloc(0), n=0, err='', timer;
+  let out = fs.openSync(file, 'wx');
+  let prev, tail = Buffer.alloc(0), n=0, err='', writeErr=null, timer;
   try {
-    const proc = spawn(ffmpeg, ['-v','error','-nostdin',...seek,'-i',m.path,'-map','0:'+m.vIndex,
+    const proc = spawnImpl(ffmpeg, ['-v','error','-nostdin',...seek,'-i',m.path,'-map','0:'+m.vIndex,
       '-vf','fps=6:round=up,scale=64:36:flags=area,format=gray','-f','rawvideo','pipe:1'],
       { windowsHide:true, stdio:['ignore','pipe','pipe'] });
-    const stop = () => proc.kill();
-    const watch = () => { clearTimeout(timer); timer=setTimeout(stop,120000); };
+    const stop = () => { try { proc.kill(); } catch {} };
+    const watch = () => { clearTimeout(timer); timer=setTimeout(stop,120000); timer.unref?.(); };
     watch();
     signal.addEventListener('abort',stop,{once:true});
     try {
@@ -118,6 +120,7 @@ async function analyse(ffmpeg, m, o, file, signal, note, seek) {
         proc.on('error',reject);
         proc.stderr.on('data',buf=>{ if (err.length<400) err+=buf; });
         proc.stdout.on('data',buf=>{
+          if (writeErr) return;
           try {
             watch();
             tail = Buffer.concat([tail,buf]);
@@ -127,12 +130,21 @@ async function analyse(ffmpeg, m, o, file, signal, note, seek) {
               tail=tail.subarray(SIZE);
               if (++n%RATE===1) note('分析 HDR 场景… '+Math.floor(n/RATE)+' s');
             }
-          } catch(e) { stop(); reject(e); }
+          } catch(e) {
+            writeErr = e;
+            try { proc.stdout.destroy(); } catch {}
+            stop();
+          }
         });
-        proc.on('close',code=>code===0 && n && !tail.length ? resolve() : reject(Error('HDR 场景分析失败 · '+err)));
+        proc.on('close',code=>{
+          if (writeErr) return reject(writeErr);
+          return code===0 && n && !tail.length ? resolve() : reject(Error('HDR 场景分析失败 · '+err));
+        });
       });
     } finally { clearTimeout(timer); signal.removeEventListener('abort',stop); }
-  } finally { fs.closeSync(out); }
+  } finally {
+    if (out >= 0) { const fd = out; out = -1; fs.closeSync(fd); }
+  }
 }
 async function prepare(ffmpeg, media, o, dir, signal, note, seek=[]) {
   if (['smpte2084','arib-std-b67'].includes(media.transfer) || media.primaries==='bt2020')
@@ -164,7 +176,7 @@ function filters(h, m, sub, escape) {
   if (rgb && !parts.length) parts.push('format=gbrp16le');
   parts.push('zscale=min='+sourceMatrix+':rin='+range+':m=gbr:r=full,format=gbrpf32le');
   const lookup=f=>'lut3d=file='+escape(f)+':interp=tetrahedral,format=gbrp16le';
-  let graph='[0:'+m.vIndex+']'+parts.join(',')+',';
+  let graph='[0:'+m.vIndex+']'+(mask?'setpts=PTS-STARTPTS,':'')+parts.join(',')+',';
   if (mask) {
     graph+='split[full][soft];[full]'+lookup(lut)+'[a];[soft]'+lookup(base)+'[b];'+
       '[1:v]scale='+m.width+':'+m.height+':in_range=full:out_range=full:flags=bilinear,format=gbrp16le[weight];'+
@@ -213,8 +225,12 @@ function mapAss(text,o) {
       for (const [key,n] of [['primarycolour',o.en],['secondarycolour',o.unsung],['outlinecolour',o.white],
         ['tertiarycolour',o.white],['backcolour',o.white]]) {
         const i=at(key);
-        if (row[i]) row[i]=row[i].replace(/[\da-f]{6}(?=&?\s*$)/i,h=>color(h,
-          Math.min(o.peak,o.independent?n:o.white),o,false,key==='outlinecolour'?o.outline:0));
+        if (row[i]) row[i]=row[i].replace(/(&H)([\da-f]{1,8})(&?\s*$)/i,(_,pre,h,suf)=>{
+          const padded = h.padStart(6,'0');
+          const alpha = padded.length > 6 ? padded.slice(0, padded.length - 6) : '';
+          return pre + alpha + color(padded.slice(-6),
+            Math.min(o.peak,o.independent?n:o.white),o,false,key==='outlinecolour'?o.outline:0) + suf;
+        });
       }
       return 'Style:'+row.join(',');
     }
@@ -256,8 +272,9 @@ function verify(m) {
 
 // Generate a bounded, silent review clip. The reference and scopes are tapped
 // before VP9 compression, from the same clock as the external monitor.
-async function preview(ffmpeg, ffprobe, source, subtitle, o, at, dir, signal, tools) {
+async function preview(ffmpeg, ffprobe, source, subtitle, o, at, dir, signal, tools, extraOpts = {}) {
   const m = tools.probeMedia(ffprobe, source);
+  if (m.width % 2 || m.height % 2) throw Error('HDR 4:2:0 编码需要偶数宽高');
   const start = Math.min(at, Math.max(0, m.duration - .15));
   const duration = Math.min(3, m.duration > 0 ? m.duration - start : 3);
   const seek = ['-ss', String(start), '-t', String(duration)];
@@ -268,11 +285,14 @@ async function preview(ffmpeg, ffprobe, source, subtitle, o, at, dir, signal, to
   const [w,h] = fit(1280), [sw,sh] = fit(576);
   const media = {...m, width:w, height:h};
   const prepared = await prepare(ffmpeg, media, o, dir, signal, ()=>{}, seek);
-  const sub = subtitle ? tools.subFilterOpts(tools.prepareSubtitle(subtitle,dir,o).path,
-    tools.findFontsDir(path.dirname(source), path.dirname(subtitle))) : '';
+  const fontsDir = extraOpts.fontsDir !== undefined
+    ? extraOpts.fontsDir
+    : (subtitle ? tools.findFontsDir(path.dirname(source), path.dirname(subtitle)) : '');
+  const sub = subtitle ? tools.subFilterOpts(tools.prepareSubtitle(subtitle,dir,o).path, fontsDir) : '';
   const offset = Math.round(start*1000000);
+  const srtNits = Math.min(o.peak, o.independent ? o.en : o.white);
   const subFilter = sub ? 'setpts=PTS+'+offset+'/1000000/TB,'+sub+
-    (/\.(srt|vtt)$/i.test(subtitle) ? ':force_style=PrimaryColour=&H00'+color('FFFFFF',o.en,o) : '')+
+    (/\.(srt|vtt)$/i.test(subtitle) ? ':force_style=PrimaryColour=&H00'+color('FFFFFF',srtNits,o) : '')+
     ',setpts=PTS-STARTPTS' : '';
   const input = '[0:'+m.vIndex+']';
   let graph = filters(prepared, media, subFilter, tools.escapeFilterPath);
@@ -300,4 +320,4 @@ async function preview(ffmpeg, ffprobe, source, subtitle, o, at, dir, signal, to
   const info={sw,sh,count,start,duration:m.duration,width:m.width,height:m.height,video:video.length,rgb:count*6*sw*sh};
   return {info,body:Buffer.concat([video,rgb.subarray(0,info.rgb),ref.subarray(0,info.rgb/2)])};
 }
-module.exports={preview,groups,presets,settings,prepare,filters,mapAss,color,verify,pixel,frameMask};
+module.exports={preview,groups,presets,settings,prepare,filters,mapAss,color,verify,pixel,frameMask,setSpawnImpl};

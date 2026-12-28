@@ -95,12 +95,12 @@ function buildSrtSegments(rows, targets, items, pickedKeys) {
     if (!row) continue;
     const start = Number(row.start), end = Number(row.end);
     if (!(Number.isFinite(start) && Number.isFinite(end) && end > start && start >= 0)) continue;
-    const zh = normalizeSrtText(row.zh);
+    const zh = String(row.zh == null ? '' : row.zh).replace(/\s+/g, ' ').trim();
     const t = targetByIndex.get(index);
     if (!t) {
       /* 纯中文行（或没有英文原文）：只写中文行。text 留空 → writeSubtitle 不会为它生成
        * 英文事件，但中文轨仍会写出来，内容不丢。 */
-      const chinese = zh || normalizeSrtText(row.text);
+      const chinese = zh || String(row.text == null ? '' : row.text).replace(/\s+/g, ' ').trim();
       if (!chinese) continue;
       segs.push({ start, end, text: '', words: [] });
       trans.push(chinese);

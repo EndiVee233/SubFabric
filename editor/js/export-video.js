@@ -71,6 +71,7 @@ const CODEC_LABEL = { h264: 'H.264', h265: 'H.265', av1: 'AV1' };
 
 let dialogEl = null;
 let pollTimer = null;
+let dialogSeq = 0;
 let currentProjectId = null;
 let lastFocus = null;
 /** 最近一次能力探测的结果（toolsOk 用于在没 ffmpeg 时禁用"开始导出"）。 */
@@ -260,7 +261,7 @@ function readHdr() {
   const values = {};
   for (const input of $('sf-hdr-fields').querySelectorAll('[data-param]')) {
     values[input.dataset.param] = input.type === 'checkbox' ? input.checked
-      : input.disabled && !Number.isFinite(input.valueAsNumber) ? input._initial : input.valueAsNumber;
+      : Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : input._initial;
   }
   return values;
 }
@@ -387,15 +388,22 @@ function renderSteps(job) {
 }
 
 function stopPolling() {
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
 }
 
-function startPolling(pid) {
+function startPolling(pid, seq = dialogSeq) {
   stopPolling();
   const tick = async () => {
+    if (seq !== dialogSeq || !dialogEl || dialogEl.hidden || currentProjectId !== pid) {
+      stopPolling();
+      return;
+    }
     try {
       const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/export-video/status`);
+      if (seq !== dialogSeq || !dialogEl || dialogEl.hidden || currentProjectId !== pid) return;
+      if (!r.ok) throw new Error('HTTP ' + r.status);
       const job = await r.json();
+      if (seq !== dialogSeq || !dialogEl || dialogEl.hidden || currentProjectId !== pid) return;
       renderSteps(job);
       updateStartState(job);
       if (job.status !== 'running') {
@@ -408,19 +416,23 @@ function startPolling(pid) {
           toast('已取消导出', 3000);
         }
         $('sf-ev-status').textContent = job.status === 'done' ? '已完成' : (job.error || '');
+      } else {
+        pollTimer = setTimeout(tick, 1000);
       }
     } catch {
       stopPolling();
+      if (seq !== dialogSeq || !dialogEl || dialogEl.hidden) return;
       const status = $('sf-ev-status');
       if (status) status.textContent = '进度读取失败，请关闭后重新打开导出窗口确认结果';
     }
   };
   tick();
-  pollTimer = setInterval(tick, 1000);
 }
 
 /** 打开对话框。pid 为空时按钮全禁用（没打开项目就没有可导出的东西）。 */
 export async function openExportVideoDialog(projectId) {
+  const seq = ++dialogSeq;
+  stopPolling();
   currentProjectId = projectId || null;
   const el = ensureDialog();
   if (el.hidden) lastFocus = document.activeElement;
@@ -463,6 +475,7 @@ export async function openExportVideoDialog(projectId) {
   }
 
   const cap = await loadCapabilities(currentProjectId);
+  if (seq !== dialogSeq || el.hidden) return;
   capabilities.loaded = true;
   for (const kind of ['hdrRaw','hdrBurn']) {
     const cb = $('sf-ev-k-'+kind);
@@ -493,12 +506,16 @@ export async function openExportVideoDialog(projectId) {
   // 有正在跑的任务就直接接上进度
   try {
     const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/export-video/status`);
+    if (seq !== dialogSeq || el.hidden) return;
+    if (!r.ok) return;
     const job = await r.json();
-    if (job && job.status === 'running') { renderSteps(job); updateStartState(job); startPolling(currentProjectId); }
+    if (seq !== dialogSeq || el.hidden) return;
+    if (job && job.status === 'running') { renderSteps(job); updateStartState(job); startPolling(currentProjectId, seq); }
   } catch { /* 忽略 */ }
 }
 
 function closeDialog() {
+  dialogSeq++;
   if (!dialogEl) return;
   dialogEl.inert = true;
   dialogEl.hidden = true;
@@ -512,17 +529,17 @@ async function browseFolder() {
   const btn = $('sf-ev-browse');
   const old = btn.textContent;
   btn.disabled = true; btn.textContent = '打开选择框…';
+  let killer = null;
   try {
     const ctl = new AbortController();
     // 服务端原生对话框 35s 超时，这里多留一点余量
-    const killer = setTimeout(() => ctl.abort(), 40000);
+    killer = setTimeout(() => ctl.abort(), 40000);
     const r = await fetch('/api/pick', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ kind: 'folder', purpose: 'video-export' }),
       signal: ctl.signal,
     });
-    clearTimeout(killer);
     const d = await r.json();
     if (d && d.path) {
       $('sf-ev-dir').value = d.path;
@@ -533,6 +550,7 @@ async function browseFolder() {
   } catch {
     toast('系统对话框不可用，请直接在输入框里粘贴路径', 4200);
   } finally {
+    if (killer) clearTimeout(killer);
     btn.disabled = false; btn.textContent = old;
   }
 }
@@ -541,6 +559,10 @@ function launchStudio() {
   const pid=currentProjectId;
   if (!pid || !hdrCapabilities || $('sf-ev-studio').disabled) return;
   const raw=$('sf-ev-k-hdrRaw').checked, burn=$('sf-ev-k-hdrBurn').checked;
+  const qRaw = $('sf-ev-quality').value.trim();
+  const codec = $('sf-ev-codec').value, accel = $('sf-ev-accel').value;
+  const defaultQ = codec === 'av1' ? (accel === 'cpu' ? 35 : 30) : 23;
+  const quality = qRaw !== '' && Number.isFinite(Number(qRaw)) ? Number(qRaw) : defaultQ;
   const initial={
     remember:(hdr,name)=>{
       const hdrPreset=name==='自定义'?'':name;
@@ -549,9 +571,9 @@ function launchStudio() {
     },
     values:readHdr(),preset:$('sf-hdr-preset').value,name:hdrCapabilities.videoName,
     dir:$('sf-ev-dir').value,raw,burn:burn||(!raw&&!!hdrCapabilities.subtitleFile),
-    codec:$('sf-ev-codec').value,accel:$('sf-ev-accel').value,
+    codec,accel,
     accelerators:[...$('sf-ev-accel').options].map(o=>o.value),
-    quality:Number($('sf-ev-quality').value),threads:Number($('sf-ev-threads').value),
+    quality,threads:Number($('sf-ev-threads').value) || 0,
     overwrite:$('sf-ev-overwrite').checked,
   };
   if(!initial.raw&&!initial.burn)initial.raw=true;
@@ -605,7 +627,9 @@ async function startExport() {
   });
 
   $('sf-ev-start').disabled = true;
+  $('sf-ev-studio').disabled = true;
   $('sf-ev-status').textContent = '启动中…';
+  const seq = dialogSeq;
   try {
     const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/export-video`, {
       method: 'POST',
@@ -615,16 +639,20 @@ async function startExport() {
     const d = await r.json();
     if (!r.ok) {
       const msg = d.error || ('导出失败：' + r.status);
-      $('sf-ev-start').disabled = false;
-      $('sf-ev-status').textContent = msg;
+      if (seq === dialogSeq && !dialogEl?.hidden) {
+        updateStartState(null);
+        $('sf-ev-status').textContent = msg;
+      }
       toast(msg, 6000);
       return;
     }
-    startPolling(pid);
+    if (seq === dialogSeq && !dialogEl?.hidden) startPolling(pid, seq);
   } catch (e) {
     const msg = '导出请求失败：' + ((e && e.message) || e);
-    $('sf-ev-start').disabled = false;
-    $('sf-ev-status').textContent = msg;
+    if (seq === dialogSeq && !dialogEl?.hidden) {
+      updateStartState(null);
+      $('sf-ev-status').textContent = msg;
+    }
     toast(msg, 5000);
   }
 }

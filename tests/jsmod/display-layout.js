@@ -7,42 +7,52 @@ if (globalThis.location?.pathname === previewPath && /^#[a-f0-9-]{36}$/.test(loc
   const canvas = document.querySelector('canvas');
   const output = canvas.getContext('bitmaprenderer');
   // PQ stays in Chromium's video compositor. The bitmap path is SDR only.
-  let player, objectURL, desired;
+  let player, objectURL, desired, closed = false;
   const query = matchMedia('(dynamic-range: high)');
-  const report = () => bus.postMessage({kind:'screen', high:query.matches});
+  const report = () => { if (!closed) bus.postMessage({kind:'screen', high:query.matches}); };
   query.addEventListener('change', report);
   function clearClip() {
     if (!player) return;
-    player.pause();
-    player.removeAttribute('src');
-    player.load();
-    player.remove();
-    URL.revokeObjectURL(objectURL);
+    const old = player;
     player = null;
+    old.onloadeddata = null;
+    old.onerror = null;
+    old.pause();
+    old.removeAttribute('src');
+    old.load();
+    old.remove();
+    URL.revokeObjectURL(objectURL);
+    objectURL = null;
     canvas.style.display = '';
   }
   function sync() {
     if (!player || !player.readyState || !desired) return;
     if (!desired.play || Math.abs(player.currentTime-desired.time)>.14) player.currentTime=desired.time;
-    if (desired.play) player.play().catch(()=>bus.postMessage('decode-failed'));
-    else player.pause();
+    const p = player;
+    if (desired.play) {
+      p.play().catch(err => {
+        if (closed || p !== player || err?.name === 'AbortError') return;
+        bus.postMessage('decode-failed');
+      });
+    } else p.pause();
   }
   window.addEventListener('pagehide', clearClip);
   bus.onmessage = ({data}) => {
+    if (closed) return;
     if (data==='screen') return report();
     if (data?.kind==='clock') { desired=data; sync(); return; }
     if (data?.kind==='pq' && data.blob instanceof Blob && data.blob.type==='video/webm') {
       clearClip();
       desired=data;
-      player=document.createElement('video');
-      Object.assign(player,{muted:true,loop:true,playsInline:true});
-      player.style.cssText='display:block;width:100vw;height:100vh;object-fit:contain';
+      const p = player = document.createElement('video');
+      Object.assign(p,{muted:true,loop:true,playsInline:true});
+      p.style.cssText='display:block;width:100vw;height:100vh;object-fit:contain';
       canvas.style.display='none';
-      document.body.append(player);
-      player.onloadeddata=()=>{ sync(); bus.postMessage('pq-ready'); };
-      player.onerror=()=>bus.postMessage('decode-failed');
+      document.body.append(p);
+      p.onloadeddata=()=>{ if (closed || p !== player) return; sync(); bus.postMessage('pq-ready'); };
+      p.onerror=()=>{ if (closed || p !== player) return; bus.postMessage('decode-failed'); };
       objectURL=URL.createObjectURL(data.blob);
-      player.src=objectURL;
+      p.src=objectURL;
       return;
     }
     if (!(data instanceof globalThis.ImageBitmap)) return;
@@ -52,10 +62,15 @@ if (globalThis.location?.pathname === previewPath && /^#[a-f0-9-]{36}$/.test(loc
       canvas.height = data.height;
     }
     output.transferFromImageBitmap(data);
-    requestAnimationFrame(() => bus.postMessage('drawn'));
+    requestAnimationFrame(() => { if (!closed) bus.postMessage('drawn'); });
   };
   bus.postMessage('ready');
-  window.addEventListener('pagehide', () => { bus.postMessage('closed'); bus.close(); });
+  window.addEventListener('pagehide', () => {
+    if (closed) return;
+    closed = true;
+    bus.postMessage('closed');
+    bus.close();
+  });
 }
 
 // 剩余高度包括人物区和时间轴。向下取整，避免小数缩放时切掉人物卡底边。

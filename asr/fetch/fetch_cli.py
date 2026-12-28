@@ -331,7 +331,7 @@ def main(argv=None) -> int:
     created_cookie_file: Optional[Path] = None
     if cookies and site == "bilibili":
         if a.cookies:
-            cookies_file = out_dir / "_bili_cookies.txt"
+            cookies_file = out_dir / ("_bili_cookies_%d.txt" % os.getpid())
             bili.write_netscape(cookies, cookies_file)
             created_cookie_file = cookies_file
     try:
@@ -340,7 +340,7 @@ def main(argv=None) -> int:
                                else ("使用浏览器 Cookie（%s）" % a.cookies_from_browser if a.cookies_from_browser else "未提供 Cookie"))))
 
         # ── yt-dlp 本体: 没有就从 PyPI 下官方 wheel 解到 asr/ytdlp ──
-        ok, why = ytdlp_mod.ensure()
+        ok, why = ytdlp_mod.ensure(proxy=a.proxy)
         if not ok:
             emit({"type": "error", "msg": "下载引擎不可用: " + str(why)})
             return 3
@@ -439,8 +439,11 @@ def main(argv=None) -> int:
         if info is None:
             emit({"type": "error", "msg": "解析失败（拿不到视频信息）"})
             return 4
-        if info.get("_type") == "playlist" and info.get("entries"):
-            info = info["entries"][0]
+        if info.get("_type") == "playlist" and info.get("entries") is not None:
+            info = next((e for e in info["entries"] if e), None)
+            if info is None:
+                emit({"type": "error", "msg": "解析失败（播放列表为空）"})
+                return 4
         if a.playback and (not info or info.get("is_live")):
             emit({"type": "error", "msg": "无法读取可跳转的点播视频"})
             return 4

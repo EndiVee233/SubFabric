@@ -18,7 +18,7 @@
  *   - 保留原词的标点与首字母大小写习惯。
  */
 
-const PUNCT = /^[^\w'’]+|[^\w'’]+$/;
+const PUNCT = /^[^\w'’]+|[^\w'’]+$/g;
 
 function coreOf(word) {
   return String(word == null ? '' : word).replace(PUNCT, '');
@@ -81,11 +81,11 @@ function repairWord(word, glossary) {
   }
   if (!best) return raw;
   let canonical = best.canon;
-  // 原词小写、术语不是全大写 → 保持小写（spoke 的动词义）
-  if (core[0] === core[0].toLowerCase() && raw[0] === raw[0].toLowerCase() && canonical !== canonical.toUpperCase()) {
+  // 原词小写、术语不是全大写 → 保持小写（spoke 的动词义 / 普通名词小写习惯）
+  if (/^[a-z]/.test(core) && canonical !== canonical.toUpperCase()) {
     canonical = canonical[0].toLowerCase() + canonical.slice(1);
   }
-  return raw.replace(core, canonical);
+  return raw.replace(core, () => canonical);
 }
 
 /** 修一份 words（`{word,start,end}`）；原地改，返回改动条数。 */

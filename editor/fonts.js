@@ -124,9 +124,10 @@ function extractFace(buf, dirOff) {
   // 损坏字体的目录/表长度可能离谱(length 可达 4GB) —— 直接 Buffer.alloc / copy 会 OOM 或 RangeError。
   // 只要目录本身越界、或任一表的 offset+length 超出文件范围, 就整体判定"该 face 不可用"(返回 null),
   // 由调用方决定怎么处理: readFontBytes 抛错、--dump 报错退出。buildIndex 只读 name 表, 不受影响。
-  if (!(dirOff >= 0) || dirOff + 12 > buf.length) return null;
+  if (!Number.isInteger(dirOff) || dirOff < 0 || dirOff + 12 > buf.length) return null;
   const numTables = buf.readUInt16BE(dirOff + 4);
   if (!numTables || numTables > 512 || dirOff + 12 + numTables * 16 > buf.length) return null;
+  const maxOut = Math.min(256 * 1024 * 1024, buf.length * 2 + 65536);
   const recs = [];
   for (let i = 0; i < numTables; i++) {
     const rec = dirOff + 12 + i * 16;
@@ -145,6 +146,7 @@ function extractFace(buf, dirOff) {
     r.newOffset = cursor;
     cursor += r.length;
     if (cursor % 4) cursor += 4 - (cursor % 4);
+    if (cursor > maxOut) return null;
   }
   const out = Buffer.alloc(cursor);
   buf.copy(out, 0, dirOff, dirOff + 4);            // sfntVersion(0x00010000 / 'OTTO')
@@ -238,6 +240,7 @@ function readFontBytes(entry) {
 function collectionOffsets2(buf) {
   if (buf.length < 12 || buf.toString('latin1', 0, 4) !== 'ttcf') return null;
   const n = buf.readUInt32BE(8);
+  if (!n || n > 256) return null;
   const offs = [];
   for (let i = 0; i < n; i++) {
     const p = 12 + i * 4;
@@ -253,7 +256,7 @@ function listFonts() {
   for (const e of index()) {
     for (const fam of (e.families.length ? e.families : e.fulls)) {
       const k = norm(fam);
-      if (!seen.has(k)) seen.set(k, { family: fam, faces: 0, file: path.basename(e.file), collection: e.face > 0 || path.extname(e.file).toLowerCase() === '.ttc' });
+      if (!seen.has(k)) seen.set(k, { family: fam, faces: 0, file: path.basename(e.file), collection: e.face > 0 || ['.ttc', '.otc'].includes(path.extname(e.file).toLowerCase()) });
       seen.get(k).faces++;
     }
   }

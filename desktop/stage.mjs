@@ -131,7 +131,13 @@ function stage() {
   });
   if (path.relative(node, target)) fs.copyFileSync(node, target);
   const manifest = { format: 1, appVersion, fileVersion, nodeVersion, nodeSha256: digest(target), files };
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  const manifestTmp = manifestPath + '.' + process.pid + '.tmp';
+  try {
+    fs.writeFileSync(manifestTmp, JSON.stringify(manifest, null, 2) + '\n');
+    fs.renameSync(manifestTmp, manifestPath);
+  } finally {
+    try { if (fs.existsSync(manifestTmp)) fs.unlinkSync(manifestTmp); } catch {}
+  }
   console.log(JSON.stringify({ stagedFiles: files.length, nodeVersion, appVersion, output }));
 }
 

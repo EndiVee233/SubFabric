@@ -21,7 +21,21 @@
 const hdr = require('./hdr-export.js');
 const fs = require('fs');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
+const { spawn: rawSpawn, spawnSync } = require('child_process');
+let spawnImpl = rawSpawn;
+function setSpawnImpl(fn) {
+  spawnImpl = typeof fn === 'function' ? fn : rawSpawn;
+  if (typeof hdr.setSpawnImpl === 'function') hdr.setSpawnImpl(spawnImpl);
+}
+function killTree(proc) {
+  if (!proc) return;
+  try {
+    if (process.platform === 'win32' && proc.pid) {
+      rawSpawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    }
+  } catch { /* ignore */ }
+  try { proc.kill(); } catch { /* ignore */ }
+}
 
 /* ══════════════════════════════════════════════════════════════════════
  * 硬件编码表
@@ -587,17 +601,26 @@ function humanTime(seconds) {
  * ══════════════════════════════════════════════════════════════════════ */
 
 function runEncode(cmd, duration, onProgress, signal) {
+  if (signal && signal.aborted) {
+    return Promise.resolve({ code: -1, cancelled: true, error: '已取消' });
+  }
   return new Promise((resolve) => {
-    const proc = spawn(cmd[0], cmd.slice(1), {
+    const proc = spawnImpl(cmd[0], cmd.slice(1), {
       windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderrBuf = '';
     let outBuf = '';
     let killed = false;
     let watchdog;
+    let settled = false;
+    const onAbort = () => {
+      killed = true;
+      killTree(proc);
+    };
     const watch = () => {
       clearTimeout(watchdog);
-      watchdog = setTimeout(() => { stderrBuf = '压制进度超时'; proc.kill(); }, 180000);
+      watchdog = setTimeout(() => { stderrBuf = '压制进度超时'; killTree(proc); }, 180000);
+      watchdog.unref?.();
     };
     watch();
 
@@ -605,15 +628,12 @@ function runEncode(cmd, duration, onProgress, signal) {
       if (settled) return;
       settled = true;
       clearTimeout(watchdog);
+      if (signal) signal.removeEventListener('abort', onAbort);
       resolve(result);
     };
-    let settled = false;
 
     if (signal) {
-      signal.addEventListener('abort', () => {
-        killed = true;
-        try { proc.kill(); } catch { /* ignore */ }
-      }, { once: true });
+      signal.addEventListener('abort', onAbort, { once: true });
     }
 
     proc.stdout.on('data', (chunk) => {
@@ -644,6 +664,8 @@ function runEncode(cmd, duration, onProgress, signal) {
 
 /* 活动任务：projectId → { variants, ... }。放模块作用域（跨请求可见）。 */
 const exportJobs = new Map();
+const exportJobTimers = new Map();
+const EXPORT_JOB_TTL_MS = 10 * 60 * 1000;
 
 function jobState(projectId) {
   return exportJobs.get(projectId) || null;
@@ -653,7 +675,25 @@ function setJob(projectId, patch) {
   const cur = exportJobs.get(projectId) || {};
   const next = Object.assign({}, cur, patch, { updatedAt: Date.now() });
   exportJobs.set(projectId, next);
+  const oldTimer = exportJobTimers.get(projectId);
+  if (oldTimer) { clearTimeout(oldTimer); exportJobTimers.delete(projectId); }
+  if (next.status && next.status !== 'running') {
+    const t = setTimeout(() => {
+      exportJobTimers.delete(projectId);
+      if (exportJobs.get(projectId) === next) exportJobs.delete(projectId);
+    }, EXPORT_JOB_TTL_MS);
+    t.unref?.();
+    exportJobTimers.set(projectId, t);
+  }
   return next;
+}
+
+function deleteJob(projectId) {
+  const oldTimer = exportJobTimers.get(projectId);
+  if (oldTimer) { clearTimeout(oldTimer); exportJobTimers.delete(projectId); }
+  const cur = exportJobs.get(projectId);
+  if (cur && cur.abort) { try { cur.abort.abort(); } catch { /* ignore */ } }
+  exportJobs.delete(projectId);
 }
 
 module.exports = {
@@ -681,9 +721,11 @@ module.exports = {
   gopForFps,
   humanTime,
   runEncode,
+  setSpawnImpl,
   exportJobs,
   jobState,
   setJob,
+  deleteJob,
   ffmpegVersion,
   listEncoders,
   encoderWorks,

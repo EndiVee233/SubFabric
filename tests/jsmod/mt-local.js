@@ -20,7 +20,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn as rawSpawn } from 'node:child_process';
+let spawnImpl = rawSpawn;
+export function setSpawnImpl(fn) { spawnImpl = typeof fn === 'function' ? fn : rawSpawn; }
 
 /** 语言短码 → NLLB 标记（子集按需扩充）。 */
 export const NLLB_LANGS = {
@@ -113,7 +115,7 @@ export class LocalMt {
       if (this.device && this.device !== 'auto') args.push('--device', this.device);
       this.onLog(`[mt-local] 启动本地翻译服务：${this.pythonExe} (${this.device})`);
 
-      const proc = spawn(this.pythonExe, args, {
+      const proc = spawnImpl(this.pythonExe, args, {
         windowsHide: true, cwd: this.repoRoot, stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.proc = proc;

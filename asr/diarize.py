@@ -34,6 +34,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from common import watch_parent
 
+try:
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 SR = 16000
 
 
@@ -47,10 +52,6 @@ def emit(obj):
 
 def log(msg):
     emit({"type": "log", "msg": str(msg)})
-
-
-def progress(pct, msg):
-    emit({"type": "progress", "pct": max(0, min(100, int(pct))), "msg": str(msg)})
 
 
 class DiarizeProgress:
@@ -177,7 +178,6 @@ def main():
     status = DiarizeProgress()
     try:
         status.update(0, "加载分离运行时…", phase="runtime")
-        import numpy as np
         import sherpa_onnx
 
         status.update(2, "读取音频…", phase="read_audio")
@@ -259,8 +259,9 @@ def main():
             % (res.num_speakers, res.num_segments, time.time() - t1))
 
         status.update(90, "整理并写入分离结果…", phase="write_result")
-        regions = [{"start": round(s.start, 3), "end": round(s.end, 3), "speaker": int(s.speaker)}
-                   for s in res.sort_by_start_time() if s.end > s.start]
+        regions = [{"start": st, "end": en, "speaker": int(s.speaker)}
+                   for s in res.sort_by_start_time()
+                   for st, en in ((round(s.start, 3), round(s.end, 3)),) if en > st]
 
         tmp = args.out + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:

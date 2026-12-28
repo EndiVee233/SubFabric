@@ -16,6 +16,8 @@
 function stripReasoning(text) {
   let s = String(text == null ? '' : text);
   s = s.replace(/<(think|thinking|reasoning|analysis|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '');
+  // 部分推理网关把开头 <think> 注入提示模板，正文只剩孤立闭合标签（reasoning...</think>\n[...]）
+  s = s.replace(/^[\s\S]*?(?:<\/(?:think|thinking|reasoning|analysis|thought)\s*>|<｜end▁of▁thinking｜>)/i, '');
   s = s.replace(/```(?:think|thinking|reasoning|analysis)\b[\s\S]*?(?:```|$)/gi, '');
   // 去掉零宽/BOM 之类看不见的字符，免得干扰首字符判断
   return s.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
@@ -31,9 +33,9 @@ function looksLikeReasoning(text) {
  * 从任意文本里抠出**第一个完整闭合的 JSON 数组**（字符串/转义感知）。
  * 找不到闭合的（被 max_tokens 截断）→ 返回 null。
  */
-function extractJsonArray(text) {
+function extractJsonArray(text, fromIndex = 0) {
   const s = String(text == null ? '' : text);
-  const start = s.indexOf('[');
+  const start = s.indexOf('[', fromIndex);
   if (start < 0) return null;
   let depth = 0, inStr = false, esc = false;
   for (let i = start; i < s.length; i++) {
@@ -54,18 +56,32 @@ function extractJsonArray(text) {
   return null;
 }
 
+function parseJsonArrayFrom(src) {
+  let pos = 0;
+  while (pos < src.length) {
+    const idx = src.indexOf('[', pos);
+    if (idx < 0) return null;
+    const cand = extractJsonArray(src, idx);
+    if (!cand) return null;
+    try {
+      const v = JSON.parse(cand);
+      if (Array.isArray(v)) return v;
+    } catch {}
+    pos = idx + 1;
+  }
+  return null;
+}
+
 /** 文本 → 数组。先剥思维链、再剥 ```json 围栏、再平衡扫描；失败返回 null。 */
 function parseJsonArray(text) {
   const cleaned = stripReasoning(text);
   if (!cleaned) return null;
   const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned);
-  const body = fence ? fence[1].trim() : cleaned;
-  const cand = extractJsonArray(body) || extractJsonArray(cleaned);
-  if (!cand) return null;
-  try {
-    const v = JSON.parse(cand);
-    return Array.isArray(v) ? v : null;
-  } catch { return null; }
+  if (fence) {
+    const v = parseJsonArrayFrom(fence[1].trim());
+    if (v) return v;
+  }
+  return parseJsonArrayFrom(cleaned);
 }
 
 const CHATTY_RE = /^\s*(好的|当然|以下是|下面是|翻译如下|这是|注意|说明|所以|首先|Sure|Here|The |Output|Translations|OK\b)/i;
@@ -154,8 +170,8 @@ function parseLineArrayReply(text, n) {
   if (arr) {
     // 元素数正好 → 直接用（最常见）
     if (arr.length === n) return arr.map(v => unwrapJsonArrayString(v));
-    // 元素比输入行多 → 先把每个元素各自拆一次（元素本身也可能是数组串），再按 n 校验
-    if (arr.length > n) {
+    // 元素数与输入行不相等（例如模型把两行合并进单个带换行的元素，或夹了空元素）→ 按换行摊平再核对 n
+    if (arr.length !== n) {
       const flat = [];
       for (const v of arr) {
         for (const p of String(v == null ? '' : v).split('\n')) {

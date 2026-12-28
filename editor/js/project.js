@@ -7280,9 +7280,11 @@ async function renderAsrModels(providedStatus = null) {
         localStorage.setItem(WELCOME_KEY, JSON.stringify({ done: true, cuda: sel.cuda, vulkan: sel.vulkan, at: Date.now() }));
         localStorage.setItem('sf-welcome-synced', '1');
       } catch { /* 隐私模式/禁用存储：服务端已保存，本次照常进入 */ }
-      if (applyAccel) {
-        delete applyAccel.dataset.pending;
-        $('#sf-accel-result').textContent = '';
+      const applyBtn = $('#sf-apply-accel');
+      if (applyBtn) {
+        delete applyBtn.dataset.pending;
+        const accelResult = $('#sf-accel-result');
+        if (accelResult) accelResult.textContent = '';
       }
       welcomeHide();
       genAsr = null;

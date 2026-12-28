@@ -43,8 +43,9 @@ function zipManifest(directory, count, archiveBytes, directoryOffset, limits = P
       || name.split('/').some(n => n === '.' || n === '..' || /[. ]$/.test(n)) || name.split('/').filter(Boolean).length > 2) throw new Error('项目包路径不合法');
     const key = name.toLowerCase(); if (seen.has(key)) throw new Error('项目包存在重复路径'); seen.add(key);
     if (flags & 1 || ![0, 8].includes(method) || ((attr >>> 16) & 0xf000) === 0xa000 || attr & 0x400) throw new Error('项目包包含加密、链接或不支持的文件');
+    if (method === 0 && compressed !== bytes) throw new Error('项目包未压缩条目长度不一致');
     total += bytes;
-    if (bytes > limits.fileBytes || total > limits.totalBytes || offset + 30 + compressed > directoryOffset || directoryOffset > archiveBytes) throw new Error('项目包解压大小或文件范围超过上限');
+    if (bytes > limits.fileBytes || compressed > limits.fileBytes || total > limits.totalBytes || offset + 30 + length + compressed > directoryOffset || directoryOffset > archiveBytes) throw new Error('项目包解压大小或文件范围超过上限');
     entries.push({ name, bytes, compressed, offset, flags, method, crc: directory.readUInt32LE(at + 16), directory: name.endsWith('/') });
     at += 46 + length + extra + comment;
   }
@@ -166,9 +167,9 @@ function remapMeta(meta, newId, nowIso) {
   if (src.audio && typeof src.audio === 'object' && AUDIO_MODES.includes(src.audio.mode)) {
     m.audio = { mode: src.audio.mode };      // 只带"选择"，不带 file（audio.wav 不在包里）
   }
-  if (src.region && typeof src.region === 'object') {
+  if (src.region && typeof src.region === 'object' && src.region.start != null && src.region.start !== '') {
     const rs = Number(src.region.start);
-    const re = src.region.end == null ? null : Number(src.region.end);
+    const re = (src.region.end == null || src.region.end === '') ? null : Number(src.region.end);
     if (Number.isFinite(rs) && rs >= 0 && (re === null || (Number.isFinite(re) && re > rs))) {
       m.region = { start: rs, end: re, importedAt: nowIso };
     }

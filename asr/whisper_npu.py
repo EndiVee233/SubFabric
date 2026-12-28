@@ -14,10 +14,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import watch_parent
 
+try:
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 
 def emit(kind, message, **fields):
-    print(json.dumps({"type": kind, "msg": message, **fields}, ensure_ascii=False),
-          file=sys.stderr, flush=True)
+    try:
+        print(json.dumps({"type": kind, "msg": message, **fields}, ensure_ascii=False),
+              file=sys.stderr, flush=True)
+    except Exception:
+        pass
 
 
 def read_audio(path, np):

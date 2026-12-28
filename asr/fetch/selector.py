@@ -132,7 +132,11 @@ def build_format_selector(url: str, preset: str = "best", cfg: Optional[Dict[str
         if height:
             return _with_fallback(yt_format.build_video_selector([height], y_audio, y_codec))
     if p.isdigit():
-        return _with_fallback(yt_format.build_video_selector([int(p)], y_audio, y_codec))
+        cap = int(p)
+        limited = [h for h in y_order if h <= cap]
+        if limited:
+            return _with_fallback(yt_format.build_video_selector(limited, y_audio, y_codec))
+        return _with_fallback(f"bestvideo[height<=?{cap}]+bestaudio/best[height<=?{cap}]")
     return _with_fallback(yt_format.build_video_selector(y_order, y_audio, y_codec))
 
 

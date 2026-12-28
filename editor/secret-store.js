@@ -47,8 +47,14 @@ async function dpapi(protect, inputs) {
 let keyCreation;
 async function ensureLocalKey() {
   await fs.promises.mkdir(path.dirname(keyPath), { recursive: true });
-  try { await fs.promises.writeFile(keyPath, crypto.randomBytes(32), { mode: 0o600, flag: 'wx' }); }
-  catch (e) { if (e.code !== 'EEXIST') throw e; }
+  const tmp = `${keyPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await fs.promises.writeFile(tmp, crypto.randomBytes(32), { mode: 0o600, flag: 'wx' });
+    try { await fs.promises.link(tmp, keyPath); }
+    catch (e) { if (e.code !== 'EEXIST') throw e; }
+  } finally {
+    try { await fs.promises.unlink(tmp); } catch {}
+  }
 }
 
 async function localKey(create) {
@@ -112,10 +118,12 @@ async function preload(values) {
   const missing = [...current].filter(s => !cache.has(s));
   const windows = missing.filter(s => s.startsWith(DPAPI_PREFIX) && /^[A-Za-z0-9+/]+=*$/.test(s.slice(DPAPI_PREFIX.length)));
   if (windows.length && process.platform === 'win32') {
-    const results = await dpapi(false, windows.map(s => s.slice(DPAPI_PREFIX.length)));
-    results.forEach((result, i) => {
-      if (result && result !== '-') cache.set(windows[i], Buffer.from(result, 'base64').toString('utf8'));
-    });
+    try {
+      const results = await dpapi(false, windows.map(s => s.slice(DPAPI_PREFIX.length)));
+      results.forEach((result, i) => {
+        if (result && result !== '-') cache.set(windows[i], Buffer.from(result, 'base64').toString('utf8'));
+      });
+    } catch { /* DPAPI 失败不影响同批其它 legacy 条目解锁 */ }
   }
   let legacy, local;
   for (const item of missing) {

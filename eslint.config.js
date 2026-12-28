@@ -39,7 +39,7 @@ export default [
         Path2D: 'readonly',   // 画布路径（timeline.js 画圆角矩形用）；补上免得 no-undef 误报
         createImageBitmap: 'readonly',   // 背景图取尺寸/裁剪用（浏览器全局）
         AbortSignal: 'readonly', EventSource: 'readonly', NodeFilter: 'readonly',
-        File: 'readonly', FileList: 'readonly', FileReader: 'readonly', Blob: 'readonly',
+        File: 'readonly', FileList: 'readonly',
         HTMLElement: 'readonly', HTMLInputElement: 'readonly', HTMLCanvasElement: 'readonly',
         HTMLVideoElement: 'readonly', HTMLSelectElement: 'readonly', Element: 'readonly', Node: 'readonly', Event: 'readonly',
         CustomEvent: 'readonly', DOMParser: 'readonly', XMLSerializer: 'readonly',
@@ -146,8 +146,8 @@ export default [
   {
     files: [
       'editor/align.js', 'editor/asr-service.js', 'editor/ass-group.js', 'editor/danmaku.js',
-      'editor/hotwords.js', 'editor/mt-local.js', 'editor/reflect.js', 'editor/region-merge.js',
-      'editor/region.js', 'editor/repair-words.js',
+      'editor/hotwords.js', 'editor/mt-local.js', 'editor/realign-words.js', 'editor/reflect.js',
+      'editor/region-merge.js', 'editor/region.js', 'editor/repair-words.js',
     ],
     languageOptions: {
       sourceType: 'module',
@@ -197,6 +197,14 @@ export default [
     },
     rules: { 'no-unused-vars': 'off' },
   },
+  {
+    files: ['desktop/**/*.mjs'],
+    rules: {
+      'no-unused-vars': ['warn', {
+        args: 'after-used', argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrors: 'none',
+      }],
+    },
+  },
 
   /* tests/jsmod/package.json 只是给镜像目录打 {"type":"module"} 标记，让 .js 能被
    * 当 ESM import；editor/scripts/fetch-vendor.js 是 CommonJS 打包脚本。 */
@@ -230,7 +238,6 @@ export default [
     ignores: [
       'editor/vendor/**',   // fetch-vendor.js 下载的第三方库，不受本项目规则约束
       'tests/jsmod/**',     // editor/js 的机械副本，改动应发生在 editor/js
-      'build/**',           // 打包产物
       'node_modules/**',
     ],
   },

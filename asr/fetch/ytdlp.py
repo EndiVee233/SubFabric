@@ -125,8 +125,11 @@ def installed_version() -> str:
         return ""
 
 
-def _request(url: str):
+def _request(url: str, proxy: str = ""):
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    if proxy:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        return opener.open(req, timeout=30)
     return urllib.request.urlopen(req, timeout=30)
 
 
@@ -161,13 +164,13 @@ def _unpack_wheel(archive: Path) -> bool:
         return False
 
 
-def install(force: bool = False) -> Tuple[bool, str]:
+def install(force: bool = False, proxy: str = "") -> Tuple[bool, str]:
     """从 PyPI 抓取官方 wheel 并解压到组件目录。返回 (成功?, 失败原因)。"""
     if not force and available():
         return True, ""
 
     try:
-        with _request(PYPI_JSON) as resp:
+        with _request(PYPI_JSON, proxy=proxy) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except Exception as exc:
         _dbg(f"查询 PyPI 失败：{type(exc).__name__}: {exc}")
@@ -180,10 +183,12 @@ def install(force: bool = False) -> Tuple[bool, str]:
         return False, ERR_OFFLINE
 
     url = ""
+    expected_sha256 = ""
     for item in (data.get("urls") or []):
         name = str(item.get("filename") or "")
         if item.get("packagetype") == "bdist_wheel" and name.endswith(".whl"):
             url = str(item.get("url") or "")
+            expected_sha256 = str((item.get("digests") or {}).get("sha256") or "").lower().strip()
             break
     if not url:
         return False, ERR_NO_WHEEL
@@ -191,9 +196,18 @@ def install(force: bool = False) -> Tuple[bool, str]:
     _PKG_DIR.mkdir(parents=True, exist_ok=True)
     archive = _PKG_DIR / "yt_dlp-download.whl"
     try:
-        with _request(url) as resp, open(archive, "wb") as fh:
-            shutil.copyfileobj(resp, fh, 1024 * 256)
+        import hashlib
+        hasher = hashlib.sha256()
+        with _request(url, proxy=proxy) as resp, open(archive, "wb") as fh:
+            while True:
+                buf = resp.read(1024 * 256)
+                if not buf:
+                    break
+                fh.write(buf)
+                hasher.update(buf)
         _dbg(f"已下载 {archive.stat().st_size} 字节")
+        if expected_sha256 and hasher.hexdigest().lower() != expected_sha256:
+            raise ValueError("SHA-256 校验不匹配")
     except Exception as exc:
         _dbg(f"下载 wheel 失败：{type(exc).__name__}: {exc}")
         try:
@@ -222,7 +236,7 @@ def install(force: bool = False) -> Tuple[bool, str]:
     return False, ERR_UNPACK
 
 
-def ensure() -> Tuple[bool, str]:
+def ensure(proxy: str = "") -> Tuple[bool, str]:
     """确保 yt-dlp 可用（已就绪时零开销、不联网）。"""
     if available():
         return True, ""
@@ -230,14 +244,14 @@ def ensure() -> Tuple[bool, str]:
     # 把真实原因记下来再尝试安装，否则日志里只剩一句「未就绪」没法查。
     if _package_files_ok():
         _dbg(f"组件目录已有文件但导入失败：{_LAST_ERROR}")
-    ok, reason = install()
+    ok, reason = install(proxy=proxy)
     # 收尾再确认一次：install() 内部的 available() 与这里的调用可能不同步，
     # 记下来才能区分「装好了」和「装好了但导入仍失败」。
     final = available()
     _dbg(f"ensure 结束：install={ok} 最终 available={final} 导入错误={_LAST_ERROR or '无'}")
-    if ok or final:
+    if final:
         return True, ""
-    return False, reason
+    return False, reason or ERR_UNPACK
 
 
 def require() -> Any:

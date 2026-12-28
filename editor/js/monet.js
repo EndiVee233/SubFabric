@@ -143,7 +143,7 @@ export function seedCandidatesFromPixels(data, width, height, count = 6) {
   const ranked = bins.map((bin, index) => ({ bin, index })).filter(x => x.bin.weight > 0)
     .sort((a, b) => b.bin.weight - a.bin.weight);
   const out = [], hues = [];
-  for (const { bin, index } of ranked) {
+  for (const { index } of ranked) {
     let sx = 0, sy = 0, ss = 0, sl = 0, sw = 0;
     for (const d of [-1, 0, 1]) {
       const b = bins[(index + d + bins.length) % bins.length];

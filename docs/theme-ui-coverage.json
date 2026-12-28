@@ -693,18 +693,22 @@
     },
     {
       "file": "editor/js/display-layout.js",
-      "sha256": "e906d418579b7611a3d51c426f1380676b22cc2e2a2abba17aa480df82262349",
+      "sha256": "a0a2754bd6a3c920f7d64c7a8b463488f3531d74806e098b2dbce9e0b9cf87ee",
       "ids": [],
       "dynamicIds": [
         "sf-layout"
       ],
       "dynamic": [
         {
-          "line": 75,
+          "line": 47,
           "method": "createElement"
         },
         {
-          "line": 110,
+          "line": 129,
+          "method": "createElement"
+        },
+        {
+          "line": 164,
           "method": "replaceChildren"
         }
       ],
@@ -828,7 +832,7 @@
     },
     {
       "file": "editor/js/export-video.js",
-      "sha256": "ba6bf6fed7aa6b57caa445670d8eb30f9e0b5380e346da553ea924a6370bf1dd",
+      "sha256": "7520425cee8e6f2dfb6ad4e3113f699149ae26188684a1793d53fb6c966a2363",
       "ids": [],
       "dynamicIds": [
         "sf-ev-accel",
@@ -841,6 +845,8 @@
         "sf-ev-dir",
         "sf-ev-dismiss",
         "sf-ev-k-bilingual",
+        "sf-ev-k-hdrBurn",
+        "sf-ev-k-hdrRaw",
         "sf-ev-k-raw",
         "sf-ev-k-subtitle",
         "sf-ev-notes",
@@ -851,49 +857,82 @@
         "sf-ev-quality",
         "sf-ev-start",
         "sf-ev-status",
+        "sf-ev-studio",
         "sf-ev-threads",
         "sf-ev-title",
-        "sf-export-video"
+        "sf-export-video",
+        "sf-hdr",
+        "sf-hdr-fields",
+        "sf-hdr-note",
+        "sf-hdr-preset"
       ],
       "dynamic": [
         {
-          "line": 78,
-          "method": "createElement"
-        },
-        {
           "line": 82,
-          "method": "innerHTML"
-        },
-        {
-          "line": 176,
-          "method": "innerHTML"
-        },
-        {
-          "line": 187,
-          "method": "innerHTML"
-        },
-        {
-          "line": 192,
           "method": "createElement"
         },
         {
-          "line": 278,
+          "line": 86,
           "method": "innerHTML"
         },
         {
-          "line": 284,
+          "line": 200,
           "method": "innerHTML"
         },
         {
-          "line": 350,
+          "line": 211,
           "method": "innerHTML"
         },
         {
-          "line": 373,
+          "line": 216,
           "method": "createElement"
         },
         {
-          "line": 375,
+          "line": 271,
+          "method": "replaceChildren"
+        },
+        {
+          "line": 272,
+          "method": "replaceChildren"
+        },
+        {
+          "line": 288,
+          "method": "createElement"
+        },
+        {
+          "line": 291,
+          "method": "innerHTML"
+        },
+        {
+          "line": 294,
+          "method": "createElement"
+        },
+        {
+          "line": 294,
+          "method": "createElement"
+        },
+        {
+          "line": 304,
+          "method": "createElement"
+        },
+        {
+          "line": 378,
+          "method": "innerHTML"
+        },
+        {
+          "line": 384,
+          "method": "innerHTML"
+        },
+        {
+          "line": 461,
+          "method": "innerHTML"
+        },
+        {
+          "line": 494,
+          "method": "createElement"
+        },
+        {
+          "line": 496,
           "method": "innerHTML"
         }
       ],
@@ -990,6 +1029,250 @@
       "literals": []
     },
     {
+      "file": "editor/js/hdr-curve.js",
+      "sha256": "b5297aa7cfb92847f0c6bc1b4f9f5e3c874df4c9fcb0c15c6646bc4d0444acdc",
+      "ids": [],
+      "dynamicIds": [],
+      "dynamic": [],
+      "literals": []
+    },
+    {
+      "file": "editor/js/hdr-monitor.js",
+      "sha256": "982da2d01aff72b1d7dbc8b4fc988c49bc679a067ab5159c0649f332e37765f4",
+      "ids": [],
+      "dynamicIds": [],
+      "dynamic": [],
+      "literals": []
+    },
+    {
+      "file": "editor/js/hdr-studio.js",
+      "sha256": "efb4d970586bb744c995979991f95a71e6ceefa688e593f25ec183f35cc5750a",
+      "ids": [],
+      "dynamicIds": [
+        "accel",
+        "action",
+        "actions",
+        "base",
+        "biliNote",
+        "browse",
+        "burn",
+        "cancelPreset",
+        "cc",
+        "choices",
+        "clock",
+        "codec",
+        "confirmPreset",
+        "counter",
+        "directory",
+        "done",
+        "duration",
+        "editPreset",
+        "encoding",
+        "enh",
+        "exit",
+        "exportPreset",
+        "external",
+        "fields",
+        "formInfo",
+        "formTitle",
+        "frames",
+        "fx",
+        "go",
+        "graph",
+        "heading",
+        "hint",
+        "home",
+        "importPreset",
+        "left",
+        "legend",
+        "library",
+        "libraryNote",
+        "maximum",
+        "modes",
+        "name",
+        "nav",
+        "needle",
+        "next",
+        "output",
+        "overwrite",
+        "picture",
+        "play",
+        "plot",
+        "position",
+        "preset",
+        "presetError",
+        "presetFile",
+        "presetForm",
+        "presetInput",
+        "presetList",
+        "presetName",
+        "presetSubmit",
+        "prev",
+        "quality",
+        "raw",
+        "readout",
+        "removePreset",
+        "res",
+        "reset",
+        "restore",
+        "right",
+        "saveAs",
+        "scope",
+        "seek",
+        "settings",
+        "sf-hdr-studio",
+        "split",
+        "stage",
+        "state",
+        "statusBox",
+        "strip",
+        "summary",
+        "tabs",
+        "target",
+        "threads",
+        "time",
+        "title",
+        "transport",
+        "wave",
+        "waveToggle",
+        "where"
+      ],
+      "dynamic": [
+        {
+          "line": 1153,
+          "method": "createElement"
+        },
+        {
+          "line": 1157,
+          "method": "createElement"
+        },
+        {
+          "line": 1165,
+          "method": "innerHTML"
+        },
+        {
+          "line": 1225,
+          "method": "createElement"
+        },
+        {
+          "line": 1262,
+          "method": "createElement"
+        },
+        {
+          "line": 1355,
+          "method": "innerHTML"
+        },
+        {
+          "line": 1361,
+          "method": "innerHTML"
+        },
+        {
+          "line": 1371,
+          "method": "innerHTML"
+        },
+        {
+          "line": 1468,
+          "method": "replaceChildren"
+        },
+        {
+          "line": 1751,
+          "method": "replaceChildren"
+        },
+        {
+          "line": 1755,
+          "method": "createElement"
+        },
+        {
+          "line": 1756,
+          "method": "innerHTML"
+        },
+        {
+          "line": 1759,
+          "method": "createElement"
+        },
+        {
+          "line": 1761,
+          "method": "innerHTML"
+        },
+        {
+          "line": 1784,
+          "method": "createElement"
+        },
+        {
+          "line": 1814,
+          "method": "replaceChildren"
+        },
+        {
+          "line": 1817,
+          "method": "createElement"
+        },
+        {
+          "line": 1821,
+          "method": "createElement"
+        },
+        {
+          "line": 1822,
+          "method": "createElement"
+        },
+        {
+          "line": 1907,
+          "method": "createElement"
+        }
+      ],
+      "literals": [
+        "background:#0009",
+        "background:#08090b",
+        "background:#090b11c9",
+        "background:#0a0d10",
+        "background:#0f1114",
+        "background:#101214",
+        "background:#101216",
+        "background:#101316",
+        "background:#111417",
+        "background:#12161ade",
+        "background:#142a24",
+        "background:#17191c",
+        "background:#1b2e2b",
+        "background:#1c2024",
+        "background:#24272d",
+        "background:#272d32",
+        "background:#292d32",
+        "background:#33393e",
+        "background:#383e43",
+        "background:#51565e",
+        "background:#b3f2dc",
+        "background:var(--surface-2, #14171a)",
+        "background:var(--surface-2, #343b43)",
+        "background:white",
+        "background:white",
+        "background:white",
+        "border-color:#6eb59e",
+        "border-left:1px solid #43464a",
+        "border-left:3px solid #e05c52",
+        "border:1px solid #292c30",
+        "border:1px solid #383c42",
+        "border:1px solid #383d42",
+        "border:1px solid #393d42",
+        "border:1px solid #424549",
+        "box-shadow:0 0 5px #0006",
+        "box-shadow:0 0 7px black",
+        "box-shadow:0 12px 36px #0004",
+        "box-shadow:0 5px 18px #0003",
+        "color:#112720",
+        "color:#15181d",
+        "color:#ced5d9",
+        "color:#edf1f3",
+        "color:#f5fbff",
+        "color:color-mix(in srgb, var(--accent) 40%, white)",
+        "color:var(--muted, #abb4be)",
+        "color:var(--on-accent, #10261f)",
+        "color:white",
+        "color:white",
+        "color:white",
+        "color:white"
+      ]
+    },
+    {
       "file": "editor/js/i18n.js",
       "sha256": "d73f001214f4fb7e701619e46c6f8ffecee8db7fc962f46b6842184707dc4621",
       "ids": [],
@@ -1032,7 +1315,7 @@
     },
     {
       "file": "editor/js/main.js",
-      "sha256": "a0dc7df854a5f26d429e2149909297defc523f5eb8f37556bced7716fc6eb19d",
+      "sha256": "5b859c4cf1b16cfcb56f5e623b50a4f67ecc8f849101b91b96807e674b8797d8",
       "ids": [],
       "dynamicIds": [
         "${escapeHtml(n.id)}",
@@ -1340,7 +1623,7 @@
     },
     {
       "file": "editor/js/monet.js",
-      "sha256": "694dc02c82bbe699fe097e1ca9a3b87f49128aa8074a963a3d719485664445b8",
+      "sha256": "4748d41ba476fdb287537d8fb679077776946047e62f5bf5d6536b0d7d59fb48",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
@@ -1440,7 +1723,7 @@
     },
     {
       "file": "editor/js/project.js",
-      "sha256": "451dec90c5433523d298c32e354f9578e36c6a5081d177dd48db9ae55a8ae79e",
+      "sha256": "6b35c19206ada4407305067dd53cccea095640a0a6c0dabb349c48f78f743dbb",
       "ids": [],
       "dynamicIds": [
         "${esc(a.id)}",
@@ -1821,11 +2104,11 @@
           "method": "innerHTML"
         },
         {
-          "line": 7356,
+          "line": 7358,
           "method": "innerHTML"
         },
         {
-          "line": 7383,
+          "line": 7385,
           "method": "innerHTML"
         }
       ],
@@ -1959,7 +2242,7 @@
     },
     {
       "file": "editor/js/studio.js",
-      "sha256": "072987998726f59d240ce5a12c5f67ddd8e7aea7f5bbe8d9208be6854770e0a2",
+      "sha256": "4a1aadd9125b3e6045e0932ba9fa7d835e05be1f5a904d87c3147d1f95c570c1",
       "ids": [],
       "dynamicIds": [
         "sf-archive",
@@ -2475,7 +2758,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "fc8dde9bc058c75600ddf776e6e7f7841c0b527ac2af0d2d8cc8ea36877078dc",
+      "sha256": "aa492b8f93f667793f5cdbdd0ea8b8d5f21200a359de363d19eb9c20b2221e48",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -3612,12 +3895,14 @@
       "--accent-ink",
       "--accent-soft",
       "--accent-text",
+      "--active",
       "--bg",
       "--bg-0",
       "--bg-1",
       "--bg-2",
       "--bg-3",
       "--border",
+      "--brand",
       "--cc-bg",
       "--cc-bg-hover",
       "--cc-bg-selected",
@@ -3630,6 +3915,7 @@
       "--cc-text-3",
       "--cc-warn",
       "--ch",
+      "--curve",
       "--danger",
       "--dim",
       "--dur-1",
@@ -3640,15 +3926,20 @@
       "--ease-back",
       "--ease-exit",
       "--ease-out",
+      "--edge",
       "--en",
       "--hair",
       "--hair-2",
       "--i",
       "--info",
+      "--ink",
+      "--item",
       "--lane-word",
       "--line",
       "--line-soft",
+      "--link",
       "--main-sub",
+      "--mint",
       "--mono",
       "--muted",
       "--my-cue-delay",
@@ -3663,8 +3954,10 @@
       "--pack-art-radius",
       "--pack-line-radius",
       "--pack-symbol-radius",
+      "--panel",
       "--panel-top",
       "--panel-w",
+      "--paper",
       "--pop-ox",
       "--pop-oy",
       "--preview-accent",
@@ -3758,6 +4051,7 @@
       "--text-0",
       "--text-1",
       "--text-2",
+      "--tint",
       "--tl-h",
       "--uwp-card-edge",
       "--uwp-card-face",
@@ -3819,6 +4113,7 @@
       "--accent-ink",
       "--accent-soft",
       "--accent-text",
+      "--active",
       "--bg",
       "--bg-",
       "--bg-0",
@@ -3826,6 +4121,7 @@
       "--bg-2",
       "--bg-3",
       "--border",
+      "--brand",
       "--cc-bg",
       "--cc-bg-hover",
       "--cc-bg-selected",
@@ -3838,6 +4134,7 @@
       "--cc-text-3",
       "--cc-warn",
       "--ch",
+      "--curve",
       "--danger",
       "--dim",
       "--dur-1",
@@ -3847,18 +4144,23 @@
       "--ease",
       "--ease-back",
       "--ease-out",
+      "--edge",
       "--en",
       "--hair",
       "--hair-2",
       "--hover",
       "--i",
       "--info",
+      "--ink",
       "--ink-strong",
       "--input-bg",
+      "--item",
       "--lane-word",
       "--line",
       "--line-soft",
+      "--link",
       "--main-sub",
+      "--mint",
       "--mono",
       "--muted",
       "--my-cue-delay",
@@ -3874,8 +4176,10 @@
       "--pack-art-radius",
       "--pack-line-radius",
       "--pack-symbol-radius",
+      "--panel",
       "--panel-top",
       "--panel-w",
+      "--paper",
       "--pop-ox",
       "--pop-oy",
       "--preview-accent",
@@ -3970,6 +4274,7 @@
       "--text-0",
       "--text-1",
       "--text-2",
+      "--tint",
       "--tl-h",
       "--uwp-card-edge",
       "--uwp-card-face",

@@ -16,6 +16,8 @@
 本模块只依赖 numpy，可单独测试（见 tests/confidence-test.py）。
 """
 
+import difflib
+import math
 import re
 
 # 撇号类字符：**词内**字符，绝不在此切开（don't / you've / hunter's）
@@ -95,7 +97,7 @@ def split_words_inplace(words: list) -> int:
         # 零长度区间，按字符比例分还是零，切出来的片段 start 全等于原词 start
         # （实测：series/.ies 都是 14.64，且 .ies 被 refine 拉成 0.52 秒，时间互相重叠）。
         # 正确做法是照 refine_word_ends 自己的规则：没 end 就用**下一个词的 start**。
-        if "end" in w:
+        if w.get("end") is not None:
             end = float(w["end"])
         elif i + 1 < n:
             end = float(words[i + 1].get("start", start))
@@ -168,11 +170,13 @@ def audio_quality(samples) -> dict:
       silencePct   低于噪声门限的时长占比（太多静音说明这段本来就没多少话）
       speechDb     语音段的电平（太小声也难识别）
     """
-    x = np.asarray(samples, dtype=np.float64).reshape(-1)
+    x = np.asarray(samples, dtype=np.float32).reshape(-1)
     out = {"snrDb": 0.0, "clippingPct": 0.0, "silencePct": 0.0, "speechDb": -60.0, "score": 0.0}
     if x.size < 160:                       # 不到 10ms，没什么可评的
         out["score"] = 0.2
         return out
+    if not np.all(np.isfinite(x)):
+        x = np.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
 
     frame = 320                            # 20ms
     hop = 160                              # 10ms
@@ -180,9 +184,16 @@ def audio_quality(samples) -> dict:
     if n < 2:
         out["score"] = 0.3
         return out
-    idx = np.arange(frame)[None, :] + hop * np.arange(n)[:, None]
-    rms = np.sqrt(np.mean(np.square(x[idx]), axis=1))
-    rms = np.maximum(rms, 1e-7)
+    # 按块计算每帧 RMS（与 common.frame_energies 同思路），避免对 1~4h 长音频广播 (n, 320) float64 矩阵触发多 GB OOM。
+    rms = np.empty(n, dtype=np.float32)
+    block_frames = 4096
+    off_idx = np.arange(frame, dtype=np.int64)[None, :]
+    for start_f in range(0, n, block_frames):
+        end_f = min(n, start_f + block_frames)
+        starts = np.arange(start_f, end_f, dtype=np.int64) * hop
+        win = x[starts[:, None] + off_idx].astype(np.float64, copy=False)
+        rms[start_f:end_f] = np.sqrt(np.mean(np.square(win), axis=1))
+    rms = np.maximum(rms.astype(np.float64), 1e-7)
     db = 20.0 * np.log10(rms)
 
     p10, p95 = float(np.percentile(db, 10.0)), float(np.percentile(db, 95.0))
@@ -192,8 +203,17 @@ def audio_quality(samples) -> dict:
     noise_db = p10
     snr_db = max(0.0, speech_db - noise_db)
 
-    peak = float(np.max(np.abs(x)))
-    clipping_pct = float(np.mean(np.abs(x) >= 0.995) * 100.0)
+    # 峰值与削波按块统计，避免在 4h 音频上额外复制全长临时 abs 数组
+    peak = 0.0
+    clipped = 0
+    chunk_n = 1_000_000
+    for pos in range(0, x.size, chunk_n):
+        seg = np.abs(x[pos:pos + chunk_n])
+        seg_max = float(np.max(seg))
+        if seg_max > peak:
+            peak = seg_max
+        clipped += int(np.count_nonzero(seg >= 0.995))
+    clipping_pct = float(clipped / x.size * 100.0)
     # 噪声门限：本底之上 6dB 算"有语音"
     gate_db = noise_db + 6.0
     silence_pct = float(np.mean(db < gate_db) * 100.0)
@@ -236,7 +256,7 @@ def token_score(probs):
       现在用**均值为主 + 低分位数兜底**：单个坏 token 只把分数压一部分，成片的低概率
       才会真正拉低。
     """
-    p = sorted(float(v) for v in probs if v is not None and v == v)   # v==v 排除 NaN
+    p = sorted(float(v) for v in probs if v is not None and math.isfinite(float(v)))   # 排除 NaN 与 ±Inf
     if not p:
         return None
     mean = sum(p) / len(p)
@@ -268,6 +288,16 @@ def edit_align(a: list, b: list) -> list:
     # 常见情况：长度相同且完全相同 → 直接返回，省掉 DP
     if n == m and a == b:
         return [(i, i) for i in range(n)]
+    # 长录音（数千~数万 token）避免 O(n*m) Python DP 与多 GB 回溯表 OOM：回退到线性空间 SequenceMatcher
+    if n * m > 250_000:
+        sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+        pairs = []
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal" or tag == "replace":
+                k = min(i2 - i1, j2 - j1)
+                for off in range(k):
+                    pairs.append((i1 + off, j1 + off))
+        return pairs
     prev = list(range(m + 1))
     # 回溯表用字节数组存方向，省内存（0=对角 1=上 2=左）
     bt = [bytearray(m + 1) for _ in range(n + 1)]

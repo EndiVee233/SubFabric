@@ -20,13 +20,25 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from common import watch_parent
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 def log(msg):
     print(msg, flush=True)
 
 
-def t2s(text):
-    return str(text or "").strip()
+def _infer_align_language(text, lang_name):
+    if lang_name:
+        return lang_name
+    cjk = sum(1 for ch in str(text or "") if "\u4e00" <= ch <= "\u9fff")
+    latin = sum(1 for ch in str(text or "") if ("a" <= ch <= "z") or ("A" <= ch <= "Z"))
+    return "Chinese" if cjk > latin else "English"
 
 
 def load_audio(path):
@@ -85,6 +97,7 @@ def main():
     ap.add_argument("--max-new-tokens", type=int, default=4096)
     ap.add_argument("--threads", type=int, default=4)  # accepted for contract parity; unused
     args = ap.parse_args()
+    watch_parent()
 
     if not torch.cuda.is_available():
         raise SystemExit("Qwen3 需要 NVIDIA CUDA，未检测到可用 CUDA")
@@ -118,11 +131,11 @@ def main():
     segments_simple = []
     try:
         starts = [i * chunk for i in range(max(1, int(np.ceil(duration / chunk))))]
+        wav = os.path.join(tmp, "chunk.wav")
         for idx, st in enumerate(starts):
             en = min(duration, st + chunk)
             if en - st < 0.2:
                 continue
-            wav = os.path.join(tmp, f"c{idx}.wav")
             write_wav(wav, data[int(st * sr):int(en * sr)], sr)
             log(f"分块 {idx + 1}/{len(starts)}：{st:.1f}-{en:.1f}s")
             inputs = asr_proc.apply_transcription_request(audio=wav, language=lang_name)
@@ -143,7 +156,7 @@ def main():
                 log("本块完成：句级（未加载对齐器）")
                 continue
             ai, wl = al_proc.prepare_forced_aligner_inputs(
-                audio=wav, transcript=text, language=lang_name or "English",
+                audio=wav, transcript=text, language=_infer_align_language(text, lang_name),
             )
             ai = ai.to("cuda", torch.bfloat16)
             with torch.inference_mode():
@@ -175,8 +188,17 @@ def main():
         segments = split_sentences(words_all)
     result = {"duration": round(duration, 3), "language": args.language or "en",
               "segments": segments}
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
+    tmp_out = args.out + f".{os.getpid()}.tmp"
+    try:
+        with open(tmp_out, "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_out, args.out)
+    finally:
+        if os.path.exists(tmp_out):
+            try:
+                os.unlink(tmp_out)
+            except OSError:
+                pass
     log(f"完成：{len(segments)} 段 / {len(words_all)} 词 -> {args.out}")
 
 

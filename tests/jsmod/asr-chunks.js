@@ -75,7 +75,7 @@ function snapCut(nominal, silences, { earliest, latest, searchSec }) {
  */
 function planAudioChunks({ duration, silences = [], chunkSec = CHUNK_SEC, minTailSec = MIN_TAIL_SEC, searchSec = SILENCE_SEARCH_SEC } = {}) {
   const dur = Number(duration);
-  if (!(dur > 0)) return [];
+  if (!Number.isFinite(dur) || !(dur > 0)) return [];
   // 最短片长与搜索窗口都随片长缩放：25 分钟片长 → 30 秒 / 90 秒（原来写死的值）
   const minChunk = Math.max(5, Math.min(MIN_HEAD_SEC, chunkSec * 0.5));
   const search = Math.min(searchSec, Math.max(3, chunkSec * 0.25));
@@ -133,11 +133,11 @@ function mergeChunkSegments(parts) {
         // 分片合并不能丢逐句置信度：Whisper/Faster-Whisper 的 confidence 是解码时白送的，
         // 丢了之后长音频在界面上全是“—”，而短音频有分数，看起来像随机的。
         confidence: s.confidence || undefined,
-        words: (Array.isArray(s.words) ? s.words : []).map(w => ({
+        words: (Array.isArray(s.words) ? s.words : []).filter(Boolean).map(w => ({
           word: String(w.word == null ? '' : w.word).trim(),
           start: +(Number(w.start) + off).toFixed(3),
           end: +(Number(w.end) + off).toFixed(3),
-        })).filter(w => w.word && w.end > w.start),
+        })).filter(w => w.word && Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start),
       });
     }
   }
@@ -183,7 +183,12 @@ async function runChunks(o) {
   const runOne = o.runOne;
   const log = o.log || (() => {});
   const onProgress = o.onProgress || (() => {});
-  const sleep = o.sleep || ((ms) => new Promise(r => setTimeout(r, ms)));
+  const sleep = o.sleep || ((ms, signal) => new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('已取消'));
+    const onAbort = () => { clearTimeout(t); reject(new Error('已取消')); };
+    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  }));
   const parts = [], perChunk = [];
   for (let i = 0; i < chunks.length; i++) {
     const c = chunks[i];
@@ -200,7 +205,7 @@ async function runChunks(o) {
       const w = Math.max(0, Number(o.waitBetweenMs(i)) || 0);
       if (w > 0) {
         log(`等 ${(w / 1000).toFixed(1)} 秒再继续下一片（避免触发限流）`);
-        await sleep(w);
+        await sleep(w, o.signal);
       }
     }
   }
@@ -220,8 +225,15 @@ function createDraftChunkPipeline({ reseg, translate, signal, onPhase }) {
     if (closed) throw new Error('Draft chunk queue is closed');
     tail = tail.then(async () => {
       if (failure || signal?.aborted) return;
-      const raw = mergeChunkSegments([...(previous ? [{ segments: [previous] }] : []), part]);
-      const fresh = raw.slice(previous ? 1 : 0);
+      const prevMarker = previous ? { ...previous, _sfPrevChunkSentinel: true } : null;
+      const mergedInput = [...(prevMarker ? [{ segments: [prevMarker] }] : []), part];
+      // mergeChunkSegments 会新建对象，改用精确引用/字段比对剥离上一个片尾哨兵（防止乱序片段被错切）
+      const raw = mergeChunkSegments(mergedInput);
+      let prevIdx = -1;
+      if (previous) {
+        prevIdx = raw.findIndex(s => s.text === previous.text && s.start === previous.start && s.end === previous.end);
+      }
+      const fresh = prevIdx >= 0 ? raw.slice(0, prevIdx).concat(raw.slice(prevIdx + 1)) : raw;
       if (raw.length) previous = raw.at(-1);
       if (!fresh.length && index + 1 < total) return;
       const input = carry.concat(fresh);
@@ -229,7 +241,7 @@ function createDraftChunkPipeline({ reseg, translate, signal, onPhase }) {
       onPhase?.(index, 'reseg');
       const { segments: grouped, carry: nextCarry } = await reseg(input, index, index + 1 < total);
       signal?.throwIfAborted();
-      carry = nextCarry;
+      carry = Array.isArray(nextCarry) ? nextCarry : [];
       if (grouped.length) {
         onPhase?.(index, 'translate');
         await translate(segments, grouped, index);

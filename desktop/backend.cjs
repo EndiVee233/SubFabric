@@ -26,7 +26,7 @@ async function startBackend({ resourceRoot, dataRoot, port = 8325, onExit = () =
   syncPayload(path.join(resourceRoot, 'payload'), dataRoot, manifest);
   const token = crypto.randomBytes(32).toString('hex');
   const env = { ...process.env, SUBFABRIC_TRAY: '0', SUBFABRIC_DESKTOP: '1', SUBFABRIC_CONTROL_TOKEN: token };
-  for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'ELECTRON_RUN_AS_NODE', 'SUBFABRIC_TEST_MODE']) delete env[key];
+  for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'ELECTRON_RUN_AS_NODE', 'SUBFABRIC_TEST_MODE', 'SUBFABRIC_AGENT_TOKEN']) delete env[key];
   const child = fork(path.join(dataRoot, 'editor/server.js'), ['--no-tray', '--port', String(port)], {
     execPath: node, execArgv: [], cwd: dataRoot, windowsHide: true, env,
     stdio: ['ignore', 'ignore', 'pipe', 'ipc']

@@ -571,7 +571,13 @@ const template = /* HTML */ `<style>
       border-radius: 50%;
       height: 14px;
       width: 14px;
-      transition: 0.15s;
+      transition: transform var(--dur-1, 0.12s) var(--ease, ease), background var(--dur-1, 0.12s) var(--ease, ease);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+    :host([data-motion='off']) *, :host([data-motion='off']) *::before, :host([data-motion='off']) *::after {
+      transition: none !important; animation: none !important;
     }
     .toggle:checked {
       background: var(--mint) !important;
@@ -1182,7 +1188,16 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     defs = Object.assign({}, ...Object.values(schema.groups));
   const defaults = Object.fromEntries(Object.entries(defs).map(([k, d]) => [k, d[1]]));
   const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
-  let o = { ...defaults, ...initial.values },
+  const sanitizedInitial = {};
+  for (const [k, d] of Object.entries(defs)) {
+    const v = initial.values?.[k];
+    if (typeof d[1] === 'boolean') {
+      if (typeof v === 'boolean') sanitizedInitial[k] = v;
+    } else if (typeof v === 'number' && Number.isFinite(v)) {
+      sanitizedInitial[k] = clamp(v, d[2], d[3]);
+    }
+  }
+  let o = { ...defaults, ...sanitizedInitial },
     tab = 0,
     current = library.values(initial.preset) ? initial.preset : library.builtins[0],
     mode = 1,
@@ -1313,13 +1328,18 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
       }
       const target = external;
       target.pending = true;
-      createImageBitmap(mode === 3 || simulating() ? sdr : mapped)
+(mode === 3 || simulating() ? sdr : mapped)
         .then((bitmap) => {
-          if (target === external && !target.pq) target.bus.postMessage(bitmap);
-          bitmap.close();
+          try {
+            if (target === external && !target.pq) target.bus.postMessage(bitmap);
+            else { target.pending = false; clearTimeout(target.frameTimer); }
+          } finally {
+            bitmap.close();
+          }
         })
         .catch(() => {
           target.pending = false;
+          clearTimeout(target.frameTimer);
         });
     }
     if (external?.pq && !clock.paused && index % 10 === 0) sendTime();
@@ -1463,6 +1483,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     const old = external;
     external = null;
     clearTimeout(old.timer);
+    clearTimeout(old.frameTimer);
     old.bus.close();
     if (notify && (!window.__sfScreens?.key || window.__sfScreens.key === old.key)) window.open(path + 'stop');
     $('target').disabled = false;
@@ -1512,7 +1533,10 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
         target.pq = false;
         sendClip();
       }
-      if (data === 'drawn') target.pending = false;
+      if (data === 'drawn') {
+        target.pending = false;
+        clearTimeout(target.frameTimer);
+      }
       if (data === 'pq-ready') $('output').textContent = '外屏正在播放 10 位 PQ · BT.2020 · 短片循环';
       if (data?.kind === 'screen') {
         const display = window.__sfScreens.displays.find((d) => d.id === id);
@@ -1663,6 +1687,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
   }
   let handle, origin;
   drag($('plot'), (e, start) => {
+    if (!scale || !(scale[1] > scale[0])) return;
     let r = $('plot').getBoundingClientRect(),
       x = e.clientX - r.left,
       y = e.clientY - r.top;
@@ -1679,11 +1704,16 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
   });
   function change(k, v) {
     const [, def, min, max, step] = defs[k];
-    o[k] = typeof def === 'boolean' ? v : +clamp(min + Math.round((v - min) / step) * step, min, max).toFixed(4);
+    if (typeof def === 'boolean') {
+      o[k] = !!v;
+    } else {
+      if (!Number.isFinite(v)) return;
+      o[k] = +clamp(min + Math.round((v - min) / step) * step, min, max).toFixed(4);
+    }
     labelPreset('自定义');
     sync();
   }
-  function sync() {
+  function sync(rerender = true) {
     for (const k of Object.keys(defs)) {
       for (let el of root.querySelectorAll('[data-k="' + k + '"]')) {
         if (el.type === 'checkbox') el.checked = o[k];
@@ -1710,7 +1740,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     ][tab];
     biliStatus();
     chart();
-    schedule();
+    if (rerender) schedule();
   }
   function panel() {
     [...$('tabs').children].forEach((b, i) => b.classList.toggle('selected', tab === i));
@@ -1748,7 +1778,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
       box.append(row);
     });
     $('fields').closest('aside').scrollTop = 0;
-    sync();
+    sync(false);
   }
   for (let [i, label] of ['亮度', '对比度', '色彩', '场景', '字幕', 'B站'].entries()) {
     let b = document.createElement('button');
@@ -1884,7 +1914,8 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
   };
   $('raw').checked = initial.raw;
   $('burn').checked = initial.burn;
-  $('raw').onchange = $('burn').onchange = sync;
+  $('raw').onchange = () => sync(false);
+  $('burn').onchange = () => sync(true);
   $('name').textContent = initial.name;
   $('directory').value = initial.dir;
   $('quality').value = initial.quality;

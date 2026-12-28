@@ -56,7 +56,7 @@ import confidence as C  # noqa: E402
 #    教训：跨引擎同算法只留一份实现。
 from common import (SAMPLE_RATE, SENT_END, SOFT_END, PAUSE_SPLIT,  # noqa: E402
                     MAX_LINE_SEC, MAX_LINE_WORDS, group_words, seg_base, clamp_overlap,
-                    frame_energies)
+                    frame_energies, watch_parent)
 
 MEL_BINS = 128
 BLANK_TOKEN_ID = 1024
@@ -238,7 +238,7 @@ def _recognize_one(rec, samples, sr, args):
     words = res["words"]
     if not words:
         return []
-    return words_to_segments(refine_word_ends(words, samples, sr), samples, sr)
+    return words_to_segments(refine_word_ends(words, samples, sr), samples, sr, res.get("confidence"))
 
 def emit(obj):
     try:
@@ -264,9 +264,10 @@ def read_wav_mono16k(path):
     对同一份音频的读法完全一致(重采样/降混音的行为不出现分叉)。"""
     try:
         from asr import read_wav_mono16k as impl  # asr.py 与本文件同级
+    except ImportError:
+        impl = None
+    if impl is not None:
         return impl(path)
-    except Exception:
-        pass
 
     import numpy as np
     with wave.open(path, "rb") as wf:
@@ -511,7 +512,7 @@ class NpuRecognizer:
                 req.get_output_tensor(3).data)
 
     def _tdt_loop(self, acts, valid, state, is_last, collect_probs=False, noise=0.0,
-                 frame_limit=None):
+                 frame_limit=None, seed=12345):
         """TDT 贪心解码一个窗口; 就地推进 state(LSTM 状态 + 最后 token)。
 
         返回 (tokens, timings, probs)：probs 与 tokens **平行**（每个 token 一个概率）。
@@ -528,7 +529,7 @@ class NpuRecognizer:
 
         acts_use = acts
         if noise > 0:
-            rng = np.random.default_rng(12345)
+            rng = np.random.default_rng(seed)
             acts_use = acts + rng.normal(0.0, noise, acts.shape).astype(np.float32)
         enc_out = np.ascontiguousarray(acts_use.T.reshape(1, self.enc_hidden, -1), dtype=np.float32)
         self.joint_req.set_input_tensor(0, self.ov.Tensor(enc_out))
@@ -581,7 +582,7 @@ class NpuRecognizer:
         return tokens, timings, probs
 
     # ------------------------------------------------------------ 词级时间轴
-    def _decode_windows(self, mel, collect_probs=False, noise=0.0, on_progress=None):
+    def _decode_windows(self, mel, collect_probs=False, noise=0.0, on_progress=None, seed=12345):
         """把整段 mel 按 15.01s 窗口推完，返回 (tokens, timings, probs)。
 
         probs 与 tokens 平行。概率随 token 一起被 skip/裁剪 —— 这是关键：跨窗口
@@ -657,7 +658,7 @@ class NpuRecognizer:
                 lim = int(np.ceil((size - OVERLAP_FRAMES) / ENC_TO_MEL))
             tokens, timings, probs = self._tdt_loop(acts, valid, state, is_last,
                                                     collect_probs=collect_probs, noise=noise,
-                                                    frame_limit=lim)
+                                                    frame_limit=lim, seed=seed + win_idx)
             for tg in timings:
                 tg["frame"] += offset
 
@@ -724,22 +725,24 @@ class NpuRecognizer:
         # 加噪重跑的噪声加在 acts 上、不在编码器输入上，所以每遍重跑编码器是纯浪费。
         # 这里是缓存的唯一生命周期边界 —— 每次识别都从空缓存开始，不会跨音频串味。
         self._enc_cache = {}
-        tokens, timings, token_probs = self._decode_windows(mel, collect_probs=True,
-                                                           on_progress=on_progress)
-        # 补齐成与 tokens 等长：缺的位置补 None（"无数据"），而不是让下标后移错配
-        if len(token_probs) < len(tokens):
-            token_probs = list(token_probs) + [None] * (len(tokens) - len(token_probs))
-        words = self._tokens_to_words(tokens, timings, token_probs)
+        try:
+            tokens, timings, token_probs = self._decode_windows(mel, collect_probs=True,
+                                                               on_progress=on_progress)
+            # 补齐成与 tokens 等长：缺的位置补 None（"无数据"），而不是让下标后移错配
+            if len(token_probs) < len(tokens):
+                token_probs = list(token_probs) + [None] * (len(tokens) - len(token_probs))
+            words = self._tokens_to_words(tokens, timings, token_probs)
 
-        # ── 加噪重跑：稳定性 ──
-        # 每遍单独记 token/帧号，因为 token 数可能与干净跑不同，位置对不齐时概率会串位。
-        noisy_runs = []
-        for k in range(n_tta):
-            if log:
-                log("稳定性重跑 %d/%d …" % (k + 1, n_tta))
-            nt, ntg, _ = self._decode_windows(mel, noise=0.02 + 0.01 * k)
-            noisy_runs.append([{"id": int(t), "frame": int(g["frame"])} for t, g in zip(nt, ntg)])
-        self._enc_cache = None
+            # ── 加噪重跑：稳定性 ──
+            # 每遍单独记 token/帧号，因为 token 数可能与干净跑不同，位置对不齐时概率会串位。
+            noisy_runs = []
+            for k in range(n_tta):
+                if log:
+                    log("稳定性重跑 %d/%d …" % (k + 1, n_tta))
+                nt, ntg, _ = self._decode_windows(mel, noise=0.02 + 0.01 * k, seed=12345 + 977 * k)
+                noisy_runs.append([{"id": int(t), "frame": int(g["frame"])} for t, g in zip(nt, ntg)])
+        finally:
+            self._enc_cache = None
 
         clean_tokens = [{"id": int(t), "frame": int(g["frame"]),
                          "prob": float(token_probs[i]) if i < len(token_probs) else None}
@@ -886,46 +889,37 @@ def words_to_segments(words, samples=None, sr=SAMPLE_RATE, stability=None):
     out = []
     for i, ws in enumerate(group_words(words)):
         seg = seg_base(i, ws)
-        seg_idx = (max(0, int(ws[0]["start"] * sr)), min(len(samples), int(ws[-1]["end"] * sr)))
-        # 句级置信度：音频质量(**本句自己的**波形)打底, 最差的词往下压。
-        #   乘数下限 0.7 —— 局部一个词不确定 ≠ 整句不可信; 但音频糊了就是整体上限低。
-        # 之前只取"最差词"的 token 概率, 结果音频质量在句级完全没体现(见 --help 里的说明)。
-        scores = [C.token_score(w.get("_p") or []) for w in ws]
-        # 只用**有数据**的词；没有数据的词不参与（否则等于按 0 分算，见 confidence.py）
-        valid = sorted(v for v in scores if v is not None)
-        seg_audio = C.audio_quality(samples[seg_idx[0]:seg_idx[1]])
-        # 稳定性（全局信号，非逐句）：加噪重跑的一致率。没有它时按 1.0 处理（不惩罚）。
-        # 稳定性数值**不在** confidence["stability"] 里 —— 那个子字典只有
-        # {affectedWords, wordCount, runs}（给界面显示受影响了几个词用）。
-        # 真正的 0~1 分数在 confidence["parts"]["stability"]。
-        # 实测踩过：取错地方 → 拿到 fallback 1.0 → 逐句 parts 里恒为 1.0，
-        # 而整段明明写着 0.94，两边对不上。
-        stab = _pick_stability(stability)
-        if valid:
-            # 与 confidence.make_confidence 的段级口径**完全一致**。不能只取最差的词 ——
-            # 实测 clean 音频第 5 百分位的词分就是 0.0，只取极值会让 7/10 行被误标低置信度。
-            mean = sum(valid) / len(valid)
-            p20 = valid[max(0, int(len(valid) * 0.20) - 1)]
-            worst_word = valid[0]
-            tok = 0.55 * mean + 0.33 * p20 + 0.12 * worst_word
-            base = seg_audio["score"] * (0.7 + 0.3 * tok)
-        else:
-            tok = None
-            base = seg_audio["score"] * 0.85            # 无评分数据时只按音频质量保守估计
-        # 稳定性作为整体乘数往下压：与 asr.py 同一口径（0.7 + 0.3×stability）。
-        # 少了这一项，句级分数就只反映音频质量与 token，稳定性信号在**界面**上完全体现不出来。
-        seg_score = base * (0.7 + 0.3 * stab)
-        seg["confidence"] = {
-            "score": round(float(seg_score), 3),
-            "low": bool(seg_score < C.LOW_CONFIDENCE),
-            "worstWord": (int(scores.index(valid[0])) if valid else None),
-            "scoredWords": len(valid),
-            "parts": {"token": (None if tok is None else round(float(tok), 3)),
-                      "audio": round(float(seg_audio["score"]), 3),
-                      "stability": round(stab, 3)},
-        }
-        for sc, wout in zip(scores, seg["words"]):
-            wout["confidence"] = None if sc is None else round(float(sc), 3)
+        if samples is not None:
+            seg_idx = (max(0, int(ws[0]["start"] * sr)), min(len(samples), int(ws[-1]["end"] * sr)))
+            # 句级置信度：音频质量(**本句自己的**波形)打底, 最差的词往下压。
+            #   乘数下限 0.7 —— 局部一个词不确定 ≠ 整句不可信; 但音频糊了就是整体上限低。
+            # 之前只取"最差词"的 token 概率, 结果音频质量在句级完全没体现(见 --help 里的说明)。
+            scores = [C.token_score(w.get("_p") or []) for w in ws]
+            # 只用**有数据**的词；没有数据的词不参与（否则等于按 0 分算，见 confidence.py）
+            valid = sorted(v for v in scores if v is not None)
+            seg_audio = C.audio_quality(samples[seg_idx[0]:seg_idx[1]])
+            stab = _pick_stability(stability)
+            if valid:
+                mean = sum(valid) / len(valid)
+                p20 = valid[max(0, int(len(valid) * 0.20) - 1)]
+                worst_word = valid[0]
+                tok = 0.55 * mean + 0.33 * p20 + 0.12 * worst_word
+                base = seg_audio["score"] * (0.7 + 0.3 * tok)
+            else:
+                tok = None
+                base = seg_audio["score"] * 0.85            # 无评分数据时只按音频质量保守估计
+            seg_score = base * (0.7 + 0.3 * stab)
+            seg["confidence"] = {
+                "score": round(float(seg_score), 3),
+                "low": bool(seg_score < C.LOW_CONFIDENCE),
+                "worstWord": (int(scores.index(valid[0])) if valid else None),
+                "scoredWords": len(valid),
+                "parts": {"token": (None if tok is None else round(float(tok), 3)),
+                          "audio": round(float(seg_audio["score"]), 3),
+                          "stability": round(stab, 3)},
+            }
+            for sc, wout in zip(scores, seg["words"]):
+                wout["confidence"] = None if sc is None else round(float(sc), 3)
         out.append(seg)
     clamp_overlap(out)                        # 相邻行不交叠（asr/common.py，与 asr.py 同一份）
     return out
@@ -961,6 +955,7 @@ def main():
     args = ap.parse_args()
     if not 0 <= args.blank_penalty <= 2 or not 1 <= args.max_symbols_per_frame <= 20:
         ap.error("blank 惩罚应为 0-2，单帧 token 上限应为 1-20")
+    watch_parent()
 
     if args.hotwords_file:
         log("[提示] Intel NPU 后端暂不支持热词偏置, 本次忽略热词文件")
@@ -976,8 +971,6 @@ def main():
                                                     normalization_scope=args.normalization_scope),
                               _serve_recognize, log)
         if args.manifest:
-            if not args.out:
-                raise RuntimeError("manifest 模式需要 --out（或 manifest 里的 out 字段）")
             return run_manifest(args, lambda: NpuRecognizer(args.model, provider=args.provider,
                                                             blank_penalty=args.blank_penalty,
                                                             max_symbols_per_frame=args.max_symbols_per_frame,

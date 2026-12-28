@@ -377,6 +377,7 @@ public class ActiveMonitors {
     if(index<0 || index>=m)continue;
     int pos=index*64+28,target=i*72+20;
     // DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, or the legacy query on older Windows.
+    for(int b=0;b<36;b++) Marshal.WriteByte(info,b,0);
     Marshal.WriteInt64(info,8,Marshal.ReadInt64(paths,target));
     Marshal.WriteInt32(info,16,Marshal.ReadInt32(paths,target+8));
     foreach(int type in new int[]{15,9}){
@@ -533,7 +534,7 @@ function installDisplayLayout(owner) {
   wc.on('did-finish-load', publish);
   wc.on('did-start-navigation', (_event, _url, inPlace, main) => { if (main && !inPlace) stop(); });
   const escape = (event, input) => {
-    if (active && input.type === 'keyDown' && input.key === 'Escape') { event.preventDefault(); stop(); }
+    if (active && !active.hdr && input.type === 'keyDown' && input.key === 'Escape') { event.preventDefault(); stop(); }
   };
   wc.on('before-input-event', escape);
   return url => {

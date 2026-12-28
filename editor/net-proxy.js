@@ -122,7 +122,7 @@ function shouldBypassProxy(hostname, bypassRaw) {
       if (!host.includes('.')) return true;
       continue;
     }
-    const clean = token.replace(/:\d+$/, '');
+    const clean = token.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1').replace(/^([^:]+):\d+$/, '$1');
     if (!clean) continue;
     if (clean.includes('*')) {
       const re = new RegExp('^' + clean.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
@@ -354,8 +354,19 @@ function isProxyTransportError(err) {
   return ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EACCES'].includes(code);
 }
 
+function isLoopbackOrLinkLocalHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (LOOPBACK_HOSTS.has(h) || h === '0.0.0.0' || h === '::') return true;
+  if (/^127\./.test(h) || /^169\.254\./.test(h) || /^fe80:/i.test(h)) return true;
+  return false;
+}
+
 async function requestSingleHop(urlStr, opts, proxyUrl) {
   const target = new URL(urlStr);
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    throw new Error(`不支持的协议：${target.protocol}`);
+  }
   const isHttps = target.protocol === 'https:';
   const targetPort = Number(target.port) || (isHttps ? 443 : 80);
   const timeoutMs = opts.connectTimeoutMs || 15000;
@@ -433,7 +444,10 @@ async function requestSingleHop(urlStr, opts, proxyUrl) {
   const agent = new transport.Agent({ keepAlive: false });
   agent.createConnection = () => {
     if (isHttps) {
-      const tlsSock = tls.connect({ socket: rawSocket, servername: target.hostname });
+      const bareHost = target.hostname.replace(/^\[|\]$/g, '');
+      const tlsOpts = { socket: rawSocket };
+      if (net.isIP(bareHost) === 0) tlsOpts.servername = bareHost;
+      const tlsSock = tls.connect(tlsOpts);
       if (rawSocket.isPaused()) rawSocket.resume();
       return tlsSock;
     }
@@ -481,6 +495,7 @@ async function requestSingleHop(urlStr, opts, proxyUrl) {
 async function openHttpStream(urlStr, opts = {}) {
   const maxRedirects = opts.maxRedirects ?? 10;
   let curUrl = String(urlStr);
+  let curMethod = opts.method || 'GET';
   let curHeaders = Object.assign({}, opts.headers || {});
   let proxyUsed = '';
   let proxySource = 'none';
@@ -494,13 +509,13 @@ async function openHttpStream(urlStr, opts = {}) {
 
     let res;
     try {
-      res = await requestSingleHop(curUrl, { ...opts, headers: curHeaders }, proxyUsed);
+      res = await requestSingleHop(curUrl, { ...opts, method: curMethod, headers: curHeaders }, proxyUsed);
     } catch (e) {
       const canFallbackDirect = !!proxyUsed && (proxySource !== 'setting' || opts.fallbackDirectOnProxyFail) && isProxyTransportError(e);
       if (!canFallbackDirect) throw e;
       proxyUsed = '';
       proxySource = 'none';
-      res = await requestSingleHop(curUrl, { ...opts, headers: curHeaders }, '');
+      res = await requestSingleHop(curUrl, { ...opts, method: curMethod, headers: curHeaders }, '');
     }
 
     const loc = res.headers && res.headers.location;
@@ -508,13 +523,27 @@ async function openHttpStream(urlStr, opts = {}) {
       res.stream.resume();
       res.stream.destroy();
       if (hop === maxRedirects) throw new Error('重定向次数过多');
-      const prevOrigin = new URL(curUrl).origin;
-      const nextUrl = new URL(loc, curUrl).href;
-      if (new URL(nextUrl).origin !== prevOrigin) {
-        delete curHeaders.Authorization;
-        delete curHeaders.authorization;
+      const prevParsed = new URL(curUrl);
+      const nextParsed = new URL(loc, curUrl);
+      if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+        throw new Error(`拒绝重定向到非 HTTP(S) 协议：${nextParsed.protocol}`);
       }
-      curUrl = nextUrl;
+      if (prevParsed.protocol === 'https:' && nextParsed.protocol === 'http:' && !opts.allowHttpsDowngrade) {
+        throw new Error('拒绝 HTTPS 降级重定向到明文 HTTP');
+      }
+      if (!opts.allowLoopbackRedirect && !isLoopbackOrLinkLocalHost(prevParsed.hostname) && isLoopbackOrLinkLocalHost(nextParsed.hostname)) {
+        throw new Error(`拒绝从外部地址重定向到本机/链路地址：${nextParsed.hostname}`);
+      }
+      if (nextParsed.origin !== prevParsed.origin) {
+        for (const k of Object.keys(curHeaders)) {
+          const lk = k.toLowerCase();
+          if (lk === 'authorization' || lk === 'cookie' || lk === 'proxy-authorization') {
+            delete curHeaders[k];
+          }
+        }
+      }
+      if (res.status === 303 && curMethod !== 'GET' && curMethod !== 'HEAD') curMethod = 'GET';
+      curUrl = nextParsed.href;
       continue;
     }
 

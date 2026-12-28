@@ -1189,7 +1189,7 @@ export function initProjects(ctx) {
 
   function promptRelink(m) {
     panel.showConfirm('没有可用的视频播放源',
-      `项目「${m.name}」没有本地视频，也没有可用的在线播放源。\n请导入视频，或在右侧「设置 → 导入与音频 → 在线播放源」中输入链接。\n\n字幕和波形不受影响。`,
+      `项目「${m.name}」没有本地视频，也没有可用的在线播放源。\n请导入视频，或在右侧「媒体 → 导入与音频 → 在线播放源」中输入链接。\n\n字幕和波形不受影响。`,
       '导入视频', '暂不', () => pickVideoForProject());
   }
   async function bindVideoFile(file) {
@@ -1372,7 +1372,9 @@ export function initProjects(ctx) {
       const hasSub = !!p.format;
 
       // 有初稿任务时以初稿进度为准(它是 prepare 之后的后半段)
-      let stChip = '', draftBar = '', progBtn = '<button type="button" class="btn pc-details">更多</button>';
+      const waiting = projectOpenTarget(p) !== 'editor';
+      const detailLabel = waiting ? (isCreating(p) ? '查看进度' : '查看详情') : '详情';
+      let stChip = '', draftBar = '', progBtn = `<button type="button" class="btn pc-details">${t(detailLabel)}</button>`;
       if (dr && dr.status) {
         const pct = Math.max(0, Math.min(100, dr.progress || 0));
         const running = dr.status === 'running';
@@ -1401,11 +1403,10 @@ export function initProjects(ctx) {
         const canRetry = (failed || paused
           || (dr.status === 'done' && !dr.translated && !!dr.needTranslate)) && !dr.skippedTranslate;
         const retryLabel = paused ? (dr.pendingTranslate ? '重试' : '开始翻译') : '重试';
-        progBtn = '<button type="button" class="btn pc-details">更多</button>';
         if (canRetry) {
           progBtn += `<button type="button" class="btn btn-accent pc-retry">${esc(retryLabel)}</button>`;
           // 穷人模式只覆盖语义分句/翻译；还没走到这两步（ASR/对齐等）不显示，避免误导
-          if (/分句|翻译/.test(dr.failedStage || dr.stage || '')) progBtn += `<button type="button" class="btn pc-poor" title="付费接口不可用时：复制提示词到任意外部工作流，再把结果粘贴回来">穷人模式</button>`;
+          if (/分句|翻译/.test(dr.failedStage || dr.stage || '')) progBtn += `<button type="button" class="btn pc-poor" title="付费接口不可用时：复制提示词到任意外部工作流，再把结果粘贴回来">手动回填</button>`;
         }
         else if (dr.skippedTranslate) progBtn += '<button type="button" class="btn pc-trans">翻译</button>';
       } else if (st) {
@@ -1414,13 +1415,12 @@ export function initProjects(ctx) {
 
       const fmt = p.format;
       const badge = fmt === 'srt' ? 'SRT' : (fmt === 'ass' ? 'ASS' : (dr ? '初稿' : 'ASS'));
-      const locked = !!dr && !hasSub;           // 还没有字幕文件时进去也没内容可读（失败在识别阶段就是这种）
       // 翻译没跑完（穷人模式/重试续翻中、部分译文、翻译失败）不算可编辑：进去也是半份字幕
       const translateIncomplete = !!dr && !dr.skippedTranslate && !!dr.needTranslate && !dr.translated;
       const missingTag = mediaAvailable ? '' : ` <span class="pc-missing">${ico('alert')}找不到这个视频</span>`;
       /* UWP 设计稿的 cover/body/badges/actions：状态与“可编辑”放在独立 badges 行，
          标题只保留项目名，避免徽标挤进标题造成换行。 */
-      const badges = `${stChip}${hasSub && !locked && !translateIncomplete ? `<span class="pc-st st-done">${t('可编辑')}</span>` : ''}`;
+      const badges = `${stChip}${hasSub && !translateIncomplete ? `<span class="pc-st st-done">${t('可编辑')}</span>` : ''}`;
       const modelLabel = draftModelLabel(dr);
       const modelBadge = modelLabel ? `<span class="pc-asr" title="${esc(dr.usedModelId || dr.modelId || modelLabel)}">${esc(modelLabel)}</span>` : '';
       card.innerHTML = `
@@ -1433,21 +1433,13 @@ export function initProjects(ctx) {
         </div>
         <div class="pc-actions">
           ${progBtn}
-          <button type="button" class="btn btn-accent pc-open" ${locked ? 'disabled' : ''}>打开</button>
+          <button type="button" class="btn btn-accent pc-open" ${waiting ? 'hidden' : ''}>${hasSub ? '继续编辑' : '打开'}</button>
           <button type="button" class="btn pc-del ico-only" title="删除项目（音频、波形、字幕副本一起删）" aria-label="删除项目">${ico('trash')}</button>
           ${modelBadge}
         </div>`;
-      /* 处理中（提取/识别/翻译还没跑完）点卡片进**详情页**看进度；完成后再进编辑器。
-       * 以前只有"还没字幕"时才拦，识别中已有部分字幕的卡片会直接跳编辑器，
-       * 用户看不到进度、也容易在写入过程中编辑。 */
-      const processing = isCreating(p);
+      // 已有字幕允许边下载边编辑，尚未生成字幕时让整张卡进入详情查看进度或重试。
       const openCard = () => {
-        /* 已有字幕时，后台下载/提取还没跑完也必须能进编辑器 —— 以前这里一看到
-         * processing 就把「打开」改道去详情页，于是下载一直没结束时，点打开和点更多
-         * 都只能看到同一个更多界面。没有字幕的初稿仍先去详情页看进度。 */
-        const intent = projectOpenTarget(p);
-        if (intent === 'none') return;
-        if (intent === 'details') { openProjectDetails(p); return; }
+        if (projectOpenTarget(p) !== 'editor') { openProjectDetails(p); return; }
         location.hash = '#/project/' + p.id;
       };
       card.querySelector('.pc-details').addEventListener('click', (e) => {
@@ -2548,16 +2540,8 @@ export function initProjects(ctx) {
     loadFetchSettings();
     loadConfidenceSettings();
     loadHotwords();
-    /* ⚠ initPerfPanel / initDualRatio 必须**无条件**调用。
-     *   2026-10-11 无头浏览器实测发现：这两个以前只写在下面 catch 分支里
-     *   （翻译配置读失败时才跑），于是**正常启动时从不执行** ——
-     *   「性能测试」面板的按钮全没接线（点了没反应）、#perf-applied 永远停在"读取中…"、
-     *   双引擎分工下拉 change 也不发请求。
-     *   它们只依赖 DOM id（且各自有 dataset.bound 幂等保护），
-     *   与下面那次 /api/translate/config 无关，所以提到 try 之前无条件跑。 */
-    initPerfPanel();        // 性能测试页（独立于模型列表，自己管自己的状态）
-    // 停用：双引擎分工下拉
-    // initDualRatio();
+    // 旧双引擎测试接口已停用，不为隐藏页发出请求。
+    if ($('#perf-tab-dual')?.hidden === false) initPerfPanel();
     initAsrParams();        // 模型参数面板（事件委托，下载轮询重渲染不失效）
     const msgEl = $('#st-msg');
     msgEl.textContent = '';
@@ -4697,9 +4681,10 @@ async function renderAsrModels(providedStatus = null) {
     const openBtn = document.getElementById('st-model-dir-open');
     if (!inp || inp.dataset.bound) return;
     inp.dataset.bound = '1';
+    let statusData = null;
     try {
-      const d = await (await fetch('/api/asr/status', { signal: AbortSignal.timeout(8000) })).json();
-      inp.value = d.modelsRoot || '';
+      statusData = await (await fetch('/api/asr/status', { signal: AbortSignal.timeout(8000) })).json();
+      inp.value = statusData.modelsRoot || '';
     } catch {}
     const save = async () => {
       const r = await fetch('/api/asr/set-dir', {
@@ -4719,6 +4704,59 @@ async function renderAsrModels(providedStatus = null) {
         if (!r.ok) toast(m.error || '打开目录失败', 4200);
       } catch (e) {
         toast('打开目录失败：' + e.message, 4200);
+      }
+    });
+    const mirrorSel = document.getElementById('st-hf-mirror-mode');
+    const probeBtn = document.getElementById('st-hf-probe-btn');
+    const netNote = document.getElementById('st-hf-net-status');
+    const renderNetNote = (info) => {
+      if (!netNote || !info) return;
+      const p = info.detectedProxy || {};
+      const srcLabel = p.source === 'setting' ? '已填代理' : p.source === 'env' ? '环境代理' : p.source === 'system' ? '系统代理' : '';
+      const proxyPart = p.active && p.proxy ? `当前代理：${srcLabel}（${p.proxy}）` : '当前未检测到代理（直连）';
+      if (info.probe) {
+        const pr = info.probe;
+        const route = pr.useMirror ? '使用国内镜像站（hf-mirror.com）' : '使用 HuggingFace 官方源';
+        netNote.textContent = `${proxyPart} · HuggingFace ${pr.reason} → ${route}`;
+      } else {
+        netNote.textContent = `${proxyPart}。自动模式在连接 HuggingFace 过慢时切换国内镜像站。`;
+      }
+    };
+    if (mirrorSel) {
+      if (statusData && statusData.downloadNetwork) {
+        if (statusData.downloadNetwork.mirrorMode) mirrorSel.value = statusData.downloadNetwork.mirrorMode;
+        renderNetNote(statusData.downloadNetwork);
+      }
+      mirrorSel.addEventListener('change', async () => {
+        try {
+          const r = await fetch('/api/asr/download-network', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mirrorMode: mirrorSel.value }),
+          });
+          const m = await r.json().catch(() => ({}));
+          if (r.ok) { renderNetNote(m); toast('模型下载源设置已保存', 2600); }
+          else toast(m.error || '保存失败', 4200);
+        } catch (e) { toast('保存失败：' + e.message, 4200); }
+      });
+    }
+    if (probeBtn) probeBtn.addEventListener('click', async () => {
+      const old = probeBtn.textContent;
+      probeBtn.disabled = true;
+      probeBtn.textContent = '测速中…';
+      if (netNote) netNote.textContent = '正在检测本机代理与 HuggingFace 连接速度…';
+      try {
+        const r = await fetch('/api/asr/download-network', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ test: true }),
+        });
+        const m = await r.json().catch(() => ({}));
+        if (r.ok) renderNetNote(m);
+        else if (netNote) netNote.textContent = '测速失败：' + (m.error || '未知错误');
+      } catch (e) {
+        if (netNote) netNote.textContent = '测速失败：' + e.message;
+      } finally {
+        probeBtn.disabled = false;
+        probeBtn.textContent = old;
       }
     });
   }
@@ -4882,7 +4920,7 @@ async function renderAsrModels(providedStatus = null) {
       closeDrawer();
     }
     list.hidden = !savedSchemes.length && !drawer.hidden && !drawer.inert;
-    if (drawer?.parentElement === list) list.after(drawer);
+    // 编辑时 CSS 隐藏整个列表，表单必须始终留在列表外。
     list.innerHTML = savedSchemes.length ? savedSchemes.map(item => `<div class="st-scheme${item.id === activeSchemeId ? ' cur' : ''}" data-scheme="${esc(item.id)}">
       <button type="button" class="sf-scheme-open" data-id="${esc(item.id)}" aria-expanded="${!drawer.hidden && editingSchemeId === item.id}" aria-controls="st-scheme-drawer">
         <span class="st-scheme-name">${esc(item.name)}${item.id === activeSchemeId ? '<span class="st-tag-cur">当前使用</span>' : ''}</span>
@@ -4922,10 +4960,6 @@ async function renderAsrModels(providedStatus = null) {
         finally { schemeSaving = false; button.disabled = false; }
       });
     }));
-    if (editingSchemeId && !drawer.hidden) {
-      const card = [...list.querySelectorAll('[data-scheme]')].find(card => card.dataset.scheme === editingSchemeId);
-      if (card) card.after(drawer);
-    }
   }
   function editSavedScheme(item) {
     editingSchemeId = item?.id || ''; schemeKeyClear = false;
@@ -4943,7 +4977,6 @@ async function renderAsrModels(providedStatus = null) {
     $('#st-drawer-msg').textContent = ''; $('#st-msg').textContent = '';
     glLoad(item?.glossary || '', item?.glossaryLang || '简体');
     resetModelDiscovery();
-    schemeEls.list.after(schemeEls.drawer);
     openDrawer(item?.name || '添加方案', item?.id === activeSchemeId);
     renderSavedSchemes();
     // The drawer is still expanding. Focusing with scroll would clip its heading.
@@ -4952,6 +4985,7 @@ async function renderAsrModels(providedStatus = null) {
   async function saveNamedScheme() {
     if (schemeSaving) return;
     const payload = schemeForm(), message = $('#st-drawer-msg');
+    if (!payload.name || !payload.provider) schemeEls.drawer.querySelector('.sf-config-strip button')?.click();
     if (!payload.name) {
       const nameInput = $('#st-scheme-name');
       nameInput.classList.add('is-invalid');
@@ -5643,7 +5677,7 @@ async function renderAsrModels(providedStatus = null) {
       ? '创建后在左侧「处理进度」里显示下载与识别进度'
       : '音频和波形会自动存进项目，下次打开就不用重新生成；字幕边改边存';
     $('#np-hint').style.color = '';
-    $('#np-create').textContent = draft ? '开始识别' : '创建项目';
+    $('#np-create').textContent = draft ? '开始识别' : '创建稿件';
     if (draft) refreshAsrStatus();
   if (draft) {
     const u = $('#np-url');
@@ -5736,7 +5770,7 @@ async function renderAsrModels(providedStatus = null) {
     const meta = $('#np-meta');
     if (meta) meta.hidden = true;
     const note = $('#np-progress-note');
-    if (note) { note.hidden = false; note.textContent = '创建项目后，这里会显示每一步的处理状态和记录。'; }
+    if (note) { note.hidden = false; note.textContent = '创建稿件后，这里会显示每一步的处理状态和记录。'; }
     const bar = $('#np-bar-in');
     if (bar) { bar.style.width = '0%'; bar.classList.remove('ok', 'err'); }
     const pct = $('#np-pct');
@@ -6604,7 +6638,7 @@ async function renderAsrModels(providedStatus = null) {
       $('#np-open-settings').disabled = false;
       if (npDraftId) npSetDraftButton();
       else {
-        btn.textContent = npMode === 'draft' ? '开始识别' : '创建项目';
+        btn.textContent = npMode === 'draft' ? '开始识别' : '创建稿件';
         npMaybeEnable();
       }
     }
@@ -6749,9 +6783,12 @@ async function renderAsrModels(providedStatus = null) {
           video.pause();
           if (state.project) saveNow();
         }
-        const label = settingsReturnRoute === '#/new' ? '返回新建项目'
+        const label = settingsReturnRoute === '#/new' ? '返回新建稿件'
           : settingsReturnRoute.startsWith('#/details/') ? '返回详细信息'
-          : settingsReturnRoute.startsWith('#/project/') || settingsReturnRoute === '#/editor' ? '返回编辑器' : '返回项目';
+          : settingsReturnRoute.startsWith('#/project/') || settingsReturnRoute === '#/editor' ? '返回编辑器'
+          : settingsReturnRoute === '#/dashboard' ? '返回主页'
+          : settingsReturnRoute === '#/batch' ? '返回批量初稿'
+          : settingsReturnRoute === '#/collaboration' ? '返回协作' : '返回稿件库';
         $('#st-cancel').textContent = label;
         loadSettings();
         focusPage(stView);
@@ -6821,7 +6858,7 @@ async function renderAsrModels(providedStatus = null) {
      · 首次打开（localStorage 没有 sf-welcome-v1）先显示，App inert。
      · CUDA / Vulkan 两个勾选；NPU 不在欢迎页出现，设置里按硬件显示。
      · 至少勾一个才能进入；不提供 CPU 推理。
-     · 设置 → 性能与调度 → 「重新进入欢迎界面」可再次打开。
+     · 设置 → 硬件与运行环境 → 「重新进入欢迎界面」可再次打开。
      ═══════════════════════════════════════════════════════════════ */
   const welcomeView = $('#welcome-view');
   const desktopWelcome = studioUI && /Windows NT.*Electron\//.test(navigator.userAgent);
@@ -6886,7 +6923,7 @@ async function renderAsrModels(providedStatus = null) {
     const foot = $('#welcome-foot');
     if (foot) foot.textContent = preparing
       ? '可按需下载，也可先进入工作台，稍后在设置中完成准备。'
-      : 'CPU 推理不受支持 · 至少选择一种 GPU 后端；更多硬件信息在「设置 → 性能与调度」';
+      : 'CPU 推理不受支持 · 至少选择一种 GPU 后端；更多硬件信息在「设置 → 硬件与运行环境」';
     if (!preparing) {
       clearTimeout(welcomePrepTimer);
       welcomePrepGeneration++;
@@ -7243,6 +7280,12 @@ async function renderAsrModels(providedStatus = null) {
         localStorage.setItem(WELCOME_KEY, JSON.stringify({ done: true, cuda: sel.cuda, vulkan: sel.vulkan, at: Date.now() }));
         localStorage.setItem('sf-welcome-synced', '1');
       } catch { /* 隐私模式/禁用存储：服务端已保存，本次照常进入 */ }
+      const applyBtn = $('#sf-apply-accel');
+      if (applyBtn) {
+        delete applyBtn.dataset.pending;
+        const accelResult = $('#sf-accel-result');
+        if (accelResult) accelResult.textContent = '';
+      }
       welcomeHide();
       genAsr = null;
       latestAsrStatus = null;
@@ -7265,6 +7308,47 @@ async function renderAsrModels(providedStatus = null) {
   }
 
   /** 设置页的「加速方式」卡：显示当前勾选 / 硬件，并提供回到欢迎界面的入口。 */
+  const applyAccel = $('#sf-apply-accel');
+  if (applyAccel) {
+    const cuda = $('#sf-use-cuda'), vulkan = $('#sf-use-vulkan'), result = $('#sf-accel-result');
+    const selection = () => ({ cuda: !cuda.disabled && cuda.checked, vulkan: !vulkan.disabled && vulkan.checked });
+    for (const input of [cuda, vulkan]) input.addEventListener('change', () => {
+      const next = selection();
+      applyAccel.dataset.pending = '1';
+      applyAccel.disabled = !next.cuda && !next.vulkan;
+      result.textContent = applyAccel.disabled ? '至少选择一种可用的加速方式' : '未应用';
+    });
+    applyAccel.addEventListener('click', async () => {
+      const next = selection();
+      if (applyAccel.dataset.saving || !next.cuda && !next.vulkan) return;
+      const disabled = [cuda.disabled, vulkan.disabled];
+      applyAccel.dataset.saving = '1';
+      applyAccel.disabled = cuda.disabled = vulkan.disabled = true;
+      result.textContent = '保存中…';
+      try {
+        const response = await fetch('/api/asr/backends', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(next), signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok) throw new Error((await response.json()).error || '无法应用加速方式');
+        try {
+          localStorage.setItem(WELCOME_KEY, JSON.stringify({ done:true, ...next, at:Date.now() }));
+          localStorage.setItem('sf-welcome-synced', '1');
+        } catch { /* 后端已保存 */ }
+        delete applyAccel.dataset.pending;
+        genAsr = latestAsrStatus = null;
+        result.textContent = '已保存';
+      } catch (error) {
+        result.textContent = '保存失败 ' + error.message;
+        return;
+      } finally {
+        delete applyAccel.dataset.saving;
+        [cuda.disabled, vulkan.disabled] = disabled;
+        applyAccel.disabled = false;
+      }
+      renderAsrModels();
+    });
+  }
   function renderAccelCard(d) {
     const box = $('#st-accel-chips');
     if (!box) return;
@@ -7280,6 +7364,16 @@ async function renderAsrModels(providedStatus = null) {
     const chip = (label, on, detail, warn) => `<span class="sf-accel-chip ${warn ? 'warn' : on ? 'on' : 'off'}"><b>${esc(label)}</b>${detail ? ' · ' + esc(detail) : ''}</span>`;
     const cudaHw = !!(hw.cuda && hw.cuda.available);
     const vkHw = !!(hw.vulkan && hw.vulkan.available);
+    const cuda = $('#sf-use-cuda'), vulkan = $('#sf-use-vulkan'), apply = $('#sf-apply-accel');
+    if (apply && !apply.dataset.saving) {
+      cuda.disabled = !cudaHw;
+      vulkan.disabled = !vkHw;
+      if (!apply.dataset.pending) {
+        cuda.checked = cudaHw && !!b?.cuda;
+        vulkan.checked = vkHw && !!b?.vulkan;
+      }
+      apply.disabled = !(cudaHw && cuda.checked || vkHw && vulkan.checked);
+    }
     const npuHw = !!(hw.npu && hw.npu.available);
     chips.push(chip('CUDA', !!(b && b.cuda) && cudaHw,
       b && b.cuda && !cudaHw ? '已勾选，未检测到 N 卡' : (cudaHw ? (hw.cuda.device || '可用') : '未检测到'),

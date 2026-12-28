@@ -13,6 +13,8 @@ const LOCAL_PREFIX = 'aes:v2:';
 const isEncrypted = s => typeof s === 'string' && (s.startsWith(DPAPI_PREFIX) || s.startsWith(AES_PREFIX));
 const isLegacy = s => typeof s === 'string' && s.startsWith(AES_PREFIX) && !s.startsWith(LOCAL_PREFIX);
 const cache = new Map();
+const recentEncrypted = new Map(); // ciphertext → timestamp，防止并发 preload() 驱逐刚加密但尚未落盘的凭据
+const RECENT_TTL_MS = 60 * 1000;
 const keyPath = path.resolve(__dirname, '../asr/.secret-key');
 const backend = () => process.platform === 'win32' ? 'dpapi' : 'aes';
 const b64 = s => Buffer.from(s, 'utf8').toString('base64');
@@ -47,8 +49,14 @@ async function dpapi(protect, inputs) {
 let keyCreation;
 async function ensureLocalKey() {
   await fs.promises.mkdir(path.dirname(keyPath), { recursive: true });
-  try { await fs.promises.writeFile(keyPath, crypto.randomBytes(32), { mode: 0o600, flag: 'wx' }); }
-  catch (e) { if (e.code !== 'EEXIST') throw e; }
+  const tmp = `${keyPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await fs.promises.writeFile(tmp, crypto.randomBytes(32), { mode: 0o600, flag: 'wx' });
+    try { await fs.promises.link(tmp, keyPath); }
+    catch (e) { if (e.code !== 'EEXIST') throw e; }
+  } finally {
+    try { await fs.promises.unlink(tmp); } catch {}
+  }
 }
 
 async function localKey(create) {
@@ -103,19 +111,28 @@ async function encrypt(plain) {
     }
   } catch { throw failed(); }
   cache.set(stored, value);
+  recentEncrypted.set(stored, Date.now());
   return stored;
 }
 
 async function preload(values) {
   const current = new Set(values.filter(isEncrypted));
-  for (const item of cache.keys()) if (!current.has(item)) cache.delete(item);
+  const now = Date.now();
+  for (const [item, ts] of recentEncrypted) {
+    if (now - ts > RECENT_TTL_MS) recentEncrypted.delete(item);
+  }
+  for (const item of cache.keys()) {
+    if (!current.has(item) && !recentEncrypted.has(item)) cache.delete(item);
+  }
   const missing = [...current].filter(s => !cache.has(s));
   const windows = missing.filter(s => s.startsWith(DPAPI_PREFIX) && /^[A-Za-z0-9+/]+=*$/.test(s.slice(DPAPI_PREFIX.length)));
   if (windows.length && process.platform === 'win32') {
-    const results = await dpapi(false, windows.map(s => s.slice(DPAPI_PREFIX.length)));
-    results.forEach((result, i) => {
-      if (result && result !== '-') cache.set(windows[i], Buffer.from(result, 'base64').toString('utf8'));
-    });
+    try {
+      const results = await dpapi(false, windows.map(s => s.slice(DPAPI_PREFIX.length)));
+      results.forEach((result, i) => {
+        if (result && result !== '-') cache.set(windows[i], Buffer.from(result, 'base64').toString('utf8'));
+      });
+    } catch { /* DPAPI 失败不影响同批其它 legacy 条目解锁 */ }
   }
   let legacy, local;
   for (const item of missing) {

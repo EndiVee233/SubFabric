@@ -29,7 +29,10 @@ function createBilibiliLogin({ BrowserWindow, session, backend, parent, fetcher 
   publish('idle');
 
   function open() {
-    if (active) { active.window?.focus(); return; }
+    if (active) {
+      if (active.window && !active.window.isDestroyed()) active.window.focus();
+      return;
+    }
     if (parent.isDestroyed()) return;
     const controller = new AbortController();
     active = { window: null, close: () => finish('cancelled') };
@@ -43,6 +46,7 @@ function createBilibiliLogin({ BrowserWindow, session, backend, parent, fetcher 
       controller.abort();
       loginSession.cookies.removeListener('changed', onCookieChanged);
       if (active.window && !active.window.isDestroyed()) active.window.destroy();
+      active.window = null;
       // Keep the partition busy until all previous login data has been cleared.
       void loginSession.clearStorageData().catch(() => {}).finally(() => {
         active = null;

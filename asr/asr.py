@@ -50,9 +50,10 @@ import confidence as C  # noqa: E402
 # （第二轮审查把它列为"收益最大单项"；2026-10-11 先补对拍护栏再提取）。
 from common import (SAMPLE_RATE, SENT_END, SOFT_END, PAUSE_SPLIT,  # noqa: E402
                     MAX_LINE_SEC, MAX_LINE_WORDS, group_words, seg_base, clamp_overlap,
-                    frame_energies)
+                    frame_energies, watch_parent)
 
 FEATURE_DIM = 80
+_CUDA_DLL_INIT = False
 
 
 # --------------------------------------------------------------------------
@@ -391,32 +392,35 @@ def hotword_pieces(hotwords, tokens_path, max_pieces=4):
 
 def load_recognizer(model_dir, threads, hotwords=None, hotwords_score=3.0, provider="cuda",
                     blank_penalty=0.5):
+    global _CUDA_DLL_INIT
     import glob
     import tempfile
     # CUDA 运行库搜索: pip 装的 nvidia-cublas-cu12 / nvidia-cudnn-cu12 / nvidia-cuda-runtime-cu12
     # 把 DLL 放在 site-packages/nvidia/<pkg>/bin, 默认不在 DLL 搜索路径里 —— 不显式注册的话
     # onnxruntime_providers_cuda.dll 会因缺 cublasLt64_12.dll 之类加载失败, CUDA 版白装
-    try:
-        import sysconfig
-        _sp = sysconfig.get_paths().get("purelib", "")
-        _nv = os.path.join(_sp, "nvidia") if _sp else ""
-        if _nv and os.path.isdir(_nv):
-            _dirs = []
-            for _d in sorted(os.listdir(_nv)):
-                for _sub in ("bin", "lib"):
-                    _p = os.path.join(_nv, _d, _sub)
-                    if os.path.isdir(_p):
-                        _dirs.append(_p)
-                        try:
-                            os.add_dll_directory(_p)   # 新式搜索(LOAD_LIBRARY_SEARCH_* 模式)
-                        except Exception:
-                            pass
-            if _dirs:
-                # onnxruntime 加载 providers_cuda.dll 用的是旧式搜索(LOAD_WITH_ALTERED_SEARCH_PATH),
-                # 该模式下 add_dll_directory 不生效, 只有 PATH 管用 —— 两个都要设
-                os.environ["PATH"] = os.pathsep.join(_dirs) + os.pathsep + os.environ.get("PATH", "")
-    except Exception:
-        pass
+    if not _CUDA_DLL_INIT:
+        _CUDA_DLL_INIT = True
+        try:
+            import sysconfig
+            _sp = sysconfig.get_paths().get("purelib", "")
+            _nv = os.path.join(_sp, "nvidia") if _sp else ""
+            if _nv and os.path.isdir(_nv):
+                _dirs = []
+                for _d in sorted(os.listdir(_nv)):
+                    for _sub in ("bin", "lib"):
+                        _p = os.path.join(_nv, _d, _sub)
+                        if os.path.isdir(_p):
+                            _dirs.append(_p)
+                            try:
+                                os.add_dll_directory(_p)   # 新式搜索(LOAD_LIBRARY_SEARCH_* 模式)
+                            except Exception:
+                                pass
+                if _dirs:
+                    # onnxruntime 加载 providers_cuda.dll 用的是旧式搜索(LOAD_WITH_ALTERED_SEARCH_PATH),
+                    # 该模式下 add_dll_directory 不生效, 只有 PATH 管用 —— 两个都要设
+                    os.environ["PATH"] = os.pathsep.join(_dirs) + os.pathsep + os.environ.get("PATH", "")
+        except Exception:
+            pass
     import sherpa_onnx
 
     def pick(pattern):
@@ -483,6 +487,12 @@ def load_recognizer(model_dir, threads, hotwords=None, hotwords_score=3.0, provi
             "CUDA 初始化失败, 拒绝回退 CPU 推理 —— 本工具要求 ASR 跑在 GPU 上。"
             "请到「设置 → 识别模型 → Python 环境」重新一键安装(自动换装 CUDA 版 sherpa-onnx"
             " 与 cuBLAS/cuDNN 运行库); 或确认显卡驱动为最新。原始错误: " + hint) from e
+    finally:
+        if hw_path:
+            try:
+                os.unlink(hw_path)
+            except OSError:
+                pass
     log("模型加载完成(provider=%s), 耗时 %.1fs" % (kw.get("provider", "cpu"), time.time() - t0))
     return rec
 
@@ -581,7 +591,7 @@ def align_word_starts(tokens, text):
     return out
 
 
-def recognize_words(rec, samples, sr, chunks):
+def recognize_words(rec, samples, sr, chunks, per_chunk=None):
     """逐块推理 -> 词列表 [{word, start, anchor}]。
 
     token 聚成词靠**两种**词边界信号 —— 模型两种都会用，漏认任何一种都会把两个词粘起来：
@@ -595,7 +605,8 @@ def recognize_words(rec, samples, sr, chunks):
     模型给的是 token 起始时间；标点 token 的时间戳常落在停顿里，所以额外记录最后一个
     「含字母数字的 token」的时间作为 anchor，后续用它推算真实结束时间。
     """
-    per_chunk = _decode_chunks(rec, samples, sr, chunks)
+    if per_chunk is None:
+        per_chunk = _decode_chunks(rec, samples, sr, chunks)
 
     words = []
     for toks, text in per_chunk:
@@ -658,11 +669,10 @@ def stability_of(rec, samples, sr, chunks, clean_per_chunk, tta_runs, log_fn=Non
             log_fn("稳定性重跑 %d/%d …" % (k + 1, tta_runs))
         runs.append(_decode_chunks(rec, samples, sr, chunks,
                                    noise=0.02 + 0.01 * k, seed=1000 + 977 * k, quiet=True))
-    # 把所有块的 token 首尾相接，变成整段序列 —— 上游 stability_from_runs 只吃一维序列，
-    # 而块之间本来就连续（split_chunks 切的是同一段音频），接起来不影响"位置可比"。
-    # ⚠ _decode_chunks 现在返回 (tokens, text) 元组，这里只取 tokens。
-    clean_ids = [tk["id"] for toks, _t in clean_per_chunk for tk in toks]
-    noisy_ids = [[tk["id"] for toks, _t in one for tk in toks] for one in runs]
+    # ⚠ 必须比对真实 token 文本（tk["text"]），不能用 enumerate 顺序下标 tk["id"]
+    #   （旧写法把每个 chunk 的词都编成 0,1,2...，等长不同词会被误判为 100% 一致）。
+    clean_ids = [tk["text"] for toks, _t in clean_per_chunk for tk in toks]
+    noisy_ids = [[tk["text"] for toks, _t in one for tk in toks] for one in runs]
     return C.stability_score_runs(clean_ids, noisy_ids)
 
 
@@ -712,6 +722,7 @@ def words_to_segments(words, samples=None, sr=SAMPLE_RATE, stability=None):
     分组与公共字段走 asr/common.py（与 asr_npu.py 同一份实现）；
     置信度是本引擎自己的口径 —— sherpa 不给 token 概率，所以只有音频质量与稳定性。
     """
+    stab = float((stability or {}).get("stability", 1.0))
     out = []
     for i, ws in enumerate(group_words(words)):
         seg = seg_base(i, ws)
@@ -722,13 +733,13 @@ def words_to_segments(words, samples=None, sr=SAMPLE_RATE, stability=None):
             a = max(0, int(seg["start"] * sr))
             b = min(len(samples), int(seg["end"] * sr))
             q = C.audio_quality(samples[a:b]) if b > a else {"score": 0.2}
-            score = q["score"] * (0.7 + 0.3 * float(stability.get("stability", 1.0)))
+            score = q["score"] * (0.7 + 0.3 * stab)
             seg["confidence"] = {
                 "score": round(float(score), 3),
                 "low": bool(score < C.LOW_CONFIDENCE),
                 "worstWord": None,
                 "parts": {"audio": round(float(q["score"]), 3),
-                          "stability": round(float(stability.get("stability", 1.0)), 3)},
+                          "stability": round(stab, 3)},
             }
         out.append(seg)
     clamp_overlap(out)                        # 相邻行不交叠（asr/common.py，与 npu 同一份）
@@ -761,6 +772,7 @@ def main():
                     help="TDT blank 惩罚(默认 0.5): 提高会让解码更不容易停在 blank, "
                          "实测对漏短词有帮助; 0 是模型默认")
     args = ap.parse_args()
+    watch_parent()
 
     hotwords = []
     if args.hotwords_file:
@@ -787,6 +799,8 @@ def main():
                 args.model, args.threads, hotwords, args.hotwords_score,
                 provider=getattr(args, "provider", "cuda"),
                 blank_penalty=args.blank_penalty))
+        if not args.audio or not args.out:
+            raise RuntimeError("单文件模式需要 --audio 与 --out（或使用 --serve / --manifest）")
         log("读取音频 …")
         samples, sr = read_wav_mono16k(args.audio)
         dur = len(samples) / float(sr)
@@ -803,17 +817,15 @@ def main():
                               provider=getattr(args, "provider", "cuda"),
                               blank_penalty=args.blank_penalty)
         t0 = time.time()
-        words = recognize_words(rec, samples, sr, chunks,
-                                )
+        clean_per_chunk = _decode_chunks(rec, samples, sr, chunks)
+        words = recognize_words(rec, samples, sr, chunks, per_chunk=clean_per_chunk)
         if not words:
             raise RuntimeError("未识别到语音内容(模型输出为空)")
         log("识别完成 %d 词, 耗时 %.1fs" % (len(words), time.time() - t0))
 
-        # 置信度的稳定性项：加噪重跑。为省一次完整解码，这里重跑时只取 token 序列
-        # （_decode_chunks），词的重建只做一次。
+        # 置信度的稳定性项：直接复用上面的 clean_per_chunk，避免整段音频重复解码一遍。
         stability = {"stability": 1.0, "runs": 1}
         if args.tta > 0:
-            clean_per_chunk = _decode_chunks(rec, samples, sr, chunks, quiet=True)
             stability = stability_of(rec, samples, sr, chunks, clean_per_chunk,
                                      args.tta, log_fn=log)
             log("稳定性 %.2f" % stability.get("stability", 1.0))

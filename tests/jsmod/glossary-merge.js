@@ -35,13 +35,13 @@ function mergeGlossary(text, lang, terms) {
     .filter(t => t.src && t.dst && t.src.length <= 300 && t.dst.length <= 300 && !/[\r\n]/.test(t.src + t.dst));
   if (!entries.length) return src;
 
-  const hasSections = lines.some(l => /^##\s*/.test(String(l).trim()));
+  const hasSections = lines.some(l => /^##(?!#)\s*\S/.test(String(l).trim()));
   let start = 0, end = lines.length, inGroup = false;
   if (hasSections) {
     const bounds = [];
     let cur = '', head = -1;
     lines.forEach((l, i) => {
-      const m = /^##\s*(.+)$/.exec(String(l).trim());
+      const m = /^##(?!#)\s*(.+)$/.exec(String(l).trim());
       if (m) {
         if (head >= 0) bounds.push({ name: cur, start: head + 1, end: i });
         cur = m[1].trim(); head = i;
@@ -73,7 +73,7 @@ function mergeGlossary(text, lang, terms) {
     const idx = at.get(key);
     if (idx != null) {
       const e = parseEntry(lines[idx]);
-      lines[idx] = e.sep === '=' ? `${e.src}=${t.dst}` : `${e.src} ${t.dst}`;
+      lines[idx] = (e.sep === '=' || /\s/.test(t.dst)) ? `${e.src}=${t.dst}` : `${e.src} ${t.dst}`;
     } else {
       appended.push(`${t.src}=${t.dst}`);
     }

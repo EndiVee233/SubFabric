@@ -42,10 +42,13 @@ function planBatches(items) {
     const text = String(it.text == null ? '' : it.text).trim();
     const last = batches[batches.length - 1];
     const gap = last ? from - last.end : Infinity;
-    const span = last ? Math.max(last.end, to) - last.start : Infinity;
-    if (last && gap <= MAX_CHUNK_GAP && span <= MAX_CHUNK_SEC && last.members.length < MAX_CHUNK_ITEMS) {
+    const mergedStart = last ? Math.min(last.start, from) : from;
+    const mergedEnd = last ? Math.max(last.end, to) : to;
+    const span = last ? mergedEnd - mergedStart : Infinity;
+    if (last && from >= last.start && gap <= MAX_CHUNK_GAP && span <= MAX_CHUNK_SEC && last.members.length < MAX_CHUNK_ITEMS) {
       last.members.push(it);
-      last.end = Math.max(last.end, to);
+      last.start = mergedStart;
+      last.end = mergedEnd;
       last.text = last.text ? last.text + ' ' + text : text;
       last.tokenCount += tokenCount(text);
     } else {
@@ -101,7 +104,7 @@ function assignChunkWords(batches, chunkWords) {
   const got = chunkWords instanceof Map ? chunkWords : new Map(Object.entries(chunkWords || {}));
   const out = new Map();
   for (const b of (Array.isArray(batches) ? batches : [])) {
-    const rec = (got.get(b.id) || [])
+    const rec = (got.get(b.id) ?? got.get(String(b.id)) ?? [])
       .map(w => ({ word: String((w && w.word) || ''), start: Number(w && w.start), end: Number(w && w.end) }))
       .filter(w => w.word && Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start);
     if (!rec.length) {

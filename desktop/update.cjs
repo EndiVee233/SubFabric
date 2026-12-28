@@ -220,9 +220,13 @@ function createUpdater({ profileRoot, cacheRoot, version, beta, publish, install
     if (value === enabled) return;
     try {
       const file = prefs();
-      const temp = safePath(profileRoot, 'update-settings.tmp');
-      fs.writeFileSync(temp, JSON.stringify({ enabled: value }) + '\n');
-      fs.renameSync(temp, file);
+      const temp = safePath(profileRoot, `update-settings.${crypto.randomUUID()}.tmp`);
+      try {
+        fs.writeFileSync(temp, JSON.stringify({ enabled: value }) + '\n');
+        fs.renameSync(temp, file);
+      } finally {
+        try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {}
+      }
       enabled = value;
       update({ enabled, error: '' });
       if (enabled) void check(true);
@@ -233,11 +237,16 @@ function createUpdater({ profileRoot, cacheRoot, version, beta, publish, install
     }
   }
 
+  let started = false;
   return {
     start() {
+      if (started || closed) return;
+      started = true;
       publish(state);
       initial = setTimeout(() => void check(true), 4000);
+      initial.unref?.();
       interval = setInterval(() => void check(true), CHECK_INTERVAL);
+      interval.unref?.();
     },
     command(action) {
       if (closed || state.phase === 'installing') return;

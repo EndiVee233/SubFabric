@@ -22,19 +22,26 @@
 口径本来就该各写各的（对拍测试里也把这项差异钉成"设计如此"）。
 """
 
+import errno
 import os
 import threading
 import time
+
+_WATCH_STARTED = False
 
 
 def parent_alive(pid):
     """检查进程是否存活；Windows 用进程句柄，不能依赖退出后仍保留的 PPID。"""
     if os.name != "nt":
+        if pid <= 1:
+            return False
         try:
             os.kill(pid, 0)
             return True
-        except OSError:
-            return False
+        except PermissionError:
+            return True
+        except OSError as exc:
+            return exc.errno == errno.EPERM
 
     import ctypes
     from ctypes import wintypes
@@ -58,8 +65,10 @@ def parent_alive(pid):
 
 def watch_parent():
     """显式启用后每秒检查父进程，退出时回收 worker；不读 stdin，避免模型导入死锁。"""
-    if os.environ.get("SUBFABRIC_PARENT_WATCH") != "1":
+    global _WATCH_STARTED
+    if os.environ.get("SUBFABRIC_PARENT_WATCH") != "1" or _WATCH_STARTED:
         return
+    _WATCH_STARTED = True
     ppid = os.getppid()
 
     def run():
@@ -127,10 +136,12 @@ def seg_base(i, ws):
 
 
 def clamp_overlap(segs):
-    """相邻行不交叠：把后一行的 start 抬到前一行的 end。原地改并返回。"""
+    """相邻行不交叠：把后一行的 start 抬到前一行的 end（同时保证 end 不倒置）。原地改并返回。"""
     for i in range(1, len(segs)):
         if segs[i]["start"] < segs[i - 1]["end"]:
             segs[i]["start"] = segs[i - 1]["end"]
+            if segs[i]["end"] < segs[i]["start"]:
+                segs[i]["end"] = segs[i]["start"]
     return segs
 
 

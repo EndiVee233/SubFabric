@@ -1713,6 +1713,236 @@
       ]
     },
     {
+      "file": "editor/js/hdr-studio.js",
+      "literals": [
+        {
+          "value": "background:#0009",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#08090b",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#090b11c9",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#0a0d10",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#0f1114",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#101214",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#101216",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#101316",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#111417",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#12161ade",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#142a24",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#17191c",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#1b2e2b",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#1c2024",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#24272d",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#272d32",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#292d32",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#33393e",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#383e43",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#51565e",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:#b3f2dc",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:var(--surface-2, #14171a)",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:var(--surface-2, #343b43)",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "background:white",
+          "count": 3,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "border-color:#6eb59e",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "border-left:1px solid #43464a",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "border-left:3px solid #e05c52",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "border:1px solid #292c30",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "border:1px solid #383c42",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "border:1px solid #383d42",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "border:1px solid #393d42",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "border:1px solid #424549",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "box-shadow:0 0 5px #0006",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "box-shadow:0 0 7px black",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "box-shadow:0 12px 36px #0004",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "box-shadow:0 5px 18px #0003",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "color:#112720",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "color:#15181d",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "color:#ced5d9",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "color:#edf1f3",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "color:#f5fbff",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "color:color-mix(in srgb, var(--accent) 40%, white)",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "color:var(--muted, #abb4be)",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "color:var(--on-accent, #10261f)",
+          "count": 1,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        },
+        {
+          "value": "color:white",
+          "count": 4,
+          "reason": "Intentional dark-room HDR PQ color-grading surface/canvas/scrim literal inside Shadow DOM."
+        }
+      ]
+    },
+    {
       "file": "editor/js/main.js",
       "literals": [
         {

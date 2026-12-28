@@ -1,4 +1,4 @@
-import { ARCHIVE, reorderFolders, STUDIO_KEY, defaults, normalizeStudio, projectPhase, matchesProject, imageData, materialGreeting } from './studio-state.js';
+import { ARCHIVE, reorderFolders, STUDIO_KEY, normalizeStudio, projectPhase, matchesProject, imageData, materialGreeting } from './studio-state.js';
 import { configure as configureRim, updateParams as updateRimParams } from './rim-curve.js';
 import { escapeHtml as esc, fmtTime, popOrigin } from './util.js';
 import { t } from './i18n.js';
@@ -1147,17 +1147,21 @@ function settingPresentation(name) {
 settingTabs.forEach(tab => {
   tab.addEventListener('click', () => {
     const name = tab.dataset.stp; settingPresentation(name);
-    if (name !== 'translate' && !$('st-scheme-drawer').hidden) $('st-scheme-close').click();
+    // 切换分类不取消编辑。离开时把用户临时显示的密钥重新遮住。
+    if (name !== 'translate' && $('st-key').type === 'text') {
+      $('st-key').type = 'password';
+      $('st-key-eye').textContent = t('显示');
+    }
     // 原二级入口仍管理服务商列表刷新，一级分类只委托给它。
     if (name === 'translate' || name === 'models') document.querySelector(`.st-subtab[data-stsub="${name === 'translate' ? 'llm' : 'asr'}"]`)?.click();
     if (name === 'storage') window.__sfStorage?.open();
     $('st-view').scrollTop = 0;
   });
   tab.addEventListener('keydown', event => {
-    const delta = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+    const delta = ['ArrowDown','ArrowRight'].includes(event.key) ? 1 : ['ArrowUp','ArrowLeft'].includes(event.key) ? -1 : 0;
     if (!delta && !['Home', 'End'].includes(event.key)) return;
     event.preventDefault(); event.stopPropagation();
-    const visible = settingTabs.filter(item => !item.hidden);
+    const visible = settingTabs.filter(item => !item.hidden && !item.classList.contains('sf-filtered'));
     const index = visible.indexOf(tab);
     const next = visible[event.key === 'Home' ? 0 : event.key === 'End' ? visible.length - 1 : (index + delta + visible.length) % visible.length];
     next.click(); next.focus();
@@ -2094,7 +2098,7 @@ function renderYoutubeUpdates() {
 }
 function youtubeHomeVisible() {
   const dash = $('dashboard-view');
-  if (!dash || dash.hidden) return false;
+  if (!dash || dash.hidden || document.body.dataset.homeUpdates === 'off') return false;
   return isMaterialHome() || document.body.dataset.design === 'uwp';
 }
 async function loadYoutubeUpdates(force = false) {
@@ -3560,3 +3564,209 @@ if (!window.androidRpc) {
 }
 // #/editor 的旧直开 boot 不经过项目路由，也须初始化独立工作台可见性。
 window.__sfStudio.route(route, null, '');
+
+/* 桌面设置保留真实表单节点。子页只改变可见性，不序列化密钥，也不触发保存。 */
+function initSettingsWorkspace() {
+  if (window.androidRpc) return;
+  const view = $('st-view');
+  const tab = key => $('sf-settings-tab-' + key);
+  const section = key => $('st-panel-' + key);
+  const button = (label, run) => {
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'btn btn-mini';
+    el.textContent = t(label);
+    el.addEventListener('click', run);
+    return el;
+  };
+  const strip = () => {
+    const bar = document.createElement('div');
+    bar.className = 'sf-config-strip';
+    return bar;
+  };
+  const updates = $('sf-home-updates');
+  try { updates.checked = localStorage.getItem('sf-show-home-updates') !== '0'; } catch { /* 默认显示 */ }
+  const refreshHome = () => { document.body.dataset.homeUpdates = updates.checked ? 'on' : 'off'; };
+  refreshHome();
+  updates.addEventListener('change', () => {
+    try { localStorage.setItem('sf-show-home-updates', updates.checked ? '1' : '0'); }
+    catch { updates.checked = !updates.checked; notice('无法保存主页偏好'); }
+    refreshHome();
+  });
+  const runtimeVersion = navigator.userAgent.match(/Electron\/[\d.]+/)?.[0] || 'Web';
+  $('sf-system-info').textContent = [runtimeVersion, navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0], navigator.platform].filter(Boolean).join(' · ');
+  const scope = $('sf-config-scope');
+  const search = $('sf-config-search');
+  const registry = {
+    theme: ['本机 · 即时保存', '主题 背景 图片 色彩 动效 深色 浅色 字体大小 强调色 描边'],
+    follows: ['主页 · 回车或失焦保存', '关注 主播 频道 YouTube 主页'],
+    models: ['本机 · 模型管理', '语音识别 ASR 置信度 热词 对齐 说话人 分离 Whisper Qwen Parakeet 下载 模型目录'],
+    translate: ['全局方案 · 手动保存', '大模型 翻译 模型参数 API 密钥 服务商 术语表 提示词 分句'],
+    effects: ['本机方案 · 手动保存', '字幕 字体 字号 颜色 高亮 逐词 排版 重叠 特效'],
+    prefs: ['本机 · 即时保存', '编辑器 快捷键 时间轴 灵敏度 缩放 跟随播放'],
+    fetch: ['本机 · 画质与代理自动保存', '视频下载 画质 代理 网络 登录 账户 bilibili YouTube Cookie'],
+    perf: ['本机 · 点击应用后保存', '硬件 加速 GPU CUDA Vulkan NPU 运行环境 前置 依赖 ffmpeg'],
+    storage: ['本机 · 清理前需确认', '存储 空间 缓存 磁盘 清理'],
+    update: ['本机 · 版本与更新', '软件 关于 更新 版本'],
+  };
+  const labels = [...view.querySelectorAll('.sf-settings-nav-label')];
+  const entries = Object.keys(registry);
+  function filter() {
+    const term = search.value.trim().toLowerCase();
+    const matches = [];
+    for (const key of entries) {
+      const el = tab(key);
+      const match = (el.textContent + ' ' + registry[key][1]).toLowerCase().includes(term);
+      el.classList.toggle('sf-filtered', !match);
+      if (match && !el.hidden) matches.push(el);
+    }
+    for (const label of labels) {
+      let visible = false;
+      for (let el = label.nextElementSibling; el && !labels.includes(el); el = el.nextElementSibling) {
+        if (matches.includes(el)) visible = true;
+      }
+      label.classList.toggle('sf-filtered', !visible);
+    }
+    scope.textContent = term ? (matches.length ? t('按 Enter 打开首项') : t('没有匹配的设置'))
+      : t(view.dataset.category === 'enhance' ? '全局默认 · 自动保存' : registry[view.dataset.category]?.[0] || '');
+    return matches;
+  }
+  search.addEventListener('input', filter);
+  search.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'Escape') {
+      event.preventDefault(); event.stopPropagation(); search.value = ''; filter();
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      const first = filter()[0];
+      if (first) { first.click(); first.focus(); }
+    }
+  });
+  const params = /热词|置信|专有名词/;
+  tab('enhance').hidden = true;
+  for (const key of ['models','enhance']) {
+    const bar = strip();
+    for (const [target, label] of [['models','模型管理'],['enhance','默认参数与热词']]) {
+      const item = button(label, () => tab(target).click());
+      item.setAttribute('aria-pressed', String(key === target));
+      bar.append(item);
+    }
+    section(key).querySelector('.sf-settings-heading').after(bar);
+  }
+  function family(name) {
+    tab('models').click();
+    const target = view.querySelector('[data-asr-family="' + name + '"]');
+    target?.click();
+    $('sf-asr-detail').scrollIntoView({ block:'start' });
+  }
+  const accel = $('sf-accel-card');
+  const runtime = strip();
+  runtime.append(button('运行环境与依赖', () => family('前置')), button('管理识别模型', () => tab('models').click()));
+  accel.after(runtime);
+  const routes = strip();
+  routes.append(button('硬件加速', () => tab('perf').click()), button('对齐模型', () => family('对齐模型')),
+    button('说话人分离与依赖', () => family('前置')));
+  section('enhance').append(routes);
+  function current(key) {
+    const query = search.value.trim();
+    view.dataset.category = key;
+    search.value = '';
+    filter();
+    tab('models').classList.toggle('sf-current-parent', key === 'enhance');
+    if (key === 'enhance') {
+      tab('models').tabIndex = 0;
+      tab('models').setAttribute('aria-selected','true');
+      tab('enhance').tabIndex = -1;
+    }
+    if (key === 'models' && params.test(query)) tab('enhance').click();
+    const visibleForm = section(key).querySelector('.st-scheme-inline.open');
+    if (visibleForm) requestAnimationFrame(() => visibleForm.scrollIntoView({block:'start'}));
+  }
+  for (const item of settingTabs) item.addEventListener('click', () => current(item.dataset.stp));
+  current(settingTabs.find(el => el.classList.contains('active'))?.dataset.stp || 'theme');
+
+  window.addEventListener('hashchange', () => {
+    if (location.hash !== '#/settings') {
+      $('st-key').type = 'password';
+      $('st-key-eye').textContent = t('显示');
+      search.value = '';
+      filter();
+    }
+  });
+  const shortcuts = $('sf-pref-keys');
+  shortcuts.addEventListener('click', () => {
+    let list = $('sf-pref-keylist');
+    if (!list) {
+      $('sf-shortcuts').click();
+      list = $('sf-help').querySelector('dl').cloneNode(true);
+      list.id = 'sf-pref-keylist';
+      shortcuts.after(list);
+    } else list.hidden = !list.hidden;
+    shortcuts.setAttribute('aria-expanded', String(!list.hidden));
+  });
+
+  // 表单内的页签不移走字段，保留原事件委托、校验和预览。
+  function pages(form, before, groups) {
+    const bar = strip();
+    const items = groups.map(([name], index) => button(name, () => show(index)));
+    function show(active) {
+      groups.forEach(([, nodes], index) => {
+        items[index].setAttribute('aria-pressed', String(active === index));
+        for (const node of nodes) node.classList.toggle('sf-section-off', active !== index);
+      });
+      form.dataset.page = String(active);
+    }
+    bar.append(...items);
+    before.before(bar);
+    form.addEventListener('invalid', event => {
+      const i = groups.findIndex(([, nodes]) => nodes.some(el => el.contains(event.target)));
+      if (i >= 0) show(i);
+    }, true);
+    const status = document.createElement('span');
+    status.className = 'sf-draft-state';
+    status.setAttribute('role', 'status');
+    form.querySelector('.st-drawer-foot').prepend(status);
+    const mark = () => {
+      if (form.hidden || form.inert) return;
+      status.textContent = t('未保存');
+      form.dataset.changed = '1';
+    };
+    form.addEventListener('input', mark);
+    form.addEventListener('change', mark);
+    form.addEventListener('click', event => {
+      if (event.target.closest('.gl-del, #gl-add, #st-key-clear, #st-scheme-reset')) mark();
+    });
+    new MutationObserver(() => {
+      if (form.hidden || form.inert) {
+        delete form.dataset.changed;
+        status.textContent = '';
+        show(0);
+      } else if (form.classList.contains('open')) {
+        form.scrollIntoView({ block:'start' });
+      }
+    }).observe(form, { attributes:true, attributeFilter:['hidden','inert','class'] });
+    show(0);
+  }
+  const llm = $('st-scheme-drawer');
+  const paramsGrid = $('st-batch').closest('.st-grid');
+  const temp = $('st-temp');
+  paramsGrid.prepend(temp.previousElementSibling, temp);
+  const card = id => $(id).closest('.st-card');
+  pages(llm, llm.querySelector('.st-drawer-body'), [
+    ['基础配置', [card('st-provider'),card('st-model')]],
+    ['调用参数', [card('st-batch')]],
+    ['术语表', [card('gl-add')]],
+    ['提示词', [card('st-prompt'),card('st-reseg-prompt')]],
+  ]);
+  const effects = $('st-effect-form');
+  const fields = effects.querySelector('.sf-subtitle-scheme-fields');
+  const field = id => $(id).closest('label');
+  pages(effects, fields, [
+    ['基础样式', [fields.querySelector('.sf-subtitle-style-tracks')]],
+    ['逐词颜色', [field('st-subtitle-highlight'),field('st-subtitle-k-base'),field('st-subtitle-word-role')]],
+    ['排版', [field('st-subtitle-order'),field('st-subtitle-compact-overlap')]],
+    ['高级特效', [$('st-effect-controls')]],
+  ]);
+}
+
+document.addEventListener('DOMContentLoaded', initSettingsWorkspace, { once:true });

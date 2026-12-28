@@ -1,4 +1,4 @@
-import { ARCHIVE, reorderFolders, STUDIO_KEY, defaults, normalizeStudio, projectPhase, matchesProject, imageData, materialGreeting } from './studio-state.js';
+import { ARCHIVE, reorderFolders, STUDIO_KEY, normalizeStudio, projectPhase, matchesProject, imageData, materialGreeting } from './studio-state.js';
 import { configure as configureRim, updateParams as updateRimParams } from './rim-curve.js';
 import { escapeHtml as esc, fmtTime, popOrigin } from './util.js';
 import { t } from './i18n.js';

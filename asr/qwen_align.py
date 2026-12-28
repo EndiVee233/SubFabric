@@ -16,12 +16,18 @@ The audio is read a block at a time and the aligner is loaded once per job.
 """
 import argparse
 import json
+import math
 import os
 import shutil
 import tempfile
 import sys
 import time
 from pathlib import Path
+
+try:
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 # 嵌入式 Python（asr/runtime-python）的 ._pth 不会把脚本目录加入 sys.path，
 # 直接运行 qwen_align.py 时 `from common import ...` 会 ModuleNotFoundError。
@@ -157,8 +163,12 @@ def main():
         for idx, item in enumerate(items):
             ident = item.get("id")
             try:
-                start = max(0.0, float(item.get("start") or 0.0))
-                end = min(audio.frames / sr, float(item.get("end") or 0.0))
+                raw_start = float(item.get("start") or 0.0)
+                raw_end = float(item.get("end") or 0.0)
+                if not (math.isfinite(raw_start) and math.isfinite(raw_end)):
+                    raise ValueError("non-finite audio range")
+                start = max(0.0, raw_start)
+                end = min(audio.frames / sr, raw_end)
                 if not (end > start):
                     raise ValueError("invalid audio range")
                 text = str(item.get("text") or "").strip()
@@ -198,7 +208,17 @@ def main():
                 out["items"].append({"id": ident, "words": [], "error": str(exc)[:300]})
             progress(3 + int((idx + 1) / total * 96), f"对齐 {idx + 1}/{len(items)} 段…")
 
-    Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path = Path(args.out)
+    tmp_path = out_path.with_name(out_path.name + f".{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     progress(100, "对齐完成")
 
 
