@@ -76,7 +76,7 @@ const template = /* HTML */ `<style>
     * {
       box-sizing: border-box;
     }
-    :host {
+    :host(:not([data-uwp])) {
       color-scheme: dark;
       --bg: #101214;
       --panel: #191c20;
@@ -906,6 +906,93 @@ const template = /* HTML */ `<style>
       article { gap: 7px; }
       #output { line-height: 1.3; }
     }
+    /* Use the desktop palette inside the shadow root. Monitoring surfaces stay neutral. */
+    :host([data-uwp]) {
+      color-scheme: light;
+      --panel: var(--surface);
+      --dim: var(--muted);
+      --mint: var(--accent);
+      --active: color-mix(in srgb, var(--accent) 13%, var(--surface));
+      --link: var(--accent-text, var(--text));
+    }
+    :host([data-uwp][data-dark]) { color-scheme: dark; --link: color-mix(in srgb, var(--accent) 55%, white); }
+    :host([data-uwp]) {
+      & .workspace { color: var(--text); font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+      & :is(header, footer) { background: var(--surface); }
+      & header strong { border-color: var(--line); }
+      & :is(h2, h3, header strong, header b) { font-weight: 500; }
+      & :is(article, aside, #presetList) { scrollbar-color: var(--line) transparent; }
+      & :is(button, select, dialog, .choice, header img, .seg, #graph, #directory, #biliNote,
+          #strip, #stage, #scope, #statusBox, .tag, input[type=number]) { border-radius: 2px; }
+      & :is(button:not(.flat,.primary), select) {
+        background: var(--surface-2);
+        border-color: var(--line);
+        color: var(--text);
+      }
+      & :is(select, #directory, input[type=number], #presetInput) {
+        background: var(--surface);
+        border-color: var(--outline);
+      }
+      & :is(input, select):disabled { opacity: .58; }
+      & :is(button, select, input, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+      & :is(button:not(.primary), select):enabled:hover {
+        background: var(--surface-3);
+        border-color: var(--outline);
+        color: var(--text);
+      }
+      & :is(.seg, #graph) { background: var(--surface); border-color: var(--line); }
+      & :is(.seg button, #tabs button, .flat) { background: transparent; color: var(--muted); }
+      & :is(.seg button, .flat, #tabs button):enabled:hover { background: var(--surface-2); color: var(--text); }
+      & :is(.seg button.on, .flat.on, #external.on, #preset, #presetList [aria-pressed=true], #actions #saveAs) {
+        background: var(--active);
+        color: var(--text);
+      }
+      & :is(.seg button.on, .flat.on) { box-shadow: inset 0 -2px var(--accent); }
+      & #tabs button { border-bottom: 2px solid transparent; border-radius: 0; }
+      & #tabs button.selected { border-color: var(--accent); color: var(--text); font-weight: 600; }
+      & :is(#graph .mono, #files, #output, .choice svg) { color: var(--link); }
+      & :is(summary, #biliNote) { color: var(--text); }
+      & #biliNote { border-left: 3px solid var(--accent); }
+      & .choice { border-color: var(--line); }
+      & .choice:hover { border-color: var(--outline); }
+      & .choice:has(:checked) { border-color: var(--accent); background: var(--active); }
+      & #right { color: color-mix(in srgb, var(--accent) 40%, white); }
+      & #scope { --dim: #c8cdd2; --mint: #91e5c8; }
+      & :is(#encoding, #library, #presetForm) {
+        background: var(--surface);
+        border-color: var(--outline);
+        color: var(--text);
+        box-shadow: 0 5px 18px #0003;
+      }
+      & dialog::backdrop { backdrop-filter: none; }
+      & #library::backdrop { background: transparent; }
+      & :is(.primary, #presetForm #confirmPreset) {
+        color: var(--on-accent);
+        background: var(--accent);
+        font-weight: 500;
+      }
+      & :is(.primary, #presetForm #confirmPreset):enabled:hover { box-shadow: inset 0 0 0 2px var(--outline); }
+      & input.toggle {
+        background: transparent;
+        border: 2px solid var(--outline);
+        padding: 3px;
+        width: 42px;
+        border-radius: 10px;
+      }
+      & .toggle::before { width: 10px; height: 10px; background: var(--text); }
+      & .toggle:checked { border-color: var(--accent); }
+      & .toggle:checked::before { transform: translateX(22px); background: var(--on-accent); }
+      & input[type=range]:not(#seek) { appearance: none; height: 16px; background: transparent; }
+      & input[type=range]:not(#seek)::-webkit-slider-runnable-track { background: var(--line); height: 2px; }
+      & input[type=range]:not(#seek)::-webkit-slider-thumb {
+        appearance: none;
+        height: 16px;
+        width: 8px;
+        margin-top: -7px;
+        border-radius: 3px;
+        background: var(--accent);
+      }
+    }
   </style>
   <div class="workspace">
     <header>
@@ -1056,7 +1143,11 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     'border:0;padding:0;margin:0;width:100vw;height:100dvh;max-width:none;max-height:none;overflow:hidden;background:#101214';
   const shell = document.createElement('div');
   host.append(shell);
-  shell.toggleAttribute('data-uwp', document.body.dataset.design === 'uwp');
+  function syncTheme() {
+    shell.toggleAttribute('data-uwp', document.body.dataset.design === 'uwp');
+    shell.toggleAttribute('data-dark', document.body.dataset.theme === 'dark');
+  }
+  syncTheme();
   const root = shell.attachShadow({ mode: 'open' });
   root.innerHTML = template;
   const $ = (id) => root.getElementById(id);
@@ -1506,13 +1597,16 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
       Y = (n) => h - 22 - ((h - 32) * n) / o.peak;
     scale = [X(0), X(1), Y(0), Y(o.peak)];
     c.font = '11px Consolas';
-    c.fillStyle = '#8d959d';
+    const theme = shell.hasAttribute('data-uwp') ? window.getComputedStyle(shell) : null;
+    const ink = (key, fallback) => theme?.getPropertyValue(key).trim() || fallback;
+    const accent = theme ? window.getComputedStyle($('readout')).color : '#91e5c8';
+    c.fillStyle = ink('--muted', '#8d959d');
     c.lineWidth = 1;
     for (let i = 0; i <= 4; i++) {
       let q = i / 4,
         x = X(q),
         y = Y(q * o.peak);
-      c.strokeStyle = '#292f34';
+      c.strokeStyle = ink('--line', '#292f34');
       c.beginPath();
       c.moveTo(x, Y(0));
       c.lineTo(x, 10);
@@ -1528,17 +1622,20 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     c.beginPath();
     for (let i = 0; i <= 200; i++) c.lineTo(X(i / 200), Y(f(i / 200)));
     c.lineWidth = 2;
-    c.strokeStyle = '#91e5c8';
+    c.strokeStyle = accent;
     c.stroke();
     c.lineTo(X(1), Y(0));
     c.lineTo(X(0), Y(0));
     let g = c.createLinearGradient(0, 0, 0, h);
-    g.addColorStop(0, '#91e5c84c');
-    g.addColorStop(1, '#91e5c800');
+    g.addColorStop(0, accent);
+    g.addColorStop(1, 'transparent');
+    c.save();
+    c.globalAlpha = 0.3;
     c.fillStyle = g;
     c.fill();
+    c.restore();
     c.setLineDash([4, 4]);
-    c.strokeStyle = '#ebb376';
+    c.strokeStyle = ink('--warning', '#ebb376');
     c.lineWidth = 1;
     c.beginPath();
     c.moveTo(X(0), Y(o.white));
@@ -1549,8 +1646,8 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     for (let [x, y] of [dot, [X(1), Y(o.peak)]]) {
       c.beginPath();
       c.arc(x, y, 5, 0, Math.PI * 2);
-      c.fillStyle = '#12181b';
-      c.strokeStyle = '#91e5c8';
+      c.fillStyle = ink('--surface', '#12181b');
+      c.strokeStyle = accent;
       c.lineWidth = 2;
       c.fill();
       c.stroke();
@@ -1806,6 +1903,13 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
   };
   const observer = new globalThis.ResizeObserver(resize);
   observer.observe($('stage'));
+  const themeObserver = new window.MutationObserver(() => {
+    syncTheme();
+    chart();
+  });
+  themeObserver.observe(document.body, {
+    attributes: true, attributeFilter: ['data-design', 'data-theme', 'style'],
+  });
   function close() {
     if (!active) return;
     if (!busy && projectValid()) initial.remember(o, $('preset').value);
@@ -1816,6 +1920,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     request?.abort();
     cancelAnimationFrame(animation);
     observer.disconnect();
+    themeObserver.disconnect();
     stopExternal();
     window.removeEventListener('sf-screens', screens);
     window.removeEventListener('pagehide', close);

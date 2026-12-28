@@ -80,3 +80,20 @@ assert.equal(themes.canDelete('windows-uwp'), false, 'built-in packs cannot be d
 assert.equal(themes.canDelete('painted-studio'), true, 'custom packs can be deleted');
 assert.equal(themes.remove([stored], 'painted-studio').length, 0, 'custom pack removal is deterministic');
 console.log('Theme packs: built-in JSON packages, safe custom import/export fields, grouping metadata and deletion rules passed');
+
+const hdrStudio = fs.readFileSync(path.join(root, 'editor/js/hdr-studio.js'), 'utf8');
+const themeBlock = hdrStudio.slice(hdrStudio.indexOf('  function syncTheme()'), hdrStudio.indexOf('  const root = shell.attachShadow'));
+const attrs = new Set();
+const dataset = { design: 'uwp', theme: 'light' };
+const applyHdrTheme = vm.runInNewContext(themeBlock + '\nsyncTheme', {
+  document: { body: { dataset } },
+  shell: { toggleAttribute(key, enabled) { if (enabled) attrs.add(key); else attrs.delete(key); } },
+});
+assert.deepEqual([...attrs], ['data-uwp']);
+dataset.theme = 'dark';
+applyHdrTheme();
+assert.deepEqual([...attrs], ['data-uwp', 'data-dark']);
+dataset.design = 'material';
+applyHdrTheme();
+assert.ok(!attrs.has('data-uwp'));
+assert.ok(hdrStudio.includes('themeObserver.disconnect()'));
