@@ -5394,6 +5394,9 @@ function refreshRangeBar() {
   rbCount.textContent = n ? `已选 ${n} 条字幕` : '该区间没有字幕';
   rangeBar.title = `选区 ${fmtTime(sel.a)} → ${fmtTime(sel.b)} · 点别处取消选区`;
   if (rbDelete) rbDelete.disabled = n === 0;
+  for (const b of rangeBar.querySelectorAll('[data-range-action]')) {
+    b.disabled = !n || !state.project || document.getElementById(b.dataset.rangeAction).disabled;
+  }
   rangeBar.hidden = false;                     // 先显示再量尺寸(隐藏时 offsetWidth 为 0)
   const wrap = document.getElementById('tl-canvas-wrap');
   const r = wrap.getBoundingClientRect();
@@ -7142,14 +7145,16 @@ document.addEventListener('keydown', (e) => {
 /* ── 高级字幕操作按钮的右键菜单：全片 / 区域（区域 = 时间轴选区） ── */
 let opMenuEl = null;
 function closeOpMenu() {
-  if (opMenuEl) { opMenuEl.remove(); opMenuEl = null; }
+  if (opMenuEl) { opMenuEl.anchorButton?.setAttribute('aria-expanded', 'false'); opMenuEl.remove(); opMenuEl = null; }
 }
-function showOpMenu(x, y, items) {
+function showOpMenu(x, y, items, anchor) {
+  const toggleOff = anchor && opMenuEl?.anchorButton === anchor;
   closeOpMenu();
+  if (toggleOff) return;
   const m = document.createElement('div');
   m.className = 'menu op-menu';
   m.innerHTML = items.map((it, i) =>
-    `<button type="button" class="tl-menu-item" data-i="${i}">${escapeHtml(it.label)}</button>`).join('');
+    `<button type="button" class="tl-menu-item" data-i="${i}" ${it.disabled ? 'disabled' : ''}>${escapeHtml(it.label)}</button>`).join('');
   document.body.appendChild(m);
   const w = m.offsetWidth, h = m.offsetHeight;
   m.style.left = Math.max(6, Math.min(x, innerWidth - w - 8)) + 'px';
@@ -7161,23 +7166,175 @@ function showOpMenu(x, y, items) {
     e.stopPropagation();
     const it = items[Number(b.dataset.i)];
     closeOpMenu();
-    if (it && it.run) it.run();
+    if (it && !it.disabled && it.run) it.run();
   });
   opMenuEl = m;
+  if (anchor) {
+    anchor.setAttribute('aria-expanded', 'true');
+    m.addEventListener('keydown', e => {
+      if (e.key === 'Escape') anchor.focus();
+      if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
+      e.preventDefault();
+      const buttons = [...m.querySelectorAll('button:enabled')];
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      buttons[(buttons.indexOf(e.target) + step + buttons.length) % buttons.length]?.focus();
+    });
+    m.addEventListener('focusout', e => {
+      if (e.relatedTarget && e.relatedTarget !== anchor && !m.contains(e.relatedTarget) && opMenuEl === m) closeOpMenu();
+    });
+    m.anchorButton = anchor;
+    m.querySelector('button:enabled')?.focus();
+  }
 }
 document.addEventListener('pointerdown', (e) => {
-  if (opMenuEl && !opMenuEl.contains(e.target)) closeOpMenu();
+  if (opMenuEl && !opMenuEl.contains(e.target) && !opMenuEl.anchorButton?.contains(e.target)) closeOpMenu();
 }, true);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeOpMenu(); });
 
 function bindOpMenu(btn, build) {
   if (!btn) return;
+  if (!window.androidRpc) {
+    const group = document.createElement('div');
+    group.className = 'sf-scope-action';
+    const arrow = document.createElement('button');
+    arrow.type = 'button';
+    arrow.className = 'btn btn-mini';
+    arrow.textContent = '▾';
+    arrow.setAttribute('aria-expanded', 'false');
+    arrow.title = t(btn === realignEls.btn ? '选择逐词校对范围' : '选择重分句范围');
+    arrow.setAttribute('aria-label', arrow.title);
+    btn.before(group);
+    group.append(btn, arrow);
+    arrow.addEventListener('click', () => {
+      if (btn.disabled) return;
+      const r = group.getBoundingClientRect();
+      showOpMenu(r.left, r.bottom + 4, build(), arrow);
+    });
+    const sync = () => { arrow.disabled = btn.disabled; };
+    sync();
+    new MutationObserver(sync).observe(btn, { attributes: true, attributeFilter: ['disabled'] });
+  }
   btn.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     const items = build();
     if (items && items.length) showOpMenu(e.clientX, e.clientY, items);
   });
 }
+/** 桌面工作区共用原设置面板，让分栏、双屏及表单绑定继续使用原节点。 */
+function initDesktopActions() {
+  if (window.androidRpc) return;
+  const byId = id => document.getElementById(id);
+  const root = byId('tab-settings');
+  const list = root.querySelector('.settings-list');
+  const settings = document.querySelector('#panel-tabs [data-tab="settings"]');
+  const title = root.querySelector('.tab-head-title');
+  const makeButton = (label, cls, run) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = cls;
+    b.textContent = t(label);
+    b.addEventListener('click', run);
+    return b;
+  };
+  const dual = document.createElement('div');
+  dual.className = 'sf-dual-tools';
+  root.prepend(dual);
+  const controls = [];
+  function select(view) {
+    if (list.dataset.view !== view) list.scrollTop = 0;
+    list.dataset.view = view;
+    for (const [key, button] of controls) {
+      const active = key === view;
+      button.classList.toggle('active', active && (button.parentElement === dual || root.classList.contains('active')));
+      button.setAttribute('aria-pressed', String(button.classList.contains('active')));
+      if (active) title.textContent = button.textContent;
+    }
+  }
+  for (const [key, label] of [['style','样式'], ['review','校对'], ['prefs','设置']]) {
+    const open = () => { panel.showTab('settings'); select(key); };
+    const button = key === 'prefs' ? settings : makeButton(label, 'ptab', open);
+    if (key !== 'prefs') settings.before(button);
+
+    const compact = makeButton(label, 'ptab', () => select(key));
+    dual.append(compact);
+    controls.push([key, button], [key, compact]);
+  }
+  const onTab = panel.onTabChange;
+  panel.onTabChange = name => {
+    onTab?.(name);
+    select(name === 'settings' ? 'prefs' : list.dataset.view);
+  };
+
+  const advanced = byId('editor-advanced-actions');
+  advanced.querySelector('.set-group-title').textContent = t('校对与处理');
+  advanced.querySelector('.set-group-note').textContent = t('点击 ▾ 选择区域或筛选条件。单句修复和重新翻译可在字幕上右键操作。');
+  const grid = advanced.querySelector('.editor-advanced-actions-grid');
+  for (const [heading, ids] of [
+    ['时间与分句', ['btn-realign-full','btn-reseg-llm','btn-word-continuity','btn-refresh-subs']],
+    ['内容与角色', ['btn-glossary-review','btn-diarize','btn-reflect','btn-region-import']],
+  ]) {
+    const label = document.createElement('strong');
+    label.className = 'sf-action-heading';
+    label.textContent = t(heading);
+    grid.append(label);
+    for (const id of ids) {
+      const button = byId(id);
+      grid.append(button.closest('.sf-scope-action') || button);
+    }
+  }
+  const picker = byId('sf-effect-picker');
+  const style = byId('ass-style-group');
+  style.before(picker);
+  const note = document.createElement('div');
+  note.className = 'setting-note';
+  note.dataset.section = 'style';
+  note.textContent = t('ASS 样式随稿件自动保存。独立文件请导出保存，SRT 无内嵌样式。');
+  picker.before(note);
+  style.before(byId('btn-k-style'));
+  for (const id of ['sf-effect-picker','ass-style-group','btn-k-style','ass-fx-group','sf-preset-group']) {
+    byId(id).dataset.section = 'style';
+  }
+  advanced.dataset.section = 'review';
+  byId('word-convert-group').dataset.section = 'review';
+  advanced.after(byId('word-convert-group'));
+  byId('sf-editor-export').hidden = true;
+  for (const el of list.children) if (!el.dataset.section) el.dataset.section = 'prefs';
+  select('prefs');
+
+  // 复用原按钮的禁用状态和处理器，不复制导出逻辑。
+  const more = makeButton('▾', 'btn btn-accent sf-export-more', () => {
+    const ass = state.format === 'ass';
+    const items = [
+      [btnExport, '当前字幕 · Ctrl+S', true],
+      [btnExportZh, '仅中文', ass], [btnExportEn, '仅英文', ass],
+      [btnExportClean, '无逐词特效', ass], [btnExportAdvanced, '按角色筛选…', ass],
+      [btnExportJson, '逐词 JSON', ass],
+      [btnExportVideo, '导出视频…', !!state.project], [btnExportPack, '导出项目包', !!state.project],
+    ].map(([button, label, available]) => ({
+      label: t(label), disabled: !available || button.disabled, run: () => button.click(),
+    }));
+    const rect = more.getBoundingClientRect();
+    showOpMenu(rect.right - 220, rect.bottom + 4, items, more);
+  });
+  more.setAttribute('aria-expanded', 'false');
+  more.title = t('更多导出选项');
+  more.setAttribute('aria-label', more.title);
+  btnExport.after(more);
+  btnExportPack.hidden = true;
+
+  for (const [button, label, run] of [
+    [realignEls.btn, '逐词校对', beginRealignFull],
+    [resegEls.btn, '重分句', resegOpen],
+  ]) {
+    const action = makeButton(label, 'rb-btn', () => {
+      const region = timelineRegion();
+      if (region && state.project && !button.disabled) run(region);
+    });
+    action.dataset.rangeAction = button.id;
+    rbDelete.before(action);
+  }
+}
+
 function initAdvancedOpMenus() {
   bindOpMenu(document.getElementById('btn-realign-full'), () => ([
     { label: '全片逐词重校对', run: () => beginRealignFull() },
@@ -8288,7 +8445,11 @@ if (btnExportPack) btnExportPack.addEventListener('click', async () => {
   const old = btnExportPack.textContent;
   btnExportPack.disabled = true; btnExportPack.textContent = '打包中…';
   try {
-    const r = await fetch(`/api/projects/${state.project.id}/export-pack`);
+    const project = state.project;
+    panel.commitEdit();
+    await Projects.flushSave();
+    if (project !== state.project) throw new Error('稿件已切换，请重新导出');
+    const r = await fetch(`/api/projects/${encodeURIComponent(project.id)}/export-pack`);
     if (!r.ok) {
       const m = await r.json().catch(() => ({}));
       toast('导出失败: ' + (m.error || r.status), 5000);
@@ -8300,7 +8461,7 @@ if (btnExportPack) btnExportPack.addEventListener('click', async () => {
     const cd = r.headers.get('Content-Disposition') || '';
     const mStar = /filename\*=UTF-8''([^;]+)/i.exec(cd);
     if (mStar) { try { fname = decodeURIComponent(mStar[1]); } catch { fname = ''; } }
-    if (!fname) fname = `subfabric-${state.project.id}.zip`;
+    if (!fname) fname = `subfabric-${project.id}.zip`;
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = fname;
@@ -9416,6 +9577,7 @@ initGlossaryReview({ state, toast, projects: Projects, logOp });
 initResegLLM();
 /* 两个「高级字幕操作」按钮的右键菜单：全片 / 区域（区域走时间范围弹窗）。 */
 initAdvancedOpMenus();
+initDesktopActions();
 initOpRangeDialog();
 
 /* ═══════════ 主循环 ═══════════ */

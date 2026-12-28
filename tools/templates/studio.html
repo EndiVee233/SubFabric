@@ -773,7 +773,7 @@
           </div>
         </div>
 
-        <div class="setting-note">设置存在本机浏览器里。</div>
+        <div class="setting-note">时间轴偏好保存在本机。字幕样式会写入当前稿件。</div>
       </div>
       </div>
     <!-- ⚠ 上面两个 </div> 依次闭合 .settings-list / #tab-settings；#editor-panel 与 #app
@@ -1427,11 +1427,11 @@
     </header>
 
     <div class="home-toolbar">
-      <h2 class="home-list-title">我的项目</h2>
+      <h2 class="home-list-title">我的稿件</h2>
       <div class="home-toolbar-btns">
         <button class="btn" id="btn-settings" data-ico="sliders" title="识别模型和字幕翻译的设置">全局设置</button>
         <button class="btn" id="btn-batch-draft" title="为多个还没有字幕的项目依次生成初稿">批量初稿</button>
-        <button class="btn btn-accent" id="btn-new-project" data-ico="plus">新建项目</button>
+        <button class="btn btn-accent" id="btn-new-project" data-ico="plus">新建稿件</button>
       </div>
     </div>
 
@@ -1450,7 +1450,7 @@
 <div id="detail-view" class="workspace-page" hidden>
   <div class="page-inner ws-inner">
     <header class="page-head">
-      <button type="button" class="btn page-back" id="detail-back" data-ico="chevronDown">返回项目</button>
+      <button type="button" class="btn page-back" id="detail-back" data-ico="chevronDown">返回稿件库</button>
       <span class="page-brand" data-ico="film">SubFabric <span>/ 详细信息</span></span>
     </header>
     <div class="page-intro">
@@ -1543,7 +1543,7 @@
         <p class="ws-hint">项目名称仅用于项目列表显示，不会更改原视频或字幕文件。</p>
         <div class="detail-error" id="detail-error" role="status" aria-live="polite" hidden></div>
         <div class="ws-actions">
-          <button type="button" class="btn" id="detail-cancel">返回项目库</button>
+          <button type="button" class="btn" id="detail-cancel">返回稿件库</button>
           <button type="submit" class="btn btn-accent" id="detail-save">保存信息</button>
         </div>
       </form>
@@ -1582,7 +1582,7 @@
             <button type="button" class="btn btn-accent" id="dp-retry" hidden>重试</button>
             <span class="dp-retries" id="dp-retries"></span>
             <span class="dp-spacer"></span>
-            <button type="button" class="btn" id="dp-close">返回项目</button>
+            <button type="button" class="btn" id="dp-close">返回稿件库</button>
           </div>
         </div>
       </section>
@@ -1604,7 +1604,7 @@
           <button type="button" class="btn btn-mini" id="dt-open-settings">管理模型</button>
         </div>
 
-        <div class="ws-group-title">识别后处理 · 分角色识别</div>
+        <div class="ws-group-title">字幕与说话人</div>
         <div class="ws-checks">
           <label class="ws-check" hidden><input type="checkbox" id="dt-set-cast" disabled> 开启</label>
           <label class="ws-check"><input type="checkbox" id="dt-set-speakers" disabled> 自动区分说话人</label>
@@ -1659,7 +1659,7 @@
 <div id="batch-view" class="workspace-page" hidden>
   <div class="page-inner ws-inner">
     <header class="page-head">
-      <button type="button" class="btn page-back" id="batch-back" data-ico="chevronDown">返回项目</button>
+      <button type="button" class="btn page-back" id="batch-back" data-ico="chevronDown">返回稿件库</button>
       <div><p class="sf-eyebrow">BATCH DRAFT</p><h1>批量初稿</h1><p>把多个视频排进队列，按顺序逐个上传、识别、分句与翻译；前一个完成后再开始下一个。</p></div>
     </header>
     <div class="batch-layout">
@@ -1700,12 +1700,12 @@
 <div id="np-view" class="workspace-page" hidden>
   <div class="page-inner ws-inner">
     <header class="page-head">
-      <button type="button" class="btn page-back" id="np-back" data-ico="chevronDown">返回项目</button>
-      <span class="page-brand" data-ico="film">SubFabric <span>/ 新建项目</span></span>
+      <button type="button" class="btn page-back" id="np-back" data-ico="chevronDown">返回稿件库</button>
+      <span class="page-brand" data-ico="film">SubFabric <span>/ 新建稿件</span></span>
     </header>
     <div class="page-intro">
       <div class="page-eyebrow">PROJECT WORKSPACE</div>
-      <h1>新建项目</h1>
+      <h1>新建稿件</h1>
       <p>选择导入字幕或创建初稿，准备好素材后即可开始编辑。</p>
     </div>
 
@@ -1761,7 +1761,7 @@
             <span id="np-transfer"></span>
           </div>
           <pre class="dp-log np-mini-log" id="np-log" hidden></pre>
-          <p class="np-progress-box-note" id="np-progress-note">创建项目后，这里会显示每一步的处理状态和记录。</p>
+          <p class="np-progress-box-note" id="np-progress-note">创建稿件后，这里会显示每一步的处理状态和记录。</p>
         </div>
         <div class="ws-idle">
           <p class="ws-idle-title">尚未开始</p>
@@ -1860,8 +1860,8 @@
 
         <div class="np-hint" id="np-hint">音频和波形会自动存进项目，下次打开就不用重新生成；字幕边改边存</div>
         <div class="ws-actions">
-          <button type="button" class="btn" id="np-cancel">返回项目</button>
-          <button type="button" class="btn btn-accent" id="np-create" disabled>创建项目</button>
+          <button type="button" class="btn" id="np-cancel">返回稿件库</button>
+          <button type="button" class="btn btn-accent" id="np-create" disabled>创建稿件</button>
         </div>
       </section>
         <!-- ④ 生成设置 -->
@@ -1873,7 +1873,7 @@
           </div>
           <span class="ws-badge" id="np-set-state">读取方案…</span>
         </div>
-        <p class="ws-sub">语音识别、翻译方案与分角色；翻译方案在全局设置里管理。</p>
+        <p class="ws-sub">仅用于本次创建，翻译方案可在全局设置中管理。</p>
 
         <!-- 语音识别 / 识别来源 / 分角色：只有「创建初稿」用得上，导入字幕模式下整组收起 -->
         <div class="np-draft-only" id="np-voice-group">
@@ -1902,7 +1902,7 @@
 
         <div class="np-draft-only" id="np-cast-group">
           <div class="np-cast-head">
-            <div class="ws-group-title">识别后处理 · 分角色识别</div>
+            <div class="ws-group-title">字幕与说话人</div>
             <div class="ws-checks">
               <label class="ws-check" hidden><input type="checkbox" id="np-set-cast" disabled> 开启</label>
             </div>
@@ -1921,6 +1921,8 @@
               <span id="np-align-desc">不勾选逐词时可用；勾选 → 用对齐模型生成逐词 ASS</span>
             </label>
           </div>
+          <details class="sf-draft-options">
+            <summary>高级识别选项 · 断句与置信度</summary>
           <div class="np-file-row" id="np-row-extreme-reseg" hidden>
             <span class="np-lbl">极端断句</span>
             <label class="np-switch">
@@ -1937,6 +1939,7 @@
             </select>
             <span class="gl-hint np-conf-desc" id="np-confidence-desc">「完整」会把音频加噪重跑 2 遍做稳定性判定，识别约慢一倍</span>
           </div>
+          </details>
           <div class="np-file-row" id="np-row-spk" hidden>
             <span class="np-lbl">说话人</span>
             <label class="np-switch">

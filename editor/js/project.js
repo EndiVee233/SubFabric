@@ -1372,7 +1372,9 @@ export function initProjects(ctx) {
       const hasSub = !!p.format;
 
       // 有初稿任务时以初稿进度为准(它是 prepare 之后的后半段)
-      let stChip = '', draftBar = '', progBtn = '<button type="button" class="btn pc-details">更多</button>';
+      const waiting = projectOpenTarget(p) !== 'editor';
+      const detailLabel = waiting ? (isCreating(p) ? '查看进度' : '查看详情') : '详情';
+      let stChip = '', draftBar = '', progBtn = `<button type="button" class="btn pc-details">${t(detailLabel)}</button>`;
       if (dr && dr.status) {
         const pct = Math.max(0, Math.min(100, dr.progress || 0));
         const running = dr.status === 'running';
@@ -1401,11 +1403,10 @@ export function initProjects(ctx) {
         const canRetry = (failed || paused
           || (dr.status === 'done' && !dr.translated && !!dr.needTranslate)) && !dr.skippedTranslate;
         const retryLabel = paused ? (dr.pendingTranslate ? '重试' : '开始翻译') : '重试';
-        progBtn = '<button type="button" class="btn pc-details">更多</button>';
         if (canRetry) {
           progBtn += `<button type="button" class="btn btn-accent pc-retry">${esc(retryLabel)}</button>`;
           // 穷人模式只覆盖语义分句/翻译；还没走到这两步（ASR/对齐等）不显示，避免误导
-          if (/分句|翻译/.test(dr.failedStage || dr.stage || '')) progBtn += `<button type="button" class="btn pc-poor" title="付费接口不可用时：复制提示词到任意外部工作流，再把结果粘贴回来">穷人模式</button>`;
+          if (/分句|翻译/.test(dr.failedStage || dr.stage || '')) progBtn += `<button type="button" class="btn pc-poor" title="付费接口不可用时：复制提示词到任意外部工作流，再把结果粘贴回来">手动回填</button>`;
         }
         else if (dr.skippedTranslate) progBtn += '<button type="button" class="btn pc-trans">翻译</button>';
       } else if (st) {
@@ -1414,13 +1415,12 @@ export function initProjects(ctx) {
 
       const fmt = p.format;
       const badge = fmt === 'srt' ? 'SRT' : (fmt === 'ass' ? 'ASS' : (dr ? '初稿' : 'ASS'));
-      const locked = !!dr && !hasSub;           // 还没有字幕文件时进去也没内容可读（失败在识别阶段就是这种）
       // 翻译没跑完（穷人模式/重试续翻中、部分译文、翻译失败）不算可编辑：进去也是半份字幕
       const translateIncomplete = !!dr && !dr.skippedTranslate && !!dr.needTranslate && !dr.translated;
       const missingTag = mediaAvailable ? '' : ` <span class="pc-missing">${ico('alert')}找不到这个视频</span>`;
       /* UWP 设计稿的 cover/body/badges/actions：状态与“可编辑”放在独立 badges 行，
          标题只保留项目名，避免徽标挤进标题造成换行。 */
-      const badges = `${stChip}${hasSub && !locked && !translateIncomplete ? `<span class="pc-st st-done">${t('可编辑')}</span>` : ''}`;
+      const badges = `${stChip}${hasSub && !translateIncomplete ? `<span class="pc-st st-done">${t('可编辑')}</span>` : ''}`;
       const modelLabel = draftModelLabel(dr);
       const modelBadge = modelLabel ? `<span class="pc-asr" title="${esc(dr.usedModelId || dr.modelId || modelLabel)}">${esc(modelLabel)}</span>` : '';
       card.innerHTML = `
@@ -1433,21 +1433,13 @@ export function initProjects(ctx) {
         </div>
         <div class="pc-actions">
           ${progBtn}
-          <button type="button" class="btn btn-accent pc-open" ${locked ? 'disabled' : ''}>打开</button>
+          <button type="button" class="btn btn-accent pc-open" ${waiting ? 'hidden' : ''}>${hasSub ? '继续编辑' : '打开'}</button>
           <button type="button" class="btn pc-del ico-only" title="删除项目（音频、波形、字幕副本一起删）" aria-label="删除项目">${ico('trash')}</button>
           ${modelBadge}
         </div>`;
-      /* 处理中（提取/识别/翻译还没跑完）点卡片进**详情页**看进度；完成后再进编辑器。
-       * 以前只有"还没字幕"时才拦，识别中已有部分字幕的卡片会直接跳编辑器，
-       * 用户看不到进度、也容易在写入过程中编辑。 */
-      const processing = isCreating(p);
+      // 已有字幕允许边下载边编辑，尚未生成字幕时让整张卡进入详情查看进度或重试。
       const openCard = () => {
-        /* 已有字幕时，后台下载/提取还没跑完也必须能进编辑器 —— 以前这里一看到
-         * processing 就把「打开」改道去详情页，于是下载一直没结束时，点打开和点更多
-         * 都只能看到同一个更多界面。没有字幕的初稿仍先去详情页看进度。 */
-        const intent = projectOpenTarget(p);
-        if (intent === 'none') return;
-        if (intent === 'details') { openProjectDetails(p); return; }
+        if (projectOpenTarget(p) !== 'editor') { openProjectDetails(p); return; }
         location.hash = '#/project/' + p.id;
       };
       card.querySelector('.pc-details').addEventListener('click', (e) => {
@@ -5697,7 +5689,7 @@ async function renderAsrModels(providedStatus = null) {
       ? '创建后在左侧「处理进度」里显示下载与识别进度'
       : '音频和波形会自动存进项目，下次打开就不用重新生成；字幕边改边存';
     $('#np-hint').style.color = '';
-    $('#np-create').textContent = draft ? '开始识别' : '创建项目';
+    $('#np-create').textContent = draft ? '开始识别' : '创建稿件';
     if (draft) refreshAsrStatus();
   if (draft) {
     const u = $('#np-url');
@@ -5790,7 +5782,7 @@ async function renderAsrModels(providedStatus = null) {
     const meta = $('#np-meta');
     if (meta) meta.hidden = true;
     const note = $('#np-progress-note');
-    if (note) { note.hidden = false; note.textContent = '创建项目后，这里会显示每一步的处理状态和记录。'; }
+    if (note) { note.hidden = false; note.textContent = '创建稿件后，这里会显示每一步的处理状态和记录。'; }
     const bar = $('#np-bar-in');
     if (bar) { bar.style.width = '0%'; bar.classList.remove('ok', 'err'); }
     const pct = $('#np-pct');
@@ -6658,7 +6650,7 @@ async function renderAsrModels(providedStatus = null) {
       $('#np-open-settings').disabled = false;
       if (npDraftId) npSetDraftButton();
       else {
-        btn.textContent = npMode === 'draft' ? '开始识别' : '创建项目';
+        btn.textContent = npMode === 'draft' ? '开始识别' : '创建稿件';
         npMaybeEnable();
       }
     }

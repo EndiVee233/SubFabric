@@ -8850,3 +8850,28 @@ body.sf-studio #stage-wrap {
 #sf-position .sp-actions button:nth-last-child(2) { margin-left: auto; }
 #sf-position .btn-accent { background: var(--accent); color: var(--on-accent); }
 
+
+/* 桌面编辑器的样式、校对和设置共用一个滚动区。 */
+#tab-settings .settings-list[data-view="style"] > :not([data-section="style"]),
+#tab-settings .settings-list[data-view="review"] > :not([data-section="review"]),
+#tab-settings .settings-list[data-view="prefs"] > :not([data-section="prefs"]),
+.sf-dual-tools { display:none; }
+.is-dual-columns .sf-dual-tools { display:flex; flex:none; }
+.sf-studio #editor-panel #panel-tabs .ptab,
+.sf-studio #editor-panel .sf-dual-tools .ptab { min-width: 3em; padding-inline: 4px; white-space:nowrap; }
+#editor-panel #panel-tabs { overflow-x:auto; }
+.sf-scope-action { display:flex; min-width:0; gap:2px; }
+.sf-scope-action > :first-child { flex:1; white-space:normal; }
+.sf-scope-action > :last-child, .sf-export-more { min-width:30px; padding-inline:6px; }
+.sf-export-more { margin-inline-start:-4px; }
+.sf-draft-options { margin-block:10px; }
+.sf-draft-options summary { cursor:pointer; color:var(--text-1); padding-block:6px; }
+.sf-draft-options summary:hover { color:var(--accent); }
+.op-menu { max-height:calc(100vh - 16px); overflow:auto; }
+.op-menu .tl-menu-item:disabled { opacity:.48; cursor:default; }
+#range-bar { max-width:calc(100vw - 16px); flex-wrap:wrap; }
+.sf-action-heading { grid-column:1 / -1; margin-top:8px; font-size:12px; color:var(--text-1); }
+#editor-advanced-actions { container-type:inline-size; }
+@container (max-width: 320px) {
+  .editor-advanced-actions-grid { grid-template-columns:minmax(0,1fr); }
+}
