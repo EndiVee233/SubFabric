@@ -1,5 +1,30 @@
 import assert from 'node:assert/strict';
 import hdr from '../editor/hdr-export.js';
+import hardsub from '../editor/hardsub.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-ass-font-'));
+try {
+  const source = path.join(dir, 'original.ass');
+  const sample = [
+    '[V4+ Styles]', 'Format: Name, Fontname, Fontsize',
+    'Style: Default,霞鶩文楷 Medium,53', 'Style: Other,霞鶩文楷等宽,42',
+    '[Events]', 'Format: Style, Text',
+    'Dialogue: Default,{\\fn霞鶩文楷 Medium\\b1}Hey{\\fn} 霞鶩文楷 Medium',
+  ].join('\r\n');
+  fs.writeFileSync(source, sample);
+  for (const settings of [undefined, hdr.settings({})]) {
+    const prepared = fs.readFileSync(hardsub.prepareSubtitle(source, dir, settings).path, 'utf8');
+    assert.ok(prepared.includes('Style: Default,LXGW WenKai Medium,53'));
+    assert.ok(prepared.includes('Style: Other,霞鶩文楷等宽,42'));
+    assert.ok(prepared.includes('{\\fnLXGW WenKai Medium\\b1}Hey{\\fn} 霞鶩文楷 Medium'));
+    assert.equal(fs.readFileSync(source, 'utf8'), sample);
+  }
+} finally {
+  fs.rmSync(dir, { recursive:true, force:true });
+}
 
 function nits(pq) {
   const v = pq ** (32 / 2523);

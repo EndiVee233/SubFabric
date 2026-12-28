@@ -371,6 +371,13 @@ function prepareSubtitle(subPath, workdir, options) {
   let text = fs.readFileSync(subPath, 'utf8').replace(/^\uFEFF/, '');
 
   if (kind === 'ass') {
+    // DirectWrite may silently substitute Arial for the traditional LXGW family alias.
+    // Only rewrite font names in the disposable libass input, never visible dialogue.
+    const family = name => name.replace(/^(\s*@?)霞鶩文楷(?=(?: (?:Light|Regular|Medium))?\s*$)/i, '$1LXGW WenKai');
+    text = text.replace(/^([ \t]*Style:[^,\r\n]*,)([^,\r\n]+)/gim,
+      (_, prefix, name) => prefix + family(name))
+      .replace(/^Dialogue:[^\r\n]*/gim, line => line.replace(/\{[^{}\r\n]*\}/g,
+        tags => tags.replace(/\\fn([^\\}]+)/gi, (_, name) => '\\fn' + family(name))));
     if (options) text = hdr.mapAss(text, options);
     const r = injectSacrificialEvent(text);
     text = r.text;
