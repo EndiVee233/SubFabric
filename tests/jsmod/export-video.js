@@ -10,7 +10,7 @@
  *   · 进度靠轮询 /export-video/status（1 秒一次），比 SSE 简单且够用。
  */
 
-import { openHdrStudio } from './hdr-studio.js';
+import { openHdrStudio, hdrPresetLibrary } from './hdr-studio.js';
 
 let hdrCapabilities;
 const CHECK_KEY = 'subfabric.exportVideo.prefs';
@@ -270,9 +270,10 @@ function renderHdr(schema, prefs) {
   box.replaceChildren();
   presets.replaceChildren();
   if (!schema) return;
-  for (const key of Object.keys(schema.presets)) presets.add(new window.Option(key,key));
+  const library = hdrPresetLibrary(schema);
+  for (const key of [...library.builtins, ...library.names()]) presets.add(new window.Option(key,key));
   presets.add(new window.Option('自定义',''));
-  if (prefs.hdr) presets.value = prefs.hdrPreset || '';
+  if (prefs.hdr) presets.value = library.values(prefs.hdrPreset) ? prefs.hdrPreset : '';
   function fill(values) {
     for (const input of box.querySelectorAll('[data-param]')) {
       const key = input.dataset.param;
@@ -308,7 +309,7 @@ function renderHdr(schema, prefs) {
     }
     box.append(section);
   }
-  presets.onchange = () => { if (presets.value) fill(schema.presets[presets.value]); };
+  presets.onchange = () => { if (presets.value) fill(library.values(presets.value)); };
   box.oninput = () => { presets.value = ''; refreshHdr(); };
   fill(prefs.hdr || {});
 }

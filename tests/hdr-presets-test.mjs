@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict';
+import hdr from '../editor/hdr-export.js';
+import { hdrPresetLibrary, validateHdrPreset } from '../editor/js/hdr-studio.js';
+
+let raw = null;
+let blocked = false;
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  getItem() { return raw; },
+  setItem(_, value) { if (blocked) throw Error('quota'); raw = value; },
+} });
+const values = hdr.settings({ peak: 850, adaptive: false });
+const library = hdrPresetLibrary(hdr);
+assert.throws(() => library.save('自然', values));
+assert.throws(() => library.remove('保真'));
+assert.equal(library.save('  Demo  ', values), 'Demo');
+assert.throws(() => library.save('Demo', values));
+const [file] = JSON.parse(raw);
+assert.deepEqual(validateHdrPreset(hdr, file).values, values);
+for (const invalid of [null, {}, { ...file, format: 'unknown' }, { ...file, name: ' ' },
+  ...[{ peak: 5000 }, { adaptive: 1 }, { peak: '600' }, { unknown: 2 }].map(patch =>
+    ({ ...file, values: { ...values, ...patch } }))]) {
+  assert.throws(() => validateHdrPreset(hdr, invalid));
+}
+const reopened = hdrPresetLibrary(hdr);
+assert.deepEqual(reopened.values('Demo'), values);
+reopened.save('Game', { ...values, peak: 700 }, 'Demo');
+assert.equal(reopened.values('Game').peak, 700);
+assert.equal(reopened.values('Demo'), undefined);
+blocked = true;
+assert.throws(() => reopened.remove('Game'));
+assert.deepEqual(reopened.names(), ['Game']);
+blocked = false;
+reopened.remove('Game');
+assert.deepEqual(hdrPresetLibrary(hdr).names(), []);
+raw = 'broken';
+assert.throws(() => hdrPresetLibrary(hdr).save('Safe', values));
+assert.equal(raw, 'broken');
+console.log('HDR presets passed');

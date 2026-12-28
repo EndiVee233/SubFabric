@@ -1,6 +1,71 @@
 import { pixel } from './hdr-curve.js';
 import { bands, monitorFrame, plotWave, clipData } from './hdr-monitor.js';
 
+const presetKey = 'sf.hdr.presets.v1';
+const presetFormat = 'subfabric-hdr-preset-v1';
+
+export function validateHdrPreset(schema, item) {
+  if (item?.format !== presetFormat || typeof item.name !== 'string')
+    throw Error('请选择 SubFabric HDR 预设 JSON 文件');
+  const name = item.name.trim();
+  if (!name || name.length > 40 || /[\p{Cc}\p{Cf}]/u.test(name))
+    throw Error('请输入 1 至 40 个字符的预设名');
+  const defs = Object.assign({}, ...Object.values(schema.groups));
+  const values = item.values;
+  if (!values || typeof values !== 'object' || Array.isArray(values) ||
+      Object.keys(values).length !== Object.keys(defs).length) throw Error('预设参数不完整或版本不兼容');
+  const result = {};
+  for (const [key, [label, def, min, max]] of Object.entries(defs)) {
+    const v = values[key];
+    if (!Object.hasOwn(values, key) || typeof v !== typeof def ||
+        (typeof def === 'number' && (!Number.isFinite(v) || v < min || v > max)))
+      throw Error('预设参数无效 · ' + label);
+    result[key] = v;
+  }
+  return { format: presetFormat, name, values: result };
+}
+
+export function hdrPresetLibrary(schema) {
+  const builtins = Object.keys(schema.presets);
+  let saved = [];
+  let unreadable = false;
+  const reserved = name => ['自定义', ...builtins].includes(name);
+  try {
+    const items = JSON.parse(localStorage.getItem(presetKey) ?? '[]');
+    if (!Array.isArray(items)) throw Error();
+    for (const item of items) {
+      const valid = validateHdrPreset(schema, item);
+      if (reserved(valid.name) || saved.some(x => x.name === valid.name)) throw Error();
+      saved.push(valid);
+    }
+  } catch {
+    unreadable = true;
+  }
+  function commit(next) {
+    if (unreadable) throw Error('本地预设读取异常，已暂停写入以保护原数据');
+    try { localStorage.setItem(presetKey, JSON.stringify(next)); }
+    catch { throw Error('无法写入本地预设，请检查存储权限或空间'); }
+    saved = next;
+  }
+  return {
+    builtins, unreadable,
+    names: () => saved.map(x => x.name),
+    values: name => Object.hasOwn(schema.presets, name) ? schema.presets[name] : saved.find(x => x.name === name)?.values,
+    save(name, values, previous) {
+      const item = validateHdrPreset(schema, { format: presetFormat, name, values });
+      if (reserved(item.name) || saved.some(x => x.name === item.name && x.name !== previous))
+        throw Error('预设名已存在，请换一个名称');
+      if (previous && !saved.some(x => x.name === previous)) throw Error('找不到原预设');
+      commit(previous ? saved.map(x => x.name === previous ? item : x) : [...saved, item]);
+      return item.name;
+    },
+    remove(name) {
+      if (!saved.some(x => x.name === name)) throw Error('仅可删除个人预设');
+      commit(saved.filter(x => x.name !== name));
+    },
+  };
+}
+
 const template = /* HTML */ `<style>
     * {
       box-sizing: border-box;
@@ -357,12 +422,100 @@ const template = /* HTML */ `<style>
       color: var(--mint);
       border-color: var(--mint);
     }
-    #preset {
-      min-width: 115px;
-      background: var(--active);
-      color: var(--mint);
-      border-color: #37564d;
+    #preset, #library, #presetForm {
+      --ink: var(--text, #edf1f3);
+      --brand: var(--accent-text, var(--accent, var(--mint)));
+      --tint: var(--accent-soft, var(--active));
+      --paper: var(--surface, var(--panel));
+      --edge: var(--outline, var(--muted, #656e78));
+      --curve: 16px;
+      --item: 10px;
+      background: var(--paper);
+      color: var(--ink);
+      border: 1px solid color-mix(in srgb, var(--edge) 50%, var(--paper));
+      border-radius: var(--curve);
     }
+    :host([data-uwp]) :is(#preset, #library, #presetForm) {
+      --curve: 2px;
+      --item: 2px;
+    }
+    #preset {
+      min-width: 0;
+      max-width: 53%;
+      justify-content: space-between;
+      background: var(--tint);
+      color: var(--on-container, var(--brand));
+      border-radius: var(--item);
+    }
+    #presetName, #presetList span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #preset svg { flex: none; }
+    #preset[aria-expanded=true] svg { transform: rotate(180deg); }
+    #library, #presetForm {
+      box-shadow: 0 12px 36px #0004;
+      font-size: 14px;
+    }
+    #library {
+      position: fixed;
+      inset: auto;
+      margin: 0;
+      padding: 8px;
+      width: min(318px, 94vw);
+      max-height: 90dvh;
+    }
+    #library[open] { display: flex; flex-direction: column; }
+    #library::backdrop { background: transparent; backdrop-filter: none; }
+    #presetList { overflow-y: auto; scrollbar-width: thin; }
+    #library small {
+      display: block;
+      padding: 7px 10px;
+      color: var(--muted, #abb4be);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    :is(#library, #presetForm) button {
+      background: transparent;
+      color: inherit;
+      border: 0;
+      border-radius: var(--item);
+      padding: 9px 10px;
+      font-size: 14px;
+      justify-content: center;
+    }
+    #presetList button { width: 100%; justify-content: space-between; }
+    :is(#library, #presetForm) button:enabled:hover {
+      background: var(--surface-2, #343b43);
+    }
+    :is(#library, #presetForm) :focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+    #presetList [aria-pressed=true], #actions #saveAs {
+      background: var(--tint);
+      color: var(--on-container, var(--brand));
+    }
+    #presetList [aria-pressed=true]::after { content: '✓'; }
+    #actions {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr 1fr;
+      gap: 3px;
+      border-top: 1px solid color-mix(in srgb, var(--edge) 35%, transparent);
+      padding-top: 8px;
+      margin-top: 6px;
+    }
+    #actions #exportPreset { grid-column: span 2; }
+    #presetForm { width: min(390px, 94vw); }
+    #presetForm p { line-height: 1.6; overflow-wrap: anywhere; }
+    #presetInput {
+      background: var(--surface-2, #14171a);
+      color: inherit;
+      padding: 12px;
+      border: 1px solid var(--edge);
+      border-radius: var(--item);
+      width: 100%;
+      margin-bottom: 16px;
+    }
+    #presetForm #confirmPreset { background: var(--accent, var(--mint)); color: var(--on-accent, #10261f); padding-inline: 20px; }
+    #presetError { color: var(--ink); border-left: 3px solid #e05c52; padding-left: 10px; }
     #graph {
       background: #101316;
       border: 1px solid var(--line);
@@ -806,8 +959,32 @@ const template = /* HTML */ `<style>
       <aside>
         <div class="row">
           <h2>逆色调映射</h2>
-          <select class="push" id="preset" aria-label="预设"></select
-          ><button class="flat" id="reset" title="重置当前预设"><i data-i="reset"></i></button>
+          <button class="push" id="preset" aria-haspopup="dialog" aria-expanded="false" aria-label="HDR 预设">
+            <span id="presetName"></span><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="m3 6 5 5 5-5" stroke="currentColor" stroke-width="1.6" fill="none"/>
+            </svg>
+          </button>
+          <button class="flat" id="reset" title="重置当前预设"><i data-i="reset"></i></button>
+          <dialog id="library" aria-label="HDR 预设">
+            <div id="presetList"></div>
+            <div id="actions">
+              <button id="saveAs">另存预设</button><button id="editPreset">编辑</button>
+              <button id="removePreset">删除</button>
+              <button id="importPreset">导入</button><button id="exportPreset">导出当前参数</button>
+            </div>
+            <small id="libraryNote"></small>
+            <input hidden type="file" id="presetFile" accept=".json,application/json" />
+          </dialog>
+          <dialog id="presetForm" aria-labelledby="formTitle">
+            <form id="presetSubmit">
+              <h2 id="formTitle"></h2>
+              <p id="formInfo"></p>
+              <input id="presetInput" aria-label="预设名称" placeholder="输入预设名称" maxlength="40" />
+              <p id="presetError" role="alert" hidden></p>
+              <div class="row"><button class="push" type="button" id="cancelPreset">取消</button>
+                <button id="confirmPreset" type="submit">保存</button></div>
+            </form>
+          </dialog>
         </div>
         <div id="tabs"></div>
         <div id="heading" class="row">
@@ -859,6 +1036,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     'border:0;padding:0;margin:0;width:100vw;height:100dvh;max-width:none;max-height:none;overflow:hidden;background:#101214';
   const shell = document.createElement('div');
   host.append(shell);
+  shell.toggleAttribute('data-uwp', document.body.dataset.design === 'uwp');
   const root = shell.attachShadow({ mode: 'open' });
   root.innerHTML = template;
   const $ = (id) => root.getElementById(id);
@@ -881,13 +1059,14 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
   }
   root.querySelectorAll('[data-i]').forEach((i) => (i.outerHTML = icon(i.dataset.i)));
 
+  const library = hdrPresetLibrary(schema);
   const keys = Object.keys(schema.groups),
     defs = Object.assign({}, ...Object.values(schema.groups));
   const defaults = Object.fromEntries(Object.entries(defs).map(([k, d]) => [k, d[1]]));
   const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
   let o = { ...defaults, ...initial.values },
     tab = 0,
-    current = initial.preset || '自然',
+    current = library.values(initial.preset) ? initial.preset : library.builtins[0],
     mode = 1,
     split = 0.46;
   let at = editorVideo?.currentTime || 0,
@@ -1364,7 +1543,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
   function change(k, v) {
     const [, def, min, max, step] = defs[k];
     o[k] = typeof def === 'boolean' ? v : +clamp(min + Math.round((v - min) / step) * step, min, max).toFixed(4);
-    $('preset').value = '自定义';
+    labelPreset('自定义');
     sync();
   }
   function sync() {
@@ -1424,7 +1603,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
           el.title = min + ' – ' + max;
           el[el.type === 'range' ? 'oninput' : 'onchange'] = () => change(k, el.value === '' ? o[k] : +el.value);
         }
-        el.ondblclick = () => change(k, schema.presets[current][k] ?? def);
+        el.ondblclick = () => change(k, library.values(current)[k] ?? def);
       });
       box.append(row);
     });
@@ -1440,18 +1619,129 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     };
     $('tabs').append(b);
   }
-  for (let name of [...Object.keys(schema.presets), '自定义']) $('preset').add(new window.Option(name, name));
-  $('preset').lastChild.disabled = true;
-
+  const picker = $('library'), form = $('presetForm'), trigger = $('preset');
+  const input = $('presetInput'), note = $('libraryNote'), choices = $('presetList');
+  function labelPreset(name) {
+    trigger.value = name;
+    $('presetName').textContent = name;
+    trigger.title = 'HDR 预设 · ' + name;
+    trigger.setAttribute('aria-label', trigger.title);
+  }
   function preset(name) {
     current = name;
-    o = { ...defaults, ...schema.presets[name] };
-    $('preset').value = name;
+    o = { ...defaults, ...library.values(name) };
+    labelPreset(name);
     panel();
   }
-  $('preset').value = initial.preset || '自定义';
+  labelPreset(initial.preset && library.values(initial.preset) ? initial.preset : '自定义');
   $('reset').onclick = () => preset(current);
-  $('preset').onchange = (e) => preset(e.target.value);
+  const personal = () => library.names().includes(current);
+  function hidePicker() {
+    picker.close();
+    trigger.setAttribute('aria-expanded', 'false');
+  }
+  trigger.onclick = () => {
+    choices.replaceChildren();
+    for (const [heading, names] of [['内置预设', library.builtins], ['我的预设', library.names()]]) {
+      if (!names.length) continue;
+      const title = document.createElement('small');
+      title.textContent = heading;
+      choices.append(title);
+      for (const name of names) {
+        const b = document.createElement('button');
+        const span = document.createElement('span');
+        span.textContent = name;
+        b.append(span);
+        b.title = name;
+        b.setAttribute('aria-pressed', String(trigger.value === name));
+        b.onclick = () => { hidePicker(); preset(name); };
+        choices.append(b);
+      }
+    }
+    $('editPreset').disabled = $('removePreset').disabled = !personal();
+    note.textContent = library.unreadable ? '本地预设读取异常，写入已停用' :
+      personal() ? '编辑或删除「' + current + '」' : '内置预设只读，可另存为个人预设';
+    trigger.setAttribute('aria-expanded', 'true');
+    picker.showModal();
+    const rect = trigger.getBoundingClientRect();
+    picker.style.left = Math.max(8, rect.right - picker.offsetWidth) + 'px';
+    picker.style.top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - picker.offsetHeight - 8)) + 'px';
+    (choices.querySelector('[aria-pressed=true]') || choices.querySelector('button'))?.focus();
+  };
+  picker.onclick = e => {
+    if (e.target !== picker) return;
+    const r = picker.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) hidePicker();
+  };
+  choices.onkeydown = e => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const buttons = [...choices.querySelectorAll('button')];
+    const i = buttons.indexOf(e.target) + (e.key === 'ArrowDown' ? 1 : -1);
+    buttons[e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1 : (i + buttons.length) % buttons.length].focus();
+  };
+  function manage(mode, imported) {
+    hidePicker();
+    const remove = mode === '删除', edit = mode === '编辑';
+    const values = imported?.values ?? o;
+    $('formTitle').textContent = mode + ' HDR 预设';
+    $('formInfo').textContent = remove ? '删除「' + current + '」？当前画面参数将保留。' :
+      edit ? '修改名称并用当前调色参数更新「' + current + '」。' :
+      '保存后立即应用 · 峰值 ' + values.peak + ' nit · 参考白 ' + values.white + ' nit';
+    input.hidden = remove;
+    input.value = imported?.name ?? (edit ? current : '');
+    $('confirmPreset').textContent = remove ? '确认删除' : '保存';
+    $('presetError').hidden = true;
+    form.showModal();
+    if (remove) $('cancelPreset').focus();
+    else { input.focus(); input.select(); }
+    $('presetSubmit').onsubmit = e => {
+      e.preventDefault();
+      try {
+        if (remove) {
+          library.remove(current);
+          current = library.builtins[0];
+          labelPreset('自定义');
+        } else {
+          const name = library.save(input.value, values, edit ? current : undefined);
+          preset(name);
+        }
+        form.close();
+      } catch (err) {
+        $('presetError').textContent = err.message;
+        $('presetError').hidden = false;
+      }
+    };
+  }
+  $('cancelPreset').onclick = () => form.close();
+  $('saveAs').onclick = () => manage('另存');
+  $('editPreset').onclick = () => manage('编辑');
+  $('removePreset').onclick = () => manage('删除');
+  $('importPreset').onclick = () => $('presetFile').click();
+  $('presetFile').onchange = async e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      if (file.size > 65536) throw Error('文件超过 64 KiB');
+      const item = validateHdrPreset(schema, JSON.parse((await file.text()).replace(/^\uFEFF/, '')));
+      if (active && picker.open) manage('导入', item);
+    } catch (err) {
+      note.textContent = '导入失败 · ' + (err instanceof SyntaxError ? 'JSON 格式错误' : err.message);
+    }
+  };
+  $('exportPreset').onclick = () => {
+    try {
+      const name = personal() && trigger.value === current ? current : (current.slice(0, 35) + ' 副本');
+      const item = validateHdrPreset(schema, { format: presetFormat, name, values: o });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(item, null, 2)], { type: 'application/json' }));
+      a.download = 'HDR-' + name.replace(/[\\/:*?"<>|]/g, '_') + '.json';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      hidePicker();
+    } catch (err) { note.textContent = err.message; }
+  };
   $('raw').checked = initial.raw;
   $('burn').checked = initial.burn;
   $('raw').onchange = $('burn').onchange = sync;
@@ -1506,7 +1796,9 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopImmediatePropagation();
-      if ($('encoding').open) $('encoding').close();
+      if (form.open) form.close();
+      else if (picker.open) hidePicker();
+      else if ($('encoding').open) $('encoding').close();
       else if (external) stopExternal();
       else close();
     }
@@ -1524,7 +1816,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
         e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || $('encoding').open) return;
     // Outside the shadow root e.target is the shell, not the focused control.
     const target = e.composedPath()[0];
-    if (target.isContentEditable || target.matches?.('textarea,select,input:not([type=range])')) return;
+    if (target.closest?.('#library, #presetForm, #preset') || target.isContentEditable || target.matches?.('textarea,select,input:not([type=range])')) return;
     e.preventDefault();
     if (!e.repeat) $('play').click();
   };
