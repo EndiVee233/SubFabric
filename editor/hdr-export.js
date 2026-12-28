@@ -54,44 +54,8 @@ function settings(input = {}) {
   }
   return result;
 }
-const clip = x => Math.max(0, Math.min(1, x));
-function pq(nits) {
-  const v = clip(nits / 10000) ** (2610 / 16384);
-  return ((3424 + 2413 * 32 * v) / (4096 + 2392 * 32 * v)) ** (2523 / 32);
-}
-function rec2020(r, g, b) {
-  return [.627404*r + .329283*g + .043313*b, .069097*r + .91954*g + .011363*b,
-    .016391*r + .088013*g + .895596*b];
-}
-const luma = ([r,g,b]) => .2627*r + .678*g + .0593*b;
+const {pixel,pq,rec2020,luma,clip} = require('./js/hdr-curve.js');
 
-// LUT input is full-range BT.709 RGB display signal, output is full-range BT.2020 PQ RGB.
-// Expand the strongest channel together with the others to avoid shifting saturated lights.
-function pixel(rgb, o, expand = true) {
-  const s = Math.max(...rgb);
-  if (!s) return [0,0,0].map(() => pq(o.black));
-  const linear = rgb.map(c => c ** 2.4);
-  const base = rec2020(...linear);
-  const y = luma(base), x = s ** 2.4;
-  const guard = (1-s) ** 4 * o.shadowGuard/100;
-  const grade = (1-guard) * (o.exposure + o.mids/50 * 4*s*(1-s) + o.shadows/50 * (1-s)**3);
-  const tone = clip(.18 * (x/.18) ** o.contrast * 2**grade);
-  const t = clip((s-o.knee/100)/(1-o.knee/100));
-  const smooth = t + o.softness/100 * t*(1-t)*(2*t-1);
-  const u = smooth ** (1+(o.power-1)*(1-o.gain/110));
-  const shoulder = u / (1 + (1-u)*o.protect/50);
-  const lift = expand ? shoulder*(1+o.rolloff/100*(1-shoulder)) * o.strength/100 : 0;
-  const peak = o.black + (o.white-o.black)*tone + (o.peak-o.white)*lift;
-  const sat = o.saturation/100 * (1+o.vibrance/100*Math.min(...rgb)/s) * (1-o.desat/100*lift);
-  const delta = base.map((c,i) => (c-y+(linear[i]-c)*o.gamut/100)*sat);
-  let scale = 1;
-  for (const d of delta) if (d) scale = Math.min(scale, d > 0 ? (x-y)/d : -y/d);
-  return delta.map(d => {
-    const a = clip((y+d)/x), b = clip((y+d*scale)/x);
-    const ratio = a + (b-a)*o.hue/100*o.compression/100;
-    return pq(o.black+(peak-o.black)*ratio);
-  });
-}
 function cube(file, o, expand) {
   const lines = ['LUT_3D_SIZE 33'];
   for (let b=0;b<=32;b++) for (let g=0;g<=32;g++) for (let r=0;r<=32;r++)
@@ -128,12 +92,12 @@ function frameMask(frame, prev, o) {
   }
   return {frame,still,mask};
 }
-async function analyse(ffmpeg, m, o, file, signal, note) {
+async function analyse(ffmpeg, m, o, file, signal, note, seek) {
   signal.throwIfAborted();
   const out = fs.openSync(file, 'wx');
   let prev, tail = Buffer.alloc(0), n=0, err='', timer;
   try {
-    const proc = spawn(ffmpeg, ['-v','error','-nostdin','-i',m.path,'-map','0:'+m.vIndex,
+    const proc = spawn(ffmpeg, ['-v','error','-nostdin',...seek,'-i',m.path,'-map','0:'+m.vIndex,
       '-vf','fps=6:round=up,scale=64:36:flags=area,format=gray','-f','rawvideo','pipe:1'],
       { windowsHide:true, stdio:['ignore','pipe','pipe'] });
     const stop = () => proc.kill();
@@ -161,13 +125,13 @@ async function analyse(ffmpeg, m, o, file, signal, note) {
     } finally { clearTimeout(timer); signal.removeEventListener('abort',stop); }
   } finally { fs.closeSync(out); }
 }
-async function prepare(ffmpeg, media, o, dir, signal, note) {
+async function prepare(ffmpeg, media, o, dir, signal, note, seek=[]) {
   if (['smpte2084','arib-std-b67'].includes(media.transfer) || media.primaries==='bt2020')
     throw Error('HDR 上变换仅支持 SDR 片源，请勿二次转换 HDR');
   if (media.width%2 || media.height%2) throw Error('HDR 4:2:0 编码需要偶数宽高');
   const lut=path.join(dir,'hdr.cube'), base=path.join(dir,'base.cube'), mask=path.join(dir,'gain.gray');
   const dynamic = o.strength>0 && (o.adaptive || o.ui || o.area);
-  if (dynamic) await analyse(ffmpeg,media,o,mask,signal,note);
+  if (dynamic) await analyse(ffmpeg,media,o,mask,signal,note,seek);
   signal.throwIfAborted();
   cube(lut,o,true);
   if (dynamic) cube(base,o,false);
@@ -276,4 +240,51 @@ function verify(m) {
   if (m.transfer!=='smpte2084' || m.primaries!=='bt2020' || m.matrix!=='bt2020nc' ||
       m.pixFmt!=='yuv420p10le' || m.range!=='tv') throw Error('HDR 成片自检失败，请检查编码器的 10bit 和 PQ 支持');
 }
-module.exports={groups,presets,settings,prepare,filters,mapAss,color,verify,pixel,frameMask};
+
+// Generate a bounded, silent review clip. The reference and scopes are tapped
+// before VP9 compression, from the same clock as the external monitor.
+async function preview(ffmpeg, ffprobe, source, subtitle, o, at, dir, signal, tools) {
+  const m = tools.probeMedia(ffprobe, source);
+  const start = Math.min(at, Math.max(0, m.duration - .15));
+  const duration = Math.min(3, m.duration > 0 ? m.duration - start : 3);
+  const seek = ['-ss', String(start), '-t', String(duration)];
+  const fit = (edge) => {
+    const scale = Math.min(1, edge / Math.max(m.width, m.height));
+    return [m.width,m.height].map(v => Math.max(2, 2*Math.round(v*scale/2)));
+  };
+  const [w,h] = fit(1280), [sw,sh] = fit(576);
+  const media = {...m, width:w, height:h};
+  const prepared = await prepare(ffmpeg, media, o, dir, signal, ()=>{}, seek);
+  const sub = subtitle ? tools.subFilterOpts(tools.prepareSubtitle(subtitle,dir,o).path,
+    tools.findFontsDir(path.dirname(source), path.dirname(subtitle))) : '';
+  const offset = Math.round(start*1000000);
+  const subFilter = sub ? 'setpts=PTS+'+offset+'/1000000/TB,'+sub+
+    (/\.(srt|vtt)$/i.test(subtitle) ? ':force_style=PrimaryColour=&H00'+color('FFFFFF',o.en,o) : '')+
+    ',setpts=PTS-STARTPTS' : '';
+  const input = '[0:'+m.vIndex+']';
+  let graph = filters(prepared, media, subFilter, tools.escapeFilterPath);
+  graph = graph.replace('[1:v]scale=', '[1:v]fps=15:round=up,scale=');
+  graph = input+'fps=15:round=up,scale='+w+':'+h+':flags=bicubic,setsar=1,split[in][original];'+
+    '[original]scale='+sw+':'+sh+',format=rgb24[ref];[in]'+graph.slice(input.length)+
+    ',fps=15:round=up,split[pq][scope];[scope]zscale=w='+sw+':h='+sh+':min=2020_ncl:rin=limited:m=gbr:r=full,format=gbrp10le[rgb]';
+  const out = name => path.join(dir,name);
+  const cmd = [ffmpeg,'-v','error','-nostdin',...seek,'-i',source];
+  if (prepared.mask) cmd.push('-f','rawvideo','-pixel_format','gray','-video_size','64x36','-framerate','6','-i',prepared.mask);
+  cmd.push('-filter_complex_threads','4','-filter_complex',graph,
+    '-map','[pq]','-an','-c:v','libvpx-vp9','-profile:v','2','-pix_fmt','yuv420p10le',
+    '-deadline','realtime','-cpu-used','6','-row-mt','1','-threads','6','-g','15','-crf','16','-b:v','0',
+    '-color_trc','smpte2084','-color_primaries','bt2020','-colorspace','bt2020nc','-color_range','tv',out('preview.webm'),
+    '-map','[rgb]','-c:v','rawvideo','-threads','1','-f','rawvideo',out('pq.rgb'),
+    '-map','[ref]','-c:v','rawvideo','-threads','1','-f','rawvideo',out('ref.rgb'));
+  signal.throwIfAborted();
+  const result=await tools.runEncode(cmd,duration,()=>{},signal);
+  signal.throwIfAborted();
+  if (result.code) throw Error('HDR 预览渲染失败 · '+String(result.error).slice(0,350));
+  verify(tools.probeMedia(ffprobe,out('preview.webm')));
+  const [video,rgb,ref]=await Promise.all(['preview.webm','pq.rgb','ref.rgb'].map(name=>fs.promises.readFile(out(name))));
+  const count=Math.min(rgb.length/(6*sw*sh),ref.length/(3*sw*sh));
+  if (!Number.isInteger(count) || !count || count>46) throw Error('预览帧数量异常');
+  const info={sw,sh,count,start,duration:m.duration,width:m.width,height:m.height,video:video.length,rgb:count*6*sw*sh};
+  return {info,body:Buffer.concat([video,rgb.subarray(0,info.rgb),ref.subarray(0,info.rgb/2)])};
+}
+module.exports={preview,groups,presets,settings,prepare,filters,mapAss,color,verify,pixel,frameMask};

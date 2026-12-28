@@ -89,6 +89,7 @@ function localMt() {
 const fonts = require('./fonts.js');          // 本机字体库: 让 ASS 样式面板直接用系统字体
 const cast = require('./cast.js');            // LLM 分角色(纯逻辑: 阵容推断 + SPK→角色名)  // LLM 回复卫生+解析(剥思维链/平衡取JSON/密度校验)
 const secretStore = require('./secret-store.js'); // 敏感值落盘: bilibili Cookie / LLM API Key 走密文, 不明文进 settings.json
+const hdrPreviews = new Map();
 const hdrExport = require('./hdr-export.js');
 const hardsub = require('./hardsub.js');     // 视频导出: 硬字幕压制 / 生肉复制 / 字幕导出（逻辑取自 hardsub-py）
 const asrParams = require('./asr-params.js'); // ASR 模型参数 schema / 默认值 / 校验（Whisper 等）
@@ -358,7 +359,7 @@ const STATIC_RESOURCES = new Set([
   ...['accent', 'ass', 'assplayer', 'color-picker', 'editor', 'font-picker', 'i18n', 'icons',
     'karaoke', 'main', 'display-layout', 'subtitle-position', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'project-open', 'segment', 'shortcuts',
     'srt', 'timeline', 'util', 'video-hover-tip', 'videoedit', 'studio', 'studio-state',
-    'studio-themes', 'studio-progress', 'rim-curve', 'export-video', 'welcome-model', 'welcome-boot', 'glass-contrast',
+    'studio-themes', 'studio-progress', 'rim-curve', 'export-video', 'hdr-curve', 'hdr-studio', 'hdr-monitor', 'welcome-model', 'welcome-boot', 'glass-contrast',
     'monet', 'zip', 'glossary-review', 'storage', 'style-preset', 'effect-schemes', 'subtitle-scheme-preview',
     'log-import', 'workload', 'workload-panel', 'poor-mode'].map(n => '/editor/js/' + n + '.js'),
   ...['region', 'region-merge', 'repair-words', 'ass-group', 'danmaku'].map(n => '/editor/' + n + '.js'),
@@ -14419,6 +14420,54 @@ function handleProjectsRoutes(req, res, u) {
    * 跨请求状态（exportJobs）在 editor/hardsub.js 的模块作用域里，不在这里。
    */
   {
+    const mPreview = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})\/export-video\/preview$/.exec(pathname);
+    if (mPreview && req.method === 'POST') {
+      const id = mPreview[1];
+      return readBody(req,res,32*1024*1024,async (err,body)=>{
+        if (err) return sendJson(res,400,{error:err.message});
+        const meta = readMeta(id);
+        if (!meta?.video?.path) return sendJson(res,404,{error:'项目未关联视频'});
+        let d, options;
+        try {
+          d=JSON.parse(body.toString('utf8'));
+          options=hdrExport.settings(d.hdr);
+          if (!Number.isFinite(d.at) || d.at<0) throw Error('预览时间无效');
+        } catch (e) { return sendJson(res,400,{error:e.message}); }
+        if (!hdrPreviews.has(id) && hdrPreviews.size>=2) return sendJson(res,429,{error:'预览繁忙，请稍后重试'});
+        hdrPreviews.get(id)?.abort();
+        const ctl=new AbortController();
+        hdrPreviews.set(id,ctl);
+        const timer=setTimeout(()=>ctl.abort(),60000);
+        const abort=()=>ctl.abort();
+        res.once('close',abort);
+        let dir;
+        try {
+          dir=fs.mkdtempSync(path.join(os.tmpdir(),'sf-hdr-'));
+          let subtitle=null;
+          if (d.burn===true) {
+            const name=meta.subtitle?.file || 'subtitle.ass';
+            subtitle=safeProjectFile(id,name);
+            if (!subtitle || !fs.existsSync(subtitle)) throw Error('此项目没有可用字幕');
+            if (typeof d.subtitleText==='string' && d.subtitleText.trim()) {
+              const ext=path.extname(name).toLowerCase();
+              subtitle=path.join(dir,'input'+(['.vtt','.srt'].includes(ext)?ext:'.ass'));
+              fs.writeFileSync(subtitle,d.subtitleText);
+            }
+          }
+          const clip=await hdrExport.preview(FFMPEG,FFPROBE,meta.video.path,subtitle,options,d.at,dir,ctl.signal,hardsub);
+          send(res,200,{'Content-Type':'application/octet-stream','Cache-Control':'no-store',
+            'X-SF-HDR':JSON.stringify(clip.info)},clip.body);
+        } catch (e) {
+          sendJson(res,422,{error:ctl.signal.aborted?'预览已取消或超时':String(e.message).slice(0,420)});
+        } finally {
+          clearTimeout(timer);
+          res.off('close',abort);
+          if (hdrPreviews.get(id)===ctl) hdrPreviews.delete(id);
+          if (dir) fs.rm(dir,{recursive:true,force:true,maxRetries:3},()=>{});
+        }
+      });
+    }
+
     const mCap = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})\/export-video\/capabilities$/.exec(pathname);
     const mStatus = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})\/export-video\/status$/.exec(pathname);
     const mCancel = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})\/export-video\/cancel$/.exec(pathname);

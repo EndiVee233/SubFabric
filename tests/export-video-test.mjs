@@ -332,6 +332,29 @@ try {
         'Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,{\\an5\\pos(160,90)\\fs60}{\\c&HFFFFFF&}HHH{\\c} HHH',
         'Dialogue: 0,0:00:00.50,0:00:01.00,Default,,0,0,0,,{\\an5\\pos(160,90)\\fs60\\1c&HFFFFFF&\\2c&HAAAAAA&}{\\k40}HHH {\\k10}HHH',
       ].join('\n') + '\n';
+      const preview=(at,burn)=>server.call(route+'/preview',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({at,burn,hdr:{peak:1000},subtitleText:text})});
+      assert.equal((await preview(-1,true)).status,400);
+      if(ff(['-encoders']).stdout.includes('libvpx-vp9')){
+        const {clipData, monitorFrame}=await import('../editor/js/hdr-monitor.js');
+        for(const burn of [false,true]){
+          const r=await preview(.55,burn);
+          if(!r.ok)assert.fail(await r.text());
+          const info=JSON.parse(r.headers.get('X-SF-HDR'));
+          const sample=clipData(await r.arrayBuffer(),info);
+          const file=path.join(outDir2,'sample.webm');
+          fs.writeFileSync(file,new Uint8Array(await sample.blob.arrayBuffer()));
+          const read=spawnSync('ffprobe',['-v','error','-show_streams','-of','json',file],{encoding:'utf8'});
+          const video=JSON.parse(read.stdout).streams[0];
+          assert.equal(video.color_transfer,'smpte2084');
+          assert.equal(video.pix_fmt,'yuv420p10le');
+          assert.equal(video.color_primaries,'bt2020');
+          assert.equal(video.color_space,'bt2020nc');
+          const peak=monitorFrame(sample.frame(0).pq,new Uint8ClampedArray(info.sw*info.sh*4),203,1000,false,null,info.sw);
+          assert.ok(burn?peak>900:peak<1,'HDR preview luminance '+peak);
+        }
+        console.log('  ok  10bit PQ 预览、定位、字幕与无字幕监看');
+      } else console.log('SKIP HDR preview requires libvpx-vp9');
       const start = await post({hdr:{peak:1000},quality:10,accel:process.env.SF_HDR_ACCEL||'cpu',
         codec:process.env.SF_HDR_CODEC||'h264',subtitleText:text});
       assert.equal(start.status,202,await start.text());

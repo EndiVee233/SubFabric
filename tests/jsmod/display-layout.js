@@ -1,4 +1,4 @@
-// 单一视频时钟、单一 libass、单一保存者。预览页仅消费位图，不加载编辑器。
+// 单一视频时钟、单一 libass、单一保存者。普通预览仅消费位图，HDR 工作区另传静音 PQ 短片，不加载编辑器。
 const previewPath = '/editor/preview.html';
 const channel = key => new globalThis.BroadcastChannel('sf-preview-' + key);
 
@@ -6,8 +6,47 @@ if (globalThis.location?.pathname === previewPath && /^#[a-f0-9-]{36}$/.test(loc
   const bus = channel(location.hash.slice(1));
   const canvas = document.querySelector('canvas');
   const output = canvas.getContext('bitmaprenderer');
+  // PQ stays in Chromium's video compositor. The bitmap path is SDR only.
+  let player, objectURL, desired;
+  const query = matchMedia('(dynamic-range: high)');
+  const report = () => bus.postMessage({kind:'screen', high:query.matches});
+  query.addEventListener('change', report);
+  function clearClip() {
+    if (!player) return;
+    player.pause();
+    player.removeAttribute('src');
+    player.load();
+    player.remove();
+    URL.revokeObjectURL(objectURL);
+    player = null;
+    canvas.style.display = '';
+  }
+  function sync() {
+    if (!player || !player.readyState || !desired) return;
+    if (!desired.play || Math.abs(player.currentTime-desired.time)>.14) player.currentTime=desired.time;
+    if (desired.play) player.play().catch(()=>bus.postMessage('decode-failed'));
+    else player.pause();
+  }
+  window.addEventListener('pagehide', clearClip);
   bus.onmessage = ({data}) => {
+    if (data==='screen') return report();
+    if (data?.kind==='clock') { desired=data; sync(); return; }
+    if (data?.kind==='pq' && data.blob instanceof Blob && data.blob.type==='video/webm') {
+      clearClip();
+      desired=data;
+      player=document.createElement('video');
+      Object.assign(player,{muted:true,loop:true,playsInline:true});
+      player.style.cssText='display:block;width:100vw;height:100vh;object-fit:contain';
+      canvas.style.display='none';
+      document.body.append(player);
+      player.onloadeddata=()=>{ sync(); bus.postMessage('pq-ready'); };
+      player.onerror=()=>bus.postMessage('decode-failed');
+      objectURL=URL.createObjectURL(data.blob);
+      player.src=objectURL;
+      return;
+    }
     if (!(data instanceof globalThis.ImageBitmap)) return;
+    clearClip();
     if (canvas.width !== data.width || canvas.height !== data.height) {
       canvas.width = data.width;
       canvas.height = data.height;

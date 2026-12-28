@@ -10,6 +10,9 @@
  *   · 进度靠轮询 /export-video/status（1 秒一次），比 SSE 简单且够用。
  */
 
+import { openHdrStudio } from './hdr-studio.js';
+
+let hdrCapabilities;
 const CHECK_KEY = 'subfabric.exportVideo.prefs';
 
 function $(id) { return document.getElementById(id); }
@@ -94,6 +97,7 @@ function ensureDialog() {
           </div>
         </div>
 
+        <button type="button" class="btn btn-accent" id="sf-ev-studio" disabled>HDR 全窗口调色与双屏预览</button>
         <fieldset class="sf-ev-kinds">
           <legend class="sf-ev-label">导出内容</legend>
           <label class="sf-ev-kind"><input type="checkbox" id="sf-ev-k-bilingual" value="bilingual">
@@ -335,6 +339,7 @@ function updateStartState(job) {
   const dir = $('sf-ev-dir').value.trim();
   const running = job && job.status === 'running';
   refreshHdr();
+  $('sf-ev-studio').disabled = !!running || !capabilities.loaded || $('sf-ev-k-hdrRaw').disabled;
   const blockedByTools = !capabilities.toolsOk && kinds.some(k=>['bilingual','hdrRaw','hdrBurn'].includes(k));
   let why = '';
   if (!running && !capabilities.loaded) why = '正在检测本机的编码器…';
@@ -442,6 +447,7 @@ export async function openExportVideoDialog(projectId) {
   $('sf-ev-out-list').innerHTML = '';
   $('sf-ev-cap').textContent = '正在检测本机的编码器…';
   $('sf-hdr').hidden = true;
+  $('sf-ev-studio').disabled=true;
   capabilities.loaded = false;
   capabilities.error = '';
   capabilities.toolsOk = true;
@@ -461,6 +467,7 @@ export async function openExportVideoDialog(projectId) {
     cb.disabled = !cap?.hasVideo || !cap.hdr || !!cap.hdr.missing?.length || !capabilities.toolsOk;
     if (cb.disabled) cb.checked = false;
   }
+  hdrCapabilities=cap;
   renderHdr(cap?.hdr,prefs);
   if (cap) {
     $('sf-ev-k-bilingual').dataset.hasVideo = cap.hasVideo ? '1' : '';
@@ -526,6 +533,39 @@ async function browseFolder() {
   } finally {
     btn.disabled = false; btn.textContent = old;
   }
+}
+
+function launchStudio() {
+  const pid=currentProjectId;
+  if (!pid || !hdrCapabilities || $('sf-ev-studio').disabled) return;
+  const raw=$('sf-ev-k-hdrRaw').checked, burn=$('sf-ev-k-hdrBurn').checked;
+  const initial={
+    remember:(hdr,name)=>{
+      const hdrPreset=name==='自定义'?'':name;
+      renderHdr(hdrCapabilities.hdr,{hdr,hdrPreset});
+      savePrefs({...loadPrefs(),hdr,hdrPreset});
+    },
+    values:readHdr(),preset:$('sf-hdr-preset').value,name:hdrCapabilities.videoName,
+    dir:$('sf-ev-dir').value,raw,burn:burn||(!raw&&!!hdrCapabilities.subtitleFile),
+    codec:$('sf-ev-codec').value,accel:$('sf-ev-accel').value,
+    accelerators:[...$('sf-ev-accel').options].map(o=>o.value),
+    quality:Number($('sf-ev-quality').value),threads:Number($('sf-ev-threads').value),
+    overwrite:$('sf-ev-overwrite').checked,
+  };
+  if(!initial.raw&&!initial.burn)initial.raw=true;
+  openHdrStudio({pid,schema:hdrCapabilities.hdr,initial,editorVideo:$('video'),subtitle:currentSubtitle,
+    browse:async()=>{await browseFolder();return $('sf-ev-dir').value},
+    submit:config=>{
+      if (currentProjectId!==pid) return;
+      for(const kind of ['raw','bilingual','subtitle','hdrRaw','hdrBurn'])
+        $('sf-ev-k-'+kind).checked=kind==='hdrRaw'?config.raw:kind==='hdrBurn'&&config.burn;
+      for(const key of ['dir','codec','accel','quality','threads'])$('sf-ev-'+key).value=config[key];
+      $('sf-ev-overwrite').checked=config.overwrite;
+      renderHdr(hdrCapabilities.hdr,{hdr:config.hdr,hdrPreset:config.preset});
+      updateStartState(null);
+      startExport();
+    },
+  });
 }
 
 async function startExport() {
@@ -605,6 +645,7 @@ function bindOnce() {
     const t = e.target;
     if (t === el) return closeDialog();               // 点遮罩关闭
     if (t.id === 'sf-ev-close' || t.id === 'sf-ev-dismiss') return closeDialog();
+    if (t.id === 'sf-ev-studio') return launchStudio();
     if (t.id === 'sf-ev-browse') return browseFolder();
     if (t.id === 'sf-ev-start') return startExport();
     if (t.id === 'sf-ev-cancel') return cancelExport();
@@ -617,7 +658,7 @@ function bindOnce() {
     if (e.target.id === 'sf-ev-dir') updateStartState(null);
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && dialogEl && !dialogEl.hidden) closeDialog();
+    if (!$('sf-hdr-studio') && e.key === 'Escape' && dialogEl && !dialogEl.hidden) closeDialog();
   });
 }
 

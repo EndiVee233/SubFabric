@@ -355,6 +355,63 @@ function openCollaborationRoom(room) {
 }
 
 // Studio 只能请求固定的只读预览页。网页弹窗仍一律 deny，无 preload 或 Node 桥。
+// Query active targets by their source desktop coordinates. Keep device paths and
+// serial numbers out of the renderer. No project text is interpolated here.
+const monitorScript = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class ActiveMonitors {
+ [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags,out uint n,out uint m);
+ [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags,ref uint n,IntPtr paths,ref uint m,IntPtr modes,IntPtr topology);
+ [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(IntPtr buffer);
+ public static void Read(){
+  uint n,m;
+  if(GetDisplayConfigBufferSizes(2,out n,out m)!=0)return;
+  IntPtr paths=Marshal.AllocHGlobal((int)n*72),modes=Marshal.AllocHGlobal((int)m*64),info=Marshal.AllocHGlobal(36);
+  try {
+   if(QueryDisplayConfig(2,ref n,paths,ref m,modes,IntPtr.Zero)!=0)return;
+   for(int i=0;i<n;i++){
+    int index=Marshal.ReadInt32(paths,i*72+12);
+    if(index<0 || index>=m)continue;
+    int pos=index*64+28,target=i*72+20;
+    // DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, or the legacy query on older Windows.
+    Marshal.WriteInt64(info,8,Marshal.ReadInt64(paths,target));
+    Marshal.WriteInt32(info,16,Marshal.ReadInt32(paths,target+8));
+    foreach(int type in new int[]{15,9}){
+     Marshal.WriteInt32(info,0,type); Marshal.WriteInt32(info,4,type==15?36:32);
+     if(DisplayConfigGetDeviceInfo(info)!=0)continue;
+     int flags=Marshal.ReadInt32(info,20);
+     Console.WriteLine("{0},{1},{2},{3},{4},{5},{6}",Marshal.ReadInt32(modes,pos),Marshal.ReadInt32(modes,pos+4),
+       type==15?((flags>>4)&1):-1,type==15?Marshal.ReadInt32(info,32):-1,Marshal.ReadInt32(info,28),Marshal.ReadInt32(modes,pos-12),Marshal.ReadInt32(modes,pos-8));
+     break;
+    }
+   }
+  } finally {
+   Marshal.FreeHGlobal(paths); Marshal.FreeHGlobal(modes); Marshal.FreeHGlobal(info);
+  }
+ }
+}
+"@
+[ActiveMonitors]::Read()
+`;
+
+function monitorModes(done) {
+  if (process.platform !== 'win32') return;
+  const exe = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+  require('node:child_process').execFile(exe, ['-NoProfile','-NonInteractive','-Command',monitorScript],
+    {windowsHide:true,timeout:8000,maxBuffer:16384}, (error, text) => {
+      const modes = new Map();
+      if (!error) for (const line of text.trim().split(/\r?\n/)) {
+        if (!/^-?\d+,-?\d+,-?\d+,-?\d+,\d+,\d+,\d+$/.test(line)) continue;
+        const [x,y,supported,mode,bits,width,height]=line.split(',').map(Number);
+        modes.set(x+','+y,{x,y,supported,mode,bits,width,height});
+      }
+      done(modes);
+    });
+}
+
 function installDisplayLayout(owner) {
   const { screen } = require('electron');
   const path = backend.origin + '/editor/preview.html';
@@ -362,14 +419,29 @@ function installDisplayLayout(owner) {
   const wc = owner.webContents;
   const isStudio = () => !wc.isDestroyed() && wc.getURL().split('#')[0] === studio;
   const current = () => screen.getDisplayMatching(owner.getBounds()).id;
-  let active = null;
+  let active = null, modes = new Map(), probing = false, lastProbe = 0;
+  function probe() {
+    if (process.platform !== 'win32' || probing || Date.now()-lastProbe < 1200) return;
+    probing = true;
+    lastProbe = Date.now();
+    monitorModes(result => {
+      probing = false;
+      modes = result;
+      if (!owner.isDestroyed()) publish();
+    });
+  }
   function publish() {
     if (!isStudio()) return;
     const home = current();
-    const displays = screen.getAllDisplays()
-      .map(({id, bounds, scaleFactor}, index) => ({id, number:index + 1, width: Math.round(bounds.width * scaleFactor),
-        height: Math.round(bounds.height * scaleFactor)})).filter(d => d.id !== home);
-    const state = JSON.stringify({ displays, key: active?.key || '' });
+    const all = screen.getAllDisplays().map(({id,bounds,scaleFactor,label},index)=>{
+      const center = {x:Math.round(bounds.x+bounds.width/2),y:Math.round(bounds.y+bounds.height/2)};
+      const point = process.platform==='win32' ? screen.dipToScreenPoint(center) : center;
+      const color = [...modes.values()].find(d=>point.x>=d.x && point.x<d.x+d.width && point.y>=d.y && point.y<d.y+d.height);
+      return {id, number:index+1, label, width:color?.width??Math.round(bounds.width*scaleFactor),
+        height:color?.height??Math.round(bounds.height*scaleFactor), mode:color?.mode??-1, supported:color?.supported??-1,bits:color?.bits};
+    });
+    const displays = all.filter(d=>d.id!==home);
+    const state = JSON.stringify({ displays, home:all.find(d=>d.id===home), key: active?.key || '' });
     wc.executeJavaScript(`window.__sfScreens = ${state}; window.dispatchEvent(new Event('sf-screens'))`).catch(() => {});
   }
   // 保留原窗口和渲染进程。Windows 的原生全屏忽略 setBounds，改为只显示工作区内的客户区。
@@ -435,13 +507,14 @@ function installDisplayLayout(owner) {
   }
   function inspect() {
     if (owner.isDestroyed()) return;
+    if (active?.hdr) probe();
     if (active && (current() !== active.home || !screen.getAllDisplays().some(d => d.id === active.id))) stop();
     publish();
   }
   const changed = (_event, display, metrics) => {
     if (active && [active.id, active.home].includes(display.id)
       && metrics.some(key => ['bounds', 'scaleFactor', 'rotation'].includes(key))) stop();
-    if (active?.started && active.keepTaskbar && display.id === active.home && metrics.includes('workArea')) fitEditor(active);
+    if (!active?.hdr && active?.started && active.keepTaskbar && display.id === active.home && metrics.includes('workArea')) fitEditor(active);
     inspect();
   };
   screen.on('display-added', inspect);
@@ -467,6 +540,7 @@ function installDisplayLayout(owner) {
     if (!url.startsWith(path + '#')) return false;
     if (!isStudio()) return true;
     const request = url.slice(path.length + 1);
+    if (request === 'colors') { probe(); return true; }
     if (request === 'stop') { stop(); return true; }
     if (!/^#\/(editor$|project\/)/.test(new URL(wc.getURL()).hash)) return true;
     const toggle = /^taskbar:([a-f0-9-]{36}):([01])$/.exec(request);
@@ -477,7 +551,7 @@ function installDisplayLayout(owner) {
       }
       return true;
     }
-    const match = /^(-?\d+):([a-f0-9-]{36}):([01])$/.exec(request);
+    const match = /^(-?\d+):([a-f0-9-]{36}):([01])(:hdr)?$/.exec(request);
     const target = match && screen.getAllDisplays().find(d => d.id === Number(match[1]) && d.id !== current());
     if (!target || active || !owner.isVisible()) { publish(); return true; }
     const child = new BrowserWindow({
@@ -485,7 +559,7 @@ function installDisplayLayout(owner) {
       ...target.bounds, parent: owner, show: false, frame: false, backgroundColor: '#000000',
       webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true }
     });
-    const session = active = { child, id: target.id, home: current(), key: match[2], keepTaskbar: match[3] === '1', fullscreen: owner.isFullScreen() };
+    const session = active = { child, hdr: !!match[4], id: target.id, home: current(), key: match[2], keepTaskbar: match[3] === '1', fullscreen: owner.isFullScreen() };
     const finish = () => { if (active === session) stop(); };
     for (const event of ['closed','minimize','leave-full-screen']) child.on(event, finish);
     const preview = child.webContents;
@@ -501,7 +575,7 @@ function installDisplayLayout(owner) {
       child.setFullScreen(true);
       child.showInactive();
       session.started = true;
-      applyMode(session);
+      if (!session.hdr) applyMode(session);
       owner.focus();
       publish();
     }).catch(finish);
