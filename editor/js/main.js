@@ -1791,40 +1791,29 @@ const FX_SCOPE = {
   active_word: { zh: false, en: true }   // 逐词高亮词在英文轨上，用英文参数
 };
 
-/**
- * 当前参数组合对应哪个预设按钮。
- * 判定顺序从「特效最多」往下走，保证全套全开时高亮的是最全的那个按钮，
- * 而不是先匹配到纯微光就把 grow/fadein 的开关状态显示丢了。
- */
-
 function fxLangEls(lang) {
   const $ = (suffix) => document.getElementById(`fx-${lang}-${suffix}`);
   return {
     group: $( 'group'),
     head: $('head'),
-    state: $('state'),
+    fields: $('fields'),
+    colorLabel: $('color-label'),
     enable: $('enable'),
-    enableVal: $('enable-val'),
     channel: $('channel'),
     color: $('color'),
-    colorVal: $('color-val'),
     radius: $('radius'),
-    radiusVal: $('radius-val'),
     intensity: $('intensity'),
-    intensityVal: $('intensity-val')
   };
 }
 
 const fxEls = {
-  group: document.getElementById('ass-fx-group'),
   enable: document.getElementById('fx-enable'),
-  enableVal: document.getElementById('fx-enable-val'),
   controls: document.getElementById('fx-controls'),
+  options: document.getElementById('fx-options'),
+  roleHint: document.getElementById('fx-role-hint'),
   glowEnable: document.getElementById('fx-glow-enable'),
-  glowEnableVal: document.getElementById('fx-glow-enable-val'),
   glowTarget: document.getElementById('fx-glow-target'),
   followRole: document.getElementById('fx-glow-follow-role'),
-  followRoleVal: document.getElementById('fx-glow-follow-role-val'),
   statusNote: document.getElementById('fx-status-note'),
   lang: { zh: fxLangEls('zh'), en: fxLangEls('en') },
   glow: {
@@ -1833,21 +1822,15 @@ const fxEls = {
   grow: {
     block: document.getElementById('fx-grow-block'),
     enable: document.getElementById('fx-grow-enable'),
-    enableVal: document.getElementById('fx-grow-enable-val'),
     scale: document.getElementById('fx-grow-scale'),
-    scaleVal: document.getElementById('fx-grow-scale-val')
   },
   fadein: {
     block: document.getElementById('fx-fadein-block'),
     enable: document.getElementById('fx-fadein-enable'),
-    enableVal: document.getElementById('fx-fadein-enable-val'),
     target: document.getElementById('fx-fadein-target'),
     from: document.getElementById('fx-fadein-from'),
-    fromVal: document.getElementById('fx-fadein-from-val'),
     duration: document.getElementById('fx-fadein-duration'),
-    durationVal: document.getElementById('fx-fadein-duration-val'),
     ratio: document.getElementById('fx-fadein-ratio'),
-    ratioVal: document.getElementById('fx-fadein-ratio-val')
   }
 };
 
@@ -1890,67 +1873,62 @@ function fxNormFadeIn(block) {
   };
 }
 
+// 滑块是参数的唯一写入入口。数值框编辑期间允许暂时留空，提交时用滑块校正范围和步长。
+function syncFxMeter(slider, value) {
+  slider.value = value;
+  const number = document.getElementById(slider.id + '-val');
+  if (document.activeElement !== number) number.value = slider.value;
+}
+
 function syncFxUi(cfg) {
   if (!fxEls.enable) return;
-
-  fxEls.enable.checked = !!cfg.enabled;
-  if (fxEls.enableVal) fxEls.enableVal.textContent = cfg.enabled ? '开' : '关';
-  if (fxEls.controls) fxEls.controls.hidden = !cfg.enabled;
-
   const glow = cfg.glow || {};
-  if (fxEls.glowEnable) fxEls.glowEnable.checked = glow.enabled !== false;
-  if (fxEls.glowEnableVal) fxEls.glowEnableVal.textContent = (glow.enabled !== false) ? '开' : '关';
-  // 三个特效块视觉平级：关掉哪个就把哪个的参数区压暗（与 grow/fadein 同一套表现）
-  if (fxEls.glow.block) fxEls.glow.block.classList.toggle('is-off', glow.enabled === false);
-
   const target = FX_TARGETS.includes(glow.target) ? glow.target : 'active_word';
-  if (fxEls.glowTarget) fxEls.glowTarget.value = target;
   const scope = FX_SCOPE[target];
-  const followRole = !!(cfg.glow && cfg.glow.followRole);
-  if (fxEls.followRole) fxEls.followRole.checked = followRole;
-  if (fxEls.followRoleVal) fxEls.followRoleVal.textContent = followRole ? '开' : '关';
-
+  const grow = fxNormGrow(cfg.grow);
+  const fade = fxNormFadeIn(cfg.fadein);
+  const active = !!cfg.enabled;
+  fxEls.enable.checked = active;
+  fxEls.options.disabled = !active;
+  fxEls.controls.hidden = !active;
+  fxEls.glowEnable.checked = glow.enabled !== false;
+  fxEls.glow.block.hidden = !fxEls.glowEnable.checked;
+  fxEls.glowTarget.value = target;
+  fxEls.followRole.checked = !!glow.followRole;
+  fxEls.roleHint.hidden = !glow.followRole;
+  let hasGlow = false;
   for (const lang of FX_LANGS) {
     const els = fxEls.lang[lang];
     const b = fxNormLang(glow[lang]);
-
-    if (els.enable) els.enable.checked = b.enabled;
-    if (els.enableVal) els.enableVal.textContent = b.enabled ? '开' : '关';
-    if (els.channel) els.channel.value = b.channel;
-    if (els.color) { els.color.value = b.color; els.color.disabled = followRole; }
-    if (els.colorVal) els.colorVal.textContent = followRole ? '跟随角色' : b.color.toUpperCase();
-    if (els.radius) els.radius.value = b.radius;
-    if (els.radiusVal) els.radiusVal.textContent = `${b.radius.toFixed(1)} px`;
-    if (els.intensity) els.intensity.value = b.intensity;
-    if (els.intensityVal) els.intensityVal.textContent = `${Math.round(b.intensity)}%`;
-
-    const inScope = !!(scope && scope[lang]);
-    if (els.group) els.group.classList.toggle('is-out-of-scope', !inScope);
-    if (els.state) els.state.textContent = inScope ? '生效中' : '当前范围用不到';
+    els.group.hidden = !scope[lang];
+    els.enable.checked = b.enabled;
+    els.fields.hidden = !b.enabled;
+    if (scope[lang] && b.enabled && b.intensity > 0) hasGlow = true;
+    if (lang === 'en') els.head.textContent = t(target === 'active_word' ? '英文高亮词' : '英文字幕');
+    els.channel.value = b.channel;
+    els.color.value = b.color;
+    els.colorLabel.textContent = t(glow.followRole ? '备用颜色' : '微光颜色');
+    syncFxMeter(els.radius, b.radius);
+    syncFxMeter(els.intensity, b.intensity);
   }
-
-  // ── 词生长（静态放大，只作用逐词高亮词）──
   const g = fxEls.grow;
-  const gb = fxNormGrow(cfg.grow);
-  if (g.enable) g.enable.checked = gb.enabled;
-  if (g.enableVal) g.enableVal.textContent = gb.enabled ? '开' : '关';
-  if (g.block) g.block.classList.toggle('is-off', !gb.enabled);
-  if (g.scale) g.scale.value = gb.scale;
-  if (g.scaleVal) g.scaleVal.textContent = `${gb.scale}%`;
-
-  // ── 柔和淡入 ──
+  g.enable.checked = grow.enabled;
+  g.block.hidden = !grow.enabled;
+  syncFxMeter(g.scale, grow.scale);
   const fd = fxEls.fadein;
-  const fb = fxNormFadeIn(cfg.fadein);
-  if (fd.enable) fd.enable.checked = fb.enabled;
-  if (fd.enableVal) fd.enableVal.textContent = fb.enabled ? '开' : '关';
-  if (fd.block) fd.block.classList.toggle('is-off', !fb.enabled);
-  if (fd.target) fd.target.value = fb.target;
-  if (fd.from) fd.from.value = Math.min(99, fb.from);
-  if (fd.fromVal) fd.fromVal.textContent = `${Math.min(99, fb.from)}%`;
-  if (fd.duration) fd.duration.value = Math.min(1200, fb.duration);
-  if (fd.durationVal) fd.durationVal.textContent = `${Math.min(1200, fb.duration)} ms`;
-  if (fd.ratio) fd.ratio.value = fb.ratio;
-  if (fd.ratioVal) fd.ratioVal.textContent = `${fb.ratio}%`;
+  fd.enable.checked = fade.enabled;
+  fd.block.hidden = !fade.enabled;
+  fd.target.value = fade.target;
+  syncFxMeter(fd.from, fade.from);
+  syncFxMeter(fd.duration, fade.duration);
+  syncFxMeter(fd.ratio, fade.ratio);
+  const hint = !active ? '开启后可组合使用多种效果，字幕原文和时间轴保持不变。'
+    : !fxEls.glowEnable.checked && !grow.enabled && !fade.enabled ? '请选择至少一种特效。'
+    : fxEls.glowEnable.checked && !hasGlow ? '当前范围没有可见微光，请勾选对应语言并调高发光强度。'
+    : grow.enabled && grow.scale === 100 ? '放大比例为 100%，高亮词保持原字号。'
+    : fade.enabled && fade.from === 100 ? '起始不透明度为 100%，字幕将直接显示。' : '';
+  fxEls.statusNote.hidden = !hint;
+  if (fxEls.statusNote.textContent !== hint) fxEls.statusNote.textContent = t(hint);
 }
 
 function updateFxConfig(mutateFn) {
@@ -1988,6 +1966,21 @@ function initFxControls() {
   if (!fxEls.enable) return;
 
   syncFxUi(state.postProcessConfig);
+
+  for (const slider of fxEls.controls.querySelectorAll('input[type="range"]')) {
+    const number = document.getElementById(slider.id + '-val');
+    const commit = () => {
+      if (number.value !== '') slider.value = number.value;
+      if (number.value !== slider.value) number.value = slider.value;
+      slider.dispatchEvent(new Event('input', { bubbles:true }));
+    };
+    number.addEventListener('input', () => { if (number.value && number.validity.valid) commit(); });
+    number.addEventListener('change', commit);
+    number.addEventListener('blur', () => { number.value = slider.value; });
+    number.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); commit(); number.blur(); }
+    });
+  }
 
   fxEls.enable.addEventListener('change', () => {
     updateFxConfig(cfg => { cfg.enabled = fxEls.enable.checked; });

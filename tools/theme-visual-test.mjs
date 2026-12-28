@@ -389,7 +389,18 @@ try {
     await collect('subtitle-preview', '.sf-subtitle-sample', true);
     await b.eval('document.querySelector("#st-effect-form .sf-config-strip button:last-child").click()');
     await b.waitFor('document.querySelector("#fx-enable").getClientRects().length > 0');
-    await b.eval('document.querySelector("#fx-enable").click(); document.querySelector("#st-view").scrollBy(0, 380)');
+    assert.ok(await b.eval('document.querySelector("#fx-options").disabled && document.querySelector("#fx-controls").hidden'));
+    assert.ok(await b.eval(`(() => {
+      const el = id => document.getElementById('fx-' + id);
+      el('enable').click();
+      if (!el('zh-group').hidden || el('en-group').hidden || !el('grow-block').hidden) return false;
+      el('glow-target').value = 'all';
+      el('glow-target').dispatchEvent(new Event('change', { bubbles:true }));
+      el('grow-enable').click();
+      el('fadein-enable').click();
+      document.querySelector('#st-view').scrollBy(0, 380);
+      return ['zh-group', 'en-group', 'grow-block', 'fadein-block'].every(id => el(id).getClientRects().length);
+    })()`), 'effect controls follow the selected scope and switches');
     await settle();
     const pinned = await b.eval(`(() => {
       const sample = document.querySelector('.sf-subtitle-sample').getBoundingClientRect();
@@ -400,16 +411,16 @@ try {
       `subtitle preview stays at the top with room to edit at ${width}×${height} (${JSON.stringify(pinned)})`);
     await b.eval(`(() => {
       const video = document.querySelector('#st-subtitle-video').getBoundingClientRect();
-      const effects = document.querySelector('#ass-fx-group').getBoundingClientRect();
+      const effects = document.querySelector('#fx-glow-block').getBoundingClientRect();
       document.querySelector('#st-view').scrollBy(0, effects.top - (video.top + video.height / 2));
     })()`);
     await settle();
     const layers = await b.eval(`(() => {
       const sample = document.querySelector('.sf-subtitle-sample');
       const video = sample.querySelector('video').getBoundingClientRect();
-      const heading = document.querySelector('#ass-fx-group .set-group-head').getBoundingClientRect();
+      const heading = document.querySelector('#fx-glow-block').getBoundingClientRect();
       const x = video.left + video.width / 2;
-      const y = heading.top + heading.height / 2;
+      const y = heading.top + document.querySelector('#fx-glow-block legend').getBoundingClientRect().height / 2;
       return {
         overlap: x > heading.left && x < heading.right && y > video.top && y < video.bottom,
         previewOnTop: sample.contains(document.elementFromPoint(x, y)),
