@@ -320,6 +320,46 @@ try {
       fs.rmSync(outDir3, { recursive: true, force: true });
     }
 
+    const route = '/api/projects/'+id2+'/export-video';
+    const post = data => server.call(route, { method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({kinds:['hdrRaw','hdrBurn'],outDir:outDir2,...data}) });
+    assert.equal((await post({hdr:{peak:4001}})).status,400);
+    if (!cap.hdr.missing.length && cap.cpu.h265?.usable) {
+      const black = ff(['-f','lavfi','-i','color=black:s=320x180:r=24:d=1',
+        '-f','lavfi','-i','sine=d=1','-c:v','libx264','-c:a','aac',videoPath2]);
+      assert.equal(black.status,0,black.stderr);
+      const text = makeAssText(0) + [
+        'Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,{\\an5\\pos(160,90)\\fs60}{\\c&HFFFFFF&}HHH{\\c} HHH',
+        'Dialogue: 0,0:00:00.50,0:00:01.00,Default,,0,0,0,,{\\an5\\pos(160,90)\\fs60\\1c&HFFFFFF&\\2c&HAAAAAA&}{\\k40}HHH {\\k10}HHH',
+      ].join('\n') + '\n';
+      const start = await post({hdr:{peak:1000},quality:10,accel:process.env.SF_HDR_ACCEL||'cpu',
+        codec:process.env.SF_HDR_CODEC||'h264',subtitleText:text});
+      assert.equal(start.status,202,await start.text());
+      let state;
+      for (let n=0;n<600;n++) {
+        state=await (await server.call(route+'/status')).json();
+        if (state.status!=='running') break;
+        await new Promise(r=>setTimeout(r,150));
+      }
+      assert.equal(state.status,'done',JSON.stringify(state));
+      assert.equal(state.outputs.length,2);
+      for (const out of state.outputs) {
+        assert.deepEqual(out.problems,[]);
+        for (const time of ['0','0.65']) {
+          const f=spawnSync('ffmpeg',['-v','error','-ss',time,'-i',out.path,'-frames:v','1','-pix_fmt','yuv420p10le','-f','rawvideo','-']);
+          assert.equal(f.status,0);
+          const levels=[[],[]];
+          for(let i=0;i<320*180;i++) levels[+(i%320>=160)].push(f.stdout.readUInt16LE(2*i));
+          const codes=levels.map(a=>a.sort((x,y)=>y-x)[150]);
+          console.log(out.kind,out.accel,codes);
+          if(out.kind==='hdrRaw') assert.ok(codes.every(c=>c<75));
+          else {
+            assert.ok(Math.abs(codes[0]-723)<12,'1000 nit PQ');
+            assert.ok(Math.abs(codes[1]-509)<12,'100 nit PQ');
+          }
+        }
+      }
+    } else console.log('SKIP HDR requires HDR filters and HEVC');
     fs.rmSync(outDir2, { recursive: true, force: true });
     fs.rmSync(videoPath2, { force: true });
   }

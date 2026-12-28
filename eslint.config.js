@@ -103,6 +103,7 @@ export default [
       'editor/reseg.js', 'editor/secret-store.js', 'editor/speech-gap.js',
       // 视频导出（硬字幕压制/生肉/字幕）：纯 Node 模块，只用 require + node 内置模块
       'editor/hardsub.js',
+      'editor/hdr-export.js',
       // ffmpeg/ffprobe 定位与按需自动下载
       'editor/ffmpeg-tool.js',
       // Whisper large-v2（Faster-Whisper-XXL）参数/JSON 适配 + 术语表拼写修复

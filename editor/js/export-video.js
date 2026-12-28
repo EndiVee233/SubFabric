@@ -100,9 +100,20 @@ function ensureDialog() {
             <span><b>双语言硬字幕视频</b><em>把稿件字幕永久烧进画面，效果与编辑器里看到的一致</em></span></label>
           <label class="sf-ev-kind"><input type="checkbox" id="sf-ev-k-raw" value="raw">
             <span><b>生肉（原视频）</b><em>复制一份原片；链接下载的视频就在项目目录里</em></span></label>
+          <label class="sf-ev-kind"><input type="checkbox" id="sf-ev-k-hdrRaw" value="hdrRaw">
+            <span><b>HDR 生肉</b><em>将 SDR 原片上变换为 10bit HDR，不烧字幕</em></span></label>
+          <label class="sf-ev-kind"><input type="checkbox" id="sf-ev-k-hdrBurn" value="hdrBurn">
+            <span><b>HDR 熟肉</b><em>烧入双语字幕，英文高亮词跟随目标峰值</em></span></label>
           <label class="sf-ev-kind"><input type="checkbox" id="sf-ev-k-subtitle" value="subtitle">
             <span><b>字幕文件</b><em>当前稿件的 ASS，含你在设置里调好的样式</em></span></label>
         </fieldset>
+
+        <section id="sf-hdr" hidden>
+          <label class="sf-ev-field"><span>HDR 逆色调映射</span><select id="sf-hdr-preset"></select></label>
+          <p class="sf-ev-hint" id="sf-hdr-note"></p>
+          <p class="sf-ev-hint">仅限 SDR。H.264 自动改用 HEVC。启用场景或界面保护时会先扫描视频。英文高亮词固定使用目标峰值。</p>
+          <div id="sf-hdr-fields"></div>
+        </section>
 
         <details class="sf-ev-adv" id="sf-ev-adv">
           <summary>压制参数（可选，不改字幕样式）</summary>
@@ -131,6 +142,14 @@ function ensureDialog() {
           </div>
           <div class="sf-ev-step" data-kind="raw" hidden>
             <div class="sf-ev-stephead"><span>生肉</span><span class="sf-ev-stepmsg"></span></div>
+            <div class="sf-ev-bar"><i></i></div>
+          </div>
+          <div class="sf-ev-step" data-kind="hdrRaw" hidden>
+            <div class="sf-ev-stephead"><span>HDR 生肉</span><span class="sf-ev-stepmsg"></span></div>
+            <div class="sf-ev-bar"><i></i></div>
+          </div>
+          <div class="sf-ev-step" data-kind="hdrBurn" hidden>
+            <div class="sf-ev-stephead"><span>HDR 熟肉</span><span class="sf-ev-stepmsg"></span></div>
             <div class="sf-ev-bar"><i></i></div>
           </div>
           <div class="sf-ev-step" data-kind="subtitle" hidden>
@@ -197,6 +216,7 @@ async function loadCapabilities(pid) {
     sel.value = order.includes(keep) ? keep : 'auto';
 
     const bits = [];
+    if (d.hdr?.missing?.length) bits.push('FFmpeg 缺少 HDR 滤镜 · ' + d.hdr.missing.join(', '));
     bits.push(d.ffmpeg ? `ffmpeg ${d.ffmpeg}` : 'ffmpeg 版本未知');
     if (d.gpus && d.gpus.length) bits.push(d.gpus.join(' / '));
     const accels = ['nvidia', 'amd', 'intel'].filter(k => d.accelerators && d.accelerators[k]);
@@ -232,6 +252,79 @@ function setQualityDefault() {
   $('sf-ev-quality').value = String(q);
 }
 
+function readHdr() {
+  const values = {};
+  for (const input of $('sf-hdr-fields').querySelectorAll('[data-param]')) {
+    values[input.dataset.param] = input.type === 'checkbox' ? input.checked
+      : input.disabled && !Number.isFinite(input.valueAsNumber) ? input._initial : input.valueAsNumber;
+  }
+  return values;
+}
+
+function renderHdr(schema, prefs) {
+  const box = $('sf-hdr-fields'), presets = $('sf-hdr-preset');
+  box.replaceChildren();
+  presets.replaceChildren();
+  if (!schema) return;
+  for (const key of Object.keys(schema.presets)) presets.add(new window.Option(key,key));
+  presets.add(new window.Option('自定义',''));
+  if (prefs.hdr) presets.value = prefs.hdrPreset || '';
+  function fill(values) {
+    for (const input of box.querySelectorAll('[data-param]')) {
+      const key = input.dataset.param;
+      const v = values[key] ?? input._initial;
+      if (input.type === 'checkbox') input.checked = v;
+      else input.value = v;
+    }
+    refreshHdr();
+  }
+  for (const [title,fields] of Object.entries(schema.groups)) {
+    const section = document.createElement('details');
+    section.className = 'sf-ev-adv';
+    section.open = !box.childElementCount;
+    section.innerHTML = '<summary>'+esc(title)+'</summary><div class="sf-ev-grid"></div>';
+    const grid = section.lastChild;
+    for (const [key,[label,initial,min,max,step]] of Object.entries(fields)) {
+      const row = document.createElement('label'), input = document.createElement('input');
+      input.dataset.param = key;
+      input._initial = initial;
+      if (typeof initial === 'boolean') {
+        row.className = 'sf-ev-check';
+        input.type = 'checkbox';
+        row.append(input,label);
+      } else {
+        row.className = 'sf-ev-field';
+        Object.assign(input,{type:'number',min,max,step,required:true});
+        const caption = document.createElement('span');
+        caption.textContent = label;
+        input.title = min+' – '+max;
+        row.append(caption,input);
+      }
+      grid.append(row);
+    }
+    box.append(section);
+  }
+  presets.onchange = () => { if (presets.value) fill(schema.presets[presets.value]); };
+  box.oninput = () => { presets.value = ''; refreshHdr(); };
+  fill(prefs.hdr || {});
+}
+
+function refreshHdr() {
+  const enabled = $('sf-ev-k-hdrRaw').checked || $('sf-ev-k-hdrBurn').checked;
+  $('sf-hdr').hidden = !enabled;
+  if (!enabled) return;
+  const inputs = $('sf-hdr-fields');
+  const field = key => inputs.querySelector('[data-param="'+key+'"]');
+  if (field('independent')) {
+    for (const key of ['en','zh','unsung']) field(key).disabled = !field('independent').checked;
+    for (const key of ['adapt','percentile']) field(key).disabled = !field('adaptive').checked;
+    inputs.lastElementChild.hidden = !$('sf-ev-k-hdrBurn').checked;
+  }
+  const codec = $('sf-ev-codec').value === 'av1' ? 'AV1 10bit' : 'HEVC Main10';
+  const peak = readHdr().peak;
+  $('sf-hdr-note').textContent = codec+' · BT.2020 PQ · '+(Number.isFinite(peak)?peak:'—')+' nit';
+}
+
 function collectKinds() {
   return [...document.querySelectorAll('#sf-export-video input[type=checkbox][id^=sf-ev-k-]')]
     .filter(cb => cb.checked).map(cb => cb.value);
@@ -241,14 +334,14 @@ function updateStartState(job) {
   const kinds = collectKinds();
   const dir = $('sf-ev-dir').value.trim();
   const running = job && job.status === 'running';
-  // 没装 ffmpeg 时只有"双语硬字幕"压不了；生肉/字幕是纯文件操作，仍可用
-  const blockedByTools = !capabilities.toolsOk && kinds.includes('bilingual');
+  refreshHdr();
+  const blockedByTools = !capabilities.toolsOk && kinds.some(k=>['bilingual','hdrRaw','hdrBurn'].includes(k));
   let why = '';
   if (!running && !capabilities.loaded) why = '正在检测本机的编码器…';
   else if (capabilities.error) why = '编码器检测失败：' + capabilities.error + '（仍可尝试导出）';
   else if (!kinds.length) why = '请至少选择一种导出内容';
   else if (!dir) why = '请先选择导出目录';
-  else if (blockedByTools) why = '压制字幕需要 ffmpeg，当前不可用（生肉与字幕仍可导出）';
+  else if (blockedByTools) why = '视频压制需要 ffmpeg，仍可复制原片或导出字幕';
   $('sf-ev-start').disabled = running || !capabilities.loaded || !kinds.length || !dir || blockedByTools;
   $('sf-ev-status').textContent = running ? '正在导出…' : why;
   $('sf-ev-start').textContent = running ? '导出中…' : (job && job.status === 'done' ? '再次导出' : '开始导出');
@@ -339,7 +432,7 @@ export async function openExportVideoDialog(projectId) {
   $('sf-ev-threads').value = String(prefs.threads || 0);
   $('sf-ev-overwrite').checked = !!prefs.overwrite;
   const savedKinds = Array.isArray(prefs.kinds) && prefs.kinds.length ? prefs.kinds : ['bilingual'];
-  for (const k of ['bilingual', 'raw', 'subtitle']) {
+  for (const k of ['bilingual', 'raw', 'subtitle', 'hdrRaw', 'hdrBurn']) {
     const cb = $(`sf-ev-k-${k}`);
     if (cb) cb.checked = savedKinds.includes(k);
   }
@@ -349,6 +442,7 @@ export async function openExportVideoDialog(projectId) {
   $('sf-ev-outputs').hidden = true;
   $('sf-ev-out-list').innerHTML = '';
   $('sf-ev-cap').textContent = '正在检测本机的编码器…';
+  $('sf-hdr').hidden = true;
   capabilities.loaded = false;
   capabilities.error = '';
   capabilities.toolsOk = true;
@@ -363,11 +457,17 @@ export async function openExportVideoDialog(projectId) {
 
   const cap = await loadCapabilities(currentProjectId);
   capabilities.loaded = true;
+  for (const kind of ['hdrRaw','hdrBurn']) {
+    const cb = $('sf-ev-k-'+kind);
+    cb.disabled = !cap?.hasVideo || !cap.hdr || !!cap.hdr.missing?.length || !capabilities.toolsOk;
+    if (cb.disabled) cb.checked = false;
+  }
+  renderHdr(cap?.hdr,prefs);
   if (cap) {
     $('sf-ev-k-bilingual').dataset.hasVideo = cap.hasVideo ? '1' : '';
     $('sf-ev-k-raw').dataset.hasVideo = cap.hasVideo ? '1' : '';
     const kbd = $('sf-ev-k-bilingual'), kr = $('sf-ev-k-raw');
-    kbd.disabled = !cap.hasVideo; kr.disabled = !cap.hasVideo;
+    kbd.disabled = !cap.hasVideo || !capabilities.toolsOk; kr.disabled = !cap.hasVideo;
     if (!cap.hasVideo) {
       kbd.checked = false; kr.checked = false;
       const note = document.createElement('li');
@@ -434,8 +534,18 @@ async function startExport() {
   if (!pid) return;
   const kinds = collectKinds();
   const outDir = $('sf-ev-dir').value.trim();
+  const hdrEnabled = kinds.includes('hdrRaw') || kinds.includes('hdrBurn');
+  if (hdrEnabled) {
+    const invalid = $('sf-hdr-fields').querySelector('input:invalid');
+    if (invalid) {
+      invalid.closest('details').hidden = false;
+      invalid.closest('details').open = true;
+      invalid.reportValidity();
+      return;
+    }
+  }
   const body = {
-    kinds, outDir,
+    kinds, outDir, hdr: hdrEnabled ? readHdr() : undefined,
     codec: $('sf-ev-codec').value,
     accel: $('sf-ev-accel').value,
     quality: Number($('sf-ev-quality').value),
@@ -443,13 +553,14 @@ async function startExport() {
     overwrite: $('sf-ev-overwrite').checked,
   };
   // 只在真的要压/要导字幕时带上正文（几 MB 的字幕没必要为"只导生肉"传一遍）
-  if (kinds.includes('bilingual') || kinds.includes('subtitle')) {
+  if (kinds.includes('bilingual') || kinds.includes('hdrBurn') || kinds.includes('subtitle')) {
     const text = currentSubtitle();
     if (text) body.subtitleText = text;
   }
   savePrefs({
     outDir, codec: body.codec, threads: body.threads,
     overwrite: body.overwrite, kinds,
+    hdr: body.hdr || loadPrefs().hdr, hdrPreset: hdrEnabled ? $('sf-hdr-preset').value : loadPrefs().hdrPreset,
   });
 
   $('sf-ev-start').disabled = true;
@@ -501,7 +612,7 @@ function bindOnce() {
   });
   el.addEventListener('change', (e) => {
     if (e.target.matches('input[type=checkbox][id^=sf-ev-k-]')) return updateStartState(null);
-    if (e.target.id === 'sf-ev-codec') { setQualityDefault(); return; }
+    if (e.target.id === 'sf-ev-codec') { setQualityDefault(); refreshHdr(); return; }
   });
   el.addEventListener('input', (e) => {
     if (e.target.id === 'sf-ev-dir') updateStartState(null);

@@ -89,6 +89,7 @@ function localMt() {
 const fonts = require('./fonts.js');          // 本机字体库: 让 ASS 样式面板直接用系统字体
 const cast = require('./cast.js');            // LLM 分角色(纯逻辑: 阵容推断 + SPK→角色名)  // LLM 回复卫生+解析(剥思维链/平衡取JSON/密度校验)
 const secretStore = require('./secret-store.js'); // 敏感值落盘: bilibili Cookie / LLM API Key 走密文, 不明文进 settings.json
+const hdrExport = require('./hdr-export.js');
 const hardsub = require('./hardsub.js');     // 视频导出: 硬字幕压制 / 生肉复制 / 字幕导出（逻辑取自 hardsub-py）
 const asrParams = require('./asr-params.js'); // ASR 模型参数 schema / 默认值 / 校验（Whisper 等）
 const { StorageService } = require('./storage-scan.js'); // 存储空间扫描/清理（白名单、不跟随链接、保护在用资源）
@@ -14433,6 +14434,7 @@ function handleProjectsRoutes(req, res, u) {
         const hasVideo = !!(meta.video && meta.video.path);
         const subFile = meta.subtitle && meta.subtitle.file;
         return sendJson(res, 200, {
+          hdr: { groups: hdrExport.groups, presets: hdrExport.presets, missing: p.missingHdr },
           ffmpeg: p.version,
           // 工具是否真的能跑：前端据此整块禁用导出，并给出"去装 ffmpeg"的指引，
           // 而不是显示"未检测到硬件编码，将用 CPU"（那会让人以为只是慢，其实必然失败）
@@ -14494,7 +14496,7 @@ function handleProjectsRoutes(req, res, u) {
         if (!meta) return sendJson(res, 404, { error: '项目不存在' });
 
         /* ——— 参数校验 ——— */
-        const kinds = Array.isArray(d.kinds) ? d.kinds.filter(k => ['bilingual', 'raw', 'subtitle'].includes(k)) : [];
+        const kinds = Array.isArray(d.kinds) ? [...new Set(d.kinds.filter(k => ['bilingual', 'raw', 'subtitle', 'hdrRaw', 'hdrBurn'].includes(k)))] : [];
         if (!kinds.length) return sendJson(res, 400, { error: '请至少选择一种导出内容' });
 
         const outDir = String(d.outDir || '').trim();
@@ -14521,7 +14523,11 @@ function handleProjectsRoutes(req, res, u) {
         const overwrite = !!d.overwrite;
 
         // 需要视频的几种先检查视频在不在（生肉与硬字幕都要）
-        const needVideo = kinds.includes('bilingual') || kinds.includes('raw');
+        const needHdr = kinds.includes('hdrRaw') || kinds.includes('hdrBurn');
+        let hdrOptions;
+        try { if (needHdr) hdrOptions = hdrExport.settings(d.hdr); }
+        catch (e) { return sendJson(res, 400, { error: e.message }); }
+        const needVideo = needHdr || kinds.includes('bilingual') || kinds.includes('raw');
         const videoPath = (meta.video && meta.video.path) || '';
         if (needVideo) {
           if (!videoPath) return sendJson(res, 400, { error: '这个项目还没有关联视频' });
@@ -14535,13 +14541,12 @@ function handleProjectsRoutes(req, res, u) {
         if (kinds.includes('subtitle') && !subPath) {
           return sendJson(res, 400, { error: '字幕文件路径不合法' });
         }
-        if (kinds.includes('bilingual')) {
+        if (kinds.includes('bilingual') || kinds.includes('hdrBurn')) {
           if (!subPath || !fs.existsSync(subPath)) {
             return sendJson(res, 400, { error: '这个项目还没有字幕，无法压制硬字幕视频' });
           }
-          /* 只有"压字幕进画面"才需要 ffmpeg；纯复制生肉/字幕不需要。
-           * 提前拦截：否则用户会等到任务跑起来才看到一句底层 stderr，
-           * 而且探测结果会表现成"没有编码器"，看起来像显卡问题。 */
+        }
+        if (needHdr || kinds.includes('bilingual')) {
           const tools = hardsub.checkTools(FFMPEG, FFPROBE);
           if (!tools.ok) {
             return sendJson(res, 400, {
@@ -14550,9 +14555,9 @@ function handleProjectsRoutes(req, res, u) {
               missing: tools.missing,
             });
           }
-          if (path.extname(subPath).toLowerCase() === '.srt'
-              || path.extname(subPath).toLowerCase() === '.vtt') {
-            // srt/vtt 也能烧，但没有 ASS 样式可继承 —— 照烧，不拦
+          if (needHdr) {
+            const missing = hardsub.probe(FFMPEG, FFPROBE).missingHdr;
+            if (missing.length) return sendJson(res, 400, { error: 'FFmpeg 缺少 HDR 滤镜 · ' + missing.join(', ') });
           }
         }
 
@@ -14581,7 +14586,7 @@ function handleProjectsRoutes(req, res, u) {
           let inlineNote = '';
           const outputs = [];
           try {
-            if (kinds.includes('bilingual') || kinds.includes('subtitle')) {
+            if (kinds.includes('bilingual') || kinds.includes('hdrBurn') || kinds.includes('subtitle')) {
               const subExt = path.extname(subFile).toLowerCase() || '.ass';
               let text = inlineText.trim() ? inlineText : null;
               if (text === null && (subExt === '.ass' || subExt === '.ssa')) {
@@ -14654,19 +14659,29 @@ function handleProjectsRoutes(req, res, u) {
             }
 
             /* 双语言：把字幕烧进画面 */
-            if (kinds.includes('bilingual')) {
-              hardsub.setJob(id, { current: 'bilingual' });
-              const step = hardsub.jobState(id).steps.find(s => s.kind === 'bilingual');
+            let preparedHdr;
+            for (const kind of ['bilingual','hdrRaw','hdrBurn']) {
+              if (!kinds.includes(kind)) continue;
+              abort.signal.throwIfAborted();
+              const isHdr = kind !== 'bilingual';
+              const encodeCodec = isHdr && codec === 'h264' ? 'h265' : codec;
+              hardsub.setJob(id, { current: kind });
+              const step = hardsub.jobState(id).steps.find(s => s.kind === kind);
               // 必须显式进 running：否则进度界面一直显示 pending，取消时也不会被标成已取消
               if (step) { step.status = 'running'; step.pct = 0; }
               const note = (m) => { if (step) step.message = m; };
               note('读取视频信息…');
 
               const media = hardsub.probeMedia(FFPROBE, videoPath);
-              const prep = hardsub.prepareSubtitle(subSourcePath, workDir);
+              if (isHdr && !preparedHdr) {
+                note('分析 HDR 场景…');
+                preparedHdr = await hdrExport.prepare(FFMPEG, media, hdrOptions, workDir, abort.signal, note);
+              }
+              const prep = kind === 'hdrRaw' ? { path: null, notes: [] }
+                : hardsub.prepareSubtitle(subSourcePath, workDir, isHdr ? hdrOptions : null);
               {
                 const j = hardsub.jobState(id);
-                const extra = prep.notes.concat(inlineNote ? [inlineNote] : []);
+                const extra = prep.notes.concat(prep.path && inlineNote ? [inlineNote] : []);
                 if (extra.length) hardsub.setJob(id, { notes: (j.notes || []).concat(extra) });
               }
 
@@ -14674,28 +14689,35 @@ function handleProjectsRoutes(req, res, u) {
                * 不能只看厂商是否可用 —— 实测 RX550 能跑 h264_amf/hevc_amf 但 av1_amf 不行，
                * 只按厂商挑会白跑一次试压再掉回 CPU，而 Intel QSV 本来就能压 AV1。 */
               const capability = hardsub.probe(FFMPEG, FFPROBE);
-              const picked = hardsub.pickAccel(capability, codec, accel);
+              const picked = hardsub.pickAccel(capability, encodeCodec, accel);
               let planAccel = picked.accel;
               if (accel === 'auto') {
                 note(planAccel === 'cpu'
                   ? '没有可用的 GPU 编码器，使用 CPU 软编码'
                   : `自动选择加速：${planAccel}（GPU 优先）`);
               } else if (picked.fallback) {
-                note(`${accel} 压不了 ${codec}，已改用 ${planAccel === 'cpu' ? 'CPU 软编码' : planAccel}`);
+                note(`${accel} 压不了 ${encodeCodec}，已改用 ${planAccel === 'cpu' ? 'CPU 软编码' : planAccel}`);
               }
 
-              const makePlan = (a) => hardsub.buildPlan(FFMPEG, a, codec, quality);
+              const makePlan = (a) => {
+                const p = hardsub.buildPlan(FFMPEG, a, encodeCodec, quality);
+                if (isHdr) {
+                  p.hdr = preparedHdr;
+                  p.inputOpts = [];
+                  if (encodeCodec === 'h265') p.encParams.push('-profile:v','main10');
+                }
+                return p;
+              };
               let plan = makePlan(planAccel);
 
               const ext = hardsub.pickOutputExt(videoPath);
-              const dest = path.join(outDir, `${projectName}_双语${ext}`);
+              const suffix = { bilingual:'双语', hdrRaw:'HDR生肉', hdrBurn:'HDR熟肉' }[kind];
+              const dest = path.join(outDir, projectName+'_'+suffix+ext);
               if (fs.existsSync(dest) && !overwrite) throw new Error('目标文件已存在：' + path.basename(dest));
-              // 取消/失败时删掉写了一半的成片：留着会让用户以为导出成功了
+              // Keep the old file until the HDR encode and output checks both succeed.
+              const writing = isHdr ? path.join(outDir,'.sf-'+crypto.randomUUID()+ext) : dest;
               const cleanupPartial = () => {
-                // ffmpeg 失败和用户取消都会留下写了一半的成片；两种情况都删掉，
-                // 只在成功走完自检后才保留（overwrite=true 时也一样，避免半成品冒充成片）。
-                if (!fs.existsSync(dest)) return;
-                try { fs.unlinkSync(dest); } catch { /* ignore */ }
+                try { fs.unlinkSync(writing); } catch { /* no partial output */ }
               };
 
               const fontsDir = hardsub.findFontsDir(path.dirname(videoPath), subPath ? path.dirname(subPath) : '');
@@ -14717,7 +14739,7 @@ function handleProjectsRoutes(req, res, u) {
 
               if (abort.signal.aborted) throw new Error('已取消');
               note('开始压制…');
-              const cmd = hardsub.buildFfmpegCmd(FFMPEG, plan, media, prep.path, dest, fontsDir, threads);
+              const cmd = hardsub.buildFfmpegCmd(FFMPEG, plan, media, prep.path, writing, fontsDir, threads);
               const r = await hardsub.runEncode(cmd, media.duration, (p) => {
                 if (step) { step.pct = p.pct; step.message = `压制中 ${p.pct}%（${p.time} / ${p.duration}）`; }
               }, abort.signal);
@@ -14729,7 +14751,16 @@ function handleProjectsRoutes(req, res, u) {
               }
 
               // 压制后自检：时长/分辨率/音轨数与源一致，防止"压完才发现不对"
-              const check = hardsub.probeMedia(FFPROBE, dest);
+              let check;
+              try {
+                check = hardsub.probeMedia(FFPROBE, writing);
+                if (isHdr) {
+                  abort.signal.throwIfAborted();
+                  hdrExport.verify(check);
+                  if (!overwrite && fs.existsSync(dest)) throw Error('目标文件已存在：' + path.basename(dest));
+                  fs.renameSync(writing, dest);
+                }
+              } catch (e) { cleanupPartial(); throw e; }
               const problems = [];
               if (Math.abs(check.duration - media.duration) > 2) {
                 problems.push(`时长不一致（${media.duration.toFixed(1)}s → ${check.duration.toFixed(1)}s）`);
@@ -14742,7 +14773,7 @@ function handleProjectsRoutes(req, res, u) {
                 step.status = 'done'; step.pct = 100; step.file = dest;
                 step.message = problems.length ? '已压制（自检提示：' + problems.join('；') + '）' : `已压制 · ${planAccel}`;
               }
-              outputs.push({ kind: 'bilingual', path: dest, accel: planAccel, problems });
+              outputs.push({ kind, path: dest, accel: planAccel, problems });
             }
 
             const j = hardsub.jobState(id);
