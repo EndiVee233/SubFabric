@@ -765,7 +765,7 @@ const template = /* HTML */ `<style>
           <div id="statusBox"></div>
         </div>
         <div class="row" id="transport">
-          <button class="flat" id="play" title="播放或暂停"></button><span class="mono" id="time"></span
+          <button class="flat" id="play" autofocus title="播放或暂停（空格）"></button><span class="mono" id="time"></span
           ><span class="mono dim" id="duration"></span><small id="res" class="push extra"></small
           ><button id="cc" class="flat on" title="熟肉字幕预览">CC</button
           ><button class="flat" id="waveToggle">波形图</button
@@ -1518,7 +1518,16 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     e.preventDefault();
     close();
   };
-  host.onkeydown = (e) => e.stopPropagation();
+  host.onkeydown = (e) => {
+    e.stopPropagation();
+    if ((e.key !== ' ' && e.code !== 'Space') || e.defaultPrevented || e.isComposing ||
+        e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || $('encoding').open) return;
+    // Outside the shadow root e.target is the shell, not the focused control.
+    const target = e.composedPath()[0];
+    if (target.isContentEditable || target.matches?.('textarea,select,input:not([type=range])')) return;
+    e.preventDefault();
+    if (!e.repeat) $('play').click();
+  };
   $('exit').onclick = close;
   $('go').onclick = () => {
     if (busy) return;

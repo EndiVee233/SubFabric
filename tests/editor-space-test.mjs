@@ -84,6 +84,34 @@ for (const target of [element('INPUT', 'text'), element('INPUT', 'search'), elem
   now += 120; dispatch('keydown', target); dispatch('keyup', target);
   assert.equal(toggles, first + 1, 'quick next press still toggles');
 }
+{
+  const hdr = fs.readFileSync(new URL('../editor/js/hdr-studio.js', import.meta.url), 'utf8');
+  const host = { open: true };
+  const before = toggles;
+  let previews = 0;
+  const encoding = { open: false };
+  const play = { click() { previews++; } };
+  const handler = hdr.slice(hdr.indexOf('  host.onkeydown ='), hdr.indexOf("  $('exit').onclick"));
+  vm.runInNewContext(handler, { host, $: id => ({ encoding, play })[id] });
+  document.getElementById = id => id === 'sf-hdr-studio' ? host : null;
+  const shell = element('DIV');
+  shell.onKey = e => { if (e.type === 'keydown') host.onkeydown(e); };
+  const space = (native, props = {}) => dispatch('keydown', shell, {
+    type: 'keydown', composedPath: () => [{ matches: () => native }], ...props,
+  });
+  assert.ok(space(false).defaultPrevented);
+  assert.ok(space(false, { repeat: true }).defaultPrevented);
+  assert.equal(dispatch('keyup', shell).defaultPrevented, false);
+  assert.equal(space(true).defaultPrevented, false);
+  assert.equal(space(false, { isComposing: true }).defaultPrevented, false);
+  encoding.open = true;
+  assert.equal(space(false).defaultPrevented, false);
+  assert.equal(previews, 1);
+  assert.equal(toggles, before);
+  host.open = false;
+  press(shell);
+  assert.equal(toggles, before + 1);
+}
 document.body.dataset.workspace = 'dashboard';
 {
   const before = toggles, target = element('BUTTON');

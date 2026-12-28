@@ -9111,7 +9111,7 @@ function togglePlaybackFromKey(e) {
   actions.playPause();
 }
 function isEditorSpace(e) {
-  if (document.getElementById('sf-position')) return false;
+  if (document.getElementById('sf-position') || document.getElementById('sf-hdr-studio')?.open) return false;
   return document.body.dataset.workspace === 'editor' && (e.key === ' ' || e.code === 'Space')
     && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && !e.isComposing && !isTypingTarget(e.target);
 }

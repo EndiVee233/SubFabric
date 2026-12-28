@@ -3382,6 +3382,8 @@ ASS Name 栏；一句有多个说话人时必须全部勾选才保留。`main.js
 
 ### 双屏 HDR 监看
 
+- HDR 工作区打开时，编辑器让出空格键。空格切换预览播放并同步外屏，按住不重复触发。文本、数字、下拉、复选框和编码弹窗保留原生按键行为。
+
 - 预览与 SDR/HDR 压制共用临时 ASS。为避免 Windows DirectWrite 将「霞鶩文楷 Medium」回退到 Arial，样式和行内字体标签中的繁体族名转为 LXGW WenKai，保留字重。原稿、可见台词与其他字体不变。
 
 - Windows 桌面版用 QueryDisplayConfig 获取屏幕坐标、位深、HDR 支持和活动模式。进入工作区和打开期间每 15 秒刷新，显示器事件触发重新枚举。只读检测，不修改 Windows 开关。检测不可用时以预览窗口 dynamic-range 查询辅助判断。
