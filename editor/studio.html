@@ -206,7 +206,7 @@
         <div class="hint-card">
           <div class="hint-icon" data-ico="film"></div>
           <div>把 <b>视频文件</b> 和 <b>SRT / ASS 字幕</b> 拖到这里</div>
-          <div class="hint-sub">也可以去右侧「设置」里点「打开视频」或「打开字幕」</div>
+          <div class="hint-sub">也可以去右侧「媒体」里点「打开视频」或「打开字幕」</div>
         </div>
       </div>
       <!-- 视频区就地编辑：单击字幕 → 就地改那一段；双击字幕 → 整行文本弹窗
@@ -1389,7 +1389,7 @@
       </div>
       <section class="sf-mu-yt" id="sf-mu-youtube" aria-label="主播最近更新">
         <div class="sf-mu-yt-grid" id="sf-mu-yt-grid"></div>
-        <p class="gl-hint" id="sf-mu-yt-empty" hidden>在「设置 → 关注的主播」添加 YouTube 主播。</p>
+        <p class="gl-hint" id="sf-mu-yt-empty" hidden>在「设置 → 主页与主播」添加 YouTube 主播。</p>
       </section>
     </div>
   </div>
@@ -1411,7 +1411,7 @@
         </div>
       </div>
       <div class="sf-uwp-yt-grid" id="sf-uwp-yt-grid"></div>
-      <p class="gl-hint" id="sf-uwp-yt-empty" hidden>在「设置 → 关注的主播」添加 YouTube 主播。</p>
+      <p class="gl-hint" id="sf-uwp-yt-empty" hidden>在「设置 → 主页与主播」添加 YouTube 主播。</p>
     </section>
     <div class="dashboard-foot"><a class="btn" href="#/home" data-ico="folder">打开稿件库</a></div>
   </div>
@@ -1979,6 +1979,11 @@
       <h1>设置</h1>
       <p>让工作空间更贴近你的习惯。按用途配置，按作用范围保存。</p>
     </div>
+    <div class="sf-config-tools">
+      <button type="button" class="btn" id="st-cancel">返回</button>
+      <input class="st-input" type="search" id="sf-config-search" aria-label="搜索设置" placeholder="搜索设置，如热词、字体、代理" autocomplete="off">
+      <span id="sf-config-scope" role="status"></span>
+    </div>
     <div class="st-box page-surface" id="st-box">
       <div class="st-head">
         <div class="st-title-wrap">
@@ -1993,28 +1998,40 @@
          套一层 wrapper 会让 grid 拿不到这些子元素 → 右栏被压成 0 宽（实测踩过）。
          JS 侧沿用 `.st-tab` + `data-stp`，切换逻辑不用改。 -->
     <div class="st-tabs" role="tablist" aria-label="设置分类" aria-orientation="vertical">
-      <span class="sf-settings-nav-label">工作空间</span>
+      <span class="sf-settings-nav-label">个性化</span>
       <button type="button" id="sf-settings-tab-theme" class="st-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="st-panel-theme" data-stp="theme" data-ico="palette">外观与体验</button>
-      <button type="button" id="sf-settings-tab-storage" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-storage" data-stp="storage" data-ico="storage" hidden>存储空间</button>
-      <span class="sf-settings-nav-label">生成与处理</span>
+      <button type="button" id="sf-settings-tab-follows" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-follows" data-stp="follows" data-ico="globe">主页与主播</button>
+      <span class="sf-settings-nav-label">字幕制作</span>
       <button type="button" id="sf-settings-tab-models" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-models" data-stp="models" data-ico="film">语音识别</button>
-      <button type="button" id="sf-settings-tab-translate" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-translate" data-stp="translate" data-ico="globe">大模型方案</button>
+      <button type="button" id="sf-settings-tab-enhance" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-enhance" data-stp="enhance" data-ico="wand">识别默认参数</button>
+      <button type="button" id="sf-settings-tab-translate" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-translate" data-stp="translate" data-ico="globe">大模型与翻译</button>
       <button type="button" id="sf-settings-tab-effects" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-effects" data-stp="effects" data-ico="wand" hidden>字幕方案</button>
-      <button type="button" id="sf-settings-tab-enhance" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-enhance" data-stp="enhance" data-ico="wand">识别与校对</button>
+      <button type="button" id="sf-settings-tab-prefs" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-prefs" data-stp="prefs" data-ico="sliders">编辑器偏好</button>
+      <span class="sf-settings-nav-label">媒体与服务</span>
       <button type="button" id="sf-settings-tab-fetch" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-fetch" data-stp="fetch" data-ico="download">下载与登录</button>
-      <button type="button" id="sf-settings-tab-perf" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-perf" data-stp="perf" data-ico="activity">性能与调度</button>
-      <button type="button" id="sf-settings-tab-update" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-update" data-stp="update" data-ico="download" hidden>软件更新</button>
-      <button type="button" id="sf-settings-tab-follows" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-follows" data-stp="follows" data-ico="globe">关注的主播</button>
+      <span class="sf-settings-nav-label">系统</span>
+      <button type="button" id="sf-settings-tab-perf" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-perf" data-stp="perf" data-ico="activity">硬件与运行环境</button>
+      <button type="button" id="sf-settings-tab-storage" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-storage" data-stp="storage" data-ico="storage" hidden>存储空间</button>
+      <button type="button" id="sf-settings-tab-update" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-update" data-stp="update" data-ico="download" hidden>关于与更新</button>
     </div>
 
     <div class="st-body">
+      <section class="st-panel" id="st-panel-prefs" role="tabpanel" data-stp="prefs" hidden>
+        <div class="sf-settings-heading"><span class="sf-settings-scope">本机偏好</span><h2>编辑器偏好</h2><p>调整后即时生效，时间轴高度和轨道可在编辑器的「视图」中修改。</p></div>
+        <div class="st-card" id="sf-pref-timeline"><h3 class="st-card-title">时间轴</h3></div>
+        <div class="st-card"><h3 class="st-card-title">字幕列表与播放</h3>
+          <label class="setting-row"><input type="checkbox" id="sf-pref-follow">播放时跟随当前字幕</label>
+          <button class="btn" type="button" id="sf-pref-keys">查看快捷键</button>
+        </div>
+      </section>
       <section class="st-panel" id="st-panel-storage" role="tabpanel" data-stp="storage" hidden>
         <header class="sf-settings-heading stg-settings-heading">
           <div><h2 id="stg-settings-title">存储空间</h2></div>
         </header>
       </section>
       <div class="st-panel" id="st-panel-follows" role="tabpanel" data-stp="follows" hidden>
-        <div class="sf-settings-heading"><h2>关注的主播</h2><p>管理主页展示的 YouTube 频道更新名单。</p></div>
+        <div class="sf-settings-heading"><h2>主页与主播</h2><p>管理主页展示的 YouTube 频道更新名单。</p></div>
+        <div class="st-card"><label class="setting-row"><input id="sf-home-updates" type="checkbox" checked>在支持主播卡片的主页显示最近更新</label><p class="gl-hint">关闭后保留关注名单，主页不再自动刷新主播动态。</p></div>
         <section class="st-card" id="sf-youtube-follows" aria-labelledby="sf-youtube-follows-title">
           <div class="st-card-title"><span id="sf-youtube-follows-title">关注的主播</span> <span class="st-card-note">一格一个频道</span></div>
           <div class="hotword-list" id="sf-youtube-follows-list"></div>
@@ -2024,7 +2041,8 @@
         </section>
       </div>
       <div class="st-panel" id="st-panel-update" role="tabpanel" data-stp="update" hidden>
-        <div class="sf-settings-heading"><h2>软件更新</h2></div>
+        <div class="sf-settings-heading"><h2>关于与更新</h2></div>
+        <details class="sf-settings-details"><summary>运行信息</summary><p class="gl-hint" id="sf-system-info"></p></details>
         <div class="st-card">
           <div class="sf-settings-line">
             <div><b>当前版本</b><p id="st-update-version"></p></div>
@@ -2148,11 +2166,17 @@
         </div><!-- /st-subview asr -->
       </div>
 
-      <div class="st-panel" id="st-panel-perf" role="tabpanel" data-stp="perf" hidden><div class="sf-settings-heading"><span class="sf-settings-scope">本机硬件</span><h2 id="sf-settings-heading-perf">性能与调度</h2><p>查看当前的语音识别加速方式。</p></div>
+      <div class="st-panel" id="st-panel-perf" role="tabpanel" data-stp="perf" hidden><div class="sf-settings-heading"><span class="sf-settings-scope">本机硬件</span><h2 id="sf-settings-heading-perf">硬件与运行环境</h2><p>设置可用的识别后端，NPU 按硬件自动显示。</p></div>
         <div class="st-card sf-accel-card" id="sf-accel-card">
           <div class="st-card-title" data-ico="activity">加速方式</div>
           <p class="gl-hint">决定语音识别里显示哪些模型。CUDA 需要 NVIDIA 显卡；Vulkan 适用于 AMD / Intel / NVIDIA。不提供 CPU 推理。</p>
           <div class="sf-accel-chips" id="st-accel-chips"><span class="spin"></span>检测中…</div>
+          <div class="sf-accel-actions" id="sf-accelerators">
+            <label><input type="checkbox" disabled id="sf-use-cuda"> CUDA</label>
+            <label><input type="checkbox" disabled id="sf-use-vulkan"> Vulkan</label>
+            <button type="button" id="sf-apply-accel" class="btn btn-accent" disabled>应用加速方式</button>
+            <span id="sf-accel-result" role="status"></span>
+          </div>
           <div class="sf-accel-actions">
             <button type="button" class="btn" id="st-accel-open" data-ico="refresh">重新进入欢迎界面</button>
             <span class="st-help" id="st-accel-note"></span>
@@ -2304,7 +2328,7 @@
       </div>
       <!-- LLM 真实配置在下面独立翻译分类中，保存链路与旧UI共用。 -->
       <!-- 翻译常驻表单成为独立分类，保留原子视图与控件 ID。 -->
-      <div class="st-panel" id="st-panel-translate" role="tabpanel" data-stp="translate" hidden><div class="sf-settings-heading"><span class="sf-settings-scope">全局方案</span><h2 id="sf-settings-heading-translate">大模型方案</h2></div>
+      <div class="st-panel" id="st-panel-translate" role="tabpanel" data-stp="translate" hidden><div class="sf-settings-heading"><span class="sf-settings-scope">全局方案</span><h2 id="sf-settings-heading-translate">大模型与翻译</h2></div>
       <div class="st-subview" data-stsub="llm" hidden>
         <div class="st-subhead">
           <div>
@@ -2439,7 +2463,7 @@
 
         <div class="st-card" hidden>
           <div class="st-card-title">模型、术语与提示词 <span class="st-card-note">点上面任意方案的「设置」展开</span></div>
-          <p class="gl-hint" id="st-scheme-hint">点击方案卡片或右侧「设置」，在卡片下方编辑凭证、模型、分批参数、术语表和提示词。</p>
+          <p class="gl-hint" id="st-scheme-hint">点击方案卡片可编辑模型、参数、术语表和提示词。</p>
         </div>
       </div>
       </div>
@@ -2448,7 +2472,7 @@
         <div class="sf-settings-heading">
           <span class="sf-settings-scope">全局方案</span>
           <h2>字幕方案</h2>
-          <p>一起保存中英字幕样式和特效，在稿件的编辑器设置中套用。</p>
+          <p>保存后，在编辑器的「样式」页选择方案。</p>
         </div>
         <div class="st-subhead">
           <div class="st-subtitle-strong st-scheme-title">方案列表</div>
@@ -2535,7 +2559,7 @@
         </form>
       </div>
 
-      <div class="st-panel" id="st-panel-enhance" role="tabpanel" data-stp="enhance" hidden><div class="sf-settings-heading"><span class="sf-settings-scope">全局默认</span><h2 id="sf-settings-heading-enhance">识别与校对</h2><p class="sf-settings-save-note">热词列表与强度自动保存。</p></div>
+      <div class="st-panel" id="st-panel-enhance" role="tabpanel" data-stp="enhance" hidden><div class="sf-settings-heading"><span class="sf-settings-scope">全局默认</span><h2 id="sf-settings-heading-enhance">识别默认参数</h2><p class="sf-settings-save-note">热词列表与强度自动保存。</p></div>
         <div class="st-card">
           <div class="st-card-title">热词 <span class="st-card-note">一格一个词条</span></div>
           <div id="ah-terms-list" class="hotword-list"></div>
@@ -2642,6 +2666,7 @@
             </div>
             <label class="switch sf-rim-toggle"><input type="checkbox" id="sf-rim-enabled" checked><span class="switch-slider"></span><span class="sf-rim-toggle-label">启用</span></label>
           </div>
+          <details class="sf-settings-details"><summary>高级外观 · 调整描边曲线</summary>
           <div class="sf-rim-panel">
             <div class="sf-rim-chart-wrap">
               <svg class="sf-rim-chart" id="sf-rim-chart" viewBox="0 0 520 170" role="img" aria-label="背景饱和度到框线饱和度与亮度的映射曲线">
@@ -2680,12 +2705,13 @@
             <label class="sf-rim-control"><span>饱和曲线弯曲</span><input type="range" id="sf-rim-power" min="1.00" max="2.20" step="0.01" value="1.50"><output id="sf-rim-power-value" for="sf-rim-power">1.50</output></label>
           </div>
           <p class="gl-hint sf-rim-note">kSat = 1.10 − (1.10 − 高饱和饱和倍率)·S^弯曲；kBri = 1.40 + 提亮·S^1.2 + 0.10·(1−V)。仅 Material You 生效，设置随浏览器保存。浅色表面使用更深色场、白高光按 0.45 压缩；曲线显示映射值。色场由 Material 强调色与容器色生成，自定义图片/流光不参与取色。</p>
+          </details>
         </div>
       </div>
-      <!-- 旧的全局动作栏已移除；仅保留隐藏的兼容节点，避免旧路由/探针找不到 #st-test / #st-cancel。 -->
+      <!-- 旧版连接测试兼容入口。 -->
       <div class="sf-settings-legacy-actions" hidden>
         <button type="button" class="btn" id="st-test" hidden>测试连接</button>
-        <button type="button" class="btn" id="st-cancel">返回</button>
+
       </div>
     </div>
   </div>

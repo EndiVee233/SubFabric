@@ -1189,7 +1189,7 @@ export function initProjects(ctx) {
 
   function promptRelink(m) {
     panel.showConfirm('没有可用的视频播放源',
-      `项目「${m.name}」没有本地视频，也没有可用的在线播放源。\n请导入视频，或在右侧「设置 → 导入与音频 → 在线播放源」中输入链接。\n\n字幕和波形不受影响。`,
+      `项目「${m.name}」没有本地视频，也没有可用的在线播放源。\n请导入视频，或在右侧「媒体 → 导入与音频 → 在线播放源」中输入链接。\n\n字幕和波形不受影响。`,
       '导入视频', '暂不', () => pickVideoForProject());
   }
   async function bindVideoFile(file) {
@@ -2540,16 +2540,8 @@ export function initProjects(ctx) {
     loadFetchSettings();
     loadConfidenceSettings();
     loadHotwords();
-    /* ⚠ initPerfPanel / initDualRatio 必须**无条件**调用。
-     *   2026-10-11 无头浏览器实测发现：这两个以前只写在下面 catch 分支里
-     *   （翻译配置读失败时才跑），于是**正常启动时从不执行** ——
-     *   「性能测试」面板的按钮全没接线（点了没反应）、#perf-applied 永远停在"读取中…"、
-     *   双引擎分工下拉 change 也不发请求。
-     *   它们只依赖 DOM id（且各自有 dataset.bound 幂等保护），
-     *   与下面那次 /api/translate/config 无关，所以提到 try 之前无条件跑。 */
-    initPerfPanel();        // 性能测试页（独立于模型列表，自己管自己的状态）
-    // 停用：双引擎分工下拉
-    // initDualRatio();
+    // 旧双引擎测试接口已停用，不为隐藏页发出请求。
+    if ($('#perf-tab-dual')?.hidden === false) initPerfPanel();
     initAsrParams();        // 模型参数面板（事件委托，下载轮询重渲染不失效）
     const msgEl = $('#st-msg');
     msgEl.textContent = '';
@@ -4998,6 +4990,7 @@ async function renderAsrModels(providedStatus = null) {
   async function saveNamedScheme() {
     if (schemeSaving) return;
     const payload = schemeForm(), message = $('#st-drawer-msg');
+    if (!payload.name || !payload.provider) schemeEls.drawer.querySelector('.sf-config-strip button')?.click();
     if (!payload.name) {
       const nameInput = $('#st-scheme-name');
       nameInput.classList.add('is-invalid');
@@ -6795,9 +6788,12 @@ async function renderAsrModels(providedStatus = null) {
           video.pause();
           if (state.project) saveNow();
         }
-        const label = settingsReturnRoute === '#/new' ? '返回新建项目'
+        const label = settingsReturnRoute === '#/new' ? '返回新建稿件'
           : settingsReturnRoute.startsWith('#/details/') ? '返回详细信息'
-          : settingsReturnRoute.startsWith('#/project/') || settingsReturnRoute === '#/editor' ? '返回编辑器' : '返回项目';
+          : settingsReturnRoute.startsWith('#/project/') || settingsReturnRoute === '#/editor' ? '返回编辑器'
+          : settingsReturnRoute === '#/dashboard' ? '返回主页'
+          : settingsReturnRoute === '#/batch' ? '返回批量初稿'
+          : settingsReturnRoute === '#/collaboration' ? '返回协作' : '返回稿件库';
         $('#st-cancel').textContent = label;
         loadSettings();
         focusPage(stView);
@@ -6867,7 +6863,7 @@ async function renderAsrModels(providedStatus = null) {
      · 首次打开（localStorage 没有 sf-welcome-v1）先显示，App inert。
      · CUDA / Vulkan 两个勾选；NPU 不在欢迎页出现，设置里按硬件显示。
      · 至少勾一个才能进入；不提供 CPU 推理。
-     · 设置 → 性能与调度 → 「重新进入欢迎界面」可再次打开。
+     · 设置 → 硬件与运行环境 → 「重新进入欢迎界面」可再次打开。
      ═══════════════════════════════════════════════════════════════ */
   const welcomeView = $('#welcome-view');
   const desktopWelcome = studioUI && /Windows NT.*Electron\//.test(navigator.userAgent);
@@ -6932,7 +6928,7 @@ async function renderAsrModels(providedStatus = null) {
     const foot = $('#welcome-foot');
     if (foot) foot.textContent = preparing
       ? '可按需下载，也可先进入工作台，稍后在设置中完成准备。'
-      : 'CPU 推理不受支持 · 至少选择一种 GPU 后端；更多硬件信息在「设置 → 性能与调度」';
+      : 'CPU 推理不受支持 · 至少选择一种 GPU 后端；更多硬件信息在「设置 → 硬件与运行环境」';
     if (!preparing) {
       clearTimeout(welcomePrepTimer);
       welcomePrepGeneration++;
@@ -7289,6 +7285,10 @@ async function renderAsrModels(providedStatus = null) {
         localStorage.setItem(WELCOME_KEY, JSON.stringify({ done: true, cuda: sel.cuda, vulkan: sel.vulkan, at: Date.now() }));
         localStorage.setItem('sf-welcome-synced', '1');
       } catch { /* 隐私模式/禁用存储：服务端已保存，本次照常进入 */ }
+      if (applyAccel) {
+        delete applyAccel.dataset.pending;
+        $('#sf-accel-result').textContent = '';
+      }
       welcomeHide();
       genAsr = null;
       latestAsrStatus = null;
@@ -7311,6 +7311,47 @@ async function renderAsrModels(providedStatus = null) {
   }
 
   /** 设置页的「加速方式」卡：显示当前勾选 / 硬件，并提供回到欢迎界面的入口。 */
+  const applyAccel = $('#sf-apply-accel');
+  if (applyAccel) {
+    const cuda = $('#sf-use-cuda'), vulkan = $('#sf-use-vulkan'), result = $('#sf-accel-result');
+    const selection = () => ({ cuda: !cuda.disabled && cuda.checked, vulkan: !vulkan.disabled && vulkan.checked });
+    for (const input of [cuda, vulkan]) input.addEventListener('change', () => {
+      const next = selection();
+      applyAccel.dataset.pending = '1';
+      applyAccel.disabled = !next.cuda && !next.vulkan;
+      result.textContent = applyAccel.disabled ? '至少选择一种可用的加速方式' : '未应用';
+    });
+    applyAccel.addEventListener('click', async () => {
+      const next = selection();
+      if (applyAccel.dataset.saving || !next.cuda && !next.vulkan) return;
+      const disabled = [cuda.disabled, vulkan.disabled];
+      applyAccel.dataset.saving = '1';
+      applyAccel.disabled = cuda.disabled = vulkan.disabled = true;
+      result.textContent = '保存中…';
+      try {
+        const response = await fetch('/api/asr/backends', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(next), signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok) throw new Error((await response.json()).error || '无法应用加速方式');
+        try {
+          localStorage.setItem(WELCOME_KEY, JSON.stringify({ done:true, ...next, at:Date.now() }));
+          localStorage.setItem('sf-welcome-synced', '1');
+        } catch { /* 后端已保存 */ }
+        delete applyAccel.dataset.pending;
+        genAsr = latestAsrStatus = null;
+        result.textContent = '已保存';
+      } catch (error) {
+        result.textContent = '保存失败 ' + error.message;
+        return;
+      } finally {
+        delete applyAccel.dataset.saving;
+        [cuda.disabled, vulkan.disabled] = disabled;
+        applyAccel.disabled = false;
+      }
+      renderAsrModels();
+    });
+  }
   function renderAccelCard(d) {
     const box = $('#st-accel-chips');
     if (!box) return;
@@ -7326,6 +7367,16 @@ async function renderAsrModels(providedStatus = null) {
     const chip = (label, on, detail, warn) => `<span class="sf-accel-chip ${warn ? 'warn' : on ? 'on' : 'off'}"><b>${esc(label)}</b>${detail ? ' · ' + esc(detail) : ''}</span>`;
     const cudaHw = !!(hw.cuda && hw.cuda.available);
     const vkHw = !!(hw.vulkan && hw.vulkan.available);
+    const cuda = $('#sf-use-cuda'), vulkan = $('#sf-use-vulkan'), apply = $('#sf-apply-accel');
+    if (apply && !apply.dataset.saving) {
+      cuda.disabled = !cudaHw;
+      vulkan.disabled = !vkHw;
+      if (!apply.dataset.pending) {
+        cuda.checked = cudaHw && !!b?.cuda;
+        vulkan.checked = vkHw && !!b?.vulkan;
+      }
+      apply.disabled = !(cudaHw && cuda.checked || vkHw && vulkan.checked);
+    }
     const npuHw = !!(hw.npu && hw.npu.available);
     chips.push(chip('CUDA', !!(b && b.cuda) && cudaHw,
       b && b.cuda && !cudaHw ? '已勾选，未检测到 N 卡' : (cudaHw ? (hw.cuda.device || '可用') : '未检测到'),

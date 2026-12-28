@@ -7250,7 +7250,7 @@ function initDesktopActions() {
       if (active) title.textContent = button.textContent;
     }
   }
-  for (const [key, label] of [['style','样式'], ['review','校对'], ['prefs','设置']]) {
+  for (const [key, label] of [['style','样式'], ['review','校对'], ['prefs','媒体']]) {
     const open = () => { panel.showTab('settings'); select(key); };
     const button = key === 'prefs' ? settings : makeButton(label, 'ptab', open);
     if (key !== 'prefs') settings.before(button);
@@ -7299,6 +7299,76 @@ function initDesktopActions() {
   advanced.after(byId('word-convert-group'));
   byId('sf-editor-export').hidden = true;
   for (const el of list.children) if (!el.dataset.section) el.dataset.section = 'prefs';
+  settings.textContent = t('媒体');
+  settings.title = t('视频、字幕与音频源');
+  const timelineGroup = byId('sf-editor-timeline');
+  const prefs = byId('sf-pref-timeline');
+  for (const id of ['set-pan','set-zoom']) prefs.append(byId(id).closest('.setting-row'));
+  prefs.append(timelineGroup.querySelector('.set-group-note'));
+  const follow = byId('sf-pref-follow');
+  follow.checked = cbFollowToolbar.checked;
+  cbFollowToolbar.addEventListener('change', () => { follow.checked = cbFollowToolbar.checked; });
+  follow.addEventListener('change', () => {
+    cbFollowToolbar.checked = follow.checked;
+    cbFollowToolbar.dispatchEvent(new Event('change', { bubbles:true }));
+  });
+  const display = document.createElement('div');
+  display.className = 'sf-editor-view-pop';
+  display.setAttribute('popover','auto');
+  document.body.append(display);
+  const roleGroup = byId('sf-editor-roles');
+  display.append(timelineGroup, roleGroup);
+  const showView = makeButton('视图', 'btn', () => {
+    if (display.matches(':popover-open')) { display.hidePopover(); return; }
+    display.showPopover();
+    const r = showView.getBoundingClientRect();
+    display.style.left = Math.max(8, r.right - display.offsetWidth) + 'px';
+    display.style.top = Math.max(8, Math.min(r.bottom + 4, innerHeight - display.offsetHeight - 8)) + 'px';
+  });
+  showView.title = t('时间轴高度、多行轨道与角色标注');
+  btnExport.before(showView);
+  const clear = byId('set-clear-roles');
+  const roleMore = () => makeButton('角色操作 ▾', 'btn btn-mini', event => {
+    const r = event.currentTarget.getBoundingClientRect();
+    showOpMenu(r.left, r.bottom, [
+      { label:t('角色标注设置'), run:() => showView.click() },
+      { label:t('清空所有角色标注…'), disabled:clear.disabled, run:() => clear.click() },
+    ],event.currentTarget);
+  });
+  byId('tab-roles').querySelector('.tab-head').append(roleMore());
+  byId('split-pane-head').append(roleMore());
+  clear.closest('.setting-row').hidden = true;
+  display.addEventListener('change', event => {
+    if (event.target === setRole) display.hidePopover();
+  }, true);
+  const oldNote = list.querySelector(':scope > .setting-note:not([data-section="style"])');
+  if (oldNote) oldNote.hidden = true;
+  const options = makeButton('编辑器偏好…', 'btn btn-mini', () => {
+    display.hidePopover();
+    byId('sf-settings-tab-prefs').click();
+    location.hash = '#/settings';
+  });
+  display.append(options);
+  window.addEventListener('hashchange', () => { display.hidePopover(); closeOpMenu(); });
+
+  // 两套编辑器共用放弃确认。切换设置分类仅隐藏面板，保留会话内表单。
+  for (const [area, form, cancel] of [
+    ['translate','st-scheme-drawer','#st-scheme-close,#st-drawer-cancel'],
+    ['effects','st-effect-form','#st-effect-cancel'],
+  ]) {
+    const editor = byId(form);
+    const host = byId('st-panel-' + area);
+    host.addEventListener('click', event => {
+      const target = event.target.closest(cancel);
+      if (!target || !editor.dataset.changed || editor.hidden || editor.inert) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      panel.showConfirm('放弃未保存的修改？', '当前方案的修改将丢失。', '放弃修改', '继续编辑', () => {
+        delete editor.dataset.changed;
+        target.click();
+      });
+    },true);
+  }
   select('prefs');
 
   // 复用原按钮的禁用状态和处理器，不复制导出逻辑。

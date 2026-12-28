@@ -171,6 +171,8 @@ try {
       await b.waitFor('document.querySelector("#st-scheme-test-status").textContent.includes("连接成功")');
       await collect('scheme-form', '#st-scheme-drawer', true);
       await b.eval('document.querySelector("#st-drawer-cancel").click()');
+      await b.waitFor('!document.querySelector("#confirm-overlay").hidden');
+      await b.eval('document.querySelector("#confirm-yes").click()');
       await b.eval('document.querySelector("#sf-settings-tab-models").click()');
       await b.waitFor('document.querySelectorAll("#st-models > .sf-prerequisite").length >= 3');
       await b.eval('document.querySelector(\'[data-asr-family="前置"]\').click()');
@@ -385,6 +387,8 @@ try {
     assert.ok(layout.aboveFields && layout.cardGutter < 56 && layout.videoWidth >= (width === 1440 ? 530 : 320),
       `subtitle preview sits above full-width settings at ${width}×${height} (${JSON.stringify(layout)})`);
     await collect('subtitle-preview', '.sf-subtitle-sample', true);
+    await b.eval('document.querySelector("#st-effect-form .sf-config-strip button:last-child").click()');
+    await b.waitFor('document.querySelector("#fx-enable").getClientRects().length > 0');
     await b.eval('document.querySelector("#fx-enable").click(); document.querySelector("#st-view").scrollBy(0, 380)');
     await settle();
     const pinned = await b.eval(`(() => {
@@ -417,6 +421,8 @@ try {
     await b.eval('document.querySelector("#st-subtitle-play").click()');
     await b.waitFor('document.querySelector("#st-subtitle-video").currentTime > 1.05');
     await b.eval('document.querySelector("#st-effect-cancel").click()');
+    await b.waitFor('!document.querySelector("#confirm-overlay").hidden');
+    await b.eval('document.querySelector("#confirm-yes").click()');
     assert.ok(await b.eval('document.querySelector("#st-subtitle-video").paused'), 'closing the form pauses the sample');
   }
   report.subtitlePreview = 'top placement, frozen frame, playback, sticky scrolling, and effect heading layering passed at both window sizes';
