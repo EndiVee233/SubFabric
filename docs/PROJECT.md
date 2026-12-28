@@ -95,7 +95,7 @@
 | `editor/js/effect-schemes.js`、`editor/js/subtitle-scheme-preview.js`、`editor/js/postprocess.js` | 桌面字幕方案管理与选择、示例视频的 libass 预览、稿件快照归一化、ASS 后处理与累计高亮展示片回读 |
 | `editor/collab-session.js` | 联机编辑会话核心，维护条目映射、版本、租约、回执和每位成员的撤销历史。持久化由主机项目服务提供。 |
 | `editor/collab-loopback.js`、`editor/collab-discovery.js`、`editor/collab.html` | 独立协作 HTTP/SSE、局域网发现、加入审批、成员区段、在线和本地媒体共享与校对页。 |
-| `editor/*.js`（顶层） | 后端 CJS 辅助模块：`cast.js`、`llm-text.js`、`reseg.js`、`k-line.js`、`fonts.js`、`secret-store.js`、`asr-chunks.js`（长音频分片、跨片去重和初稿语义队列）、`audio-slice.js`、`bcut-asr.js`、`capcut-asr.js`、`faster-whisper.js`（Whisper large-v2 参数/JSON 适配与 MDX 重试）、`glossary-repair.js`（术语表拼写修复，所有 ASR 共用）、`hardsub.js`（视频导出，见 §11）、`ffmpeg-tool.js`（ffmpeg 定位与自动下载）、
+| `editor/*.js`（顶层） | 后端 CJS 辅助模块：`cast.js`、`llm-text.js`、`reseg.js`、`k-line.js`、`fonts.js`、`secret-store.js`、`asr-chunks.js`（长音频分片、跨片去重和初稿语义队列）、`audio-slice.js`、`bcut-asr.js`、`capcut-asr.js`、`faster-whisper.js`（Whisper large-v2 参数/JSON 适配与 MDX 重试）、`crispasr.js`（CrispASR `-ojf` 逐词解析与 Parakeet 粘连词还原）、`glossary-repair.js`（术语表拼写修复，所有 ASR 共用）、`hardsub.js`（视频导出，见 §11）、`ffmpeg-tool.js`（ffmpeg 定位与自动下载）、
 `asr-params.js`（Faster-Whisper / CrispASR 的参数 schema；Parakeet CUDA / whisper.cpp / VibeVoice 的旧 schema 保留但模型已停用），以及 fork 并入的 `align.js`、`asr-service.js`、`ass-group.js`、`danmaku.js`、`hotwords.js`、`mt-local.js`、`project-pack.js`、`realign-batch.js`（全片重校对的批量分段）、`reflect.js`、`region.js`、`region-merge.js`、`repair-words.js`、`srt-ass.js`（SRT→逐词 ASS 的纯逻辑）、`speech-gap.js` |
 | `editor/scripts/` | `fetch-vendor.js`（拉 libass）、`7z.exe`（7-Zip standalone，解 Faster-Whisper-XXL 的 .7z 运行时）与 `7z-README.txt`；`sea-launcher.cjs`、`tray.ps1`、图标生成脚本保留为旧 SEA/托盘链路，不进入 Electron payload |
 | `asr/` | Python 侧能力：`asr.py`、`asr_dual.py`、`asr_npu.py`、`asr_perf.py`、`vibevoice.py`、`diarize.py`、`qwen_asr.py`、`qwen_align.py`、`whisperx_asr.py`（WhisperX 转写/逐词对齐及运行时探针）、`whisper_npu.py`（OpenVINO Whisper NPU 转写与运行时探针）、`multitalker.py`、`mt_nllb.py`、`confidence.py`、`common.py`（分句/能量计算及 worker 父进程看护共用）；`asr/faster-whisper-xxl/`、`asr/runtime-whisperx/`、`asr/runtime-whisper-npu/` 为按需安装的运行时（不入库），`asr/settings.json` 为含密文本机设置（不入库） |
@@ -112,9 +112,7 @@
 
 ## 3. 后端与数据流
 
-
-
-
+- **CrispASR（Parakeet）词粘连修复（2026-12-27，已完成且已验证：单测 + 真实 Parakeet Vulkan 音频）**：Parakeet TDT 0.6B v2 的 1024-token SentencePiece 词表对数字（0–9）与部分词头（`es` / `vers` / `Z` 等）无带前导空格版本，识别时会吐出独立纯空格 token `" "` 再接后续子词；CrispASR 0.8.42 在构造 `-ojf` 的 `seg.words[]` 时忽略该独立空格 token，导致前后词粘连（如 `toescape`、`inescaping`、`A1v1`、`bro?100%`、`by800%.`、`switchingversions`、`Mapek,Zam,`），长音频流式模式下 `seg.text` 也由 `seg.words[]` 拼出且 `seg.tokens[]` 在分块交界含重复与溢出残片。新增零依赖 CJS 模块 `editor/crispasr.js` 接入 `runCrispAsr`：以已完成流式去重的 `seg.words[]` 为词序基线，在各词时间窗内匹配去重后的 `seg.tokens[]` 连续子序列，仅当拼接文本与词面逐字全等且内部含空白边界时，按原生 token 毫秒时间戳拆回多词；缺 `seg.tokens[]` 时用 `seg.text` 对齐兜底，缺 `seg.words[]` 时退回纯 token 聚词，并防护控制 token、残缺 UTF-8 与无空格 CJK。验证：`tests/crispasr-words-test.mjs` 9/9 及 6 组定向 JS 回归、ESLint（0 error）通过；真实 Parakeet Vulkan 两条完整音频（约 23 分钟）实测全部粘连拆清、总字符 100% 守恒且零重复/零残片，Whisper CrispASR 实测词序逐词一致；未运行全量回归、Python 测试或安装包构建。
 
 - 字幕位置面板使用现有播放器和同源静态模块。拖动仅替换临时预览轨，批量预览只处理当前画面附近的字幕，应用时校验原文快照和事件并修改相关切片的 Text，沿用原稿保存与导出链路。
 

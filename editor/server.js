@@ -25,6 +25,7 @@ const capcutAsr = require('./capcut-asr.js'); // 剪映(CapCut)云端识别: 同
 const asrChunks = require('./asr-chunks.js'); // 长音频分片: 静音优先切片 + 时间戳偏移合并 + 片间节流
 const audioSlice = require('./audio-slice.js'); // 静音检测与切片(真 ffmpeg; 与离线探针共用同一份实现)
 const fasterWhisper = require('./faster-whisper.js'); // Faster-Whisper-XXL(Whisper large-v2) 参数与 JSON 适配(纯逻辑)
+const crispAsr = require('./crispasr.js'); // CrispASR(Parakeet/Whisper/Qwen3) -ojf token 聚词与防粘连(纯逻辑)
 const glossaryRepair = require('./glossary-repair.js'); // 术语表拼写修复(所有 ASR 引擎共用, 纯逻辑)
 const realignWordsMod = require('./realign-words.js'); // 逐词重校对的纯逻辑(有单测)
 const srtAssMod = require('./srt-ass.js');   // SRT → 逐词 ASS 的纯逻辑(有单测)
@@ -4792,7 +4793,8 @@ function crispOptionsFor(model, mdir, extra) {
 }
 
 /** CrispASR 引擎（ggml；Parakeet 走 Vulkan，机器没驱动就退 CPU）: 跑 crispasr.exe。
- *  词级时间戳取 -ojf 的 words[].offsets（毫秒，实测 v0.8.42 与 t0/t1 厘秒一致）；
+ *  词级时间戳由 crispasr.js 解析：以流式已去重的 seg.words[] 为基线，用 -ojf 的 tokens[] 空白边界拆分
+ *  Parakeet 孤立空格 token 导致的粘连词（如 toescape / A1v1 / by800%. / bro?100%），并保留原生毫秒时间；
  *  与 runWhisperCpp 同构: 词数组 → 按句末标点/停顿>0.8s/行长 分句 → {segments:[{start,end,text,words}]}。
  *  ⚠ 必须显式传 -l en: 不传它会去下载 LID 语言检测小模型（本机实测下载失败还白等 9 秒）。
  *  ⚠ Vulkan 版**不自动回落 CPU**（上游设计），所以这里自己兜底: GPU 起不来/显存不足 → --no-gpu 重试一次。 */
@@ -4849,19 +4851,8 @@ function runCrispAsr(modelGguf, wav, onProgress, opts) {
         const hint = lastErrLine ? '：' + lastErrLine.slice(0, 200) : (rawHead ? '：输出异常 ' + rawHead.replace(/\s+/g, ' ').slice(0, 200) : '');
         return reject(new Error('crispasr 识别失败（退出码 ' + code + '，运行 ' + mins + ' 分钟' + (noGpu ? '，CPU 模式' : '') + '）' + hint));
       }
-      // 原生词数组: offsets 是毫秒（主）, t0/t1 是厘秒（退化兜底）。
-      const nativeWords = [];
-      for (const seg of (data.transcription || [])) {
-        for (const w of (seg.words || [])) {
-          const text = String(w.text || '').trim();
-          if (!text) continue;
-          const off = w.offsets || {};
-          const st = (off.from != null ? Number(off.from) : Number(w.t0 || 0) * 10) / 1000;
-          let en = (off.to != null ? Number(off.to) : Number(w.t1 || 0) * 10) / 1000;
-          if (!(en > st)) en = st + 0.2;
-          nativeWords.push({ word: text, start: st, end: en });
-        }
-      }
+      // 原生词数组: 以 seg.words[] 为基线并用 -ojf 的 tokens[] 空白边界还原 Parakeet 粘连词。
+      const nativeWords = crispAsr.extractWords(data);
       let words = nativeWords;
       if (o.postAlign) {
         try {

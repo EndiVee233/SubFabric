@@ -106,8 +106,8 @@ export default [
       'editor/hdr-export.js',
       // ffmpeg/ffprobe 定位与按需自动下载
       'editor/ffmpeg-tool.js',
-      // Whisper large-v2（Faster-Whisper-XXL）参数/JSON 适配 + 术语表拼写修复
-      'editor/faster-whisper.js', 'editor/glossary-repair.js',
+      // Whisper large-v2（Faster-Whisper-XXL）参数/JSON 适配 + CrispASR token 聚词 + 术语表拼写修复
+      'editor/faster-whisper.js', 'editor/crispasr.js', 'editor/glossary-repair.js',
       // 识别模型参数 schema / 默认值 / 范围校验（Whisper 等）
       'editor/asr-params.js',
       // SRT → 逐词 ASS 的纯逻辑（Node require；测试也直接 require 同一份）
