@@ -76,15 +76,6 @@ const template = /* HTML */ `<style>
     * {
       box-sizing: border-box;
     }
-    :host(:not([data-uwp])) {
-      color-scheme: dark;
-      --bg: #101214;
-      --panel: #191c20;
-      --line: #303338;
-      --dim: #9da4ad;
-      --mint: #91e5c8;
-      --active: #263e37;
-    }
     .workspace {
       margin: 0;
       background: var(--bg);
@@ -907,7 +898,7 @@ const template = /* HTML */ `<style>
       #output { line-height: 1.3; }
     }
     /* Use the desktop palette inside the shadow root. Monitoring surfaces stay neutral. */
-    :host([data-uwp]) {
+    :host {
       color-scheme: light;
       --panel: var(--surface);
       --dim: var(--muted);
@@ -915,15 +906,13 @@ const template = /* HTML */ `<style>
       --active: color-mix(in srgb, var(--accent) 13%, var(--surface));
       --link: var(--accent-text, var(--text));
     }
-    :host([data-uwp][data-dark]) { color-scheme: dark; --link: color-mix(in srgb, var(--accent) 55%, white); }
-    :host([data-uwp]) {
+    :host([data-dark]) { color-scheme: dark; --link: var(--accent-text, color-mix(in srgb, var(--accent) 55%, white)); }
+    :host {
       & .workspace { color: var(--text); font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
       & :is(header, footer) { background: var(--surface); }
       & header strong { border-color: var(--line); }
       & :is(h2, h3, header strong, header b) { font-weight: 500; }
       & :is(article, aside, #presetList) { scrollbar-color: var(--line) transparent; }
-      & :is(button, select, dialog, .choice, header img, .seg, #graph, #directory, #biliNote,
-          #strip, #stage, #scope, #statusBox, .tag, input[type=number]) { border-radius: 2px; }
       & :is(button:not(.flat,.primary), select) {
         background: var(--surface-2);
         border-color: var(--line);
@@ -957,7 +946,7 @@ const template = /* HTML */ `<style>
       & .choice:hover { border-color: var(--outline); }
       & .choice:has(:checked) { border-color: var(--accent); background: var(--active); }
       & #right { color: color-mix(in srgb, var(--accent) 40%, white); }
-      & #scope { --dim: #c8cdd2; --mint: #91e5c8; }
+      & #scope { --dim: #c8cdd2; --mint: color-mix(in srgb, var(--accent) 40%, white); }
       & :is(#encoding, #library, #presetForm) {
         background: var(--surface);
         border-color: var(--outline);
@@ -972,6 +961,24 @@ const template = /* HTML */ `<style>
         font-weight: 500;
       }
       & :is(.primary, #presetForm #confirmPreset):enabled:hover { box-shadow: inset 0 0 0 2px var(--outline); }
+    }
+    :host(:not([data-uwp])) {
+      --active: var(--accent-soft);
+      & :is(.seg button.on, .flat.on, #external.on, #preset, #presetList [aria-pressed=true], #actions #saveAs, #biliNote) {
+        color: var(--on-container, var(--text));
+        box-shadow: none;
+      }
+      & #tabs button.selected { color: var(--link); }
+      & .toggle { background: var(--outline); }
+      & .toggle::before { background: var(--surface); }
+      & .toggle:checked::before { background: var(--on-accent); }
+      & .choice:has(:checked) small { color: var(--on-container, var(--text)); }
+      & .choice:has(:checked) svg { color: var(--on-container, var(--text)); }
+      & :is(.primary, #presetForm #confirmPreset):enabled:hover { filter: brightness(1.08); box-shadow: none; }
+    }
+    :host([data-uwp]) {
+      & :is(button, select, dialog, .choice, header img, .seg, #graph, #directory, #biliNote,
+          #strip, #stage, #scope, #statusBox, .tag, input[type=number]) { border-radius: 2px; }
       & input.toggle {
         background: transparent;
         border: 2px solid var(--outline);
@@ -1597,9 +1604,9 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
       Y = (n) => h - 22 - ((h - 32) * n) / o.peak;
     scale = [X(0), X(1), Y(0), Y(o.peak)];
     c.font = '11px Consolas';
-    const theme = shell.hasAttribute('data-uwp') ? window.getComputedStyle(shell) : null;
-    const ink = (key, fallback) => theme?.getPropertyValue(key).trim() || fallback;
-    const accent = theme ? window.getComputedStyle($('readout')).color : '#91e5c8';
+    const theme = window.getComputedStyle(shell);
+    const ink = (key, fallback) => theme.getPropertyValue(key).trim() || fallback;
+    const accent = window.getComputedStyle($('readout')).color;
     c.fillStyle = ink('--muted', '#8d959d');
     c.lineWidth = 1;
     for (let i = 0; i <= 4; i++) {
@@ -1907,6 +1914,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     syncTheme();
     chart();
   });
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
   themeObserver.observe(document.body, {
     attributes: true, attributeFilter: ['data-design', 'data-theme', 'style'],
   });

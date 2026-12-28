@@ -97,3 +97,7 @@ dataset.design = 'material';
 applyHdrTheme();
 assert.ok(!attrs.has('data-uwp'));
 assert.ok(hdrStudio.includes('themeObserver.disconnect()'));
+
+assert.ok(hdrStudio.includes('themeObserver.observe(document.documentElement'), 'root palette changes redraw the HDR chart');
+assert.ok(hdrStudio.includes("window.getComputedStyle($('readout')).color"), 'curve uses the current theme foreground');
+assert.doesNotMatch(hdrStudio, /--mint:\s*#91e5c8/i, 'HDR accent follows the active pack');
