@@ -9157,6 +9157,9 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
   grid-column:1 / -1; justify-content:center;
 }
 #tab-settings .settings-list { gap:10px; }
+#st-view .st-label { flex:none; min-width:112px; }
+#st-view .st-row .gl-hint { min-width:0; flex:1 1 220px; overflow-wrap:anywhere; }
+#tab-settings #btn-k-style { width:100%; justify-content:center; }
 .sf-studio[data-design=uwp] :is(
   #st-view .sf-config-tools #sf-config-search,
   #st-view .sf-config-strip .btn,

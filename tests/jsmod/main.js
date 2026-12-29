@@ -7347,17 +7347,47 @@ function initDesktopActions() {
   const follow = byId('sf-pref-follow');
   if (follow) {
     follow.checked = cbFollowToolbar.checked;
-    cbFollowToolbar.addEventListener('change', () => { follow.checked = cbFollowToolbar.checked; });
+    const followRow = document.createElement('div');
+    followRow.className = 'setting-row';
+    const followName = document.createElement('span');
+    followName.className = 'setting-name';
+    followName.textContent = t('播放时跟随');
+    followName.title = t('播放时字幕列表自动滚动到当前句');
+    const sw = document.createElement('label');
+    sw.className = 'switch';
+    const slider = document.createElement('span');
+    slider.className = 'switch-slider';
+    const followVal = document.createElement('span');
+    followVal.className = 'setting-val';
+    const syncFollowUi = () => {
+      follow.checked = cbFollowToolbar.checked;
+      followVal.textContent = t(follow.checked ? '开' : '关');
+    };
+    follow.closest('.setting-row')?.remove();
+    sw.append(follow, slider);
+    followRow.append(followName, sw, followVal);
+    syncFollowUi();
+    cbFollowToolbar.addEventListener('change', syncFollowUi);
     follow.addEventListener('change', () => {
       cbFollowToolbar.checked = follow.checked;
       cbFollowToolbar.dispatchEvent(new Event('change', { bubbles: true }));
+      followVal.textContent = t(follow.checked ? '开' : '关');
     });
-    const followRow = follow.closest('.setting-row');
-    if (followRow) timelineGroup.append(followRow);
+    const noteEl = timelineGroup.querySelector('.set-group-note');
+    if (noteEl) timelineGroup.insertBefore(followRow, noteEl);
+    else timelineGroup.append(followRow);
   }
+  const shortcutRow = document.createElement('div');
+  shortcutRow.className = 'setting-row';
+  const shortcutBtn = makeButton('查看快捷键', 'btn btn-mini', () => {
+    document.getElementById('sf-shortcuts')?.click();
+  });
+  shortcutRow.append(shortcutBtn);
+  timelineGroup?.append(shortcutRow);
   // 将导出区保留隐藏（顶部已有「导出字幕 ▾」），其余按工作流紧凑分组排入「设置」页：
-  // 样式 → 校对与处理 → 时间轴与角色（即时反馈） → 导入与音频 → 文本转换
+  // 样式 → 校对与处理 → 时间轴与播放（即时反馈） → 角色 → 导入与音频 → 文本转换
   byId('sf-editor-export').hidden = true;
+  const mediaGroup = byId('set-open-video')?.closest('.set-group');
   const order = [
     picker,
     byId('btn-k-style'),
@@ -7367,15 +7397,12 @@ function initDesktopActions() {
     advanced,
     timelineGroup,
     roleGroup,
+    mediaGroup,
     byId('word-convert-group'),
   ].filter(Boolean);
   for (const el of order) {
     delete el.dataset.section;
     list.append(el);
-  }
-  const mediaGroup = list.querySelector(':scope > .set-group');
-  if (mediaGroup && !order.includes(mediaGroup)) {
-    timelineGroup?.after(mediaGroup);
   }
   const oldNote = list.querySelector(':scope > .setting-note');
   if (oldNote) oldNote.hidden = true;
