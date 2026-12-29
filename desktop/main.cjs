@@ -241,19 +241,21 @@ async function quitApp(code) {
 app.on('before-quit', event => { if (!quitting) { event.preventDefault(); requestQuit('系统退出'); } });
 app.on('window-all-closed', () => { if (!quitting) quitApp(0); });
 
-async function installUpdate(installer, version) {
+async function installUpdate(installer, version, confirmed = false) {
   if (!ready || quitPending || quitting || !window || window.isDestroyed()) throw Error('SubFabric 暂时无法重启。');
   const relative = path.relative(programRoot, installer);
   if (!relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) throw Error('请从安装目录以外的位置运行安装程序。');
   quitPending = true;
   let stopping = false;
   try {
-    const { response } = await dialog.showMessageBox(window, {
-      type: 'question', title: 'SubFabric', message: '安装更新并重启 SubFabric？',
-      detail: '版本 ' + version + '。SubFabric 会先保存稿件并结束后台任务。',
-      buttons: ['取消', '安装并重启'], defaultId: 0, cancelId: 0
-    });
-    if (response !== 1 || quitting) return;
+    if (!confirmed) {
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'question', title: 'SubFabric', message: '安装更新并重启 SubFabric？',
+        detail: '版本 ' + version + '。SubFabric 会先保存稿件并结束后台任务。',
+        buttons: ['取消', '安装并重启'], defaultId: 0, cancelId: 0
+      });
+      if (response !== 1 || quitting) return;
+    }
     await flush(true);
     stopping = true;
     await backend.stop();
@@ -283,9 +285,10 @@ async function installUpdate(installer, version) {
 function registerDesktopRequests() {
   const base = backend.origin + '/api/desktop-update';
   const biliRoute = backend.origin + LOGIN_ROUTE;
-  const routes = new Set([biliRoute, base, ...ACTIONS.map(action => base + '/' + action)]);
+  const openExternalRoute = backend.origin + '/api/desktop-open-external';
+  const routes = new Set([biliRoute, openExternalRoute, base, ...ACTIONS.map(action => base + '/' + action)]);
   const contents = window.webContents;
-  contents.session.webRequest.onBeforeSendHeaders({ urls: [biliRoute, base + '*'] }, (details, callback) => {
+  contents.session.webRequest.onBeforeSendHeaders({ urls: [biliRoute, openExternalRoute, base + '*'] }, (details, callback) => {
     if (!contents.isDestroyed() && details.webContentsId === contents.id && details.frame === contents.mainFrame
       && details.initiatorOrigin === backend.origin && routes.has(details.url)) {
       details.requestHeaders['X-SubFabric-Token'] = backend.token;
@@ -295,6 +298,9 @@ function registerDesktopRequests() {
   biliLogin = createBilibiliLogin({ BrowserWindow, session, backend, parent: window });
   backend.child.on('message', message => {
     if (!quitting && message?.type === 'subfabric-bilibili-login-open') biliLogin.open();
+    if (!quitting && message?.type === 'subfabric-open-external' && externalURL(message.url)) {
+      shell.openExternal(message.url).catch(() => {});
+    }
   });
 }
 
@@ -317,7 +323,7 @@ function startWindowsUpdates() {
     install: installUpdate
   });
   backend.child.on('message', message => {
-    if (message?.type === 'subfabric-update-command') updater.command(message.action);
+    if (message?.type === 'subfabric-update-command') updater.command(message.action, { confirmed: Boolean(message.confirmed) });
   });
   updater.start();
 }

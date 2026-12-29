@@ -1988,10 +1988,6 @@ select.btn option { background: var(--bg-3); color: var(--text-0); }
 /* ── 查找与批量替换 ─────────────────────────── */
 #fr-overlay {
   position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 86;
-  /* 用户要求这个弹窗**不压暗背景**：查找替换经常需要对着后面的字幕核对，
-     遮一层黑会把正在找的行一起压暗。弹层自身仍有实底与边框，可读性不受影响。
-     注意：别再给这里加 background/backdrop-filter，否则会重新出现压暗。 */
-  background: transparent;
   display: flex; align-items: center; justify-content: center;
   padding: 24px;
 }
@@ -3318,9 +3314,8 @@ body::before {
 
 /* ── 8. 弹窗统一：圆角/投影/黑玻璃遮罩/标题与按钮栏节奏 ────────────────────
  * 遮罩**不要模糊**：它盖住的正是字幕列表/时间轴这类"要边看边改"的内容，糊掉就没法对照了。
- * 玻璃感靠更深的半透明黑 + 对话框自身的高光与投影（用户明确要求：黑玻璃、不要模糊）。
- * 查找替换例外：用户要求不压暗背景，所以它不在这组里（见上方 #fr-overlay 的说明）。 */
-#confirm-overlay, #role-new, #pick-overlay, #fix-overlay, #cue-text-overlay {
+ * 玻璃感靠更深的半透明黑 + 对话框自身的高光与投影（用户明确要求：黑玻璃、不要模糊）。 */
+#fr-overlay, #confirm-overlay, #role-new, #pick-overlay, #fix-overlay, #cue-text-overlay, dialog.sf-ap-panel::backdrop {
   background: linear-gradient(180deg, rgba(5, 5, 8, .78), rgba(2, 2, 4, .86));
 }
 .np-box, .st-box, .fr-box, .rn-box, .pick-box, .fix-box, .ctd-box {
@@ -7024,6 +7019,35 @@ body.sf-studio #home-view[data-flight-return] .home-list > .proj-card { animatio
 .sf-studio .sf-folder-dialog.is-closing { animation:sf-dialog-veil-out .12s ease-in both; }
 .sf-studio .sf-folder-dialog.is-closing .sf-folder-box { animation:sf-dialog-box-out .12s ease-in both; }
 
+/* 关注的主播视频操作 / 软件更新确认弹窗：沿用 .sf-folder-dialog 黑玻璃遮罩与三设计语言。 */
+.sf-follow-dialog .sf-folder-box { width: min(460px, 94vw); gap: 12px; }
+.sf-follow-preview {
+  display: flex; gap: 12px; align-items: flex-start;
+  padding: 10px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--surface-2);
+}
+.sf-follow-thumb {
+  flex: none; width: 128px; aspect-ratio: 16 / 9; border-radius: 6px;
+  overflow: hidden; background: var(--surface-3); display: grid; place-items: center;
+  color: var(--muted); font-size: 11px;
+}
+.sf-follow-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sf-follow-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.sf-follow-video-title {
+  font-size: 13px; font-weight: 600; color: var(--text); line-height: 1.45;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.sf-follow-video-meta { font-size: 11px; color: var(--muted); }
+.sf-follow-video-url {
+  font-size: 10.5px; color: var(--muted); font-family: var(--mono);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sf-follow-actions { flex-wrap: wrap; }
+.sf-studio[data-design=uwp] .sf-follow-preview,
+.sf-studio[data-design=uwp] .sf-follow-thumb { border-radius: 2px; }
+.sf-studio[data-design=material] .sf-follow-preview { border-radius: 16px; border-color: transparent; }
+.sf-studio[data-design=material] .sf-follow-thumb { border-radius: 10px; }
+
 /* T. 用户反馈收口（2026-10-19）：术语表、热词模型行、主题卡遮罩、编辑器设置卡、开关。 */
 /* 术语表沿用 UWP 表格与按钮样式。 */
 .sf-studio[data-design=uwp] .gl-wrap { gap:8px; }
@@ -7113,6 +7137,30 @@ body.sf-ap-open { overflow: hidden; }
   background: var(--surface, #fff); color: var(--text, #1b201c);
   border: 1px solid var(--line, #d8ddd9); border-radius: 18px;
   box-shadow: 0 24px 70px -30px #00000080;
+}
+/* 独立通过 showModal() 打开的 <dialog class="sf-ap-panel">（如 OpenAI API Key / 回退设置）
+   需要自行居中并带黑玻璃遮罩：全局 * { margin:0 } 覆盖了浏览器默认 margin:auto。 */
+dialog.sf-ap-panel {
+  position: fixed; inset: 0; margin: auto; height: fit-content;
+  width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 48px);
+  padding: 0;
+}
+dialog.sf-ap-panel form {
+  display: flex; flex-direction: column; max-height: inherit; overflow: hidden;
+}
+dialog.sf-ap-panel .sf-ap-field input[type="password"],
+dialog.sf-ap-panel .sf-ap-field input[type="text"] {
+  width: 100%; box-sizing: border-box; padding: 8px 10px; font: inherit; font-size: 12.5px;
+  color: var(--text); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 8px;
+}
+dialog.sf-ap-panel .sf-ap-field input[type="password"]:focus,
+dialog.sf-ap-panel .sf-ap-field input[type="text"]:focus {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+.sf-studio[data-design=uwp] dialog.sf-ap-panel .sf-ap-field input[type="password"],
+.sf-studio[data-design=uwp] dialog.sf-ap-panel .sf-ap-field input[type="text"] {
+  border-radius: 2px;
 }
 .sf-ap-head {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;

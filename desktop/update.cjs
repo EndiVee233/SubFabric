@@ -212,7 +212,7 @@ function createUpdater({ profileRoot, cacheRoot, version, beta, publish, install
     }
   }
 
-  async function apply() {
+  async function apply(confirmed = false) {
     if (closed || operation || !candidate || state.phase !== 'ready') return;
     update({ phase: 'installing', error: '' });
     try {
@@ -225,7 +225,7 @@ function createUpdater({ profileRoot, cacheRoot, version, beta, publish, install
     }
     if (closed) return;
     try {
-      await install(setup(), candidate.version);
+      await install(setup(), candidate.version, confirmed);
       update({ phase: 'ready' });
     } catch (error) {
       console.warn('[update]', error.message);
@@ -265,10 +265,10 @@ function createUpdater({ profileRoot, cacheRoot, version, beta, publish, install
       interval = setInterval(() => void check(true), CHECK_INTERVAL);
       interval.unref?.();
     },
-    command(action) {
+    command(action, options) {
       if (closed || state.phase === 'installing') return;
       if (action === 'check') void check(false);
-      if (action === 'install') void apply();
+      if (action === 'install') void apply(Boolean(options?.confirmed));
       if (action === 'enable' || action === 'disable') setEnabled(action === 'enable');
     },
     stop() {

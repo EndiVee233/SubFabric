@@ -1222,13 +1222,17 @@ function setupWindowsUpdateSettings() {
     } finally { polling = false; }
   }
 
-  async function command(action) {
+  async function command(action, extraHeaders) {
     if (pending || !state) return;
     pending = true;
     commandFailed = false;
     render();
     try {
-      const response = await fetch(endpoint + '/' + action, { method: 'POST', signal: AbortSignal.timeout(3000) });
+      const response = await fetch(endpoint + '/' + action, {
+        method: 'POST',
+        headers: extraHeaders || undefined,
+        signal: AbortSignal.timeout(3000)
+      });
       if (!response.ok) throw Error('Update command rejected');
     } catch {
       commandFailed = true;
@@ -1240,7 +1244,12 @@ function setupWindowsUpdateSettings() {
   }
   auto.addEventListener('change', () => void command(auto.checked ? 'enable' : 'disable'));
   check.addEventListener('click', () => void command('check'));
-  install.addEventListener('click', () => void command('install'));
+  install.addEventListener('click', () => {
+    if (pending || !state || state.phase !== 'ready') return;
+    openUpdateConfirmDialog(state.available || state.version, () => {
+      void command('install', { 'X-SubFabric-Confirmed': '1' });
+    });
+  });
   void refresh();
   setInterval(() => {
     if (location.hash === '#/settings' && (tab.hidden || tab.getAttribute('aria-selected') === 'true')) void refresh();
@@ -2046,6 +2055,11 @@ function renderMuYoutube() {
       card.href = href;
       card.target = '_blank';
       card.rel = 'noopener noreferrer';
+      card.addEventListener('click', (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+        e.preventDefault();
+        openFollowVideoDialog(channel, video, href);
+      });
     }
     const thumb = document.createElement('div');
     thumb.className = 'sf-mu-yt-thumb' + (video ? '' : ' sf-mu-yt-empty');
@@ -2116,6 +2130,11 @@ function renderUwpYoutube() {
       card.href = href;
       card.target = '_blank';
       card.rel = 'noopener noreferrer';
+      card.addEventListener('click', (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+        e.preventDefault();
+        openFollowVideoDialog(channel, video, href);
+      });
     } else {
       card.setAttribute('role', 'group');
     }
@@ -2164,6 +2183,131 @@ function renderUwpYoutube() {
     grid.appendChild(card);
   });
 }
+  function openUpdateConfirmDialog(version, onConfirm) {
+    const existing = $('sf-update-confirm-dialog');
+    if (existing) existing.remove();
+    const dlg = document.createElement('div');
+    dlg.id = 'sf-update-confirm-dialog';
+    dlg.className = 'sf-folder-dialog';
+    const isUwp = document.body?.dataset?.design === 'uwp';
+    const cls = isUwp ? 'btn uwp-tile' : 'btn';
+    dlg.innerHTML = `<div class="sf-folder-box" role="dialog" aria-modal="true" aria-labelledby="sf-update-confirm-title">
+      <h3 id="sf-update-confirm-title">${esc(t('安装更新并重启 SubFabric？'))}</h3>
+      <p class="sf-folder-desc">${esc(t(`版本 ${version}。SubFabric 会先保存当前稿件并结束后台任务，然后自动启动安装程序并重启。`))}</p>
+      <div class="sf-folder-actions">
+        <button type="button" class="${cls}" data-update-cancel>${esc(t('取消'))}</button>
+        <button type="button" class="${cls} btn-accent" data-update-ok>${esc(t('安装并重启'))}</button>
+      </div>
+    </div>`;
+    let closing = false;
+    const close = (after) => {
+      if (closing) return;
+      closing = true;
+      document.removeEventListener('keydown', onKey);
+      dlg.classList.add('is-closing');
+      const duration = parseFloat(getComputedStyle(dlg).animationDuration) || 0;
+      const done = () => { dlg.remove(); if (typeof after === 'function') after(); };
+      if (!duration) done(); else setTimeout(done, duration * 1000 + 40);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
+    dlg.addEventListener('pointerdown', (e) => { if (e.target === dlg) close(); });
+    dlg.querySelector('[data-update-cancel]').addEventListener('click', () => close());
+    dlg.querySelector('[data-update-ok]').addEventListener('click', () => close(onConfirm));
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(dlg);
+    dlg.querySelector('[data-update-ok]')?.focus?.();
+  };
+
+  async function openExternalUrlDirect(url) {
+    if (navigator.userAgent?.includes('Electron/')) {
+      try {
+        const res = await fetch('/api/desktop-open-external', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url }),
+          signal: AbortSignal.timeout(4000)
+        });
+        if (res.ok) return;
+      } catch {}
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  function quickCreateDraftFromUrl(url) {
+    location.hash = '#/new';
+    let tries = 0;
+    const apply = () => {
+      const urlInput = $('np-url');
+      const draftBtn = $('np-mode-draft');
+      const probeBtn = $('np-probe');
+      if (!urlInput || !draftBtn) {
+        if (++tries < 30) requestAnimationFrame(apply);
+        return;
+      }
+      if (!draftBtn.classList.contains('active')) draftBtn.click();
+      urlInput.value = url;
+      urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+      urlInput.dispatchEvent(new Event('change', { bubbles: true }));
+      if (probeBtn) setTimeout(() => { if (!probeBtn.disabled) probeBtn.click(); }, 80);
+    };
+    requestAnimationFrame(apply);
+  }
+
+  function openFollowVideoDialog(channel, video, href) {
+    const existing = $('sf-follow-action-dialog');
+    if (existing) existing.remove();
+    const dlg = document.createElement('div');
+    dlg.id = 'sf-follow-action-dialog';
+    dlg.className = 'sf-folder-dialog sf-follow-dialog';
+    const isUwp = document.body?.dataset?.design === 'uwp';
+    const cls = isUwp ? 'btn uwp-tile' : 'btn';
+    const chName = (channel && channel.name) || '主播';
+    const titleText = (video && video.title) || href;
+    const metaParts = [];
+    if (chName) metaParts.push(chName);
+    if (video && video.duration) metaParts.push(fmtYtDuration(video.duration));
+    if (video && video.published) metaParts.push(fmtYtShort(video.published));
+    const thumbHtml = (video && video.thumbnail)
+      ? `<img src="${esc(video.thumbnail)}" alt="" referrerpolicy="no-referrer">`
+      : `<span>${esc(chName.slice(0, 1).toUpperCase())}</span>`;
+    dlg.innerHTML = `<div class="sf-folder-box" role="dialog" aria-modal="true" aria-labelledby="sf-follow-action-title">
+      <h3 id="sf-follow-action-title">${esc(t('要对此视频执行什么操作？'))}</h3>
+      <div class="sf-follow-preview">
+        <div class="sf-follow-thumb">${thumbHtml}</div>
+        <div class="sf-follow-info">
+          <div class="sf-follow-video-title">${esc(titleText)}</div>
+          <div class="sf-follow-video-meta">${esc(metaParts.join(' · '))}</div>
+          <div class="sf-follow-video-url" title="${esc(href)}">${esc(href)}</div>
+        </div>
+      </div>
+      <div class="sf-folder-actions sf-follow-actions">
+        <button type="button" class="${cls}" data-follow-cancel>${esc(t('取消'))}</button>
+        <button type="button" class="${cls}" data-follow-open>${esc(t('在浏览器中打开'))}</button>
+        <button type="button" class="${cls} btn-accent" data-follow-draft>${esc(t('快速创建初稿'))}</button>
+      </div>
+    </div>`;
+    const thumbImg = dlg.querySelector('.sf-follow-thumb img');
+    if (thumbImg) thumbImg.addEventListener('error', () => { thumbImg.remove(); });
+    let closing = false;
+    const close = (after) => {
+      if (closing) return;
+      closing = true;
+      document.removeEventListener('keydown', onKey);
+      dlg.classList.add('is-closing');
+      const duration = parseFloat(getComputedStyle(dlg).animationDuration) || 0;
+      const done = () => { dlg.remove(); if (typeof after === 'function') after(); };
+      if (!duration) done(); else setTimeout(done, duration * 1000 + 40);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
+    dlg.addEventListener('pointerdown', (e) => { if (e.target === dlg) close(); });
+    dlg.querySelector('[data-follow-cancel]').addEventListener('click', () => close());
+    dlg.querySelector('[data-follow-open]').addEventListener('click', () => close(() => { void openExternalUrlDirect(href); }));
+    dlg.querySelector('[data-follow-draft]').addEventListener('click', () => close(() => quickCreateDraftFromUrl(href)));
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(dlg);
+    dlg.querySelector('[data-follow-draft]')?.focus?.();
+  };
+
 function renderYoutubeUpdates() {
   /* 只渲染当前设计正在用的那一套：UWP 主页刷新时不再每 1.5s 重建隐藏的 MY 四宫格
      （重建会重复取封面莫奈色）。 */
