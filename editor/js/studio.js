@@ -787,7 +787,7 @@ function layoutsSnapshot() {
     .map(widgetLayoutKey).filter(Boolean);
   if (widgets.length) layouts.home = { widgets };
   const list = document.getElementById('home-view')?.querySelector('.home-list');
-  layouts.library = { view: prefs.view === 'list' ? 'list' : 'grid', columns: Math.max(1, Math.min(4, gridColumns(list, 3))) };
+  layouts.library = { view: 'grid', columns: Math.max(1, Math.min(4, gridColumns(list, 3))) };
   const editor = {};
   const tl = parseFloat(localStorage.getItem('ss-tl-h'));
   const pw = parseFloat(localStorage.getItem('ss-panel-w'));
@@ -1767,16 +1767,60 @@ function youtubeFollowStatus(message) {
   ytFollowStatus.hidden = !message;
 }
 
-function appendYoutubeFollow(input = '') {
+function normalizeFollowDisplay(raw) {
+  const s = String(raw || '').trim();
+  if (/^\d{1,20}$/.test(s)) return s;
+  try {
+    const u = new URL(/^https?:\/\//i.test(s) ? s : 'https://' + s);
+    if (u.hostname === 'space.bilibili.com') {
+      const m = /^\/(\d{1,20})/.exec(u.pathname);
+      if (m) return m[1];
+    }
+    if (u.hostname === 'm.bilibili.com') {
+      const m = /^\/space\/(\d{1,20})/.exec(u.pathname);
+      if (m) return m[1];
+    }
+    if (['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(u.hostname)) {
+      const seg = u.pathname.replace(/\/+$/, '').slice(1).split('/')[0];
+      if (seg && seg.startsWith('@')) return decodeURIComponent(seg);
+    }
+  } catch {}
+  return s;
+}
+
+function setFollowNickname(row, nickname) {
+  const tag = row?.querySelector('.yt-follow-name');
+  const field = row?.querySelector('input');
+  const text = String(nickname || '').trim();
+  if (tag) {
+    tag.textContent = text;
+    tag.hidden = !text;
+  }
+  if (field) field.classList.toggle('has-follow-name', !!text);
+}
+
+function appendYoutubeFollow(input = '', nickname = '') {
   const row = document.createElement('div');
   row.className = 'hotword-row';
+  const wrap = document.createElement('div');
+  wrap.className = 'yt-follow-field';
   const field = document.createElement('input');
   field.type = 'text'; field.className = 'st-input hotword-input'; field.spellcheck = false;
-  field.placeholder = t('YouTube 频道主页链接或 @账号');
+  field.placeholder = t('YouTube 主页链接/@账号 或 Bilibili UID/主页链接');
   field.setAttribute('aria-label', field.placeholder);
-  field.value = input;
-  field.addEventListener('input', () => field.removeAttribute('aria-invalid'));
-  field.addEventListener('change', saveYoutubeFollows);
+  field.value = normalizeFollowDisplay(input);
+  const tag = document.createElement('span');
+  tag.className = 'yt-follow-name';
+  tag.hidden = true;
+  field.addEventListener('input', () => {
+    field.removeAttribute('aria-invalid');
+    setFollowNickname(row, '');
+  });
+  field.addEventListener('change', () => {
+    const shortVal = normalizeFollowDisplay(field.value);
+    if (shortVal && shortVal !== field.value.trim()) field.value = shortVal;
+    saveYoutubeFollows();
+  });
   field.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); field.blur(); }
   });
@@ -1784,7 +1828,9 @@ function appendYoutubeFollow(input = '') {
   remove.type = 'button'; remove.className = 'btn btn-mini hotword-del'; remove.textContent = '−';
   remove.setAttribute('aria-label', t('移除此主播'));
   remove.addEventListener('click', () => { row.remove(); saveYoutubeFollows(); });
-  row.append(field, remove);
+  wrap.append(field, tag);
+  row.append(wrap, remove);
+  if (nickname) setFollowNickname(row, nickname);
   ytFollowList.appendChild(row);
   return field;
 }
@@ -1796,7 +1842,8 @@ async function loadYoutubeFollows() {
     const response = await fetch('/api/youtube/channels', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
     const data = await response.json();
     if (!response.ok || !Array.isArray(data.inputs)) throw Error();
-    data.inputs.forEach(appendYoutubeFollow);
+    const names = data.names && typeof data.names === 'object' ? data.names : {};
+    data.inputs.forEach(item => appendYoutubeFollow(item, /^\d{1,20}$/.test(item) ? (names[item] || '') : ''));
     ytFollowAdd.disabled = false;
     ytFollowsLoaded = true;
     youtubeFollowStatus('');
@@ -1806,8 +1853,13 @@ async function loadYoutubeFollows() {
 
 function saveYoutubeFollows() {
   if (!ytFollowsLoaded) return;
-  const fields = [...ytFollowList.querySelectorAll('input')].filter(field => field.value.trim());
-  const inputs = fields.map(field => field.value.trim());
+  const rows = [...ytFollowList.querySelectorAll('.hotword-row')].filter(r => r.querySelector('input')?.value.trim());
+  const fields = rows.map(r => r.querySelector('input'));
+  const inputs = fields.map(field => {
+    const shortVal = normalizeFollowDisplay(field.value);
+    if (shortVal && shortVal !== field.value.trim()) field.value = shortVal;
+    return shortVal || field.value.trim();
+  });
   fields.forEach(field => field.removeAttribute('aria-invalid'));
   const edit = ++ytFollowEdit;
   youtubeFollowStatus('正在保存主播名单…');
@@ -1822,10 +1874,20 @@ function saveYoutubeFollows() {
       if (!response.ok || !Array.isArray(data.channels)) {
         if (edit === ytFollowEdit && Number.isInteger(data.invalid)) {
           fields[data.invalid]?.setAttribute('aria-invalid', 'true');
-          youtubeFollowStatus('请输入 YouTube 频道主页链接或 @账号。');
+          youtubeFollowStatus('请输入 YouTube 主页链接/@账号 或 Bilibili UID/主页链接。');
           return;
         }
         throw Error();
+      }
+      if (edit === ytFollowEdit && Array.isArray(data.inputs)) {
+        const names = data.names && typeof data.names === 'object' ? data.names : {};
+        rows.forEach((row, idx) => {
+          const field = row.querySelector('input');
+          const norm = data.inputs[idx];
+          if (field && norm && document.activeElement !== field && field.value !== norm) field.value = norm;
+          const key = norm || field?.value.trim() || '';
+          if (/^\d{1,20}$/.test(key)) setFollowNickname(row, names[key] || '');
+        });
       }
       ++ytRevision;
       ytState = data;
@@ -1870,12 +1932,14 @@ const ytCoverSeeds = new Map();
    磁贴本身仍是中性 --surface，不改变主题语言。 */
 const YT_CHANNEL_TONES = { wemmbu: '#B18CFF', parrot: '#6CCB5F', spoke: '#FF7A7A', flame: '#FFB86B' };
 const YT_REFRESH_MS = 5 * 60 * 1000;
-// 频道卡片也会从本地缓存恢复，跳转目标与服务端生成的 YouTube 观看地址保持一致。
+// 频道卡片也会从本地缓存恢复，跳转目标与服务端生成的 YouTube / Bilibili 观看地址保持一致。
 function ytWatchUrl(value) {
   try {
     const url = new URL(value);
-    return url.origin === 'https://www.youtube.com' && !url.username && !url.password &&
-      url.pathname === '/watch' && url.searchParams.get('v') ? url.href : '';
+    if (url.username || url.password) return '';
+    if (url.origin === 'https://www.youtube.com' && url.pathname === '/watch' && url.searchParams.get('v')) return url.href;
+    if (url.origin === 'https://www.bilibili.com' && /^\/video\/(?:BV[0-9A-Za-z]+|av\d+)/i.test(url.pathname)) return url.href;
+    return '';
   } catch { return ''; }
 }
 function fmtYtDuration(seconds) {
@@ -2954,10 +3018,10 @@ function refreshLibrary() {
     button.classList.toggle('active', route === '#/home' && button.dataset.folder === folder);
   }
   $('sf-library-title').textContent = inArchive ? t('已归档稿件') : current?.name || t('稿件库');
-  // 小组件与稿件库共用同一组卡片，必须尊重用户选择的列表/卡片视图。
-  $('home-view').dataset.list = prefs.view;
-  $('sf-list-mode').setAttribute('aria-pressed', String(prefs.view === 'list'));
-  $('sf-list-mode').textContent = t(prefs.view === 'list' ? '卡片视图' : '列表视图');
+  // 列表视图暂未完善，临时隐藏入口并锁定为卡片视图。
+  $('home-view').dataset.list = 'grid';
+  $('sf-list-mode').hidden = true;
+  $('sf-list-mode').setAttribute('aria-pressed', 'false');
   document.querySelectorAll('[data-filter]').forEach(b => b.classList.toggle('active', b.dataset.filter === filter));
   for (const card of $('home-list').querySelectorAll('.proj-card')) {
     const p = projectIndex.get(card.dataset.id); if (!p) { card.hidden = true; continue; }

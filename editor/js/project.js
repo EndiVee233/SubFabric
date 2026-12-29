@@ -6548,6 +6548,7 @@ async function renderAsrModels(providedStatus = null) {
           onlineOnly: !!$('#np-online-fetch')?.checked,
           fetch: { url: npUrl, part: Math.max(1, parseInt((npPartEl || {}).value, 10) || 1) },
         };
+        if (npUrlSource) payload0.source = npUrlSource;
         if (npPendingScheme) payload0.translateSchemeId = npPendingScheme;
         if (payload0.wordLevel || payload0.align) payload0.karaokeStyle = 'color';
         if (payload0.speakers) localStorage.setItem('ss-role-annot', '1');

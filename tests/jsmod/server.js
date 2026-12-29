@@ -14405,7 +14405,8 @@ function handleProjectsRoutes(req, res, u) {
         fs.mkdirSync(projDir(idF), { recursive: true });
         const nowF = new Date().toISOString();
         const bv = (fetchUrl.match(/\/(BV[0-9A-Za-z]+)/) || [])[1];
-        const nameF = String(data.name || '').trim() || bv || '下载的视频';
+        const incomingSrc = normalizeIncomingSource(data.source, fetchUrl, site);
+        const nameF = String(data.name || '').trim() || incomingSrc?.title?.slice(0, 60) || bv || '下载的视频';
         let planF;
         try { planF = await draftOutputPlan(mF, data); }
         catch (e) { return sendJson(res, 400, { error: e.message }); }
@@ -14415,6 +14416,7 @@ function handleProjectsRoutes(req, res, u) {
         const metaF = {
           id: idF, name: nameF, nameCustomized: !!String(data.name || '').trim(), createdAt: nowF, modifiedAt: nowF,
           ...(projectSchemeId(data.translateSchemeId) ? { translateSchemeId: projectSchemeId(data.translateSchemeId) } : {}),
+          ...(incomingSrc ? { source: incomingSrc } : {}),
           video: { path: '', name: '' },
           ...(onlineSource ? { playbackSource: onlineSource } : {}),
           prepare: { status: 'none' },
@@ -14433,6 +14435,11 @@ function handleProjectsRoutes(req, res, u) {
         writeMeta(metaF);
         if (data.autoPost) { const mF2 = readMeta(idF); if (mF2) { mF2.autoPost = true; writeMeta(mF2); } }
         pushDraftLog(idF, '[' + logTime() + '] 新建项目（下载初稿）: ' + fetchUrl);
+        if (incomingSrc?.thumbnail) {
+          ensureProjectCover(metaF).catch(() => {});
+        } else {
+          probeProjectSource(idF, fetchUrl, metaF.draft.fetch.part, site).catch(() => {});
+        }
         Promise.resolve()
           .then(() => startFetchJob(idF, {
             ...metaF.draft.fetch,
@@ -16324,9 +16331,79 @@ const youtubeInflight = new Map();
 const YOUTUBE_CHANNEL_ID = /^UC[A-Za-z0-9_-]{22}$/;
 const YOUTUBE_HANDLE = /^@[\p{L}\p{M}\p{N}_.·-]{1,30}$/u;
 
+function normalizeIncomingSource(raw, fallbackUrl, fallbackSite) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const title = String(raw.title || '').trim();
+  const thumbnail = projectThumbnailUrl(raw.thumbnail);
+  if (!title && !thumbnail) return null;
+  return {
+    url: String(raw.url || fallbackUrl || '').slice(0, 2048),
+    site: String(raw.site || fallbackSite || '').slice(0, 32),
+    id: String(raw.id || '').slice(0, 128),
+    title: title.slice(0, 300),
+    description: String(raw.description || '').slice(0, 4000),
+    uploader: String(raw.uploader || '').slice(0, 200),
+    duration: Number(raw.duration) || 0,
+    uploadDate: String(raw.uploadDate || '').slice(0, 32),
+    tags: Array.isArray(raw.tags) ? raw.tags.slice(0, 40).map(x => String(x || '').slice(0, 80)) : [],
+    viewCount: Number(raw.viewCount) || 0,
+    thumbnail,
+    height: Number(raw.height) || 0,
+  };
+}
+
+async function probeProjectSource(id, url, part, site) {
+  if (!fetchReady() || deletedProjects.has(id)) return;
+  const f = fetchSettings();
+  const args = ['--url', url, '--out', os.tmpdir(), '--simulate'];
+  if (part > 1) args.push('--part', String(part));
+  const auth = prepareFetchCookies(url, f, os.tmpdir());
+  args.push(...auth.args);
+  let r;
+  try {
+    r = await runFetchCli(id, args, () => {}, { proxy: f.proxy });
+  } finally {
+    if (auth.dir) { try { fs.rmSync(auth.dir, { recursive: true, force: true }); } catch {} }
+  }
+  if (deletedProjects.has(id) || r?.error || !r?.done?.meta) return;
+  const src = normalizeIncomingSource(r.done.meta, url, site);
+  if (!src) return;
+  const latest = updateMeta(id, (meta) => {
+    if (!meta.source || (!meta.source.title && !meta.source.thumbnail)) {
+      meta.source = { ...(meta.source || {}), ...src, fetchedAt: new Date().toISOString() };
+    }
+    const nm = String(meta.name || '').trim();
+    if (!meta.nameCustomized && src.title && (!nm || /^BV[0-9A-Za-z]+$/.test(nm) || nm === '下载的视频')) {
+      meta.name = src.title.slice(0, 60);
+    }
+  });
+  if (latest && coverSource(latest).thumbnail) ensureProjectCover(latest).catch(() => {});
+}
+
+function bilibiliUidOf(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  if (/^\d{1,20}$/.test(text)) return text;
+  try {
+    const url = new URL(/^https?:\/\//i.test(text) ? text : 'https://' + text);
+    if (url.username || url.password || url.port) return '';
+    if (url.hostname === 'space.bilibili.com') {
+      const m = /^\/(\d{1,20})(?:\/(?:video|dynamic|lists|channel|favlist|upload|article|audio|album)?)?\/?$/i.exec(url.pathname);
+      return m ? m[1] : '';
+    }
+    if (url.hostname === 'm.bilibili.com') {
+      const m = /^\/space\/(\d{1,20})(?:\/)?$/i.exec(url.pathname);
+      return m ? m[1] : '';
+    }
+  } catch {}
+  return '';
+}
+
 function youtubeChannelInput(value) {
   if (typeof value !== 'string') return null;
   const text = value.trim();
+  const biliUid = bilibiliUidOf(text);
+  if (biliUid) return biliUid;
   let parts = [text];
   if (!text.startsWith('@')) {
     try {
@@ -16349,11 +16426,18 @@ function youtubeChannelInput(value) {
 }
 
 function youtubeConfiguredChannels(inputs = readAsrSettings().youtubeChannels) {
-  if (!Array.isArray(inputs)) return YOUTUBE_CHANNELS.map(channel => ({ ...channel, input: channel.handle }));
+  if (!Array.isArray(inputs)) return YOUTUBE_CHANNELS.map(channel => ({ ...channel, site: 'youtube', input: channel.handle }));
   const channels = new Map();
   for (const value of inputs) {
     const input = youtubeChannelInput(value);
     if (!input) continue;
+    if (/^\d{1,20}$/.test(input)) {
+      const id = 'bili:' + input;
+      if (!channels.has(id)) channels.set(id, {
+        id, input, site: 'bilibili', uid: input, handle: '', name: 'UID ' + input, path: '', channelIds: [],
+      });
+      continue;
+    }
     const handle = input.startsWith('@') ? input : '';
     const path = handle ? encodeURIComponent(handle).replace(/^%40/, '@')
       : new URL(input).pathname.slice(1);
@@ -16361,8 +16445,8 @@ function youtubeConfiguredChannels(inputs = readAsrSettings().youtubeChannels) {
     const known = YOUTUBE_CHANNELS.find(channel => channel.handle === handle.toLowerCase()
       || (channelId && channel.channelIds.includes(channelId)));
     const id = known?.id || (channelId || input.toLowerCase());
-    if (!channels.has(id)) channels.set(id, known ? { ...known, input: known.handle }
-      : { id, input, handle, name: handle || decodeURIComponent(path.split('/').at(-1)),
+    if (!channels.has(id)) channels.set(id, known ? { ...known, site: 'youtube', input: known.handle }
+      : { id, input, site: 'youtube', handle, name: handle || decodeURIComponent(path.split('/').at(-1)),
           path, channelIds: channelId ? [channelId] : [] });
   }
   return [...channels.values()];
@@ -16448,7 +16532,53 @@ async function youtubeDuration(videoId, signal) {
     return /lengthSeconds/.test(m[0]) ? Number(m[1]) : Math.round(Number(m[1]) / 1000);
   } catch { return 0; }
 }
+async function bilibiliCardName(uid, signal) {
+  const response = await fetch('https://api.bilibili.com/x/web-interface/card?mid=' + encodeURIComponent(uid), {
+    headers: {
+      'user-agent': 'Mozilla/5.0 SubFabric/1.0',
+      'referer': 'https://space.bilibili.com/' + encodeURIComponent(uid) + '/',
+    },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+  });
+  if (!response.ok) throw Error('HTTP ' + response.status);
+  const data = await response.json();
+  if (data?.code !== 0 || !data?.data?.card?.name) throw Error('Bilibili 用户信息不可用');
+  return String(data.data.card.name).trim();
+}
+async function bilibiliChannelVideo(channel, previous, signal) {
+  const name = await bilibiliCardName(channel.uid, signal).catch(() => previous?.name || channel.name);
+  let video = previous?.video || null;
+  try {
+    const url = 'https://api.bilibili.com/x/series/recArchivesByKeywords?mid='
+      + encodeURIComponent(channel.uid) + '&keywords=&ps=1';
+    const response = await fetch(url, {
+      headers: {
+        'user-agent': 'Mozilla/5.0 SubFabric/1.0',
+        'referer': 'https://space.bilibili.com/' + encodeURIComponent(channel.uid) + '/',
+      },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+    });
+    if (response.ok) {
+      const data = await response.json();
+      const item = data?.data?.archives?.[0];
+      if (item && /^BV[0-9A-Za-z]+$/.test(String(item.bvid || ''))) {
+        const pic = String(item.pic || '').replace(/^http:\/\//i, 'https://');
+        video = {
+          id: String(item.bvid),
+          title: String(item.title || ''),
+          published: item.pubdate ? new Date(Number(item.pubdate) * 1000).toISOString() : '',
+          thumbnail: /^https:\/\//.test(pic) ? pic : '',
+          duration: Number(item.duration) || 0,
+          durationChecked: true,
+          url: 'https://www.bilibili.com/video/' + encodeURIComponent(String(item.bvid)),
+        };
+      }
+    }
+  } catch { /* 保留上次缓存视频，不阻塞昵称显示 */ }
+  return { channelId: channel.id, name, video, checkedAt: new Date().toISOString() };
+}
 async function youtubeChannelVideo(channel, previous, signal) {
+  if (channel.site === 'bilibili') return bilibiliChannelVideo(channel, previous, signal);
   const ids = [];
   if (previous && previous.channelId) ids.push(previous.channelId);
   for (const id of channel.channelIds || []) if (!ids.includes(id)) ids.push(id);
@@ -16557,25 +16687,65 @@ function youtubeResult(cache, configured) {
     channels,
   };
 }
+function youtubeNamesMap(cache, configured) {
+  const names = {};
+  for (const channel of configured) {
+    const entry = cache.channels?.[channel.id];
+    const cachedName = entry?.name ? String(entry.name) : '';
+    if (channel.site === 'bilibili' && cachedName && cachedName !== 'UID ' + channel.uid) {
+      names[channel.input] = cachedName;
+    } else if (cachedName && cachedName !== channel.handle && cachedName !== channel.name) {
+      names[channel.input] = cachedName;
+    }
+  }
+  return names;
+}
 function handleYoutubeRoutes(req, res, u) {
   if (u.pathname === '/api/youtube/channels') {
     if (req.method === 'GET') {
-      return sendJson(res, 200, { inputs: youtubeConfiguredChannels().map(channel => channel.input) });
+      const configured = youtubeConfiguredChannels();
+      const cache = youtubeReadCache();
+      return sendJson(res, 200, {
+        inputs: configured.map(channel => channel.input),
+        names: youtubeNamesMap(cache, configured),
+      });
     }
-    if (req.method === 'PUT') return readBody(req, res, 64 * 1024, (err, body) => {
+    if (req.method === 'PUT') return readBody(req, res, 64 * 1024, async (err, body) => {
       if (err) return sendJson(res, 400, { error: '主播名单无效' });
       let inputs;
       try { inputs = JSON.parse(body).inputs; } catch { /* 无效请求 */ }
       if (!Array.isArray(inputs) || inputs.length > 50) return sendJson(res, 400, { error: '主播名单无效' });
       const invalid = inputs.findIndex(input => !youtubeChannelInput(input));
-      if (invalid >= 0) return sendJson(res, 400, { error: '请输入 YouTube 频道主页链接或 @账号', invalid });
+      if (invalid >= 0) return sendJson(res, 400, { error: '请输入 YouTube 主页链接/@账号 或 Bilibili UID/主页链接', invalid });
       const configured = youtubeConfiguredChannels(inputs);
       const normalized = configured.map(channel => channel.input);
       try {
         const settings = readAsrSettings();
         writeAsrSettings({ ...settings, youtubeChannels: normalized });
       } catch { return sendJson(res, 500, { error: '无法保存主播名单' }); }
-      return sendJson(res, 200, { inputs: normalized, ...youtubeResult(youtubeReadCache(), configured) });
+      const cache = youtubeReadCache();
+      const missingBili = configured.filter(c => c.site === 'bilibili' && (!cache.channels?.[c.id]?.name || cache.channels[c.id].name === 'UID ' + c.uid));
+      if (missingBili.length) {
+        const sig = AbortSignal.timeout(6000);
+        const nextChannels = { ...(cache.channels || {}) };
+        let updated = false;
+        await Promise.all(missingBili.slice(0, 6).map(async ch => {
+          try {
+            const name = await bilibiliCardName(ch.uid, sig);
+            if (name) {
+              nextChannels[ch.id] = { ...(nextChannels[ch.id] || {}), channelId: ch.id, name, checkedAt: new Date().toISOString() };
+              updated = true;
+            }
+          } catch {}
+        }));
+        if (updated) youtubeWriteCache({ ...cache, channels: nextChannels });
+      }
+      const freshCache = youtubeReadCache();
+      return sendJson(res, 200, {
+        inputs: normalized,
+        names: youtubeNamesMap(freshCache, configured),
+        ...youtubeResult(freshCache, configured),
+      });
     });
   }
   if (u.pathname === '/api/youtube/updates' && req.method === 'GET') {

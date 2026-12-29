@@ -1160,6 +1160,10 @@ select.btn option { background: var(--bg-3); color: var(--text-0); }
 .hotword-list { display:flex; flex-direction:column; gap:6px; margin-bottom:8px; }
 .hotword-row { display:flex; gap:6px; align-items:center; }
 .hotword-row .hotword-input { flex:1; padding:5px 10px; }
+.yt-follow-field { position:relative; flex:1; display:flex; align-items:center; min-width:0; }
+.yt-follow-field .hotword-input { width:100%; }
+.yt-follow-field .hotword-input.has-follow-name { padding-right:160px; }
+.yt-follow-name { position:absolute; right:10px; max-width:146px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; color:var(--muted); pointer-events:none; text-align:right; }
 .hotword-del { flex:none; min-width:28px; }
 
 /* ── 从操作日志挖热词 ──────────────────────────────────────────────

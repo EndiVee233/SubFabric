@@ -1393,7 +1393,7 @@
       </div>
     </div>
 
-    <div class="sf-library-tools"><div id="sf-filters" role="group" aria-label="稿件筛选"><button class="active" data-filter="all">全部</button><button data-filter="active">处理中</button><button data-filter="ready">可编辑</button><button data-filter="attention">需处理</button></div><input id="sf-search" type="search" placeholder="搜索稿件名称"><button type="button" class="btn" id="sf-list-mode" aria-pressed="false">列表视图</button></div>
+    <div class="sf-library-tools"><div id="sf-filters" role="group" aria-label="稿件筛选"><button class="active" data-filter="all">全部</button><button data-filter="active">处理中</button><button data-filter="ready">可编辑</button><button data-filter="attention">需处理</button></div><input id="sf-search" type="search" placeholder="搜索稿件名称"><button type="button" class="btn" id="sf-list-mode" aria-pressed="false" hidden>列表视图</button></div>
     <div id="home-list" class="home-list"></div><div id="sf-filter-empty" class="home-empty" hidden><p class="sf-filter-empty-title">没有符合条件的稿件</p><button type="button" class="btn" id="sf-clear-filter">清除筛选</button></div>
     <div id="home-empty" class="home-empty" hidden>
       <div class="he-icon" data-ico="inbox"></div>
@@ -1988,13 +1988,13 @@
         </header>
       </section>
       <div class="st-panel" id="st-panel-follows" role="tabpanel" data-stp="follows" hidden>
-        <div class="sf-settings-heading"><h2>主页与主播</h2><p>管理主页展示的 YouTube 频道更新名单。</p></div>
+        <div class="sf-settings-heading"><h2>主页与主播</h2><p>管理主页展示的 YouTube / Bilibili 主播更新名单。</p></div>
         <div class="st-card"><label class="setting-row"><input id="sf-home-updates" type="checkbox" checked>在支持主播卡片的主页显示最近更新</label><p class="gl-hint">关闭后保留关注名单，主页不再自动刷新主播动态。</p></div>
         <section class="st-card" id="sf-youtube-follows" aria-labelledby="sf-youtube-follows-title">
           <div class="st-card-title"><span id="sf-youtube-follows-title">关注的主播</span> <span class="st-card-note">一格一个频道</span></div>
           <div class="hotword-list" id="sf-youtube-follows-list"></div>
           <button type="button" class="btn btn-mini" id="sf-youtube-follows-add" disabled>＋ 添加主播</button>
-          <p class="gl-hint">填写 YouTube 频道主页链接或 @账号，按 Enter 或离开输入框后自动保存。</p>
+          <p class="gl-hint">填写 YouTube 主页链接/@账号 或 Bilibili UID/主页链接，按 Enter 或移出输入框后自动保存（自动精简为 @账号 或 UID）。</p>
           <p class="gl-hint" id="sf-youtube-follows-status" role="status" hidden></p>
         </section>
       </div>
