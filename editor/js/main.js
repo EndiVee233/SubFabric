@@ -7388,22 +7388,51 @@ function initDesktopActions() {
   // 样式 → 校对与处理 → 时间轴与播放（即时反馈） → 角色 → 导入与音频 → 文本转换
   byId('sf-editor-export').hidden = true;
   const mediaGroup = byId('set-open-video')?.closest('.set-group');
-  const order = [
-    picker,
-    byId('btn-k-style'),
-    style,
-    byId('ass-fx-group'),
-    byId('sf-preset-group'),
-    advanced,
-    timelineGroup,
-    roleGroup,
-    mediaGroup,
-    byId('word-convert-group'),
-  ].filter(Boolean);
-  for (const el of order) {
-    delete el.dataset.section;
-    list.append(el);
+  // 复用日志页签同款 .log-subtabs 分段条，将编辑器「设置」分为均衡的三段：
+  // 外观与特效 / 校对与处理 / 工作区与媒体（既不堆在一页里，也不拆成空荡荡的独立顶栏 Tab）
+  const SET_PANES = [
+    ['look', '外观与特效', [picker, byId('btn-k-style'), style, byId('ass-fx-group'), byId('sf-preset-group')]],
+    ['proc', '校对与处理', [advanced, byId('word-convert-group'), roleGroup]],
+    ['ws', '工作区与媒体', [timelineGroup, mediaGroup]],
+  ];
+  for (const [paneId, , items] of SET_PANES) {
+    for (const el of items) {
+      if (!el) continue;
+      el.dataset.setPane = paneId;
+      delete el.dataset.section;
+      list.append(el);
+    }
   }
+  const subtabs = document.createElement('div');
+  subtabs.className = 'log-subtabs sf-settings-subtabs';
+  subtabs.setAttribute('role', 'tablist');
+  subtabs.setAttribute('aria-label', t('设置分组'));
+  const subtabBtns = new Map();
+  const SET_PANE_KEY = 'sf-editor-set-pane';
+  const selectSetPane = (paneId) => {
+    const valid = SET_PANES.some(([id]) => id === paneId) ? paneId : 'look';
+    if (list.dataset.setPane !== valid) list.scrollTop = 0;
+    list.dataset.setPane = valid;
+    for (const [id, btn] of subtabBtns) {
+      const active = id === valid;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    }
+    try { localStorage.setItem(SET_PANE_KEY, valid); } catch {}
+  };
+  for (const [paneId, label] of SET_PANES) {
+    const btn = makeButton(label, 'log-subtab', () => selectSetPane(paneId));
+    btn.setAttribute('role', 'tab');
+    btn.dataset.setPaneBtn = paneId;
+    subtabBtns.set(paneId, btn);
+    subtabs.append(btn);
+  }
+  const tabHead = root.querySelector(':scope > .tab-head');
+  if (tabHead) tabHead.after(subtabs);
+  else root.prepend(subtabs);
+  let savedPane = 'look';
+  try { savedPane = localStorage.getItem(SET_PANE_KEY) || 'look'; } catch {}
+  selectSetPane(savedPane);
   const oldNote = list.querySelector(':scope > .setting-note');
   if (oldNote) oldNote.hidden = true;
 
@@ -7411,7 +7440,7 @@ function initDesktopActions() {
   const roleMore = () => makeButton('角色操作 ▾', 'btn btn-mini', event => {
     const r = event.currentTarget.getBoundingClientRect();
     showOpMenu(r.left, r.bottom, [
-      { label: t('角色标注设置'), run: () => { panel.showTab('settings'); roleGroup?.scrollIntoView({ block: 'nearest' }); } },
+      { label: t('角色标注设置'), run: () => { panel.showTab('settings'); selectSetPane('proc'); roleGroup?.scrollIntoView({ block: 'nearest' }); } },
       { label: t('清空所有角色标注…'), disabled: clear.disabled, run: () => clear.click() },
     ], event.currentTarget);
   });

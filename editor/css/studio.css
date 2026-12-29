@@ -9175,6 +9175,12 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
   grid-column:1 / -1; justify-content:center;
 }
 #tab-settings .settings-list { gap:10px; }
+#tab-settings .sf-settings-subtabs { flex:none; margin:8px 10px 4px; }
+#tab-settings .settings-list[data-set-pane="look"] > :not([data-set-pane="look"]),
+#tab-settings .settings-list[data-set-pane="proc"] > :not([data-set-pane="proc"]),
+#tab-settings .settings-list[data-set-pane="ws"] > :not([data-set-pane="ws"]) {
+  display:none !important;
+}
 #st-view .st-label { flex:none; min-width:112px; }
 #st-view .st-row .gl-hint { min-width:0; flex:1 1 220px; overflow-wrap:anywhere; }
 #tab-settings #btn-k-style { width:100%; justify-content:center; }
