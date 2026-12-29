@@ -214,8 +214,24 @@ async function requestQuit(source) {
     console.log('[quit] 完全退出（来源：' + (source || '未注明') + '）');
     await quitApp(0);
   } catch (error) {
-    const result = await dialog.showMessageBox(window, { type: 'warning', message: '未能保存最近的修改', detail: error.message, buttons: ['继续编辑', '不保存退出'], defaultId: 0, cancelId: 0 });
-    if (result.response === 1) await quitApp(0);
+    let leaveWithoutSave = false;
+    let handledInPage = false;
+    if (window && !window.isDestroyed()) {
+      try {
+        await window.webContents.executeJavaScript('document.documentElement.inert = false');
+        const idx = await window.webContents.executeJavaScript(
+          `typeof window.__sfShowDesktopConfirm === "function"
+            ? window.__sfShowDesktopConfirm(${JSON.stringify('未能保存最近的修改')}, ${JSON.stringify(String(error.message || error))}, "继续编辑", "不保存退出")
+            : -1`
+        );
+        if (idx === 0 || idx === 1) { handledInPage = true; leaveWithoutSave = idx === 1; }
+      } catch {}
+    }
+    if (!handledInPage) {
+      const result = await dialog.showMessageBox(window, { type: 'warning', message: '未能保存最近的修改', detail: error.message, buttons: ['继续编辑', '不保存退出'], defaultId: 0, cancelId: 0 });
+      leaveWithoutSave = result.response === 1;
+    }
+    if (leaveWithoutSave) await quitApp(0);
   } finally {
     if (!quitting && window && !window.isDestroyed()) {
       await window.webContents.executeJavaScript('document.documentElement.inert = false').catch(() => {});
@@ -636,6 +652,7 @@ async function launch() {
     { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
     { label: '视图', submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'togglefullscreen' }, ...(!app.isPackaged ? [{ role: 'toggleDevTools' }] : [])] }
   ]));
+  let pendingMigrationWarning = '';
   if (shouldMigrateBrowser) {
     try {
       browserMigration = await importLegacyBrowserState({ ports: legacyPorts(), openExternal: openMigrationBrowser });
@@ -649,10 +666,7 @@ async function launch() {
     } catch (error) {
       browserMigration = { error: error.message };
       writeReport(dataRoot, { browser: { status: 'pending', error: error.message } });
-      await dialog.showMessageBox(window, {
-        type: 'warning', title: 'SubFabric', message: '旧浏览器界面设置暂未迁移',
-        detail: error.message + '\n\n项目、模型与服务端设置已保留，旧浏览器数据也未被修改。完全退出旧版后，下次启动会自动重试。'
-      });
+      pendingMigrationWarning = error.message + '\n\n项目、模型与服务端设置已保留，旧浏览器数据也未被修改。完全退出旧版后，下次启动会自动重试。';
     }
   }
   registerDesktopRequests();
@@ -661,7 +675,22 @@ async function launch() {
   createTray();
   ready = true;
   if (smokeReport) await smoke();
-  else window.show();
+  else {
+    window.show();
+    if (pendingMigrationWarning) {
+      const shown = await window.webContents.executeJavaScript(
+        `typeof window.__sfShowDesktopNotice === "function"
+          ? (window.__sfShowDesktopNotice(${JSON.stringify('旧浏览器界面设置暂未迁移')}, ${JSON.stringify(pendingMigrationWarning)}), true)
+          : false`
+      ).catch(() => false);
+      if (!shown) {
+        await dialog.showMessageBox(window, {
+          type: 'warning', title: 'SubFabric', message: '旧浏览器界面设置暂未迁移',
+          detail: pendingMigrationWarning
+        });
+      }
+    }
+  }
 }
 
 async function smoke() {

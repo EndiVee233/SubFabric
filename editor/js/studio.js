@@ -2031,6 +2031,11 @@ async function tintYoutubeCard(card, video) {
   } catch { /* 封面跨域/解码失败时保留默认主题底色 */ }
 }
 let muYtSignature = '';
+function channelSiteLabel(channel, video) {
+  if (channel?.site === 'bilibili' || /^bili-/i.test(String(channel?.id || ''))) return 'Bilibili';
+  if (video?.url && /(?:^|\/\/)(?:www\.)?bilibili\.com\//i.test(String(video.url))) return 'Bilibili';
+  return 'YouTube';
+}
 function renderMuYoutube() {
   const grid = $('sf-mu-yt-grid');
   if (!grid) return;
@@ -2076,7 +2081,7 @@ function renderMuYoutube() {
     }
     const channelLine = document.createElement('div');
     channelLine.className = 'sf-mu-yt-channel';
-    channelLine.innerHTML = `<span>${esc(channel.name)}</span><span>YouTube</span>`;
+    channelLine.innerHTML = `<span>${esc(channel.name)}</span><span>${esc(channelSiteLabel(channel, video))}</span>`;
     const title = document.createElement('div');
     title.className = 'sf-mu-yt-title';
     title.textContent = video ? video.title : '还没有读取到视频';
@@ -2150,9 +2155,10 @@ function renderUwpYoutube() {
       img.src = video.thumbnail;
       cover.appendChild(img);
     }
+    const siteLabel = channelSiteLabel(channel, video);
     const mono = document.createElement('span');
     mono.className = 'sf-uwp-yt-mono';
-    mono.textContent = String(channel.name || 'YouTube').slice(0, 1).toUpperCase();
+    mono.textContent = String(channel.name || siteLabel).slice(0, 1).toUpperCase();
     const duration = document.createElement('span');
     duration.className = 'sf-uwp-yt-dur';
     duration.textContent = video ? fmtYtDuration(video.duration) : '—';
@@ -2163,7 +2169,7 @@ function renderUwpYoutube() {
     const row = document.createElement('span');
     row.className = 'sf-uwp-yt-row';
     const name = document.createElement('b');
-    name.textContent = channel.name || 'YouTube';
+    name.textContent = channel.name || siteLabel;
     const rel = document.createElement('em');
     rel.textContent = relative ? relative.label : t('等待刷新');
     row.append(name, rel);
@@ -2176,14 +2182,77 @@ function renderUwpYoutube() {
     stamp.textContent = video ? fmtYtShort(video.published) : t('等待刷新');
     const badge = document.createElement('span');
     badge.className = 'sf-uwp-yt-new';
-    badge.textContent = video && relative && relative.days <= 7 ? t('更新') : 'YouTube';
+    badge.textContent = video && relative && relative.days <= 7 ? t('更新') : siteLabel;
     meta.append(stamp, badge);
     body.append(row, title, meta);
     card.append(cover, body);
     grid.appendChild(card);
   });
 }
-  function openUpdateConfirmDialog(version, onConfirm) {
+  function openDesktopChoiceDialog({ id, title, detail, buttons }) {
+    return new Promise((resolve) => {
+      const existing = $(id || 'sf-desktop-dialog');
+      if (existing) existing.remove();
+      const dlg = document.createElement('div');
+      dlg.id = id || 'sf-desktop-dialog';
+      dlg.className = 'sf-folder-dialog';
+      const isUwp = document.body?.dataset?.design === 'uwp';
+      const cls = isUwp ? 'btn uwp-tile' : 'btn';
+      const box = document.createElement('div');
+      box.className = 'sf-folder-box';
+      box.setAttribute('role', 'dialog');
+      box.setAttribute('aria-modal', 'true');
+      const h = document.createElement('h3');
+      h.textContent = title || 'SubFabric';
+      const p = document.createElement('p');
+      p.className = 'sf-folder-desc';
+      p.textContent = detail || '';
+      p.style.whiteSpace = 'pre-line';
+      const foot = document.createElement('div');
+      foot.className = 'sf-folder-actions';
+      let closing = false;
+      const close = (idx) => {
+        if (closing) return;
+        closing = true;
+        document.removeEventListener('keydown', onKey);
+        dlg.classList.add('is-closing');
+        const duration = parseFloat(getComputedStyle(dlg).animationDuration) || 0;
+        const done = () => { dlg.remove(); resolve(idx); };
+        if (!duration) done(); else setTimeout(done, duration * 1000 + 40);
+      };
+      const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(0); } };
+      (buttons || [{ label: '确定', primary: true }]).forEach((cfg, idx) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = cfg.primary ? `${cls} btn-accent` : cls;
+        b.textContent = cfg.label;
+        b.addEventListener('click', () => close(idx));
+        foot.appendChild(b);
+      });
+      box.append(h, p, foot);
+      dlg.appendChild(box);
+      dlg.addEventListener('pointerdown', (e) => { if (e.target === dlg) close(0); });
+      document.addEventListener('keydown', onKey);
+      document.body.appendChild(dlg);
+      (foot.querySelector('.btn-accent') || foot.querySelector('button'))?.focus?.();
+    });
+  }
+  window.__sfShowDesktopConfirm = (title, detail, cancelLabel, okLabel) =>
+    openDesktopChoiceDialog({
+      id: 'sf-desktop-confirm-dialog',
+      title,
+      detail,
+      buttons: [{ label: cancelLabel || '取消' }, { label: okLabel || '确定', primary: true }],
+    });
+  window.__sfShowDesktopNotice = (title, detail) =>
+    openDesktopChoiceDialog({
+      id: 'sf-desktop-notice-dialog',
+      title,
+      detail,
+      buttons: [{ label: '知道了', primary: true }],
+    });
+
+function openUpdateConfirmDialog(version, onConfirm) {
     const existing = $('sf-update-confirm-dialog');
     if (existing) existing.remove();
     const dlg = document.createElement('div');

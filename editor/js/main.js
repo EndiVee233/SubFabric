@@ -1706,12 +1706,13 @@ function renameSelectedPreset() {
 function deleteSelectedPreset() {
   const cur = presetById(presetActiveId);
   if (!cur) { toast('先选一条预设'); return; }
-  if (typeof confirm === 'function' && !confirm(`从本机预设库里删除「${cur.name}」？\n\n只删预设，不改当前稿件。`)) return;
-  presetLibrary = removePresetById(presetLibrary, cur.id);
-  presetActiveId = '';
-  if (!persistPresetLibrary()) return;
-  renderPresetSelect();
-  setPresetHint(`已删除「${cur.name}」`);
+  panel.showConfirm('删除预设', `从本机预设库里删除「${cur.name}」？\n\n只删预设，不改当前稿件。`, '删除', '取消', () => {
+    presetLibrary = removePresetById(presetLibrary, cur.id);
+    presetActiveId = '';
+    if (!persistPresetLibrary()) return;
+    renderPresetSelect();
+    setPresetHint(`已删除「${cur.name}」`);
+  });
 }
 
 /** 导出：选中了就导那一条，没选就导整库（按钮 title 会跟着变）。 */
@@ -4311,9 +4312,10 @@ function frReplaceRole(all) {
   if (!fr.matches.length) frScanRole();
   if (!fr.matches.length) { toast(`「${fr.srcRole}」没有台词`); return; }
   if (!all && fr.cur < 0) fr.cur = 0;
+  const prevCur = fr.cur;
   // 目标是虚拟角色「未分配角色」→ 去掉角色标签（而不是写一个叫"未分配角色"的标签）
   const toUnassigned = dst.toLowerCase() === t(UNASSIGNED_ROLE).toLowerCase();
-  const targets = all ? fr.matches.map(m => m.row) : [fr.matches[fr.cur].row];
+  const targets = all ? fr.matches.map(m => m.row) : [fr.matches[prevCur].row];
   let n = 0;
   for (const row of targets) { if (toUnassigned) clearRoleFromRow(row); else applyRoleToRow(row, dst); n++; }
   frCommit();
@@ -4326,6 +4328,12 @@ function frReplaceRole(all) {
     if (srcGone) fr.el['fr-src'].value = '';
   } else {
     frScanRole();
+    if (fr.matches.length) {
+      fr.cur = Math.max(-1, Math.min(prevCur - 1, fr.matches.length - 1));
+      frStatus(fr.cur >= 0
+        ? t(`已将 1 行替换为「${dstLabel}」（当前第 ${fr.cur + 1}/${fr.matches.length} 条）`)
+        : t(`已将 1 行替换为「${dstLabel}」（剩余 ${fr.matches.length} 行）`), true);
+    }
     toast(t(`已将 1 行替换为「${dstLabel}」`));
   }
 }
@@ -9661,20 +9669,21 @@ video.addEventListener('timeupdate', () => {
         const id = del.dataset.del;
         const note = notes.find(n => n.id === id);
         if (!note) return;
-        if (!confirm(`删除这条备注？\n\n${note.text.slice(0, 120)}`)) return;
-        if (state.project !== project || state.project?.id !== pid) return;
-        try {
-          const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/notes?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
-          const j = await r.json().catch(() => ({}));
+        panel.showConfirm('删除备注', `删除这条备注？\n\n${note.text.slice(0, 120)}`, '删除', '取消', async () => {
           if (state.project !== project || state.project?.id !== pid) return;
-          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-          notes = Array.isArray(j.notes) ? j.notes : notes.filter(n => n.id !== id);
-          if (showing && showing.id === id) hideDanmaku();
-          renderList();
-          toast('已删除该备注', 2400);
-        } catch (err) {
-          if (state.project === project) toast('删除失败：' + ((err && err.message) || err), 4600);
-        }
+          try {
+            const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/notes?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+            const j = await r.json().catch(() => ({}));
+            if (state.project !== project || state.project?.id !== pid) return;
+            if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+            notes = Array.isArray(j.notes) ? j.notes : notes.filter(n => n.id !== id);
+            if (showing && showing.id === id) hideDanmaku();
+            renderList();
+            toast('已删除该备注', 2400);
+          } catch (err) {
+            if (state.project === project) toast('删除失败：' + ((err && err.message) || err), 4600);
+          }
+        });
         return;
       }
       const go = e.target.closest('[data-seek]');

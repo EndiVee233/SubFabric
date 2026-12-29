@@ -64,3 +64,12 @@ textarea { resize: vertical; }
 .claim-row span { flex: 1 1 280px; }
 #claim-message { margin-top: 10px; }
 #cues button[data-readonly="true"] { color: var(--room-subtle); }
+.room-dialog {
+  position: fixed; inset: 0; margin: auto; height: fit-content; width: min(400px, calc(100vw - 32px));
+  padding: 20px; border: 1px solid var(--room-border); border-radius: 12px;
+  background: var(--room-panel); color: var(--room-text); box-shadow: 0 20px 60px var(--room-mask);
+}
+.room-dialog::backdrop { background: var(--room-mask); }
+.room-dialog h3 { margin: 0 0 8px; font-size: 16px; }
+.room-dialog p { margin: 0 0 16px; font-size: 13px; color: var(--room-muted); line-height: 1.6; }
+.room-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }

@@ -3315,7 +3315,7 @@ body::before {
 /* ── 8. 弹窗统一：圆角/投影/黑玻璃遮罩/标题与按钮栏节奏 ────────────────────
  * 遮罩**不要模糊**：它盖住的正是字幕列表/时间轴这类"要边看边改"的内容，糊掉就没法对照了。
  * 玻璃感靠更深的半透明黑 + 对话框自身的高光与投影（用户明确要求：黑玻璃、不要模糊）。 */
-#fr-overlay, #confirm-overlay, #role-new, #pick-overlay, #fix-overlay, #cue-text-overlay, dialog.sf-ap-panel::backdrop {
+#fr-overlay, #confirm-overlay, #role-new, #pick-overlay, #fix-overlay, #cue-text-overlay, dialog.sf-ap-panel::backdrop, #sf-position::backdrop {
   background: linear-gradient(180deg, rgba(5, 5, 8, .78), rgba(2, 2, 4, .86));
 }
 .np-box, .st-box, .fr-box, .rn-box, .pick-box, .fix-box, .ctd-box {
@@ -6701,8 +6701,7 @@ body.sf-studio #home-view[data-flight-return] .home-list > .proj-card { animatio
 .sf-studio[data-design=uwp] :is(#sf-play-time,#sf-play-duration) { font-size:13px; font-weight:600; }
 
 /* Q. 审查修正：把仍被旧规则/旧交互压住的设计点逐条钉住。 */
-/* 分区导入浮层原本透明，不能因为统一 scrim 把时间轴压暗（2053 行有明确理由）。 */
-.sf-studio[data-design=uwp] #rim-overlay { background:transparent; }
+/* 分区导入浮层与其他弹窗统一黑玻璃遮罩。 */
 /* 设置左侧分类：中性 surface-2 + 3px 蓝竖条；文字保持高对比，只有图标 accent。 */
 .sf-studio[data-design=uwp] #st-view .st-tabs .st-tab.active {
   background:var(--surface-2); color:var(--text);
@@ -8449,6 +8448,19 @@ dialog:is(.stg-dialog,.sf-ap-panel)[open] {
 .stg-dialog-warn { margin-top: 12px; padding: 8px 10px; border-radius: var(--r-2); background: color-mix(in srgb, var(--danger) 10%, transparent); color: var(--text-0); font-size: 10.5px; line-height: 1.6; }
 .stg-dialog-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 0 22px 18px; }
 .stg-dialog-foot .btn { min-width: 92px; }
+.collab-dialog-foot { padding: 14px 0 0; }
+.collab-local-choice { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 12.5px; color: var(--text); cursor: pointer; }
+.collab-local-choice input { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
+.collab-launch-row { margin-top: 14px; }
+.collab-launch-row .btn { text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
+.collab-invite-field { display: grid; gap: 6px; margin-top: 14px; font-size: 11.5px; color: var(--text-1); }
+.collab-invite-input {
+  width: 100%; box-sizing: border-box; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: var(--surface-2); color: var(--text); font: 11.5px var(--mono); outline: none;
+}
+.collab-invite-input:focus { border-color: var(--accent); }
+.sf-studio[data-design=uwp] .collab-invite-input { border-radius: 2px; }
 
 /* ── Windows 10：2px 直角 + 磁贴 + 悬停描边 + 按下位移 ────────────── */
 .sf-studio[data-design=uwp] .stg-hero,
@@ -8913,7 +8925,6 @@ body.sf-studio #stage-wrap {
   border: 1px solid var(--line); border-radius: 16px; overflow: auto;
   color: var(--text); background: var(--bg-1);
 }
-#sf-position::backdrop { background: color-mix(in srgb, var(--bg-0) 72%, transparent); }
 #sf-position .sp-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 #sf-position span { margin-left: auto; color: var(--muted); font-size: 13px; }
 #sf-position .sp-area { display: flex; justify-content: center; margin: 12px 0; background: var(--bg-0); }

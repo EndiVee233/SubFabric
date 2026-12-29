@@ -682,8 +682,34 @@ editor.addEventListener('submit', async event => {
   } finally { busy = false; render(); }
 });
 
+function confirmRoomAction(title, message, okLabel = '确定', cancelLabel = '取消') {
+  return new Promise(resolve => {
+    const dlg = document.createElement('dialog');
+    dlg.className = 'room-dialog';
+    const box = document.createElement('form');
+    box.method = 'dialog';
+    const h = document.createElement('h3');
+    h.textContent = title;
+    const p = document.createElement('p');
+    p.textContent = message;
+    const foot = document.createElement('div');
+    foot.className = 'room-dialog-actions';
+    const no = document.createElement('button');
+    no.type = 'submit'; no.value = 'cancel'; no.textContent = cancelLabel;
+    const yes = document.createElement('button');
+    yes.type = 'submit'; yes.value = 'ok'; yes.className = 'primary'; yes.textContent = okLabel;
+    foot.append(no, yes);
+    box.append(h, p, foot);
+    dlg.append(box);
+    dlg.addEventListener('close', () => { const ok = dlg.returnValue === 'ok'; dlg.remove(); resolve(ok); }, { once: true });
+    dlg.addEventListener('pointerdown', (e) => { if (e.target === dlg) dlg.close('cancel'); });
+    document.body.append(dlg);
+    dlg.showModal();
+  });
+}
+
 $('discard').addEventListener('click', async () => {
-  if (pending && !confirm('这次提交可能已写入主机。要清除本地恢复记录吗？')) return;
+  if (pending && !(await confirmRoomAction('清除本地恢复记录', '这次提交可能已写入主机。确定要清除本地恢复记录吗？', '清除', '取消'))) return;
   pending = null;
   draft = null;
   saveRecovery();
@@ -706,7 +732,7 @@ $('download').addEventListener('click', () => {
 });
 
 $('exit').addEventListener('click', async () => {
-  if (hasDraft() && !confirm('还有待恢复修改。要保留恢复记录并离开吗？')) return;
+  if (hasDraft() && !(await confirmRoomAction('离开协作房间', '还有待恢复修改。要保留恢复记录并离开吗？', '离开', '取消'))) return;
   try {
     await api(snapshot.owner ? 'end' : 'leave', {});
     ended = true;
