@@ -168,7 +168,7 @@
   <header id="toolbar">
     <div class="tb-group">
       <span class="app-logo"><img src="/editor/assets/app-logo.png" alt=""><b>SubFabric</b></span>
-      <button class="btn" id="btn-home" data-ico="home" title="返回稿件库，编辑内容会自动保存">稿件库</button>
+      <button class="btn" id="btn-home" data-ico="folder" title="返回稿件库，编辑内容会自动保存">稿件库</button>
     </div>
     <div class="tb-group">
       <input type="file" id="file-video" accept="video/*,.mkv,.avi,.mov" hidden>
@@ -180,7 +180,7 @@
       <button class="btn" id="btn-settings-ed" hidden data-ico="sliders" title="识别模型 / 字幕翻译（LLM）设置（与右侧「设置」页签区分）">全局设置</button>
       <button class="btn btn-accent" id="btn-export" disabled data-ico="download" title="导出原始格式(含逐词特效)">导出字幕</button>
       <button class="btn" id="btn-collab" hidden>本机协作</button>
-      <button class="btn" id="btn-export-pack" disabled data-ico="download" title="把项目打包成 zip：字幕 / 识别结果 / 译文 / 备注 / 操作日志。不含视频与音频 —— 导入端选好视频后自动重新生成，所以包很小">导出项目包</button>
+      <button class="btn" id="btn-export-pack" disabled data-ico="package" title="把项目打包成 zip：字幕 / 识别结果 / 译文 / 备注 / 操作日志。不含视频与音频 —— 导入端选好视频后自动重新生成，所以包很小">导出项目包</button>
     </div>
   </header>
 
@@ -375,15 +375,15 @@
           <div class="set-group-head"><i class="set-dot" style="background:#d9a441"></i><span class="set-group-title">高级字幕操作</span></div>
           <p class="set-group-note">低频或耗时操作集中在这里，避免打断字幕浏览。常用的角色、搜索、显示模式、跟随播放和异常筛选仍保留在字幕列表顶部。</p>
           <div class="editor-advanced-actions-grid">
-            <button class="btn btn-mini" id="btn-refresh-subs" title="按字幕列表的整句和逐词时间重新生成动态字幕，并重新应用到视频区。程序漏更新时可以手动兜底，只修真的对不上的行">↻ 刷新字幕</button>
+            <button class="btn btn-mini" id="btn-refresh-subs" data-ico="refresh" title="按字幕列表的整句和逐词时间重新生成动态字幕，并重新应用到视频区。程序漏更新时可以手动兜底，只修真的对不上的行">刷新字幕</button>
             <!-- 逐词字幕样式：打开二级弹窗选择「颜色高亮 / \k 逐词 / \kf 逐字扫光」 -->
             <button class="btn btn-mini" id="btn-k-style" data-ico="music" title="选择英文逐词字幕的显示样式：颜色高亮、\k 逐词卡拉OK 或 \kf 逐字扫光"><span id="btn-k-style-label">逐词字幕样式</span></button>
-            <button class="btn btn-mini" id="btn-reflect" title="让 LLM 通读全片，找出语句不通顺之处，先给预览，确认后再重识别那几段" hidden disabled><span data-ico="wand"></span> 反思纠错</button>
-            <button class="btn btn-mini" id="btn-realign-full" title="用 Qwen3 对齐器重算全片逐词时间；只改时间、不改文本，先出预览再确认" disabled><span data-ico="wand"></span> 全片逐词重校对</button>
-            <button class="btn btn-mini" id="btn-word-continuity" title="将词高亮延长到下一个词开始，消除词间空档；末词结束和整句起止保持原样" disabled><span data-ico="music"></span> 逐词连续性转换</button>
+            <button class="btn btn-mini" id="btn-reflect" title="让 LLM 通读全片，找出语句不通顺之处，先给预览，确认后再重识别那几段" hidden disabled><span data-ico="search"></span> 反思纠错</button>
+            <button class="btn btn-mini" id="btn-realign-full" title="用 Qwen3 对齐器重算全片逐词时间；只改时间、不改文本，先出预览再确认" disabled><span data-ico="align"></span> 全片逐词重校对</button>
+            <button class="btn btn-mini" id="btn-word-continuity" title="将词高亮延长到下一个词开始，消除词间空档；末词结束和整句起止保持原样" disabled><span data-ico="link"></span> 逐词连续性转换</button>
             <button class="btn btn-mini" id="btn-glossary-review" title="用 LLM 通读全片字幕，找出中英文专有名词；术语表里已有的词带出现有译法，其余自动生成，确认后写入翻译方案术语表"><span data-ico="book"></span> 术语表校对</button>
-            <button class="btn btn-mini" id="btn-reseg-llm" title="让 LLM 通读全片，按语义把过长的行拆成更短的句子（只拆不合并；中英在同一意思处对应）；先出预览再应用"><span data-ico="wand"></span> 全片重分句</button>
-            <button class="btn btn-mini" id="btn-diarize" title="按音频给每条字幕标说话人（[SPKn] + 角色色）；只改角色标注，不改文本与时间；先确认再跑" disabled><span data-ico="mic"></span> 说话人分离</button>
+            <button class="btn btn-mini" id="btn-reseg-llm" title="让 LLM 通读全片，按语义把过长的行拆成更短的句子（只拆不合并；中英在同一意思处对应）；先出预览再应用"><span data-ico="scissors"></span> 全片重分句</button>
+            <button class="btn btn-mini" id="btn-diarize" title="按音频给每条字幕标说话人（[SPKn] + 角色色）；只改角色标注，不改文本与时间；先确认再跑" disabled><span data-ico="users"></span> 说话人分离</button>
             <button class="btn btn-mini" id="btn-region-import" title="把协作字幕的指定区间并入当前稿件；撞到已有字幕会先询问" disabled><span data-ico="upload"></span> 分段导入</button>
           </div>
         </div>
@@ -866,7 +866,7 @@
         <button type="button" class="tl-menu-item" data-act="fix" data-ico="wrench">修复字幕</button>
         <button type="button" class="tl-menu-item" data-act="retranslate" data-ico="refresh">重新翻译</button>
         <button type="button" class="tl-menu-item" data-act="realign" data-ico="wand" title="用 Qwen3 对齐器按已确认文本重算逐词时间。只改逐词时间，不跑 ASR、不动文本">重排逐词时间</button>
-        <button type="button" class="tl-menu-item" data-act="word-continuity" data-ico="music">逐词连续性转换</button>
+        <button type="button" class="tl-menu-item" data-act="word-continuity" data-ico="link">逐词连续性转换</button>
         <button type="button" class="tl-menu-item danger" data-act="delete" data-ico="trash">删除字幕块</button>
       </div>
     </div>
@@ -960,7 +960,7 @@
     <button type="button" class="tl-menu-item" data-act="fix" data-ico="wrench">修复字幕</button>
     <button type="button" class="tl-menu-item" data-act="retranslate" data-ico="refresh">重新翻译</button>
     <button type="button" class="tl-menu-item" data-act="realign" data-ico="wand" title="用 Qwen3 对齐器按已确认文本重算逐词时间。只改逐词时间，不跑 ASR、不动文本">重排逐词时间</button>
-    <button type="button" class="tl-menu-item" data-act="word-continuity" data-ico="music">逐词连续性转换</button>
+    <button type="button" class="tl-menu-item" data-act="word-continuity" data-ico="link">逐词连续性转换</button>
     <button type="button" class="tl-menu-item danger" data-act="delete" data-ico="trash">删除该条字幕</button>
   </div>
 
@@ -1958,19 +1958,19 @@
     <div class="st-tabs" role="tablist" aria-label="设置分类" aria-orientation="vertical">
       <span class="sf-settings-nav-label">个性化</span>
       <button type="button" id="sf-settings-tab-theme" class="st-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="st-panel-theme" data-stp="theme" data-ico="palette">外观与体验</button>
-      <button type="button" id="sf-settings-tab-follows" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-follows" data-stp="follows" data-ico="globe">主页与主播</button>
+      <button type="button" id="sf-settings-tab-follows" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-follows" data-stp="follows" data-ico="tv">主页与主播</button>
       <span class="sf-settings-nav-label">字幕制作</span>
-      <button type="button" id="sf-settings-tab-models" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-models" data-stp="models" data-ico="film">语音识别</button>
-      <button type="button" id="sf-settings-tab-enhance" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-enhance" data-stp="enhance" data-ico="wand">识别默认参数</button>
-      <button type="button" id="sf-settings-tab-translate" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-translate" data-stp="translate" data-ico="globe">大模型与翻译</button>
-      <button type="button" id="sf-settings-tab-effects" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-effects" data-stp="effects" data-ico="wand" hidden>字幕方案</button>
+      <button type="button" id="sf-settings-tab-models" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-models" data-stp="models" data-ico="mic">语音识别</button>
+      <button type="button" id="sf-settings-tab-enhance" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-enhance" data-stp="enhance" data-ico="wrench">识别默认参数</button>
+      <button type="button" id="sf-settings-tab-translate" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-translate" data-stp="translate" data-ico="languages">大模型与翻译</button>
+      <button type="button" id="sf-settings-tab-effects" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-effects" data-stp="effects" data-ico="sparkles" hidden>字幕方案</button>
       <button type="button" id="sf-settings-tab-prefs" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-prefs" data-stp="prefs" data-ico="sliders">编辑器偏好</button>
       <span class="sf-settings-nav-label">媒体与服务</span>
       <button type="button" id="sf-settings-tab-fetch" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-fetch" data-stp="fetch" data-ico="download">下载与登录</button>
       <span class="sf-settings-nav-label">系统</span>
-      <button type="button" id="sf-settings-tab-perf" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-perf" data-stp="perf" data-ico="activity">硬件与运行环境</button>
+      <button type="button" id="sf-settings-tab-perf" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-perf" data-stp="perf" data-ico="cpu">硬件与运行环境</button>
       <button type="button" id="sf-settings-tab-storage" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-storage" data-stp="storage" data-ico="storage" hidden>存储空间</button>
-      <button type="button" id="sf-settings-tab-update" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-update" data-stp="update" data-ico="download" hidden>关于与更新</button>
+      <button type="button" id="sf-settings-tab-update" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-update" data-stp="update" data-ico="update" hidden>关于与更新</button>
     </div>
 
     <div class="st-body">
@@ -2030,7 +2030,7 @@
         <div class="st-entry-grid" hidden>
           <button type="button" class="st-entry" id="st-entry-asr">
             <div class="st-entry-head">
-              <span class="st-entry-ico accent" data-ico="film"></span>
+              <span class="st-entry-ico accent" data-ico="mic"></span>
               <span class="st-entry-txt">
                 <span class="st-entry-title">ASR 识别模型</span>
                 <span class="st-entry-sub" id="st-entry-asr-sub">语音识别</span>
@@ -2042,7 +2042,7 @@
           </button>
           <button type="button" class="st-entry" id="st-entry-llm">
             <div class="st-entry-head">
-              <span class="st-entry-ico violet" data-ico="globe"></span>
+              <span class="st-entry-ico violet" data-ico="languages"></span>
               <span class="st-entry-txt">
                 <span class="st-entry-title">LLM 语言模型</span>
                 <span class="st-entry-sub" id="st-entry-llm-sub">翻译方案</span>
@@ -2126,7 +2126,7 @@
 
       <div class="st-panel" id="st-panel-perf" role="tabpanel" data-stp="perf" hidden><div class="sf-settings-heading"><span class="sf-settings-scope">本机硬件</span><h2 id="sf-settings-heading-perf">硬件与运行环境</h2><p>设置可用的识别后端，NPU 按硬件自动显示。</p></div>
         <div class="st-card sf-accel-card" id="sf-accel-card">
-          <div class="st-card-title" data-ico="activity">加速方式</div>
+          <div class="st-card-title" data-ico="cpu">加速方式</div>
           <p class="gl-hint">决定语音识别里显示哪些模型。CUDA 需要 NVIDIA 显卡；Vulkan 适用于 AMD / Intel / NVIDIA。不提供 CPU 推理。</p>
           <div class="sf-accel-chips" id="st-accel-chips"><span class="spin"></span>检测中…</div>
           <div class="sf-accel-actions" id="sf-accelerators">

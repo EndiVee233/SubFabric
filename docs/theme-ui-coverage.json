@@ -1282,7 +1282,7 @@
     },
     {
       "file": "editor/js/icons.js",
-      "sha256": "2c818bb892bc524afff72f58d58716c34b5883522ed894e6c3760f1ff338ad43",
+      "sha256": "b9814310b95b98b7eebc03bd53f2af64d1c62058804070c0e0692386f0bc7912",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
@@ -2798,7 +2798,7 @@
     },
     {
       "file": "tools/templates/studio.html",
-      "sha256": "b3f29f0c2a730d0c63a583a54f3fa721fad7cc043c59a1199122bd1c5bf0c504",
+      "sha256": "0cdbb5e785ac020556699c6e91709e954e0ea05d5d085204b364e67ec52cd610",
       "ids": [
         "adv-export-all",
         "adv-export-cancel",
