@@ -1505,8 +1505,15 @@ export function initProjects(ctx) {
       if (pb) pb.addEventListener('click', (e) => { e.stopPropagation(); openPoorMode(p.id, { toast, refresh: renderList }, p.draft); });
       card.querySelector('.pc-del').addEventListener('click', (e) => {
         e.stopPropagation();
-        panel.showConfirm('删除项目',
-          `要删掉项目「${p.name}」吗？\n项目里的字幕副本、音频和波形会一起删掉，原始字幕文件和视频不动。`,
+        const videoPath = String(p.video?.path || '').replace(/\\/g, '/').toLowerCase();
+        const projIdLower = String(p.id || '').toLowerCase();
+        const videoInProject = !!(videoPath && projIdLower && videoPath.includes('/projects/' + projIdLower + '/'))
+          || !!(p.draft?.fetch && !videoPath)
+          || !!(p.mediaFetch && !videoPath);
+        const delMsg = videoInProject
+          ? `要删掉项目「${p.name}」吗？\n项目目录里的字幕、音频、波形以及已下载/上传的视频都会一起删掉（不可恢复）。`
+          : `要删掉项目「${p.name}」吗？\n项目目录里的字幕副本、音频和波形会一起删掉，外部原始字幕和视频文件保留不动。`;
+        panel.showConfirm('删除项目', delMsg,
           '删除', '取消', async () => {
             const r = await fetch('/api/projects/' + p.id, { method: 'DELETE' });
             const m = await r.json().catch(() => ({}));
@@ -6327,15 +6334,31 @@ async function renderAsrModels(providedStatus = null) {
       inp.type = 'file';
       inp.accept = 'video/*,.mkv,.avi,.mov,.m4v';
       inp.style.display = 'none';
-      inp.addEventListener('change', () => {
-        const f = inp.files && inp.files[0];
+      let done = false;
+      let focusTimer = 0;
+      const cleanup = () => {
+        clearTimeout(safetyTimer);
+        clearTimeout(focusTimer);
+        window.removeEventListener('focus', onWindowFocus);
         inp.remove();
-        resolve(f || null);
-      });
-      // 用户取消时 change 不触发 —— 兜底: 失焦 60s 后自动 resolve(null)
+      };
+      const finish = (file) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve(file || null);
+      };
+      const onWindowFocus = () => {
+        // 兼容未触发 cancel 事件的环境：窗口重新获得焦点后短暂等待 change，未触发则视为取消
+        clearTimeout(focusTimer);
+        focusTimer = setTimeout(() => finish(null), 400);
+      };
+      inp.addEventListener('change', () => finish(inp.files && inp.files[0]));
+      inp.addEventListener('cancel', () => finish(null));
+      const safetyTimer = setTimeout(() => finish(null), 60000);
       document.body.appendChild(inp);
+      window.addEventListener('focus', onWindowFocus, { once: true });
       inp.click();
-      setTimeout(() => { if (inp.isConnected) { inp.remove(); resolve(null); } }, 60000);
     });
   }
   /* ── 区域字幕导入（按时间区间裁剪）──

@@ -4190,11 +4190,25 @@ function frReplaceCurrent() {
   if (fr.cur < 0) fr.cur = 0;
   const re = frRegex();
   if (!re) { toast('先输入查找内容'); return; }
-  const m = fr.matches[fr.cur];
+  const prevCur = fr.cur;
+  const m = fr.matches[prevCur];
   const n = frReplaceField(m.row, m.field, re, fr.el['fr-repl'].value);
   if (n) {
     frCommit();
     frScan();
+    if (fr.matches.length) {
+      // 保留替换前的游标位置：当前行已被移出列表时退一格，使紧接着点「下一个」落到原下一条而非跳回第 1 条
+      const curRow = fr.matches[Math.min(prevCur, fr.matches.length - 1)]?.row;
+      if (prevCur < fr.matches.length && curRow && curRow.start === m.row.start && curRow.end === m.row.end) {
+        fr.cur = prevCur;
+      } else {
+        fr.cur = Math.max(-1, Math.min(prevCur - 1, fr.matches.length - 1));
+      }
+      const remainingText = fr.cur >= 0
+        ? `已替换 ${n} 处（当前第 ${fr.cur + 1}/${fr.matches.length} 条）`
+        : `已替换 ${n} 处（剩余 ${fr.matches.length} 行）`;
+      frStatus(t(remainingText), true);
+    }
     toast(t(`已替换 ${n} 处`));
   } else toast('该行没有匹配');
 }
