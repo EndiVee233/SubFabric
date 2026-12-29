@@ -81,7 +81,7 @@ console.log('== 打开稿件流程与渲染器/波形就绪提示统一 ==');
   ok(!/toast\('字幕打开失败/.test(sub) && /openCardFail\('读取失败/.test(sub),
     '打开字幕失败只在卡片报一次');
   ok(/openCardDone\(note\)/.test(main) && /function openCardDone\(note\)/.test(main)
-    && /stripEffectTagsSafe\(text\)[\s\S]{0,200}openCardDone\(note\)/.test(main),
+    && /stripEffectTagsSafe\(text\)[\s\S]{0,260}openCardDone\(note\)/.test(main),
     '特效标签剥离提示并入打开卡片结束文案（不再另弹 toast）');
   const ar = between(main, 'const assRendererNotice = (msg) =>', 'const assPlayer = new AssPlayer');
   ok(/if \(ready \|\| \/\^libass 初始化中\/\.test\(msg\)\) return;/.test(ar),

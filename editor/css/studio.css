@@ -4498,7 +4498,7 @@ body.sf-studio .sf-unavailable { opacity: .5; }
 .sf-studio .sm-model.sf-asr-extra .sm-desc { opacity: .82; }
 .sf-studio[data-design=uwp] .sm-model.sf-asr-extra { border-left-width: 3px; }
 .sf-studio[data-design=material] .sm-model.sf-asr-extra { border-radius: 20px; }
-.sf-studio #st-view :is(.st-row,.setting-row)+:is(.st-row,.setting-row) { margin-top:12px; }
+.sf-studio :is(#st-view,#welcome-scheme-mount) :is(.st-row,.setting-row)+:is(.st-row,.setting-row) { margin-top:12px; }
 .sf-studio #st-view .sf-prerequisite { padding:16px 18px; background:var(--surface-2); }
 .sf-studio .sf-prerequisite .sm-head { align-items:center; gap:14px; flex-wrap:wrap; }
 .sf-studio .sf-prerequisite .sm-name { margin-right:auto; }
@@ -8218,7 +8218,7 @@ body.sf-welcome-open .sf-vendor-banner { display: none !important; }
 .sf-studio[data-design=uwp][data-theme=light] :is(.sf-widget-cta,.sf-widget-arrow,.sf-choice-option[aria-selected=true],
   .sf-choice-check,.sf-choice-toggle,.gl-add,.save-state.saving,.ws-badge,.st-group-title,.sf-ev-adv summary) { color:var(--accent-text); }
 .sf-studio[data-design=uwp][data-theme=light] :is(#editor-panel #cue-list,.cue-measure) .cue-card.playing .cc-no { color:var(--accent-text); }
-.sf-studio[data-design=uwp][data-theme=light] #st-view .gl-add { color:var(--accent-text); }
+.sf-studio[data-design=uwp][data-theme=light] :is(#st-view,#welcome-scheme-mount) .gl-add { color:var(--accent-text); }
 .sf-studio[data-design=uwp][data-theme=light] :is(#np-pct,#detail-pct,.sf-widget-resume .sf-widget-cta) { color:var(--accent-text); }
 
 /* 高级导出：按说话人筛选 */
@@ -8573,8 +8573,8 @@ dialog:is(.stg-dialog,.sf-ap-panel)[open] {
 }
 
 /* 添加方案抽屉：#st-view .st-card 的 margin:0 会压过 .st-scheme-inline，需同级 ID 提高优先级 */
-.sf-studio #st-view .st-scheme-inline .st-card { margin:0 0 16px; }
-.sf-studio #st-view .st-scheme-inline .st-card:last-child { margin-bottom:0; }
+.sf-studio :is(#st-view,#welcome-scheme-mount) .st-scheme-inline .st-card { margin:0 0 16px; }
+.sf-studio :is(#st-view,#welcome-scheme-mount) .st-scheme-inline .st-card:last-child { margin-bottom:0; }
 
 /* 翻译方案导入/导出：与添加方案并排，窄屏自动换行 */
 .st-scheme-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
@@ -9018,13 +9018,13 @@ body.sf-studio #stage-wrap {
 }
 
 /* 桌面设置导航和稿件视图 */
-.sf-studio .sf-filtered, .sf-studio #st-view .sf-section-off { display:none!important; }
+.sf-studio .sf-filtered, .sf-studio :is(#st-view,#welcome-scheme-mount) .sf-section-off { display:none!important; }
 .sf-config-tools, .sf-config-strip, .sf-accel-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
 .sf-config-tools { padding:0 0 16px; }
 .sf-config-tools #sf-config-search { flex:1 1 160px; width:auto; max-width:360px; min-width:0; }
 .sf-config-tools #sf-config-scope, .sf-draft-state, #sf-accel-result { font-size:12px; color:var(--muted); }
 .sf-config-strip { margin:8px 0 14px; }
-.sf-studio #st-view .sf-config-strip .btn[aria-pressed=true],
+.sf-studio :is(#st-view,#welcome-scheme-mount) .sf-config-strip .btn[aria-pressed=true],
 .sf-studio #st-view .st-tabs .st-tab.sf-current-parent { background:var(--accent-soft); color:var(--accent-text,var(--accent)); }
 .sf-studio #st-view .st-tabs { overflow-y:auto; gap:3px; }
 .sf-studio #st-view .st-tabs > * { flex-shrink:0; }
@@ -9038,11 +9038,11 @@ body.sf-studio #stage-wrap {
 .sf-editor-view-pop .set-group { background:var(--surface-2); border-color:var(--line); margin-bottom:10px; }
 .sf-editor-view-pop .range { min-width:0; }
 #split-pane-head > .btn { min-width:0; padding-inline:4px; font-size:11px; }
-.sf-studio #st-view .st-scheme-inline.open,
-.sf-studio #st-view .st-scheme-inline.open > .sf-scheme-content { overflow:visible; transform:none; }
-.sf-studio #st-view .st-scheme-inline.open .st-drawer-foot { position:sticky; bottom:0; z-index:9; background:var(--surface); border-top:1px solid var(--line); flex-wrap:wrap; }
-.sf-studio #st-view .st-scheme-inline .sf-config-strip { padding:8px 12px; margin:0; background:var(--surface-2); }
-#st-view .st-scheme-inline :is(input,textarea,select) { scroll-margin-bottom:90px; }
+.sf-studio :is(#st-view,#welcome-scheme-mount) .st-scheme-inline.open,
+.sf-studio :is(#st-view,#welcome-scheme-mount) .st-scheme-inline.open > .sf-scheme-content { overflow:visible; transform:none; }
+.sf-studio :is(#st-view,#welcome-scheme-mount) .st-scheme-inline.open .st-drawer-foot { position:sticky; bottom:0; z-index:9; background:var(--surface); border-top:1px solid var(--line); flex-wrap:wrap; }
+.sf-studio :is(#st-view,#welcome-scheme-mount) .st-scheme-inline .sf-config-strip { padding:8px 12px; margin:0; background:var(--surface-2); }
+:is(#st-view,#welcome-scheme-mount) .st-scheme-inline :is(input,textarea,select) { scroll-margin-bottom:90px; }
 #st-panel-translate:has(#st-scheme-drawer.open) :is(#st-scheme-list,.st-scheme-actions),
 #st-panel-effects:has(#st-effect-form.open) :is(#st-effect-list,.st-scheme-actions) { display:none!important; }
 #st-effect-form[data-page="1"] #st-subtitle-style,
@@ -9058,9 +9058,9 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
   transform-origin:top right;
   animation:pop-in .14s ease-out both;
 }
-#st-view .st-scheme-inline .st-drawer-body { padding-bottom:24px; }
-#st-view .st-drawer-foot .sf-draft-state { flex-shrink:0; }
-#st-view .sf-config-strip > .btn { min-height:30px; }
+:is(#st-view,#welcome-scheme-mount) .st-scheme-inline .st-drawer-body { padding-bottom:24px; }
+:is(#st-view,#welcome-scheme-mount) .st-drawer-foot .sf-draft-state { flex-shrink:0; }
+:is(#st-view,#welcome-scheme-mount) .sf-config-strip > .btn { min-height:30px; }
 #st-view .sf-settings-details > summary { cursor:pointer; }
 
 /* ── UWP 规范收口：修复协作者大改后的 Tab 滚动条、菜单动画与 MY/Studio 串用 ──
@@ -9128,11 +9128,11 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
 .sf-studio[data-design=uwp] #st-view .st-tabs .st-tab.sf-current-parent .ico {
   color:var(--accent-text, var(--accent));
 }
-.sf-studio[data-design=uwp] #st-view .sf-config-strip .btn[aria-pressed=true] {
+.sf-studio[data-design=uwp] :is(#st-view,#welcome-scheme-mount) .sf-config-strip .btn[aria-pressed=true] {
   background:var(--surface-2); color:var(--accent-text, var(--accent));
   border-color:var(--accent); box-shadow:inset 0 -2px 0 var(--accent);
 }
-.sf-studio[data-design=uwp] #st-view .st-scheme-inline .sf-config-strip {
+.sf-studio[data-design=uwp] :is(#st-view,#welcome-scheme-mount) .st-scheme-inline .sf-config-strip {
   border-bottom:1px solid var(--line); border-radius:0;
 }
 .sf-studio[data-design=uwp] #sf-pref-keylist {
@@ -9197,7 +9197,7 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
 #tab-settings .settings-list[data-set-pane="ws"] > :not([data-set-pane="ws"]) {
   display:none !important;
 }
-#st-view .st-label { flex:none; min-width:112px; }
+:is(#st-view,#welcome-scheme-mount) .st-label { flex:none; min-width:112px; }
 .sf-subtitle-sample-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
 .sf-subtitle-preview-select { min-width:150px; max-width:240px; min-height:28px; font-size:12px; }
 .sf-subtitle-preview-bar {
@@ -9208,11 +9208,11 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
   flex:none; min-width:42px; font:11px var(--mono); color:var(--muted); text-align:center;
 }
 .sf-studio[data-design=uwp] .sf-subtitle-preview-select { border-radius:2px; min-height:28px; }
-#st-view .st-row .gl-hint { min-width:0; flex:1 1 220px; overflow-wrap:anywhere; }
+:is(#st-view,#welcome-scheme-mount) .st-row .gl-hint { min-width:0; flex:1 1 220px; overflow-wrap:anywhere; }
 #tab-settings #btn-k-style { width:100%; justify-content:center; }
 .sf-studio[data-design=uwp] :is(
   #st-view .sf-config-tools #sf-config-search,
-  #st-view .sf-config-strip .btn,
+  :is(#st-view,#welcome-scheme-mount) .sf-config-strip .btn,
   .sf-scope-action > .btn,
   .sf-export-more,
   .fr-menu,
@@ -9286,3 +9286,24 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
 .sf-studio[data-design=material] .sf-export-option { border-radius:14px; border-color:transparent; }
 .sf-studio[data-design=material] .sf-shortcuts-list kbd { border-radius:8px; }
 @media (max-width:520px) { .sf-export-grid { grid-template-columns:1fr; } }
+
+/* 欢迎向导「大模型方案」复用设置页表单布局与间距，以及术语表重复项标红提示。 */
+#welcome-scheme-mount .st-row { flex-wrap:wrap; row-gap:10px; }
+#welcome-scheme-mount .st-scheme-inline .st-card { padding:18px; }
+.sf-studio[data-design=uwp] #welcome-scheme-mount .st-card { border-radius:2px; background:var(--surface); }
+.gl-row.is-dup .gl-input {
+  border-color:var(--danger);
+  background:color-mix(in srgb,var(--danger) 8%,var(--surface-2,var(--surface)));
+}
+.gl-row.is-dup .gl-input:focus {
+  border-color:var(--danger);
+  box-shadow:inset 0 0 0 1px var(--danger);
+}
+.sf-studio[data-design=uwp] .gl-row.is-dup .gl-input {
+  border-color:var(--danger);
+  background:color-mix(in srgb,var(--danger) 10%,var(--surface));
+}
+.gl-dup-hint {
+  margin:4px 0 0; font-size:12px; line-height:1.5; color:var(--danger);
+}
+.gl-dup-hint[hidden] { display:none; }

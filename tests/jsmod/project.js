@@ -5504,6 +5504,57 @@ async function renderAsrModels(providedStatus = null) {
       .filter(([src, dst]) => src && dst)
       .map(([src, dst]) => src + '=' + dst).join('\n');
   }
+  function glSyncDuplicates() {
+    const box = $('#gl-rows');
+    const hint = $('#gl-dup-hint');
+    if (!box) return;
+    const exactCounts = new Map();
+    const srcCounts = new Map();
+    for (const pair of glossaryRows) {
+      const src = String(pair[0] || '').trim().toLowerCase();
+      const dst = String(pair[1] || '').trim();
+      if (!src) continue;
+      srcCounts.set(src, (srcCounts.get(src) || 0) + 1);
+      if (dst) {
+        const key = src + '\0' + dst;
+        exactCounts.set(key, (exactCounts.get(key) || 0) + 1);
+      }
+    }
+    let exactDupRows = 0, srcDupRows = 0;
+    const rowEls = box.querySelectorAll('.gl-row');
+    rowEls.forEach((rowEl, i) => {
+      const pair = glossaryRows[i];
+      const src = String(pair?.[0] || '').trim().toLowerCase();
+      const dst = String(pair?.[1] || '').trim();
+      const isExactDup = !!(src && dst && (exactCounts.get(src + '\0' + dst) || 0) > 1);
+      const isSrcDup = !!(src && !isExactDup && (srcCounts.get(src) || 0) > 1);
+      const dup = isExactDup || isSrcDup;
+      if (isExactDup) exactDupRows++;
+      else if (isSrcDup) srcDupRows++;
+      rowEl.classList.toggle('is-dup', dup);
+      rowEl.dataset.dupKind = isExactDup ? 'exact' : isSrcDup ? 'src' : '';
+      rowEl.title = isExactDup ? t('与其它词条完全重复') : isSrcDup ? t('原文与其它词条重复（保存后仅会保留一条）') : '';
+      rowEl.querySelectorAll('.gl-input').forEach(el => {
+        if (dup) el.setAttribute('aria-invalid', 'true');
+        else el.removeAttribute('aria-invalid');
+      });
+    });
+    if (hint) {
+      if (exactDupRows && srcDupRows) {
+        hint.textContent = t('发现完全重复词条') + '（' + exactDupRows + '）' + t('及重复原文词条') + '（' + srcDupRows + '），' + t('已标红显示');
+        hint.hidden = false;
+      } else if (exactDupRows) {
+        hint.textContent = t('发现完全重复词条') + '（' + exactDupRows + '），' + t('已标红显示');
+        hint.hidden = false;
+      } else if (srcDupRows) {
+        hint.textContent = t('发现重复原文词条') + '（' + srcDupRows + '），' + t('已标红显示（保存后同原文仅会保留一条）');
+        hint.hidden = false;
+      } else {
+        hint.textContent = '';
+        hint.hidden = true;
+      }
+    }
+  }
   function glRender() {
     const box = $('#gl-rows');
     if (!box) return;
@@ -5518,11 +5569,12 @@ async function renderAsrModels(providedStatus = null) {
       const [srcEl, dstEl] = row.querySelectorAll('.gl-input');
       srcEl.value = pair[0] || '';
       dstEl.value = pair[1] || '';
-      srcEl.addEventListener('input', () => { rows[i][0] = srcEl.value; });
-      dstEl.addEventListener('input', () => { rows[i][1] = dstEl.value; });
+      srcEl.addEventListener('input', () => { rows[i][0] = srcEl.value; glSyncDuplicates(); });
+      dstEl.addEventListener('input', () => { rows[i][1] = dstEl.value; glSyncDuplicates(); });
       row.querySelector('.gl-del').addEventListener('click', () => { rows.splice(i, 1); glRender(); });
       box.appendChild(row);
     });
+    glSyncDuplicates();
   }
   function glLoad(text, lang) {
     // Desktop provides a single table. Keep supporting grouped data from older or Android stores.
