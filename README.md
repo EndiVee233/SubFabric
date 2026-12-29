@@ -11,18 +11,14 @@
 还有更多...
 
 ## 受支持的模型
-| 模型 | 硬件要求 |
-| --- | --- |
-| Parakeet TDT 0.6B v2（Vulkan） | 支持Vulkan加速的硬件 |
-| Parakeet TDT 0.6B v2（Intel NPU） | Intel NPU |
-| Qwen3-ASR 1.7B（NVIDIA CUDA） | NVIDIA CUDA |
-| Qwen3-ASR 1.7B（Vulkan） | 支持Vulkan加速的硬件 |
-| Qwen3-ForcedAligner 0.6B（NVIDIA CUDA） | NVIDIA CUDA |
-| Qwen3-ForcedAligner 0.6B（Vulkan） | 支持Vulkan加速的硬件 |
-| Whisper large-v2(NVIDIA CUDA) | NVIDIA CUDA |
-| Whisper large-v2（Vulkan） | 支持Vulkan加速的硬件 |
-| 必剪 ASR | - |
-| 剪映 ASR | - |
+| 模型 | 方案1 | 方案2 |
+| --- | --- | --- |
+| Parakeet TDT 0.6B v2 | Vulkan | Intel NPU |
+| Qwen3-ASR 1.7B | Vulkan | NVIDIA CUDA | 
+| Qwen3-ForcedAligner 0.6B | Vulkan | NVIDIA CUDA |
+| Whisper large-v2 | Vulkan | NVIDIA CUDA |
+| 必剪 ASR | 可访问互联网 | - |
+| 剪映 ASR | 可访问互联网 | - |
 
 ## 帮助文档
 撰写中 在正式版发布后开放
