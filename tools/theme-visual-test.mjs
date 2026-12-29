@@ -472,17 +472,15 @@ try {
   assert.deepEqual(await b.eval('({pack:document.body.dataset.themePack,mode:document.body.dataset.theme})'),persisted,'theme persists across reload');
   report.persistence = 'passed';
   const checkBadge = view => b.eval(`(() => {
-    const root = document.querySelector('#home-view'), button = document.querySelector('#sf-list-mode');
-    if (root.dataset.list !== ${JSON.stringify(view)}) button.click();
+    const root = document.querySelector('#home-view');
     const badge = document.querySelector('.pc-asr');
     const bounds = badge.getBoundingClientRect(), card = badge.closest('.proj-card').getBoundingClientRect();
     const last = badge.previousElementSibling.getBoundingClientRect();
-    return bounds.width > 0 && bounds.right <= card.right && card.right - bounds.right < 35
+    return root.dataset.list === ${JSON.stringify(view)} && bounds.width > 0 && bounds.right <= card.right && card.right - bounds.right < 35
       && (${JSON.stringify(view)} === 'list' ? bounds.left >= last.right : bounds.top - card.top < 35);
   })()`);
   assert.ok(await checkBadge('grid'), 'actual model appears in the upper right of the card');
-  assert.ok(await checkBadge('list'), 'actual model appears at the right of the list actions');
-  await checkBadge('grid');
+  assert.ok(await b.eval('document.querySelector("#sf-list-mode")?.hidden !== false'), 'list view entry is temporarily hidden');
   await go('#/new');
   await b.eval('document.querySelector("#np-mode-draft").click()');
   await b.waitFor('!!document.querySelector(\'#np-model-sel option[value="gpt-transcribe"]\')');
@@ -513,7 +511,7 @@ try {
   await chooseModel('#batch-item-model','whisper-large-v2-vulkan');
   assert.ok(await b.eval('!document.querySelector("#batch-item-align").disabled'), 'a different model retains per-item controls');
   await b.eval('document.querySelector("#batch-item-cancel").click();document.querySelector("#batch-clear").click()');
-  report.asrDraft = 'actual model badge on cards and list; OpenAI alignment locked on new and batch draft controls';
+  report.asrDraft = 'actual model badge on cards (list view locked); OpenAI alignment locked on new and batch draft controls';
 
   // Exercise native-only onboarding with the real Studio, isolated settings, and a stable hardware response.
   const onboardingOverride = await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `

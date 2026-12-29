@@ -141,8 +141,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.5.21.1'; // 产品显示版本
-const APP_FILE_VERSION = '1.5.21.1'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.6.0.1'; // 产品显示版本
+const APP_FILE_VERSION = '1.6.0.1'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -16771,12 +16771,33 @@ function handleDesktopUpdateRoutes(req, res, u) {
   if (u.pathname === '/api/desktop-update' && req.method === 'GET') return sendJson(res, 200, desktopUpdateState);
   const action = /^\/api\/desktop-update\/(check|enable|disable|install)$/.exec(u.pathname)?.[1];
   if (action && req.method === 'POST' && process.connected) {
-    process.send({ type: 'subfabric-update-command', action }, error => {
+    const confirmed = action === 'install' && req.headers['x-subfabric-confirmed'] === '1';
+    process.send({ type: 'subfabric-update-command', action, confirmed }, error => {
       if (!res.destroyed) sendJson(res, error ? 503 : 202, { ok: !error });
     });
     return;
   }
   sendJson(res, 404, { error: 'not found' });
+}
+
+function handleDesktopOpenExternalRoute(req, res, u) {
+  if (u.pathname !== '/api/desktop-open-external' || req.method !== 'POST' || !nativeAuthorized(req) || !process.connected) {
+    return sendJson(res, 404, { error: 'not found' });
+  }
+  return readBody(req, res, 4096, (err, raw) => {
+    if (err || !raw) return sendJson(res, 400, { error: 'bad request' });
+    let body;
+    try { body = JSON.parse(raw.toString('utf8')); } catch { return sendJson(res, 400, { error: 'bad request' }); }
+    const url = typeof body?.url === 'string' ? body.url.trim() : '';
+    let parsed;
+    try { parsed = new URL(url); } catch { return sendJson(res, 400, { error: 'invalid url' }); }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+      return sendJson(res, 400, { error: 'invalid url' });
+    }
+    process.send({ type: 'subfabric-open-external', url: parsed.toString() }, error => {
+      if (!res.destroyed) sendJson(res, error ? 503 : 202, { ok: !error });
+    });
+  });
 }
 
 /* 路由段表: 前缀互不相交, 顺序即原 handleRequest 的书写顺序。
@@ -16790,6 +16811,7 @@ const API_SECTIONS = [
   [/^\/api\/(translate|cast|mt)\b/, handleLlmRoutes],
   [/^\/api\/(logs|lifecycle|quit)\b/, handleLogsRoutes],
   [/^\/api\/desktop-update\b/, handleDesktopUpdateRoutes],
+  [/^\/api\/desktop-open-external\b/, handleDesktopOpenExternalRoute],
   [/^\/api\/(diag|media)\b/, handleDiagRoutes],
   [/^\/api\/storage\b/, handleStorageRoutes],
   [/^\/api\/youtube\//, handleYoutubeRoutes],
