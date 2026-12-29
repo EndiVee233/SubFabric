@@ -129,12 +129,34 @@ export function initSubtitleSchemePreview({ ensureFont, enhanceFontInput, rememb
     } catch {}
   }
   function detectTargets(doc) {
-    const names = Array.isArray(doc.styleNames) ? doc.styleNames.map(s => String(s || '')) : [];
-    const pick = (re, fb) => names.find(n => re.test(n)) || fb;
-    return {
-      zh: pick(/chinese|zh|cn|中文|中字|default/i, names[0] || TARGETS.zh),
-      en: pick(/english|en|英文|英字|word/i, names[1] || names[0] || TARGETS.en),
-    };
+    const names = (Array.isArray(doc.styleNames) ? doc.styleNames : [])
+      .map(s => String(s || ''))
+      .filter((name, i, all) => name && all.findIndex(n => n.toLowerCase() === name.toLowerCase()) === i);
+    if (names.length < 2) return { zh: names[0] || TARGETS.zh, en: names[0] || TARGETS.en };
+    // 与 editor/js/main.js resolveAssStyleTargets 保持一致：Default 通常是英文轨，避免误判到中文轨。
+    let en = names.find(n => /^(default|english|en|eng|英文)$/i.test(n))
+      || names.find(n => /english|英文|(^|[-_])en([-_]|$)/i.test(n) && !/chinese|中文|mandarin|(^|[-_])zh([-_]|$)/i.test(n))
+      || '';
+    let zh = names.find(n => n.toLowerCase() !== String(en).toLowerCase()
+      && /chinese|中文|mandarin|(^|[-_])zh([-_]|$)|^(cn|chi)$/i.test(n)) || '';
+    if (!en || !zh) {
+      // 样式名无明显语言线索时，按真实台词内容统计中文占比兜底。
+      const stats = new Map(names.map(n => [n.toLowerCase(), { name: n, cjk: 0, total: 0 }]));
+      for (const ev of (doc.events || [])) {
+        const rec = stats.get(String(ev.style || '').toLowerCase());
+        if (!rec) continue;
+        const plain = String(ev.text || '').replace(/\{[^}]*\}/g, '');
+        rec.total += plain.length;
+        rec.cjk += (plain.match(/[\u4e00-\u9fff]/g) || []).length;
+      }
+      const ranked = [...stats.values()].filter(r => r.total > 0)
+        .sort((a, b) => (b.cjk / b.total) - (a.cjk / a.total));
+      if (!zh && ranked.length) zh = ranked[0].name;
+      if (!en && ranked.length > 1) en = ranked[ranked.length - 1].name;
+    }
+    if (!en && zh) en = names.find(n => n.toLowerCase() !== zh.toLowerCase()) || '';
+    if (!zh && en) zh = names.find(n => n.toLowerCase() !== en.toLowerCase()) || '';
+    return { zh: zh || TARGETS.zh, en: en || TARGETS.en };
   }
   async function selectProject(pid) {
     if (!pid) {
