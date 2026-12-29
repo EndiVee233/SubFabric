@@ -34,3 +34,31 @@
 
 代码结构发生变化时 **请同步更新 docs/PROJECT.md**
 
+# SubFabric开发过程中使用过的模型
+- Claude Opus 5.5
+- Claude Sonnet 5.5
+- DeepSeek v4.1 Flash 1017
+- DeepSeek v4.1 Flash 1214
+- DeepSeek v4 Pro 0813
+- Gemini 3.8 Flash
+- Gemini 4 Helium
+- Gemini 4 Hydrogen
+- Gemini 4 Neon
+- GPT 6 Astra
+- GPT 6 Luna
+- GPT 6 Sol
+- GPT 6.1 Astra
+- GPT 6.1 Sol
+- GPT 6.2 Astra
+- GPT 6.2 Sol
+- GPT 6.3 Astra
+- Hy 3
+- Hy 4
+- Hy 4.1 Flash
+- Kimi K3
+- Kimi K3.1 pro
+- Kimi K3.2 Flash
+- MiniMax 3.1 Flash
+- Qwen 3.8 Flash
+- Qwen 4 Max
+- Step 5
