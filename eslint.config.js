@@ -96,7 +96,7 @@ export default [
   {
     files: [
       'desktop/**/*.cjs',
-      'editor/agent-cli.js', 'editor/net-proxy.js',
+      'editor/agent-cli.js', 'editor/agent-edit.js', 'editor/agent-mcp.js', 'editor/net-proxy.js',
       'editor/server.js', 'editor/collab-session.js', 'editor/collab-loopback.js', 'editor/collab-discovery.js', 'editor/asr-chunks.js', 'editor/ass-sentences.js', 'editor/audio-slice.js',
       'editor/bcut-asr.js', 'editor/capcut-asr.js', 'editor/cast.js', 'editor/fonts.js',
       'editor/glued-words.js', 'editor/k-line.js', 'editor/llm-text.js', 'editor/project-pack.js',

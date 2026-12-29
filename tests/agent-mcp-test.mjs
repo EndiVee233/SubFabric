@@ -1,0 +1,141 @@
+/* SubFabric stdio MCP Server 端到端测试（在线 API + 离线 UTF-8 BOM + JSON-RPC 2.0 握手）。
+ * Run: node tests/agent-mcp-test.mjs */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { isolatedServer } from './helpers/isolated-server.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const MCP = path.join(ROOT, 'editor/agent-mcp.js');
+
+function startMcp(dataDir) {
+  const proc = spawn(process.execPath, [MCP, '--data-dir', dataDir], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const rl = readline.createInterface({ input: proc.stdout });
+  const pending = new Map();
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line);
+    const fn = pending.get(msg.id);
+    if (fn) { pending.delete(msg.id); fn(msg); }
+  });
+  let seq = 1;
+  const call = (method, params) => new Promise((resolve, reject) => {
+    const id = seq++;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`MCP timeout: ${method}`)); }, 10000);
+    pending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+  const close = () => new Promise((resolve) => {
+    rl.close();
+    proc.stdin.end();
+    proc.once('exit', resolve);
+    setTimeout(() => { try { proc.kill(); } catch {} resolve(); }, 1000);
+  });
+  return { call, close };
+}
+
+const SRT = `1
+00:00:00,500 --> 00:00:03,000
+Hello world!
+
+2
+00:00:02,800 --> 00:00:05,500
+Second overlapping line.
+`;
+
+const srv = await isolatedServer();
+try {
+  const pid = 'p-mcp-demo';
+  const pDir = path.join(srv.root, 'projects', pid);
+  fs.mkdirSync(pDir, { recursive: true });
+  fs.writeFileSync(path.join(pDir, 'project.json'), JSON.stringify({
+    id: pid, name: 'MCP Demo', format: 'srt', subtitle: { file: 'subtitle.srt', format: 'srt' },
+  }));
+  fs.writeFileSync(path.join(pDir, 'subtitle.srt'), SRT, 'utf8');
+
+  const mcp = startMcp(srv.root);
+  try {
+    const init = await mcp.call('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } });
+    assert.equal(init.result.serverInfo.name, 'subfabric-agent-mcp');
+    assert.ok(init.result.capabilities.tools);
+
+    const list = await mcp.call('tools/list', {});
+    const toolNames = list.result.tools.map(t => t.name);
+    assert.ok(toolNames.includes('subfabric_read'));
+    assert.ok(toolNames.includes('subfabric_audit'));
+    assert.ok(toolNames.includes('subfabric_edit'));
+    assert.ok(toolNames.includes('subfabric_media'));
+    assert.equal(toolNames.length, 15);
+
+    const info = await mcp.call('tools/call', { name: 'subfabric_info', arguments: {} });
+    const infoData = JSON.parse(info.result.content[0].text);
+    assert.equal(infoData.online, true);
+    assert.equal(infoData.protocol, 2);
+
+    const audit = await mcp.call('tools/call', { name: 'subfabric_audit', arguments: { projectId: pid } });
+    const auditData = JSON.parse(audit.result.content[0].text);
+    assert.equal(auditData.summary.byType.overlap, 1);
+
+    const edited = await mcp.call('tools/call', {
+      name: 'subfabric_edit',
+      arguments: {
+        projectId: pid,
+        auditAfter: true,
+        ops: [
+          { op: 'update', id: 1, text: 'Hello SubFabric MCP!' },
+          { op: 'fix-overlaps', mode: 'trim-prev', minGapSec: 0.05 },
+        ],
+      },
+    });
+    const editData = JSON.parse(edited.result.content[0].text);
+    assert.equal(editData.ok, true);
+    assert.equal(editData.saved, true);
+    assert.equal(editData.auditAfter.byType.overlap || 0, 0);
+
+    const noteAdd = await mcp.call('tools/call', { name: 'subfabric_notes', arguments: { projectId: pid, action: 'add', at: 1.2, text: 'Checked via MCP' } });
+    const noteData = JSON.parse(noteAdd.result.content[0].text);
+    assert.equal(noteData.ok, true);
+
+    const bad = await mcp.call('tools/call', { name: 'subfabric_edit', arguments: { projectId: pid, expectedRevision: 'bad', ops: [{ op: 'delete', id: 1 }] } });
+    assert.equal(bad.result.isError, true);
+    assert.ok(JSON.parse(bad.result.content[0].text).currentRevision);
+  } finally {
+    await mcp.close();
+  }
+
+  // Offline MCP test with UTF-8 BOM
+  await srv.close();
+  const offDir = fs.mkdtempSync(path.join(path.dirname(srv.root), 'subfabric-mcp-off-'));
+  try {
+    const pDir2 = path.join(offDir, 'projects', 'p-off-mcp');
+    fs.mkdirSync(pDir2, { recursive: true });
+    fs.writeFileSync(path.join(pDir2, 'project.json'), '\uFEFF' + JSON.stringify({
+      id: 'p-off-mcp', name: 'Offline MCP', format: 'srt', subtitle: { file: 'subtitle.srt', format: 'srt' },
+    }), 'utf8');
+    fs.writeFileSync(path.join(pDir2, 'subtitle.srt'), '\uFEFF' + SRT, 'utf8');
+
+    const offMcp = startMcp(offDir);
+    try {
+      const projects = await offMcp.call('tools/call', { name: 'subfabric_list_projects', arguments: {} });
+      const data = JSON.parse(projects.result.content[0].text);
+      assert.equal(data.offline, true);
+      assert.equal(data.projects.length, 1);
+
+      const rd = await offMcp.call('tools/call', { name: 'subfabric_read', arguments: { projectId: 'p-off-mcp' } });
+      assert.equal(JSON.parse(rd.result.content[0].text).totalRows, 2);
+    } finally {
+      await offMcp.close();
+    }
+  } finally {
+    fs.rmSync(offDir, { recursive: true, force: true });
+  }
+
+  console.log('agent-mcp-test: all assertions passed');
+} finally {
+  await srv.close();
+}

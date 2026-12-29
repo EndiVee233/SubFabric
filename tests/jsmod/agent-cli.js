@@ -542,7 +542,7 @@ async function main() {
       const target = path.resolve(flags.out);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, Buffer.from(data.base64, 'base64'));
-      const { base64, ...meta } = data;
+      const { base64: _base64, ...meta } = data;
       process.stdout.write(JSON.stringify({ ...meta, savedTo: target }, null, flags.compact ? 0 : 2) + '\n');
       return;
     }
