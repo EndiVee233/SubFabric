@@ -45,6 +45,7 @@ const hotwordsMod = require('./hotwords.js');       // 从操作日志挖 ASR �
 const glossaryMerge = require('./glossary-merge.js'); // 全片术语表校对：合并词条进方案术语表(纯逻辑)
 const gluedWordsMod = require('./glued-words.js');  // 扫"单词被粘住"(toescape 这类), 有单测
 const assSentencesMod = require('./ass-sentences.js'); // 从 karaoke 式 ASS 还原"句子+逐词"(服务端, 无 DOM)
+const agentEdit = require('./agent-edit.js'); // Agent 模式校对/修改/精翻工具集（纯逻辑，供 server 与 CLI 共用）
 const { AssDoc } = require('./js/ass.js');
 const karaokeMod = require('./js/karaoke.js');
 
@@ -5591,7 +5592,7 @@ function nativeAuthorized(req) {
 }
 function isAgentRoutePath(pathname) {
   return /^\/api\/agent(?:\/|$)/.test(pathname)
-    || /^\/api\/projects\/[A-Za-z0-9_-]{1,64}\/agent-(?:status|stop|export|import|finalize-reseg|continue)$/.test(pathname);
+    || /^\/api\/projects\/[A-Za-z0-9_-]{1,64}\/agent-(?:status|stop|export|import|finalize-reseg|continue|read|audit|edit|backups|restore|notes|glossary|media)$/.test(pathname);
 }
 function agentAuthorized(req) {
   if (nativeAuthorized(req)) return true;
@@ -10044,6 +10045,196 @@ function agentContinue(id, opts = {}) {
   const r = retryDraft(id, opts.modelId);
   if (r && r.error) throw Object.assign(new Error(r.error), { statusCode: 400 });
   return r;
+}
+
+/* ═══════════ Agent 模式字幕校对 / 修改 / 精翻 / 备注 / 快照 / 多模态片段 ═══════════ */
+function agentSubtitleLocation(id) {
+  const meta = readMeta(id);
+  if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+  const file = meta.subtitle && meta.subtitle.file;
+  if (!file) throw Object.assign(new Error('项目缺少字幕文件'), { statusCode: 404 });
+  const subPath = safeProjectFile(id, file);
+  if (!subPath || !fs.existsSync(subPath)) throw Object.assign(new Error('字幕文件不存在'), { statusCode: 404 });
+  const format = agentEdit.detectFormat('', file);
+  return { meta, file, subPath, format };
+}
+
+function agentGlossaryFor(id) {
+  const cfg = translateCfgFor(id);
+  const terms = agentEdit.parseGlossaryText(cfg?.glossary || '');
+  return {
+    ok: true,
+    schemeName: cfg?.schemeName || '',
+    provider: cfg?.provider || '',
+    model: cfg?.model || '',
+    count: terms.length,
+    terms,
+    raw: String(cfg?.glossary || ''),
+  };
+}
+
+function agentReadProject(id, opts = {}) {
+  const { subPath, format } = agentSubtitleLocation(id);
+  const text = fs.readFileSync(subPath, 'utf8');
+  return agentEdit.readRows(text, format, opts);
+}
+
+function agentAuditProject(id, opts = {}) {
+  const { subPath, format } = agentSubtitleLocation(id);
+  const text = fs.readFileSync(subPath, 'utf8');
+  const glossary = opts.glossary || agentGlossaryFor(id).terms;
+  const notes = readNotes(id);
+  return agentEdit.auditDocument(text, format, { ...opts, glossary, notes });
+}
+
+function agentWriteSubtitleAtomic(id, subPath, format, prevText, nextText, reason, summary) {
+  if (collabOwns(id)) throw Object.assign(new Error(COLLAB_BUSY), { statusCode: 409 });
+  if (agentIsRunning(id)) throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再修改字幕'), { statusCode: 409 });
+  const backup = agentEdit.saveBackup(projDir(id), prevText, format, reason);
+  const tmpPath = `${subPath}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, nextText, 'utf8');
+    fs.renameSync(tmpPath, subPath);
+  } finally {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+  }
+  const revision = subtitleRevision(Buffer.from(nextText, 'utf8'));
+  updateMeta(id, m => { m.modifiedAt = new Date().toISOString(); });
+  subtitleCommits.set(id, { client: 'agent-mode', seq: Date.now(), base: agentEdit.revisionOf(prevText), revision });
+  try {
+    appendOpLog(id, {
+      at: new Date().toISOString(),
+      op: reason || 'agent-edit',
+      source: 'agent',
+      summary: summary || '',
+      backup: backup.name,
+    });
+  } catch {}
+  return { backup, revision };
+}
+
+function agentEditProject(id, data = {}) {
+  assertProjectWritable(id);
+  if (agentIsRunning(id)) throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再修改字幕'), { statusCode: 409 });
+  if (collabOwns(id)) throw Object.assign(new Error(COLLAB_BUSY), { statusCode: 409 });
+  const { subPath, format } = agentSubtitleLocation(id);
+  const prevText = fs.readFileSync(subPath, 'utf8');
+  const glossaryText = agentGlossaryFor(id).raw;
+  const result = agentEdit.applyEdits(prevText, format, data.ops, {
+    expectedRevision: data.expectedRevision,
+    dryRun: !!data.dryRun,
+    auditAfter: !!data.auditAfter,
+    glossaryText,
+    notes: readNotes(id),
+  });
+  const { text: nextText, ...publicRes } = result;
+  if (data.dryRun || result.changedCount === 0) return { ...publicRes, saved: false };
+  const reason = String(data.reason || 'agent-edit');
+  const summary = result.opsSummary.map(s => s.op).join(', ');
+  const { backup, revision } = agentWriteSubtitleAtomic(id, subPath, format, prevText, nextText, reason, `Agent 修改 ${result.changedCount} 处（${summary}）`);
+  return { ...publicRes, revision, saved: true, backup };
+}
+
+function agentBackupsProject(id) {
+  const meta = readMeta(id);
+  if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+  return { ok: true, backups: agentEdit.listBackups(projDir(id)) };
+}
+
+function agentRestoreProject(id, data = {}) {
+  assertProjectWritable(id);
+  const { subPath, format } = agentSubtitleLocation(id);
+  const prevText = fs.readFileSync(subPath, 'utf8');
+  const restoredText = agentEdit.restoreBackup(projDir(id), data.name);
+  const { backup, revision } = agentWriteSubtitleAtomic(id, subPath, format, prevText, restoredText, 'agent-restore', `从快照恢复：${data.name}`);
+  return { ok: true, restored: String(data.name), safetyBackup: backup, revision };
+}
+
+function agentNotesProject(id, method, data = {}) {
+  const meta = readMeta(id);
+  if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+  if (method === 'GET') {
+    return { ok: true, notes: readNotes(id) };
+  }
+  assertProjectWritable(id);
+  const list = readNotes(id);
+  if (method === 'POST') {
+    const text = String(data.text || '').trim();
+    if (!text) throw Object.assign(new Error('备注内容不能为空'), { statusCode: 400 });
+    const note = {
+      id: 'n_' + crypto.randomBytes(4).toString('hex'),
+      at: Number.isFinite(Number(data.at)) ? Math.max(0, Number(data.at)) : 0,
+      text: text.slice(0, 2000),
+      source: 'agent',
+      done: !!data.done,
+      createdAt: new Date().toISOString(),
+    };
+    list.push(note);
+    if (list.length > NOTES_MAX) list.splice(0, list.length - NOTES_MAX);
+    writeNotes(id, list);
+    return { ok: true, note, total: list.length };
+  }
+  if (method === 'PATCH') {
+    const note = list.find(n => n.id === data.id);
+    if (!note) throw Object.assign(new Error('找不到该备注'), { statusCode: 404 });
+    if (data.text != null) note.text = String(data.text).trim().slice(0, 2000);
+    if (data.at != null && Number.isFinite(Number(data.at))) note.at = Math.max(0, Number(data.at));
+    if (data.done != null) note.done = !!data.done;
+    if (data.resolved != null) note.done = !!data.resolved;
+    note.updatedAt = new Date().toISOString();
+    writeNotes(id, list);
+    return { ok: true, note };
+  }
+  if (method === 'DELETE') {
+    const next = list.filter(n => n.id !== data.id);
+    if (next.length === list.length) throw Object.assign(new Error('找不到该备注'), { statusCode: 404 });
+    writeNotes(id, next);
+    return { ok: true, deleted: data.id, total: next.length };
+  }
+  throw Object.assign(new Error('不支持的方法'), { statusCode: 405 });
+}
+
+async function agentExtractMedia(id, data = {}) {
+  const meta = readMeta(id);
+  if (!meta) throw Object.assign(new Error('项目不存在'), { statusCode: 404 });
+  const mode = data.mode === 'audio' ? 'audio' : 'frame';
+  const maxDim = Math.max(320, Math.min(1920, Math.floor(Number(data.maxWidth) || 960)));
+  if (mode === 'frame') {
+    const videoPath = meta.videoPath && typeof meta.videoPath === 'string' && fs.existsSync(meta.videoPath) ? meta.videoPath : '';
+    if (!videoPath) throw Object.assign(new Error('该项目没有可用的本地视频文件'), { statusCode: 404 });
+    const atSec = Math.max(0, Number(data.atSec) || 0);
+    const tmpOut = path.join(os.tmpdir(), `sf_agent_frame_${crypto.randomUUID()}.png`);
+    try {
+      const r = await runTool(FFMPEG, [
+        '-y', '-ss', String(atSec.toFixed(3)), '-i', videoPath,
+        '-frames:v', '1', '-vf', `scale='min(${maxDim},iw)':-2`,
+        tmpOut,
+      ], 15000);
+      if (r.code !== 0 || !fs.existsSync(tmpOut)) throw Object.assign(new Error('抽帧失败: ' + r.out.slice(-200)), { statusCode: 500 });
+      const buf = fs.readFileSync(tmpOut);
+      return { ok: true, mode: 'frame', atSec, mimeType: 'image/png', size: buf.length, base64: buf.toString('base64') };
+    } finally {
+      try { if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut); } catch {}
+    }
+  }
+  const wavPath = path.join(projDir(id), 'audio.wav');
+  const mediaSrc = fs.existsSync(wavPath) ? wavPath : (meta.videoPath && fs.existsSync(meta.videoPath) ? meta.videoPath : '');
+  if (!mediaSrc) throw Object.assign(new Error('该项目没有可用的音频或视频文件'), { statusCode: 404 });
+  const startSec = Math.max(0, Number(data.startSec) || 0);
+  const endSec = Math.max(startSec + 0.1, Math.min(startSec + 30, Number(data.endSec) || (startSec + 5)));
+  const dur = endSec - startSec;
+  const tmpOut = path.join(os.tmpdir(), `sf_agent_audio_${crypto.randomUUID()}.wav`);
+  try {
+    const r = await runTool(FFMPEG, [
+      '-y', '-ss', String(startSec.toFixed(3)), '-t', String(dur.toFixed(3)), '-i', mediaSrc,
+      '-ac', '1', '-ar', '16000', '-f', 'wav', tmpOut,
+    ], 15000);
+    if (r.code !== 0 || !fs.existsSync(tmpOut)) throw Object.assign(new Error('截取音频失败: ' + r.out.slice(-200)), { statusCode: 500 });
+    const buf = fs.readFileSync(tmpOut);
+    return { ok: true, mode: 'audio', startSec, endSec, duration: Number(dur.toFixed(3)), mimeType: 'audio/wav', size: buf.length, base64: buf.toString('base64') };
+  } finally {
+    try { if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut); } catch {}
+  }
 }
 
 /* ═══════════ 选区重新识别（后台任务执行器） ═══════════
@@ -15878,6 +16069,90 @@ function handleProjectsRoutes(req, res, u) {
         catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
       });
     }
+    if (action === 'agent-read' && (req.method === 'GET' || req.method === 'POST')) {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      if (req.method === 'GET') {
+        const opts = Object.fromEntries(u.searchParams.entries());
+        try { return sendJson(res, 200, agentReadProject(id, opts)); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      }
+      return readBody(req, res, 256 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        try { return sendJson(res, 200, agentReadProject(id, data)); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      });
+    }
+    if (action === 'agent-audit' && (req.method === 'GET' || req.method === 'POST')) {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      if (req.method === 'GET') {
+        try { return sendJson(res, 200, agentAuditProject(id, Object.fromEntries(u.searchParams.entries()))); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      }
+      return readBody(req, res, 256 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        try { return sendJson(res, 200, agentAuditProject(id, data)); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      });
+    }
+    if (action === 'agent-edit' && req.method === 'POST') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      return readBody(req, res, 16 * 1024 * 1024, (err, body) => {
+        if (err) return sendJson(res, err.statusCode || 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        try { return sendJson(res, 200, agentEditProject(id, data)); }
+        catch (e) {
+          const out = { error: String((e && e.message) || e) };
+          if (e.currentRevision) out.currentRevision = e.currentRevision;
+          if (e.expectedRevision) out.expectedRevision = e.expectedRevision;
+          if (e.id != null) out.id = e.id;
+          if (e.actual != null) out.actual = e.actual;
+          return sendJson(res, e.statusCode || 400, out);
+        }
+      });
+    }
+    if (action === 'agent-backups' && req.method === 'GET') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      try { return sendJson(res, 200, agentBackupsProject(id)); }
+      catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+    }
+    if (action === 'agent-restore' && req.method === 'POST') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        try { return sendJson(res, 200, agentRestoreProject(id, data)); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      });
+    }
+    if (action === 'agent-glossary' && req.method === 'GET') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      try { return sendJson(res, 200, agentGlossaryFor(id)); }
+      catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+    }
+    if (action === 'agent-notes' && ['GET', 'POST', 'PATCH', 'DELETE'].includes(req.method)) {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      if (req.method === 'GET') {
+        try { return sendJson(res, 200, agentNotesProject(id, 'GET')); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      }
+      return readBody(req, res, 64 * 1024, (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        try { return sendJson(res, 200, agentNotesProject(id, req.method, data)); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      });
+    }
+    if (action === 'agent-media' && req.method === 'POST') {
+      if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
+      return readBody(req, res, 64 * 1024, async (err, body) => {
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
+        try { return sendJson(res, 200, await agentExtractMedia(id, data)); }
+        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+      });
+    }
 
     // 跳过此步：重试满 SKIP_AFTER_RETRIES 次仍不成功后的出路。
     // 说话人分离跳过后继续流水线，翻译跳过则保留纯英文初稿。
@@ -17008,10 +17283,16 @@ function handleAgentRoutes(req, res, u) {
   if (!agentAuthorized(req)) return sendJson(res, 403, { error: 'forbidden: agent token required' });
   if (req.method === 'GET' && u.pathname === '/api/agent/info') {
     return sendJson(res, 200, {
-      ok: true, protocol: 1, version: APP_VERSION, pid: process.pid,
+      ok: true, protocol: 2, version: APP_VERSION, pid: process.pid,
       port: server.address()?.port || PORT, dataDir: ROOT,
-      capabilities: ['projects', 'status', 'stop', 'export', 'import', 'finalize-reseg', 'continue'],
+      capabilities: [
+        'projects', 'schema', 'status', 'stop', 'export', 'import', 'finalize-reseg', 'continue',
+        'read', 'audit', 'edit', 'backups', 'restore', 'notes', 'glossary', 'media',
+      ],
     });
+  }
+  if (req.method === 'GET' && u.pathname === '/api/agent/schema') {
+    return sendJson(res, 200, { ok: true, ...agentEdit.TOOL_SCHEMA });
   }
   if (req.method === 'GET' && u.pathname === '/api/agent/projects') {
     return sendJson(res, 200, { ok: true, projects: agentListProjects() });
