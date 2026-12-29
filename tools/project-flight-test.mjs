@@ -23,7 +23,7 @@ const server = await isolatedServer({ prepare(root, editor) {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'test.webm');
   execFileSync('ffmpeg', ['-loglevel','error','-f','lavfi','-i','testsrc2=size=320x180:duration=3',
-    '-c:v','libvpx','-threads','2',file,'-frames:v','1',path.join(dir,'cover.png')], { windowsHide: true });
+    '-c:v','libvpx','-threads','2',file,'-vf','drawbox=color=lime:t=fill','-frames:v','1',path.join(dir,'cover.png')], { windowsHide: true });
   const ass = makeSyntheticAss();
   const lines = ass.slice(ass.indexOf('Dialogue:'));
   const extra = stress ? Array.from({ length: 39 }, (_, i) =>
@@ -51,6 +51,10 @@ async function run() {
     const start = document.startViewTransition.bind(document);
     document.startViewTransition = cb => {
       const vt = start(cb);
+      if (!${stress} && !events.length) vt.ready.then(() => {
+        window.openAnimations = document.getAnimations().filter(a => a.effect.pseudoElement?.startsWith('::view-transition'));
+        for (const a of openAnimations) a.pause();
+      });
       if (${stress}) {
         const closing = document.documentElement.dataset.projectFlight === 'close';
         const frames = [];
@@ -116,7 +120,30 @@ async function run() {
     assert.equal(stats.loadedDuringMotion, false);
     return;
   }
+  // 直接采样合成后的屏幕，防止只有占位节点、实际画面却已消失。
+  const checkCover = async () => {
+    const shot = await b.send('Page.captureScreenshot', { format: 'png' });
+    const rgb = execFileSync('ffmpeg', ['-loglevel','error','-i','pipe:0','-vf','scale=160:100',
+      '-frames:v','1','-pix_fmt','rgb24','-f','rawvideo','pipe:1'],
+    { input: Buffer.from(shot.data, 'base64'), windowsHide: true });
+    let green = 0;
+    for (let i = 0; i < rgb.length; i += 3) {
+      if (rgb[i] < 40 && rgb[i + 1] > 210 && rgb[i + 2] < 40) green++;
+    }
+    assert.ok(green > 50, 'thumbnail pixels must remain visible');
+    return green;
+  };
+  let previous = 0;
+  for (const ms of [40, 260, 510]) {
+    await b.eval(`openAnimations.forEach(a => a.currentTime = ${ms})`);
+    const pixels = await checkCover();
+    assert.ok(pixels >= previous * 0.95, 'thumbnail expands without disappearing');
+    previous = pixels;
+  }
+  await b.eval('openAnimations.forEach(a => a.play())');
   await b.waitFor(settled + ' && window.releaseSubtitle');
+  assert.ok(await checkCover() >= previous * 0.95, 'thumbnail holds until media is ready');
+  assert.equal(await b.eval('document.querySelector(".sf-preview-poster canvas")?.width'), 320);
   assert.ok(await b.eval('!!' + poster), 'cover survives slow subtitle load');
   await b.eval('releaseSubtitle()');
   await b.waitFor('video.readyState >= 2 && !video.seeking && !' + poster);

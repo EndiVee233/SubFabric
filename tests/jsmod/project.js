@@ -6758,16 +6758,29 @@ async function renderAsrModels(providedStatus = null) {
     poster = null;
     abort.abort();
     if (!fade) return node.remove();
-    node.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 200, fill: 'forwards' })
+    node.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 180, fill: 'forwards' })
       .finished.then(() => node.remove(), () => node.remove());
   }
   function holdCover(cover, pid) {
     $('#app').dataset.flightLoading = '';
-    const node = cover.cloneNode(true);
+    // 直接取卡片已解码的像素，不复制带 src 的 img，也不在动画帧中重绘。
     const img = cover.querySelector('img');
-    if (img && (!img.naturalWidth || !img.getClientRects().length)) {
-      node.querySelector('img').remove();
-      node.classList.remove('has-cover');
+    const node = cover.cloneNode(false);
+    node.classList.remove('has-cover');
+    if (img?.naturalWidth && img.naturalHeight && img.getClientRects().length) {
+      const frame = document.createElement('canvas');
+      const scale = Math.min(1, 1920 / Math.max(img.naturalWidth, img.naturalHeight));
+      frame.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      frame.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      const ctx = frame.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, frame.width, frame.height);
+        node.append(frame);
+        node.classList.add('has-cover');
+      }
+    }
+    if (!node.firstChild) {
+      for (const child of cover.children) if (child !== img) node.append(child.cloneNode(true));
     }
     node.classList.add('sf-preview-poster');
     node.setAttribute('aria-hidden', 'true');

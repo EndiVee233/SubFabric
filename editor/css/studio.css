@@ -5725,10 +5725,21 @@ body[data-theme="light"] :is(#editor-panel #cue-list, .cue-measure) {
   &::view-transition-old(sf-list) { animation:sf-flight-in 180ms 60ms reverse both; }
   &::view-transition-old(sf-tools) { animation:sf-flight-in 180ms 120ms reverse both; }
 }
+/* 展开时旧封面在上层保持不透明，新画面全程垫底。仅在落位时交接到高清静帧。 */
+:root[data-project-flight=open]::view-transition-old(sf-preview) {
+  z-index:1; animation:sf-flight-in 90ms 450ms reverse both;
+}
+:root[data-project-flight=open]::view-transition-new(sf-preview) {
+  animation:none; opacity:1;
+}
 @keyframes sf-flight-in { from { opacity:0; } to { opacity:1; } }
 .sf-studio #video-stage > .sf-preview-poster {
   position:absolute; inset:0; width:100%; height:100%; aspect-ratio:auto;
   border-radius:0; pointer-events:none; z-index:20; background-color:var(--surface);
+}
+
+.sf-studio #video-stage > .sf-preview-poster > canvas {
+  position:absolute; inset:0; width:100%; height:100%; object-fit:cover; pointer-events:none;
 }
 
 /* 展开期间保留面板尺寸，不展示上一个稿件的内容。 */
