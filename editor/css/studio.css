@@ -2818,6 +2818,24 @@ body:has(#rim-overlay:not([hidden])) #confirm-overlay { z-index: 89; }
 }
 .oplog-row:last-child { border-bottom: none; }
 .oplog-row:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.oplog-row-agent {
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.oplog-row-agent:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.oplog-agent-badge {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent-text, var(--accent));
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  vertical-align: 1px;
+}
 .oplog-t { color: var(--text-2); font-family: Consolas, monospace; font-size: 11px; white-space: nowrap; }
 .oplog-act {
   color: var(--accent-text, var(--accent)); font-weight: 700; font-size: 11.5px;

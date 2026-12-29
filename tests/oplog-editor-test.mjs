@@ -45,6 +45,17 @@ const stats={total:2,byAction:JSON.parse('{"edit":1,"__proto__":1}')};
   const json=JSON.parse(api.opLogExportText(entries,stats,'json',{id:'p'}));
   assert.deepEqual(json.entries,entries);assert.deepEqual(json.stats,stats);
   api.renderOpLog([],{total:0,byAction:{}});assert.equal(elements.get('oplog-empty').hidden,false);
+  // Agent 操作日志：标注 Agent 徽标、独立行样式、类型文案与 CSV 来源列
+  const agentEntries=[{t:'2026-12-29T14:35:56Z',source:'agent',action:'agent-edit',target:'subtitle.ass（73 处）',detail:'共 73 处 · update × 72',text:'#124 EN: "silver" → "so winnable"',why:'agent-proofread'}];
+  const agentStats={total:1,byAction:{'agent-edit':1}};
+  api.renderOpLog(agentEntries,agentStats);
+  assert.ok(elements.get('oplog-summary').innerHTML.includes('Agent 修改：1'),'summary uses Agent label');
+  assert.ok(elements.get('oplog-view').innerHTML.includes('oplog-row-agent'),'agent row class applied');
+  assert.ok(elements.get('oplog-view').innerHTML.includes('oplog-agent-badge'),'agent badge rendered');
+  const agentCsv=api.opLogExportText(agentEntries,agentStats,'csv',{id:'p',name:'T'});
+  assert.ok(agentCsv.includes('"来源"') && agentCsv.includes('"Agent"') && agentCsv.includes('"Agent 修改"'),'CSV includes Agent source column');
+  const manualCsv=api.opLogExportText(entries,stats,'csv',{id:'p',name:'T'});
+  assert.ok(manualCsv.includes('"手动"'),'CSV labels manual rows');
 }
 {
   let loads=0;const panel={},ctx=vm.createContext({panel,workloadPanel:null,pruneUnusedRoles(){},window:{__onLogsTabShown(){loads++;}}});

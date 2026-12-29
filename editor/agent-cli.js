@@ -445,6 +445,19 @@ async function main() {
       } finally {
         try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
       }
+      try {
+        agentEdit.appendOpLogFile(loc.projDir, agentEdit.buildAgentOpLogEntry({
+          action: 'agent-edit',
+          format: loc.format,
+          opsSummary: result.opsSummary,
+          changedCount: result.changedCount,
+          changes: result.changes,
+          reason: payload.reason || 'agent-edit',
+          backupName: backup.name,
+        }));
+      } catch (e) {
+        process.stderr.write(`[agent-cli] 操作日志写入失败: ${(e && e.message) || e}\n`);
+      }
       writeOutput({ ...pub, offline: true, saved: true, backup }, flags);
     }
     return;
@@ -474,6 +487,17 @@ async function main() {
         fs.renameSync(tmpPath, loc.subPath);
       } finally {
         try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+      }
+      try {
+        agentEdit.appendOpLogFile(loc.projDir, agentEdit.buildAgentOpLogEntry({
+          action: 'agent-restore',
+          format: loc.format,
+          restoredName: name,
+          backupName: safetyBackup.name,
+          reason: 'agent-restore',
+        }));
+      } catch (e) {
+        process.stderr.write(`[agent-cli] 操作日志写入失败: ${(e && e.message) || e}\n`);
       }
       writeOutput({ ok: true, offline: true, restored: name, safetyBackup, revision: agentEdit.revisionOf(restored) }, flags);
     }

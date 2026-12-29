@@ -142,8 +142,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.6.0.1'; // 产品显示版本
-const APP_FILE_VERSION = '1.6.0.1'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.6.0.2'; // 产品显示版本
+const APP_FILE_VERSION = '1.6.0.2'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -5663,6 +5663,7 @@ function appendOpLogs(id, entries) {
       }
       list.push({
         ...(eid ? { id: eid } : {}), t: new Date().toISOString(),
+        ...(entry && entry.source === 'agent' ? { source: 'agent' } : {}),
         ...(scope ? { scope } : {}),
         action: String((entry && entry.action) || '').slice(0, 60),
         target: String((entry && entry.target) || '').slice(0, 120),
@@ -10087,7 +10088,7 @@ function agentAuditProject(id, opts = {}) {
   return agentEdit.auditDocument(text, format, { ...opts, glossary, notes });
 }
 
-function agentWriteSubtitleAtomic(id, subPath, format, prevText, nextText, reason, summary) {
+function agentWriteSubtitleAtomic(id, subPath, format, prevText, nextText, reason, summary, opLogEntry = null) {
   if (collabOwns(id)) throw Object.assign(new Error(COLLAB_BUSY), { statusCode: 409 });
   if (agentIsRunning(id)) throw Object.assign(new Error('该稿件有任务正在运行，请先调用 agent-stop 停止后再修改字幕'), { statusCode: 409 });
   const backup = agentEdit.saveBackup(projDir(id), prevText, format, reason);
@@ -10102,13 +10103,23 @@ function agentWriteSubtitleAtomic(id, subPath, format, prevText, nextText, reaso
   updateMeta(id, m => { m.modifiedAt = new Date().toISOString(); });
   subtitleCommits.set(id, { client: 'agent-mode', seq: Date.now(), base: agentEdit.revisionOf(prevText), revision });
   try {
-    appendOpLog(id, {
-      at: new Date().toISOString(),
-      op: reason || 'agent-edit',
-      source: 'agent',
-      summary: summary || '',
-      backup: backup.name,
-    });
+    const entry = opLogEntry
+      ? {
+          ...opLogEntry,
+          source: 'agent',
+          detail: backup && backup.name && !String(opLogEntry.detail || '').includes(backup.name)
+            ? `${opLogEntry.detail ? `${opLogEntry.detail} · ` : ''}备份：${backup.name}`.slice(0, 400)
+            : String(opLogEntry.detail || '').slice(0, 400),
+        }
+      : {
+          source: 'agent',
+          action: reason === 'agent-restore' ? 'agent-restore' : 'agent-edit',
+          target: format ? `subtitle.${format}` : '',
+          detail: `${summary || 'Agent 修改'}${backup && backup.name ? ` · 备份：${backup.name}` : ''}`,
+          text: '',
+          why: reason || 'agent-edit',
+        };
+    appendOpLog(id, entry);
   } catch {}
   return { backup, revision };
 }
@@ -10131,7 +10142,15 @@ function agentEditProject(id, data = {}) {
   if (data.dryRun || result.changedCount === 0) return { ...publicRes, saved: false };
   const reason = String(data.reason || 'agent-edit');
   const summary = result.opsSummary.map(s => s.op).join(', ');
-  const { backup, revision } = agentWriteSubtitleAtomic(id, subPath, format, prevText, nextText, reason, `Agent 修改 ${result.changedCount} 处（${summary}）`);
+  const opLogEntry = agentEdit.buildAgentOpLogEntry({
+    action: 'agent-edit',
+    format,
+    opsSummary: result.opsSummary,
+    changedCount: result.changedCount,
+    changes: result.changes,
+    reason,
+  });
+  const { backup, revision } = agentWriteSubtitleAtomic(id, subPath, format, prevText, nextText, reason, `Agent 修改 ${result.changedCount} 处（${summary}）`, opLogEntry);
   return { ...publicRes, revision, saved: true, backup };
 }
 
@@ -10146,7 +10165,13 @@ function agentRestoreProject(id, data = {}) {
   const { subPath, format } = agentSubtitleLocation(id);
   const prevText = fs.readFileSync(subPath, 'utf8');
   const restoredText = agentEdit.restoreBackup(projDir(id), data.name);
-  const { backup, revision } = agentWriteSubtitleAtomic(id, subPath, format, prevText, restoredText, 'agent-restore', `从快照恢复：${data.name}`);
+  const opLogEntry = agentEdit.buildAgentOpLogEntry({
+    action: 'agent-restore',
+    format,
+    restoredName: String(data.name),
+    reason: 'agent-restore',
+  });
+  const { backup, revision } = agentWriteSubtitleAtomic(id, subPath, format, prevText, restoredText, 'agent-restore', `从快照恢复：${data.name}`, opLogEntry);
   return { ok: true, restored: String(data.name), safetyBackup: backup, revision };
 }
 

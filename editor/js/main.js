@@ -9091,6 +9091,7 @@ const OP_ACTION_LABEL = {
   adjust: '调整时间轴', glossary: '术语表应用',
   realign: '重排逐词', retranslate: '重新翻译', rerecog: '重新识别',
   reflect: '反思纠错', confidence: '置信度', role: '角色', style: '样式',
+  'agent-edit': 'Agent 修改', 'agent-restore': 'Agent 恢复',
   export: '导出', import: '导入', other: '其它',
 };
 
@@ -9127,10 +9128,12 @@ function renderOpLog(entries, stats = { total: 0, byAction: {} }, append = false
       : `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`
         + ` ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
     const act = opActionLabel(e.action);
-    return `<div class="oplog-row">`
+    const isAgent = e.source === 'agent' || e.action === 'agent-edit' || e.action === 'agent-restore';
+    return `<div class="oplog-row${isAgent ? ' oplog-row-agent' : ''}">`
       + `<span class="oplog-t">${escapeHtml(hh)}</span>`
       + `<span class="oplog-act" title="${escapeHtml(e.action || '')}">${escapeHtml(act)}</span>`
       + `<span class="oplog-body">`
+      + (isAgent ? `<span class="oplog-agent-badge" title="此更改由 Agent 自动完成">Agent</span>` : '')
       + (e.target ? `<span class="oplog-target">${escapeHtml(e.target)}</span>` : '')
       + (e.detail ? (e.target ? ' · ' : '') + `<span class="oplog-detail">${escapeHtml(e.detail)}</span>` : '')
       + (e.text ? `<br><span class="oplog-text">${escapeHtml(e.text)}</span>` : '')
@@ -9191,8 +9194,8 @@ function opLogExportText(entries, stats, format, project) {
   };
   const rows = [['稿件', project.name || project.id], ['总操作次数', stats.total], [],
     ['操作类型', '操作代码', '操作次数'], ...actions.map(a => [a.label, a.action, a.count]), [],
-    ['时间', '操作类型', '操作代码', '目标', '操作详情', '字幕正文', '原因'],
-    ...entries.map(e => [e?.t, opActionLabel(e?.action), e?.action || 'other', e?.target, e?.detail, e?.text, e?.why])];
+    ['时间', '来源', '操作类型', '操作代码', '目标', '操作详情', '字幕正文', '原因'],
+    ...entries.map(e => [e?.t, (e?.source === 'agent' || e?.action === 'agent-edit' || e?.action === 'agent-restore') ? 'Agent' : '手动', opActionLabel(e?.action), e?.action || 'other', e?.target, e?.detail, e?.text, e?.why])];
   return '\uFEFF' + rows.map(row => row.map(cell).join(',')).join('\r\n');
 }
 

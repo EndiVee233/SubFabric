@@ -1043,6 +1043,118 @@ function restoreBackup(projDir, name) {
   return fs.readFileSync(full, 'utf8');
 }
 
+function summarizeOpCounts(opsSummary) {
+  const counts = new Map();
+  for (const s of Array.isArray(opsSummary) ? opsSummary : []) {
+    const k = String((s && s.op) || 'update');
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  return [...counts.entries()].map(([k, n]) => (n > 1 ? `${k} × ${n}` : k)).join('、');
+}
+
+function summarizeAgentChanges(changes, limit = 6) {
+  const lines = [];
+  for (const c of Array.isArray(changes) ? changes : []) {
+    if (lines.length >= limit) break;
+    if (!c) continue;
+    const idLabel = c.id != null ? `#${c.id}` : c.op || '';
+    if (c.op === 'delete') {
+      const oldTxt = (c.before && (c.before.zh || c.before.en || c.before.text)) || '';
+      lines.push(`${idLabel} [删除] ${String(oldTxt).slice(0, 60)}`);
+    } else if (c.op === 'insert') {
+      const newTxt = (c.after && (c.after.zh || c.after.en || c.after.text)) || '';
+      lines.push(`${idLabel} [新增] ${String(newTxt).slice(0, 60)}`);
+    } else if (c.before && c.after) {
+      const diffs = [];
+      if (c.before.en !== c.after.en && c.after.en != null) diffs.push(`EN: "${String(c.before.en).slice(0, 42)}" → "${String(c.after.en).slice(0, 42)}"`);
+      if (c.before.zh !== c.after.zh && c.after.zh != null) diffs.push(`ZH: "${String(c.before.zh).slice(0, 32)}" → "${String(c.after.zh).slice(0, 32)}"`);
+      if (!diffs.length && c.before.text !== c.after.text && c.after.text != null) diffs.push(`"${String(c.before.text).slice(0, 42)}" → "${String(c.after.text).slice(0, 42)}"`);
+      if (!diffs.length && (c.before.start !== c.after.start || c.before.end !== c.after.end)) diffs.push(`${c.before.start}-${c.before.end} → ${c.after.start}-${c.after.end}`);
+      if (diffs.length) lines.push(`${idLabel} ${diffs.join(' | ')}`);
+    }
+  }
+  const total = Array.isArray(changes) ? changes.length : 0;
+  if (total > lines.length) lines.push(`…另有 ${total - lines.length} 处修改`);
+  return lines.join('\n').slice(0, 980);
+}
+
+function buildAgentOpLogEntry({ action = 'agent-edit', format = '', opsSummary = [], changedCount = 0, changes = [], reason = '', backupName = '', restoredName = '' } = {}) {
+  const id = 'ag_' + crypto.randomBytes(6).toString('hex');
+  const t = new Date().toISOString();
+  if (action === 'agent-restore') {
+    const detail = restoredName
+      ? `从快照恢复：${restoredName}${backupName ? `（安全备份：${backupName}）` : ''}`
+      : `恢复快照${backupName ? `（安全备份：${backupName}）` : ''}`;
+    return {
+      id,
+      t,
+      source: 'agent',
+      action: 'agent-restore',
+      target: format ? `subtitle.${format}` : '恢复快照',
+      detail: detail.slice(0, 400),
+      text: '',
+      why: String(reason || 'agent-restore').slice(0, 400),
+    };
+  }
+  const opsDesc = summarizeOpCounts(opsSummary);
+  const count = Number(changedCount) || (Array.isArray(changes) ? changes.length : 0);
+  const detailParts = [`共 ${count} 处`];
+  if (opsDesc) detailParts.push(opsDesc);
+  if (backupName) detailParts.push(`备份：${backupName}`);
+  const ranges = [];
+  for (const c of Array.isArray(changes) ? changes : []) {
+    const ref = (c && (c.after || c.before)) || null;
+    if (ref && Number.isFinite(ref.start) && Number.isFinite(ref.end) && ref.start >= 0 && ref.end > ref.start) {
+      ranges.push({ start: Number(ref.start), end: Number(ref.end) });
+    }
+  }
+  const global = !ranges.length || ranges.length > 32;
+  return {
+    id,
+    t,
+    source: 'agent',
+    action: 'agent-edit',
+    target: format ? `subtitle.${format}（${count} 处）` : `共 ${count} 处`,
+    detail: detailParts.join(' · ').slice(0, 400),
+    text: summarizeAgentChanges(changes),
+    why: String(reason || 'agent-edit').slice(0, 400),
+    scope: { version: 1, global, ranges: global ? [] : ranges },
+  };
+}
+
+function appendOpLogFile(projDir, entry) {
+  const p = path.join(projDir, 'oplog.json');
+  let list = [];
+  if (fs.existsSync(p)) {
+    const raw = fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) throw new Error('操作日志文件格式无效');
+    list = parsed;
+  }
+  const eid = String((entry && entry.id) || '').slice(0, 80);
+  if (eid && list.some(e => e && e.id === eid)) return { ok: true, written: 0 };
+  const record = {
+    ...(eid ? { id: eid } : {}),
+    t: (entry && entry.t) || new Date().toISOString(),
+    ...(entry && entry.source === 'agent' ? { source: 'agent' } : {}),
+    ...(entry && entry.scope && entry.scope.version === 1 ? { scope: entry.scope } : {}),
+    action: String((entry && entry.action) || '').slice(0, 60),
+    target: String((entry && entry.target) || '').slice(0, 120),
+    detail: String((entry && entry.detail) || '').slice(0, 400),
+    text: String((entry && entry.text) || '').slice(0, 1000),
+    why: String((entry && entry.why) || '').slice(0, 400),
+  };
+  list.push(record);
+  const tmpPath = `${p}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(list), 'utf8');
+    fs.renameSync(tmpPath, p);
+  } finally {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+  }
+  return { ok: true, written: 1, entry: record };
+}
+
 const TOOL_SCHEMA = {
   protocol: 2,
   description: 'SubFabric Agent 模式工具集：除初稿分句/翻译回填外，完整支持字幕读取、搜索、质量体检、原子编辑（含 dryRun/revision 乐观锁/自动备份）、备注协作、术语表读取与多模态音视频片段抽取。',
@@ -1093,5 +1205,7 @@ module.exports = {
   saveBackup,
   listBackups,
   restoreBackup,
+  buildAgentOpLogEntry,
+  appendOpLogFile,
   TOOL_SCHEMA,
 };

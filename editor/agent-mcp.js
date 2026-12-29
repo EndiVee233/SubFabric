@@ -371,6 +371,17 @@ async function runTool(name, args = {}) {
           if (payload.dryRun || res.changedCount === 0) return { ...pub, offline: true, saved: false };
           const backup = agentEdit.saveBackup(loc.projDir, prevText, loc.format, payload.reason || 'agent-edit');
           writeAtomic(loc.subPath, nextText);
+          try {
+            agentEdit.appendOpLogFile(loc.projDir, agentEdit.buildAgentOpLogEntry({
+              action: 'agent-edit',
+              format: loc.format,
+              opsSummary: res.opsSummary,
+              changedCount: res.changedCount,
+              changes: res.changes,
+              reason: payload.reason || 'agent-edit',
+              backupName: backup.name,
+            }));
+          } catch {}
           return { ...pub, offline: true, saved: true, backup };
         })();
     return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
@@ -390,6 +401,15 @@ async function runTool(name, args = {}) {
           const restored = agentEdit.restoreBackup(loc.projDir, args.name);
           const safetyBackup = agentEdit.saveBackup(loc.projDir, prevText, loc.format, 'agent-restore');
           writeAtomic(loc.subPath, restored);
+          try {
+            agentEdit.appendOpLogFile(loc.projDir, agentEdit.buildAgentOpLogEntry({
+              action: 'agent-restore',
+              format: loc.format,
+              restoredName: args.name,
+              backupName: safetyBackup.name,
+              reason: 'agent-restore',
+            }));
+          } catch {}
           return { ok: true, offline: true, restored: args.name, safetyBackup, revision: agentEdit.revisionOf(restored) };
         })();
     return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
