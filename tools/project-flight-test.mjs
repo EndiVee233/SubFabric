@@ -27,7 +27,7 @@ const server = await isolatedServer({ prepare(root, editor) {
   const ass = makeSyntheticAss();
   const lines = ass.slice(ass.indexOf('Dialogue:'));
   const extra = stress ? Array.from({ length: 39 }, (_, i) =>
-    lines.replace(/0:(\d\d):/g, (_, m) => {
+    lines.replace(/第 (\d+) 句/g, (_, n) => '第 ' + (Number(n) + 60 * (i + 1)) + ' 句').replace(/0:(\d\d):/g, (_, m) => {
       const minutes = Number(m) + (i + 1) * 4;
       return Math.floor(minutes / 60) + ':' + String(minutes % 60).padStart(2, '0') + ':';
     })).join('') : '';
@@ -52,12 +52,15 @@ async function run() {
     document.startViewTransition = cb => {
       const vt = start(cb);
       if (${stress}) {
+        const closing = document.documentElement.dataset.projectFlight === 'close';
         const frames = [];
-        const tick = t => { if (!window.stats) { frames.push(t); requestAnimationFrame(tick); } };
+        let finished = false;
+        const tick = t => { if (!finished) { frames.push(t); requestAnimationFrame(tick); } };
         vt.ready.then(() => requestAnimationFrame(tick));
         vt.finished.then(() => {
+          finished = true;
           const gaps = frames.slice(1).map((t,i) => t - frames[i]);
-          window.stats = { frames: frames.length, maxGap: Math.round(Math.max(0,...gaps)),
+          window[closing ? 'returnStats' : 'stats'] = { frames: frames.length, maxGap: Math.round(Math.max(0,...gaps)),
             loadedDuringMotion: !!window.__dbg.state.project };
         });
       }
@@ -67,6 +70,9 @@ async function run() {
     const get = window.fetch;
     window.fetch = async (...args) => {
       if (!${stress} && args[0] === '/api/projects/p-flight/subtitle') await new Promise(r=>window.releaseSubtitle=r);
+      if (args[0] === '/api/projects' && window.returnRequested) {
+        window.refreshedAfterReturn = !!window.returnStats;
+      }
       return get(...args);
     };
   ` });
@@ -89,7 +95,22 @@ async function run() {
   const enter = await animations(0);
   assert.deepEqual(['tools', 'list', 'track'].map(n => enter.get('::view-transition-new(sf-' + n + ')')), [100,180,260]);
   if (stress) {
-    await b.waitFor('window.stats && window.__dbg.state.project');
+    await b.waitFor('window.stats && window.__dbg.state.project', { interval: 15 });
+    await b.eval(`{
+      window.returnRequested = true;
+      const panel = window.__dbg.panel;
+      window.hadPending = !!panel._measureQueue;
+      document.querySelector('#btn-home').click();
+    }`);
+    await b.waitFor('window.returnStats && window.refreshedAfterReturn !== undefined');
+    const result = await b.eval(`({
+      ...returnStats, hadPending, refreshedAfterReturn,
+      pending: !!__dbg.panel._measureQueue || !!__dbg.panel._measurePending?.size
+    })`);
+    console.log('quick return', result);
+    assert.ok(result.hadPending && !result.pending);
+    assert.ok(result.refreshedAfterReturn);
+    assert.ok(result.frames > 2, 'reverse animation was not skipped');
     const stats = await b.eval('window.stats');
     console.log('16,800 ASS events', stats);
     assert.equal(stats.loadedDuringMotion, false);

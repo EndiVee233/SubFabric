@@ -17,7 +17,7 @@ const EST_H = 86;        // 还没量过高度的条目用的估值(只影响滚
 /* 卡片高度测量分片：首屏先同步量 SYNC_MAX 张，其余每片 ASYNC_CHUNK 张、帧间让出主线程。
  * 原因见 EditorPanel._measure：4755 张唯一卡片一次测量会把主线程锁 2s+。 */
 const MEASURE_SYNC_MAX = 80;
-const MEASURE_ASYNC_CHUNK = 200;
+const MEASURE_ASYNC_CHUNK = 24;
 
 /* ─────────── 角色(说话人)配色 ─────────── */
 
@@ -1292,6 +1292,15 @@ export class EditorPanel {
     box.remove();
   }
 
+  /** 离开稿件时释放未测条目，保留已量好的缓存。重开时按新列表重新排队。 */
+  cancelPendingMeasurements() {
+    clearTimeout(this._measureTimer);
+    this._measureTimer = 0;
+    this._measureQueue = null;
+    this._measurePending?.clear();
+    this._metricsDirty = true;
+  }
+
   /** 把还差的高度测量分帧做完：每片 MEASURE_ASYNC_CHUNK 张，片间 setTimeout(0) 让出主线程。
    *  期间位置表用 EST_H 估值；全部量完后重建一次位置表，并把滚动位置锚回同一条目，
    *  避免"打开大稿件卡 2 秒"以及量完后列表跳动。 */
@@ -1306,6 +1315,7 @@ export class EditorPanel {
     const run = () => {
       const queue = this._measureQueue;
       if (!queue) return;
+      if (globalThis.location?.hash === '#/home') return this.cancelPendingMeasurements();
       /* 测量期间面板宽度或显示模式变了 → 已排队测量作废，交给下一次 _rebuildMetrics 重来。 */
       if (this._hW !== width || this._mode !== mode) {
         for (const k of queue.keys) pending.delete(k);
@@ -1472,6 +1482,7 @@ export class EditorPanel {
    * 且卡片自身的 offsetTop 仍等于它在列表里的绝对偏移(选中/编辑定位逻辑因此不用改)。
    */
   _render() {
+    if (globalThis.location?.hash === '#/home') return;
     const spacer = this.spacerEl;
     const n = this.filtered.length;
     if (!n) {

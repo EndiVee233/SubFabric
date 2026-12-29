@@ -1105,6 +1105,7 @@ async function onFontNameChange(track) {
 
 /** 打开稿件后自动补齐: 样式里写的字体若本机装了, 直接喂给预览(用户不必手动选文件) */
 async function autoLoadSystemFonts() {
+  const gen = assRenderGen;
   if (state.format !== 'ass' || !state.assStyleTargets) return;
   const targets = state.assStyleTargets;
   const names = [assStyleEls.zhFont.value, assStyleEls.enFont.value]
@@ -1113,6 +1114,7 @@ async function autoLoadSystemFonts() {
   for (const n of names) {
     const r = await ensureSystemFont(n);
     if (state.assStyleTargets !== targets) return;   // 期间换了稿件 → 作废
+    if (gen !== assRenderGen) return;
     if (r === 'loaded') loaded.push(n);
   }
   if (!loaded.length) { refreshFontNotes(); return; }
@@ -2274,7 +2276,7 @@ function scheduleAssRender(doc, fonts) {
   const gen = ++assRenderGen;
   clearTimeout(assRenderTimer);
   const run = () => {
-    if (gen !== assRenderGen || state.assDoc !== doc) return;
+    if (gen !== assRenderGen || state.assDoc !== doc || location.hash === '#/home') return;
     assPlayer.load(doc.serialize(), fonts);
     autoLoadSystemFonts();     // 样式里写的字体若本机装了 → 自动喂给预览
   };
@@ -9736,6 +9738,16 @@ initBadCatFilter();
 window.__dbg = { state, assPlayer, overlay, timeline, panel, video, selectItem, buildCleanAss, detectRowProblems, fixRow, openFixForRow, deleteItem, itemsInRange, refreshRangeBar, refreshDynamicSubtitles, buildWordSpecs, assPlainText, fontInstalled, syncBlockFonts, refreshFontNotes };
 
 /* ═══════════ 项目系统接线 ═══════════ */
+// 返回意图出现时就停掉旧稿的补测和待启动预览，不等 View Transition 完成截图。
+// 已显示的字幕保留至截图，保存仍由项目路由负责。
+window.addEventListener('hashchange', () => {
+  if (location.hash !== '#/home') return;
+  panel.cancelPendingMeasurements();
+  ++assRenderGen;
+  clearTimeout(assRenderTimer);
+  if (state.project && !assPlayer.ready) assPlayer.dispose();
+});
+
 const Projects = initProjects({
   state, video, timeline, panel, toast, routeSub, loadVideoUrl, setPlaybackAudioMode, resumeRerecog,
   jobCardShow, jobCardDone,
@@ -9768,6 +9780,10 @@ initOpRangeDialog();
 
 /* ═══════════ 主循环 ═══════════ */
 function tick() {
+  if (location.hash === '#/home') {
+    requestAnimationFrame(tick);
+    return;
+  }
   window.__tickCount = (window.__tickCount || 0) + 1;
   /* seek 未完成时先用目标时间驱动 UI（时间轴播放头、列表跟随、字幕预览），
      视频画面本身会在 seeked 后追上；播放中 previewSeekT 为 null。 */

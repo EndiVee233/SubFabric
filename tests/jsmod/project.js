@@ -1274,6 +1274,7 @@ export function initProjects(ctx) {
 
   /* ─────────── 主界面(项目列表) ─────────── */
   async function showHome() {
+    const returning = flight;
     const gen = ++_openGen;
     clearInterval(pollTimer); pollTimer = 0;
     if (typeof window.__projectAsyncReset === 'function') window.__projectAsyncReset();
@@ -1292,7 +1293,13 @@ export function initProjects(ctx) {
       if (gen !== _openGen) return;
       detachProject();
     }
-    listAnim = !flight;                                // 只在"进入首页"这一帧播放卡片入场动画
+    // 收起时固定目标卡片，避免刷新列表替换封面节点导致浏览器中止转场。
+    if (returning) {
+      const refreshGen = _openGen; // detachProject 也会推进代次
+      await returning.finished.catch(() => {});
+      if (refreshGen !== _openGen || location.hash !== '#/home') return;
+    }
+    listAnim = !returning;                                // 只在"进入首页"这一帧播放卡片入场动画
     renderList();
   }
   let listPoll = 0;
