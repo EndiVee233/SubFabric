@@ -11,7 +11,7 @@ const ai = require('./hdr-ai.js');
 const groups = {
   '上变换引擎': {
     aiEngine: ['上变换引擎', 0, 0, 3, 1, ai.engines],
-    aiDevice: ['推理设备', 0, 0, 3, 1, ai.devices],
+    aiDevice: ['推理设备', 0, 0, ai.devices.length - 1, 1, ai.devices],
   },
   '亮度与曲线': {
     peak: ['目标峰值 (nit)', 600, 300, 4000, 1], white: ['参考白 (nit)', 203, 80, 300, 1],

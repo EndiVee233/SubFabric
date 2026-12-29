@@ -1,4 +1,7 @@
 {
+  "NVIDIA CUDA": "NVIDIA CUDA",
+  "缺少 HDRTVNet++ CUDA 运行时": "缺少 HDRTVNet++ CUDA 运行时",
+  "缺少 OpenVINO 运行时": "缺少 OpenVINO 运行时",
   "上变换引擎": "上变换引擎",
   "无效的 AI 选项": "无效的 AI 选项",
   "上变换": "上变换",

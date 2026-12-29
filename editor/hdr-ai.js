@@ -7,7 +7,7 @@ const { spawn } = require('node:child_process');
 const { compensateBili, pq } = require('./js/hdr-curve.js');
 
 const engines = ['逆色调映射', 'HDRTVNet++ · 快速 LUT', 'HDRTVNet++ · 动态 AGCM', 'HDRTVNet++ · 联合增强'];
-const devices = ['自动', 'Intel GPU', 'CPU', 'Intel NPU（实验）'];
+const devices = ['自动', 'Intel GPU', 'CPU', 'Intel NPU（实验）', 'NVIDIA CUDA'];
 const models = [null,
   ['agcm_stable', 'ca3c243ec17f16d566d544de5039ba4dd1504e608dc449ccb8a6dd506ce71957'],
   ['agcm_dynamic', '4835af1d39f58467ae4734d5009253e93d6eff1d8033e86ca4733f7f2812e2bc'],
@@ -15,11 +15,16 @@ const models = [null,
 ];
 const asr = path.resolve(__dirname, '../asr');
 const python = process.env.SUBFABRIC_HDR_PYTHON || path.join(asr, 'runtime-whisper-npu', 'python.exe');
+const cudaPython = process.env.SUBFABRIC_HDR_CUDA_PYTHON || path.join(asr, 'runtime-python', 'python.exe');
+function cudaInstalled() {
+  return fs.existsSync(cudaPython) && (Boolean(process.env.SUBFABRIC_HDR_CUDA_PYTHON) ||
+    fs.existsSync(path.join(asr, 'runtime-hdr-cuda', 'onnxruntime', 'capi', 'onnxruntime_providers_cuda.dll')));
+}
 const modelDir = process.env.SUBFABRIC_HDR_MODELS || path.join(asr, 'models', 'hdrtvnetpp');
 const worker = path.join(asr, 'hdrtvnet.py');
 const modelFile = i => path.join(modelDir, 'hdrtvnetpp_' + models[i][0] + '.onnx');
 function available(workerPath = worker) {
-  return models.map((m,i) => !i || [python,workerPath,modelFile(i)].every(p => fs.existsSync(p)));
+  return models.map((m,i) => !i || (fs.existsSync(python) || (i > 1 && cudaInstalled())) && [workerPath,modelFile(i)].every(p => fs.existsSync(p)));
 }
 
 function launch(command, stdio, start = spawn) {
@@ -40,10 +45,14 @@ async function prepare(ffmpeg, media, o, dir, signal, note, seek, start) {
   const model = modelFile(id);
   if (crypto.createHash('sha256').update(fs.readFileSync(model)).digest('hex') !== models[id][1])
     throw Error('HDRTVNet++ 模型校验失败');
-  const device = ['AUTO','GPU','CPU','NPU'][o.aiDevice];
+  const device = id === 1 ? 'CPU' : ['AUTO','GPU','CPU','NPU','CUDA'][o.aiDevice];
+  const useCuda = (device === 'AUTO' || device === 'CUDA') && cudaInstalled();
+  if (device === 'CUDA' && !useCuda) throw Error('缺少 HDRTVNet++ CUDA 运行时');
+  const runtime = useCuda ? cudaPython : python;
+  if (!fs.existsSync(runtime)) throw Error('缺少 OpenVINO 运行时');
   const {width:w,height:h} = media;
   const lut = path.join(dir, 'ai.cube');
-  const command = [python,'-I','-B',worker,model,device,String(w),String(h),id===1 ? lut : '-'];
+  const command = [runtime,'-I','-B',worker,model,useCuda && device === 'AUTO' ? 'AUTO_CUDA' : device,String(w),String(h),id===1 ? lut : '-'];
   note(engines[id] + (id===1 ? '' : ' · ' + devices[o.aiDevice]));
   // The network already returns BT.2020 PQ. Only apply output trim and peak limiting.
   const trim = path.join(dir,'trim.cube');

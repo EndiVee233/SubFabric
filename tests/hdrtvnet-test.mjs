@@ -7,8 +7,11 @@ const hdr = require('../editor/hdr-export.js');
 assert.equal(hdr.settings().aiEngine, 0);
 assert.equal(hdr.ai.available()[0], true);
 assert.equal(hdr.ai.engines.length, 4);
+assert.equal(hdr.ai.devices[4], 'NVIDIA CUDA');
+assert.equal(hdr.settings({aiDevice:4}).aiDevice, 4);
+assert.equal(hdr.settings().aiDevice, 0);
 for (const key of ['aiEngine', 'aiDevice']) {
-  for (const value of [-1, 4, 1.5, '1', true]) assert.throws(() => hdr.settings({[key]:value}));
+  for (const value of [-1, key === 'aiEngine' ? 4 : 5, 1.5, '1', true]) assert.throws(() => hdr.settings({[key]:value}));
   for (const value of [0,1,2,3]) assert.equal(hdr.settings({[key]:value})[key], value);
 }
 const command = [process.execPath, '-e', 'process.stdin.pipe(process.stdout)'];

@@ -868,7 +868,7 @@
     },
     {
       "file": "editor/js/export-video.js",
-      "sha256": "7520425cee8e6f2dfb6ad4e3113f699149ae26188684a1793d53fb6c966a2363",
+      "sha256": "3c2c9ec367dce7f99847534e5ba6155acc0a807db7727d6be0f250f6cad449c6",
       "ids": [],
       "dynamicIds": [
         "sf-ev-accel",
@@ -924,51 +924,51 @@
           "method": "createElement"
         },
         {
-          "line": 271,
-          "method": "replaceChildren"
-        },
-        {
           "line": 272,
           "method": "replaceChildren"
         },
         {
-          "line": 288,
+          "line": 273,
+          "method": "replaceChildren"
+        },
+        {
+          "line": 289,
           "method": "createElement"
         },
         {
-          "line": 291,
+          "line": 292,
           "method": "innerHTML"
         },
         {
-          "line": 294,
+          "line": 295,
           "method": "createElement"
         },
         {
-          "line": 294,
+          "line": 295,
           "method": "createElement"
         },
         {
-          "line": 304,
+          "line": 313,
           "method": "createElement"
         },
         {
-          "line": 378,
+          "line": 396,
           "method": "innerHTML"
         },
         {
-          "line": 384,
+          "line": 402,
           "method": "innerHTML"
         },
         {
-          "line": 461,
+          "line": 479,
           "method": "innerHTML"
         },
         {
-          "line": 494,
+          "line": 512,
           "method": "createElement"
         },
         {
-          "line": 496,
+          "line": 514,
           "method": "innerHTML"
         }
       ],
@@ -1082,12 +1082,16 @@
     },
     {
       "file": "editor/js/hdr-studio.js",
-      "sha256": "efb4d970586bb744c995979991f95a71e6ceefa688e593f25ec183f35cc5750a",
+      "sha256": "52f39ae1880ced915a11d29295b49a9777f6a9c81065fc6f9b7a053648663448",
       "ids": [],
       "dynamicIds": [
         "accel",
         "action",
         "actions",
+        "aiControls",
+        "aiDevice",
+        "aiEngine",
+        "aiInfo",
         "base",
         "biliNote",
         "browse",
@@ -1099,6 +1103,7 @@
         "codec",
         "confirmPreset",
         "counter",
+        "deviceRow",
         "directory",
         "done",
         "duration",
@@ -1175,83 +1180,83 @@
       ],
       "dynamic": [
         {
-          "line": 1153,
+          "line": 1166,
           "method": "createElement"
         },
         {
-          "line": 1157,
+          "line": 1170,
           "method": "createElement"
         },
         {
-          "line": 1165,
+          "line": 1178,
           "method": "innerHTML"
         },
         {
-          "line": 1225,
+          "line": 1238,
           "method": "createElement"
         },
         {
-          "line": 1262,
+          "line": 1275,
           "method": "createElement"
         },
         {
-          "line": 1355,
+          "line": 1368,
           "method": "innerHTML"
         },
         {
-          "line": 1361,
+          "line": 1374,
           "method": "innerHTML"
         },
         {
-          "line": 1371,
+          "line": 1384,
           "method": "innerHTML"
         },
         {
-          "line": 1468,
+          "line": 1481,
           "method": "replaceChildren"
         },
         {
-          "line": 1751,
+          "line": 1799,
           "method": "replaceChildren"
         },
         {
-          "line": 1755,
+          "line": 1803,
           "method": "createElement"
         },
         {
-          "line": 1756,
+          "line": 1804,
           "method": "innerHTML"
         },
         {
-          "line": 1759,
+          "line": 1807,
           "method": "createElement"
         },
         {
-          "line": 1761,
+          "line": 1809,
           "method": "innerHTML"
         },
         {
-          "line": 1784,
+          "line": 1832,
           "method": "createElement"
         },
         {
-          "line": 1814,
+          "line": 1862,
           "method": "replaceChildren"
         },
         {
-          "line": 1817,
+          "line": 1865,
           "method": "createElement"
         },
         {
-          "line": 1821,
+          "line": 1869,
           "method": "createElement"
         },
         {
-          "line": 1822,
+          "line": 1870,
           "method": "createElement"
         },
         {
-          "line": 1907,
+          "line": 1955,
           "method": "createElement"
         }
       ],
@@ -2956,7 +2961,7 @@
     },
     {
       "file": "editor/lang/zh-CN.json",
-      "sha256": "327dfa284c92cb9a65d80210f292127fbb3e1c768f054bdf6756605e6ea2cf9e",
+      "sha256": "c12801a9cde12c9b04a502a787612c61997d6009ce187fac09400184c0bc1947",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
