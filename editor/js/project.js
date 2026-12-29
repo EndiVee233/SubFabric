@@ -698,7 +698,7 @@ export function initProjects(ctx) {
     if (!el) return;
     el.hidden = !state.project;
     const collab = $('#btn-collab');
-    if (collab) collab.hidden = !state.project || !!window.androidRpc;
+    if (collab) collab.hidden = true;
     el.className = 'save-state' + (cls ? ' ' + cls : '');
     el.textContent = text;
   }
@@ -7007,16 +7007,17 @@ async function renderAsrModels(providedStatus = null) {
           video.pause();
           if (state.project) saveNow();
         }
+        const isEditorReturn = settingsReturnRoute.startsWith('#/project/') || settingsReturnRoute === '#/editor';
         const label = settingsReturnRoute === '#/new' ? '返回新建稿件'
           : settingsReturnRoute.startsWith('#/details/') ? '返回详细信息'
-          : settingsReturnRoute.startsWith('#/project/') || settingsReturnRoute === '#/editor' ? '返回编辑器'
+          : isEditorReturn ? '返回编辑器'
           : settingsReturnRoute === '#/dashboard' ? '返回主页'
           : settingsReturnRoute === '#/batch' ? '返回批量初稿'
           : settingsReturnRoute === '#/collaboration' ? '返回协作' : '返回稿件库';
         const stCancel = $('#st-cancel');
         if (stCancel) {
           stCancel.textContent = label;
-          stCancel.hidden = settingsReturnRoute === '#/home' || settingsReturnRoute === '#/dashboard';
+          stCancel.hidden = !isEditorReturn;
         }
         loadSettings();
         focusPage(stView);

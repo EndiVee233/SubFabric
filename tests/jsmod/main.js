@@ -7329,10 +7329,82 @@ function initDesktopActions() {
     if (noteEl) timelineGroup.insertBefore(followRow, noteEl);
     else timelineGroup.append(followRow);
   }
+  const openOverlayDialog = (id, titleText, descText, boxClass, buildBody) => {
+    let dlg = byId(id);
+    if (!dlg) {
+      dlg = document.createElement('div');
+      dlg.id = id;
+      dlg.className = 'sf-folder-dialog';
+      dlg.hidden = true;
+      dlg.setAttribute('role', 'dialog');
+      dlg.setAttribute('aria-modal', 'true');
+      dlg.setAttribute('aria-labelledby', id + '-title');
+      const box = document.createElement('div');
+      box.className = 'sf-folder-box ' + boxClass;
+      const head = document.createElement('div');
+      head.className = 'sf-dialog-head';
+      const title = document.createElement('h3');
+      title.id = id + '-title';
+      title.textContent = t(titleText);
+      const closeBtn = makeButton('×', 'btn btn-mini sf-dialog-x', () => closeOverlayDialog(dlg));
+      closeBtn.setAttribute('aria-label', t('关闭'));
+      head.append(title, closeBtn);
+      const body = document.createElement('div');
+      body.className = 'sf-dialog-body';
+      if (descText) {
+        const desc = document.createElement('p');
+        desc.className = 'sf-folder-desc';
+        desc.textContent = t(descText);
+        box.append(head, desc, body);
+      } else {
+        box.append(head, body);
+      }
+      const actions = document.createElement('div');
+      actions.className = 'sf-folder-actions';
+      const doneBtn = makeButton('关闭', 'btn', () => closeOverlayDialog(dlg));
+      actions.append(doneBtn);
+      box.append(actions);
+      dlg.append(box);
+      dlg.addEventListener('click', (e) => { if (e.target === dlg) closeOverlayDialog(dlg); });
+      document.body.append(dlg);
+      dlg._body = body;
+      dlg._onKey = (e) => { if (e.key === 'Escape' && !dlg.hidden) { e.stopPropagation(); closeOverlayDialog(dlg); } };
+    }
+    buildBody(dlg._body, () => closeOverlayDialog(dlg));
+    dlg.classList.remove('is-closing');
+    dlg.hidden = false;
+    document.addEventListener('keydown', dlg._onKey, true);
+    dlg.querySelector('button:not(:disabled)')?.focus?.();
+  };
+  const closeOverlayDialog = (dlg) => {
+    if (!dlg || dlg.hidden || dlg.classList.contains('is-closing')) return;
+    document.removeEventListener('keydown', dlg._onKey, true);
+    dlg.classList.add('is-closing');
+    const finish = () => {
+      dlg.classList.remove('is-closing');
+      dlg.hidden = true;
+    };
+    setTimeout(finish, 130);
+  };
   const shortcutRow = document.createElement('div');
   shortcutRow.className = 'setting-row';
   const shortcutBtn = makeButton('查看快捷键', 'btn btn-mini', () => {
-    document.getElementById('sf-shortcuts')?.click();
+    openOverlayDialog('sf-shortcuts-dialog', '快捷键', '以下为编辑器当前固定快捷键。', 'sf-shortcuts-box', (body) => {
+      const helpBtn = document.getElementById('sf-shortcuts');
+      helpBtn?.click();
+      const source = document.querySelector('#sf-help dl');
+      body.replaceChildren();
+      if (source) {
+        const listEl = source.cloneNode(true);
+        listEl.className = 'sf-shortcuts-list';
+        body.append(listEl);
+      } else {
+        const p = document.createElement('p');
+        p.className = 'sf-folder-desc';
+        p.textContent = t('暂无可显示的快捷键列表。');
+        body.append(p);
+      }
+    });
   });
   shortcutRow.append(shortcutBtn);
   timelineGroup?.append(shortcutRow);
@@ -7380,8 +7452,10 @@ function initDesktopActions() {
     subtabs.append(btn);
   }
   const tabHead = root.querySelector(':scope > .tab-head');
-  if (tabHead) tabHead.after(subtabs);
-  else root.prepend(subtabs);
+  if (tabHead) {
+    tabHead.hidden = true;
+    tabHead.after(subtabs);
+  } else root.prepend(subtabs);
   let savedPane = 'look';
   try { savedPane = localStorage.getItem(SET_PANE_KEY) || 'look'; } catch {}
   selectSetPane(savedPane);
@@ -7399,7 +7473,11 @@ function initDesktopActions() {
   byId('tab-roles').querySelector('.tab-head').append(roleMore());
   byId('split-pane-head').append(roleMore());
   clear.closest('.setting-row').hidden = true;
-  window.addEventListener('hashchange', () => { closeOpMenu(); });
+  window.addEventListener('hashchange', () => {
+    closeOpMenu();
+    closeOverlayDialog(byId('sf-shortcuts-dialog'));
+    closeOverlayDialog(byId('sf-export-dialog'));
+  });
 
   // 两套编辑器共用放弃确认。切换设置分类仅隐藏面板，保留会话内表单。
   for (const [area, form, cancel] of [
@@ -7420,25 +7498,82 @@ function initDesktopActions() {
     },true);
   }
 
-  // 复用原按钮的禁用状态和处理器，不复制导出逻辑。
-  const more = makeButton('▾', 'btn btn-accent sf-export-more', () => {
-    const ass = state.format === 'ass';
-    const items = [
-      [btnExport, '当前字幕 · Ctrl+S', true],
-      [btnExportZh, '仅中文', ass], [btnExportEn, '仅英文', ass],
-      [btnExportClean, '无逐词特效', ass], [btnExportAdvanced, '按角色筛选…', ass],
-      [btnExportJson, '逐词 JSON', ass],
-      [btnExportVideo, '导出视频…', !!state.project], [btnExportPack, '导出项目包', !!state.project],
-    ].map(([button, label, available]) => ({
-      label: t(label), disabled: !available || button.disabled, run: () => button.click(),
-    }));
-    const rect = more.getBoundingClientRect();
-    showOpMenu(rect.right - 220, rect.bottom + 4, items, more);
+  // 合并「导出字幕」与下拉框为单个「导出」按钮，点击后弹出窗口显示全部导出选项；
+  // 保留隐藏的 #btn-export 供 Ctrl+S 与内部快捷调用复用，不复制导出逻辑。
+  const exportOpen = document.createElement('button');
+  exportOpen.type = 'button';
+  exportOpen.id = 'btn-export-open';
+  exportOpen.className = 'btn btn-accent';
+  exportOpen.title = t('导出字幕、视频或项目包');
+  const exportIcon = btnExport.querySelector('svg');
+  if (exportIcon) exportOpen.append(exportIcon.cloneNode(true));
+  exportOpen.append(document.createTextNode(t('导出')));
+  const syncExportOpenDisabled = () => { exportOpen.disabled = btnExport.disabled; };
+  syncExportOpenDisabled();
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(syncExportOpenDisabled).observe(btnExport, { attributes: true, attributeFilter: ['disabled'] });
+  }
+  exportOpen.addEventListener('click', () => {
+    openOverlayDialog('sf-export-dialog', '导出', '选择要导出的内容格式。', 'sf-export-box', (body, close) => {
+      body.replaceChildren();
+      const ass = state.format === 'ass';
+      const groups = [
+        ['字幕文件', [
+          [btnExport, '当前字幕', 'Ctrl+S', '导出当前格式，含逐词特效与样式方案', true],
+          [btnExportZh, '仅中文', 'ASS', '只保留中文字幕轨', ass],
+          [btnExportEn, '仅英文', 'ASS', '只保留英文字幕轨', ass],
+          [btnExportClean, '无逐词特效', 'ASS', '去除逐词颜色标签，保留整句字幕', ass],
+          [btnExportAdvanced, '按角色筛选…', 'ASS', '打开高级导出，按角色与轨道自定义', ass],
+          [btnExportJson, '逐词 JSON', 'ASS', '导出词级时间戳数据', ass],
+        ]],
+        ['视频与项目', [
+          [btnExportVideo, '导出视频…', '', '将当前字幕烧录进视频', !!state.project],
+          [btnExportPack, '导出项目包', 'ZIP', '包含字幕、识别结果、译文与日志（不含视频）', !!state.project],
+        ]],
+      ];
+      for (const [groupLabel, rows] of groups) {
+        const sec = document.createElement('div');
+        sec.className = 'sf-export-group';
+        const heading = document.createElement('div');
+        heading.className = 'sf-export-group-title';
+        heading.textContent = t(groupLabel);
+        sec.append(heading);
+        const grid = document.createElement('div');
+        grid.className = 'sf-export-grid';
+        for (const [button, label, badge, desc, available] of rows) {
+          const opt = document.createElement('button');
+          opt.type = 'button';
+          opt.className = 'sf-export-option';
+          opt.disabled = !button || !available || button.disabled;
+          const top = document.createElement('span');
+          top.className = 'sf-export-option-head';
+          const name = document.createElement('strong');
+          name.textContent = t(label);
+          top.append(name);
+          if (badge) {
+            const tag = document.createElement('span');
+            tag.className = 'sf-export-badge';
+            tag.textContent = badge;
+            top.append(tag);
+          }
+          const sub = document.createElement('span');
+          sub.className = 'sf-export-option-desc';
+          sub.textContent = t(desc);
+          opt.append(top, sub);
+          opt.addEventListener('click', () => {
+            if (opt.disabled) return;
+            close();
+            button.click();
+          });
+          grid.append(opt);
+        }
+        sec.append(grid);
+        body.append(sec);
+      }
+    });
   });
-  more.setAttribute('aria-expanded', 'false');
-  more.title = t('更多导出选项');
-  more.setAttribute('aria-label', more.title);
-  btnExport.after(more);
+  btnExport.hidden = true;
+  btnExport.after(exportOpen);
   btnExportPack.hidden = true;
 
   for (const [button, label, run] of [

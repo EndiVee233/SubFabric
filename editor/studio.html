@@ -42,7 +42,7 @@
   <span class="sf-nav-label">工作空间</span>
   <a href="#/dashboard" data-route="dashboard" data-ico="home">主页</a>
   <a href="#/home" data-route="home" data-ico="folder">稿件库</a>
-  <a href="#/collaboration" data-route="collaboration" data-ico="globe">共同协作</a>
+  <a href="#/collaboration" data-route="collaboration" data-ico="globe" hidden>共同协作</a>
   <div class="sf-folder-head"><span>文件夹</span><button type="button" id="sf-folder-add" data-ico="plus" aria-label="新建文件夹"></button></div>
   <div id="sf-folders"></div>
   <div class="sf-nav-bottom"><a href="#/settings" data-route="settings" data-ico="sliders">设置</a><p>本地工作空间 · 自动保存</p></div>
@@ -317,7 +317,7 @@
 
     <!-- 设置 Tab: 分组卡片 -->
     <div id="tab-settings" class="tab-body">
-      <div class="tab-head">
+      <div class="tab-head" hidden>
         <span class="tab-head-title">设置</span>
       </div>
       <div class="settings-list">

@@ -9189,6 +9189,8 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
   grid-column:1 / -1; justify-content:center;
 }
 #tab-settings .settings-list { gap:10px; }
+.sf-nav a[hidden] { display:none !important; }
+#tab-settings > .tab-head { display:none !important; }
 #tab-settings .sf-settings-subtabs { flex:none; margin:8px 10px 4px; }
 #tab-settings .settings-list[data-set-pane="look"] > :not([data-set-pane="look"]),
 #tab-settings .settings-list[data-set-pane="proc"] > :not([data-set-pane="proc"]),
@@ -9239,3 +9241,48 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
   .op-menu, .sf-editor-view-pop:popover-open { animation:none !important; }
 }
 .sf-studio[data-motion=off] :is(.op-menu,.sf-editor-view-pop:popover-open) { animation:none !important; }
+
+/* 编辑器「查看快捷键」与统一「导出」弹窗：沿用 .sf-folder-dialog 遮罩与主题变量。 */
+.sf-dialog-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.sf-dialog-head h3 { margin:0; }
+.sf-dialog-x { min-width:28px; min-height:28px; padding:0; justify-content:center; font-size:16px; line-height:1; }
+.sf-dialog-body { display:flex; flex-direction:column; gap:12px; max-height:min(66vh,520px); overflow-y:auto; }
+.sf-shortcuts-box { width:min(480px,94vw); }
+.sf-shortcuts-list { margin:0; display:flex; flex-direction:column; gap:2px; }
+.sf-shortcuts-list > div {
+  display:flex; align-items:center; justify-content:space-between; gap:16px;
+  padding:8px 10px; border-bottom:1px solid var(--line); font-size:12px;
+}
+.sf-shortcuts-list > div:last-child { border-bottom:0; }
+.sf-shortcuts-list dt { flex:none; }
+.sf-shortcuts-list dd { margin:0; color:var(--text); text-align:right; }
+.sf-shortcuts-list kbd {
+  display:inline-block; padding:2px 7px; border:1px solid var(--line); border-radius:4px;
+  background:var(--surface-2); color:var(--text); font:11px var(--mono);
+}
+.sf-export-box { width:min(540px,94vw); }
+.sf-export-group { display:flex; flex-direction:column; gap:8px; }
+.sf-export-group-title { font-size:11px; font-weight:600; color:var(--muted); }
+.sf-export-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.sf-export-option {
+  display:flex; flex-direction:column; align-items:flex-start; gap:4px;
+  width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px;
+  background:var(--surface-2); color:var(--text); text-align:left; font:inherit; cursor:pointer;
+  transition:background .12s,border-color .12s;
+}
+.sf-export-option:hover:not(:disabled) { background:var(--surface-3); border-color:var(--accent); }
+.sf-export-option:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+.sf-export-option:disabled { opacity:.45; cursor:not-allowed; }
+.sf-export-option-head { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; }
+.sf-export-option-head strong { font-size:12.5px; font-weight:600; }
+.sf-export-badge {
+  flex:none; padding:1px 6px; border:1px solid var(--line); border-radius:4px;
+  background:var(--surface); color:var(--muted); font:10px var(--mono);
+}
+.sf-export-option-desc { font-size:11px; color:var(--muted); line-height:1.45; }
+.sf-studio[data-design=uwp] :is(.sf-export-option,.sf-export-badge,.sf-shortcuts-list kbd) { border-radius:2px; }
+.sf-studio[data-design=uwp] .sf-export-option { background:var(--surface); }
+.sf-studio[data-design=uwp] .sf-export-option:hover:not(:disabled) { background:var(--surface-2); border-color:var(--accent); }
+.sf-studio[data-design=material] .sf-export-option { border-radius:14px; border-color:transparent; }
+.sf-studio[data-design=material] .sf-shortcuts-list kbd { border-radius:8px; }
+@media (max-width:520px) { .sf-export-grid { grid-template-columns:1fr; } }
