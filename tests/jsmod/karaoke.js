@@ -1287,7 +1287,7 @@ export function sentenceFromEvent(style, ev, format, start, end, text) {
  * 少了这一步, 缩放后的小数经厘秒取整会出现 0 时长片 / 顺序颠倒,
  * 表现就是"逐词高亮乱跳 + 画面上多出重复字幕"。
  */
-function normalizeWords(words, start, end) {
+function normalizeWords(words, start, end, { snapLastEnd = true } = {}) {
   const n = words.length;
   if (!n) return [];
   const span = Math.max(0.01, end - start);
@@ -1302,7 +1302,7 @@ function normalizeWords(words, start, end) {
     const sMax = end - tailKeep - 0.01;
     let s = Math.max(cursor, Math.min(words[i].s, sMax));
     let e = Math.max(s + 0.01, Math.min(words[i].e, end - tailKeep));
-    if (i === n - 1) e = end;                      // 末词贴齐句尾
+    if (snapLastEnd && i === n - 1) e = end;       // 末词贴齐句尾（合句保留后段原词尾时可关闭）
     out.push({ w: words[i].w, s, e });
     cursor = e;
   }
@@ -1721,8 +1721,8 @@ export function mergeRowParts(prev, row) {
     } else {
       enWords[0].s = Math.min(enWords[0].s, start);                                // 上句没有词级时间
     }
-    // 兜底：全部夹进 [start,end]、每片 ≥1 厘秒、相邻不重叠（与 normalizeWords 同口径）
-    enWords = normalizeWords(enWords, start, end);
+    // 兜底：全部夹进 [start,end]、每片 ≥1 厘秒、相邻不重叠（后段自带词级时间时保留其真实末词终点）
+    enWords = normalizeWords(enWords, start, end, { snapLastEnd: !cw.length });
   }
   return { start, end, zhText, enText, enWords };
 }

@@ -18,6 +18,7 @@
  *     本引擎上以「译后替换」的形式生效（见 applyGlossary），而不是塞进提示词。
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn as rawSpawn } from 'node:child_process';
@@ -74,6 +75,7 @@ export class LocalMt {
     this.onLog = opts.onLog || (() => {});
     this.proc = null;
     this.port = 0;
+    this.token = '';
     this.starting = null;
     this.model = null;
     this.device = process.env.SUBFABRIC_MT_DEVICE || 'auto';
@@ -114,31 +116,43 @@ export class LocalMt {
       const args = [p.script, '--model', p.model, '--port', '0'];
       if (this.device && this.device !== 'auto') args.push('--device', this.device);
       this.onLog(`[mt-local] 启动本地翻译服务：${this.pythonExe} (${this.device})`);
+      const token = crypto.randomBytes(24).toString('hex');
 
       const proc = spawnImpl(this.pythonExe, args, {
         windowsHide: true, cwd: this.repoRoot, stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, SUBFABRIC_MT_TOKEN: token, SUBFABRIC_PARENT_WATCH: '1' },
       });
       this.proc = proc;
-      proc.on('close', () => { this.proc = null; this.port = 0; this.starting = null; });
+      this.token = token;
+      proc.on('close', () => { this.proc = null; this.port = 0; this.token = ''; this.starting = null; });
       proc.on('error', (e) => {
-        this.proc = null; this.port = 0; this.starting = null;
+        this.proc = null; this.port = 0; this.token = ''; this.starting = null;
         this.onLog(`[mt-local] 启动失败：${e.message}`);
       });
 
       const port = await new Promise((resolve, reject) => {
-        let buf = '';
+        let buf = '', done = false;
+        const finish = (err, val) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (err) reject(err);
+          else resolve(val);
+        };
         const timer = setTimeout(() => {
           try { proc.kill(); } catch {}
-          reject(new Error('本地翻译服务 90 秒内没有就绪（首次启动要载入模型，也可能模型损坏）'));
+          finish(new Error('本地翻译服务 90 秒内没有就绪（首次启动要载入模型，也可能模型损坏）'));
         }, 90000);
         const onData = (chunk) => {
           buf += String(chunk);
           this.onLog(`[mt-local] ${String(chunk).trim()}`);
           const m = /PORT=(\d+)/.exec(buf);
-          if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+          if (m) finish(null, Number(m[1]));
         };
         proc.stdout.on('data', onData);
         proc.stderr.on('data', onData);
+        proc.once('error', (e) => finish(new Error(`本地翻译服务启动失败：${e.message}`)));
+        proc.once('exit', (code) => finish(new Error(`本地翻译服务提前退出（exit ${code}）`)));
       });
       this.port = port;
       this.onLog(`[mt-local] 已就绪，端口 ${port}`);
@@ -152,9 +166,11 @@ export class LocalMt {
   /** 翻译一批。srcLang/tgtLang 用短码（en/zh/zh-Hant…）。 */
   async translate(texts, srcLang = 'en', tgtLang = 'zh', maxNewTokens = 256) {
     const port = await this.ensure();
+    const headers = { 'Content-Type': 'application/json' };
+    if (this.token) headers['X-SubFabric-Token'] = this.token;
     const res = await fetch(`http://127.0.0.1:${port}/translate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ texts, src: srcLang, tgt: tgtLang, maxNewTokens }),
       signal: AbortSignal.timeout(600000),
     });
@@ -169,6 +185,7 @@ export class LocalMt {
     const p = this.proc;
     this.proc = null;
     this.port = 0;
+    this.token = '';
     this.starting = null;
     if (!p) return;
     try { p.kill(); } catch {}

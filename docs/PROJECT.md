@@ -103,7 +103,7 @@
 | `tests/` | Node/Python 测试与统一入口 `tests/run-all.mjs`；`tests/jsmod/` 是前端自动同步镜像（入库）；`electron-desktop-test.mjs` 检查 payload、旧版数据/路径/浏览器偏好迁移、路径与窗口安全边界，`electron-backend-smoke.mjs` 检查随包 Node、接口、重启保留数据与断线退出 |
 | `tools/` | 探针与验收脚本：`build-install.mjs`（旧链路事务构建入口）、`generate-studio.mjs`、`studio-install.mjs`、`repair15-regression.mjs`；Electron 安装构建改走 `desktop/` |
 | `tools/templates/studio.html` | Studio 入口的唯一上游模板，改界面先改模板再生成 |
-| `prototypes/` | 与生产隔离的无构建原型：`cue-card-redesign/`、`subtitle-editor/`、`adaptive-selection/`、`wide-desktop/`、`welcome-flow/` |
+| `prototypes/` | 与生产隔离的无构建原型：`adaptive-selection/`、`cue-card-redesign/`、`material-you-shapes/`、`subtitle-editor/`、`uwp-controls/`、`uwp-page-motion/`、`uwp-tiles/`、`welcome-flow/`、`wide-desktop/` |
 | `build/` | 打包产物目录：`electron-stage/` 为 payload、真实 Node 与 manifest，`electron/` 为 NSIS 输出；旧 `installer/` 的 `.iss`、图标与启动脚本保留入库 |
 | `docs/` | 本文件 + `ui-integration-baseline.json`、`repair15-baseline.json` 等被测试读取的数据文件 |
 | `main.py` | 历史遗留的 Python 字幕处理工具（`ass`/`srt`/`config`/`fonts` 子命令与 GUI），与编辑器主线关系弱 |
@@ -125,6 +125,7 @@
 
 - `server.js` 的项目目录、操作日志辅助函数与 `projProcs` 在模块作用域。请求错误由 `invokeRequest` 处理。
   未捕获异常由 `uncaughtExceptionMonitor` 同步记录栈帧并尝试回收子进程，进程以失败状态退出。
+  `PUT /api/projects/:id/subtitle` 在流式写入临时文件的同时增量计算 SHA-256 修订号，收尾时仅比对原稿修订并原子替换，避免重复整块读回新文件。
 - `secret-store.js` 异步加密，按设置文件版本批量解锁。Windows 使用当前用户 DPAPI，保护失败时中止保存。
   其他平台用 `asr/.secret-key` 中的随机密钥和 AES-GCM，密钥只允许文件所有者读写。旧格式仅供迁移。
   该密钥与密文同机，复制整个数据目录的人仍可读取凭据。勿将密钥和设置随源码分发。
@@ -3482,7 +3483,7 @@ ffmpeg 是波形、抽音频与视频压制的前提。定位顺序（`editor/ff
 
 ## 12. 原始原型
 
-三个 `prototypes/` 原型均为单文件、无依赖、无构建，可直接用 `file://` 打开，**与生产 `editor/` 隔离**：
+`prototypes/` 下共 9 个原型目录（含下方早期三项及 `material-you-shapes/`、`uwp-controls/`、`uwp-page-motion/`、`uwp-tiles/`、`welcome-flow/`、`wide-desktop/`，后两项详见 §4），均为无依赖、无构建的静态原型，可直接用 `file://` 打开，**与生产 `editor/` 隔离**：
 
 - `prototypes/adaptive-selection/`：把「边框随背景取色」落到设置页与字幕栏各类可选表面，含取样窗口与
   描边映射曲线（S ↑ → kSat ↓ / kBri ↑）；生产接入时需把 `--wp` 换成真实背景层。

@@ -3,15 +3,23 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-// 自举: 同步 editor/js → jsmod (见 karaoke-exhaustive.mjs)
+// 自举: 同步 editor/js 与 editor 顶层模块 → jsmod (两族测试共用镜像，统一同步防陈旧漂移)
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const JSMOD = path.join(HERE, 'jsmod'), SRC = path.resolve(HERE, '..', 'editor', 'js');
-/* 镜像同步: 只补齐/更新本族文件, 绝不清空目录(jsmod 两族共用, 清空会删掉另一族的文件) */
+const JSMOD = path.join(HERE, 'jsmod');
+const SRC_JS = path.resolve(HERE, '..', 'editor', 'js');
+const SRC_TOP = path.resolve(HERE, '..', 'editor');
 fs.mkdirSync(JSMOD, { recursive: true });
-for (const f of fs.readdirSync(SRC)) {
-  if (!f.endsWith('.js')) continue;
-  const a = path.join(JSMOD, f), b = path.join(SRC, f);
-  if (!fs.existsSync(a) || !fs.readFileSync(a).equals(fs.readFileSync(b))) fs.copyFileSync(b, a);
+const expectedJs = new Set();
+for (const dir of [SRC_JS, SRC_TOP]) {
+  for (const f of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!f.isFile() || !f.name.endsWith('.js')) continue;
+    expectedJs.add(f.name);
+    const dst = path.join(JSMOD, f.name), src = path.join(dir, f.name);
+    if (!fs.existsSync(dst) || !fs.readFileSync(dst).equals(fs.readFileSync(src))) fs.copyFileSync(src, dst);
+  }
+}
+for (const f of fs.readdirSync(JSMOD, { withFileTypes: true })) {
+  if (f.isFile() && f.name.endsWith('.js') && !expectedJs.has(f.name)) fs.unlinkSync(path.join(JSMOD, f.name));
 }
 fs.writeFileSync(path.join(JSMOD, 'package.json'), '{"type":"module"}\n');
 

@@ -165,7 +165,7 @@ class AuditRound2PyTest(unittest.TestCase):
             bad = os.path.join(td, "bad.wav")
             with open(bad, "wb") as f:
                 f.write(b"not a wav")
-            with self.assertRaises(Exception):
+            with self.assertRaises((wave.Error, EOFError, ValueError)):
                 vibevoice.read_duration(bad)
 
             good = os.path.join(td, "good.wav")

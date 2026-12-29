@@ -1,7 +1,7 @@
 /**
  * 字幕编辑器 - 本地静态服务器
  * 特性:
- *  - 服务 D:\subtitle 整个目录(编辑器页面 / 示例视频 / 示例字幕)
+ *  - 服务项目根目录(编辑器页面 / 示例视频 / 示例字幕)
  *  - 支持 HTTP Range 请求(大视频拖动进度必需)
  *  - /api/samples 返回根目录下的示例视频与字幕清单
  * 运行: node server.js  (默认 http://127.0.0.1:8321)
@@ -97,7 +97,7 @@ const asrParams = require('./asr-params.js'); // ASR 模型参数 schema / 默�
 const { StorageService } = require('./storage-scan.js'); // 存储空间扫描/清理（白名单、不跟随链接、保护在用资源）
 const ffmpegTool = require('./ffmpeg-tool.js'); // ffmpeg/ffprobe 定位与按需自动下载
 
-const ROOT = path.resolve(__dirname, '..'); // D:\subtitle
+const ROOT = path.resolve(__dirname, '..');
 
 // Studio 是唯一生产入口；旧界面已迁移为主题包，不再由配置切换。
 function uiEntry() { return '/editor/studio.html'; }
@@ -5573,7 +5573,7 @@ const SIMPLE_ROUTE_MAP = new Map(SIMPLE_ROUTES);
  * 攻击场景: 恶意网页把自己的域名解析到 127.0.0.1, 浏览器就把"同源请求"打到本服务上
  * (服务只绑 127.0.0.1 也拦不住 —— 浏览器视角这就是同源)。两道防线:
  *   ① Host 必须是回环地址 —— rebinding 时浏览器发的是 evil.com, 这里直接 403;
- *   ② 写方法若带 Origin(浏览器必带), 必须同源; 无 Origin 的非浏览器调用(tray/脚本/测试)放行。 */
+ *   ② 写方法若带 Origin(浏览器必带)必须同源; 无 Origin 的写请求仅放行持控制令牌或 Agent 令牌(限 Agent 路由)的本机调用。 */
 const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 const CONTROL_TOKEN = process.env.SUBFABRIC_CONTROL_TOKEN || crypto.randomBytes(32).toString('hex');
 const AGENT_TOKEN = process.env.SUBFABRIC_AGENT_TOKEN || crypto.randomBytes(32).toString('hex');
@@ -8839,21 +8839,18 @@ async function packProject(id) {
   let r = await runTool(SYS_TAR, ['-a', '-c', '-f', zipPath, '-C', dir, ...names], 10 * 60 * 1000, dir);
   if (r.code !== 0 || !fs.existsSync(zipPath) || !fs.statSync(zipPath).size) {
     if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
-    // 退回 PowerShell 的 Compress-Archive（bsdtar 不可用/被拦截时），路径经环境变量传递避免引号注入/转义问题
+    // 退回 PowerShell 的 Compress-Archive（bsdtar 不可用/被拦截时），路径经临时 UTF-8 JSON 清单传递避免引号/字符注入
     const list = names.map(n => path.join(dir, n));
-    const ps = "$ErrorActionPreference='Stop'; $paths = $env:SF_PACK_SRC -split [char]0 | Where-Object { $_ }; Compress-Archive -LiteralPath $paths -DestinationPath $env:SF_PACK_DST -Force";
-    const r2 = await new Promise((resolve) => {
-      const p = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], {
-        cwd: dir, windowsHide: true,
-        env: { ...process.env, SF_PACK_SRC: list.join('\0'), SF_PACK_DST: zipPath },
-      });
-      let out = '', done = false;
-      const timer = setTimeout(() => { if (!done) { done = true; killProc(p); resolve({ code: -1, out: 'timeout' }); } }, 10 * 60 * 1000);
-      p.stdout.on('data', d => { out = (out + String(d)).slice(-4000); });
-      p.stderr.on('data', d => { out = (out + String(d)).slice(-4000); });
-      p.on('error', e => { if (!done) { done = true; clearTimeout(timer); resolve({ code: -1, out: e.message }); } });
-      p.on('close', code => { if (!done) { done = true; clearTimeout(timer); resolve({ code, out }); } });
-    });
+    const manifestPath = path.join(tmpDir, 'pack-manifest.json');
+    const psPath = path.join(tmpDir, 'pack.ps1');
+    fs.writeFileSync(manifestPath, JSON.stringify({ src: list, dst: zipPath }), 'utf8');
+    fs.writeFileSync(psPath,
+      "$ErrorActionPreference='Stop'\r\n"
+      + "$cfg = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'pack-manifest.json'), [System.Text.Encoding]::UTF8) | ConvertFrom-Json\r\n"
+      + "Compress-Archive -LiteralPath @($cfg.src) -DestinationPath $cfg.dst -Force\r\n",
+      'utf8');
+    const r2 = await runTool('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psPath],
+      10 * 60 * 1000, dir);
     if (r2.code !== 0 || !fs.existsSync(zipPath) || !fs.statSync(zipPath).size) {
       throw new Error('打包失败：bsdtar 与 Compress-Archive 都不可用（' + [r.out, r2.out].filter(Boolean).join('; ').slice(-320) + '）');
     }
@@ -16102,6 +16099,7 @@ function handleProjectsRoutes(req, res, u) {
       const identified = /^[a-zA-Z0-9_-]{8,80}$/.test(client) && Number.isSafeInteger(seq) && seq > 0;
       const subTmp = subPath + '.' + crypto.randomUUID() + '.tmp';
       const out = fs.createWriteStream(subTmp, { flags: 'wx' });
+      const incomingHash = crypto.createHash('sha256');
       let size = 0, done = false;
       const cleanup = () => { try { fs.unlinkSync(subTmp); } catch (e) { if (e.code !== 'ENOENT') console.error('[subtitle cleanup]', e.message); } };
       out.on('close', cleanup);
@@ -16114,7 +16112,8 @@ function handleProjectsRoutes(req, res, u) {
       };
       req.on('data', (c) => {
         size += c.length;
-        if (size > 256 * 1024 * 1024) { finish(413, { error: '字幕超过 256MB 上限' }); req.resume(); }
+        if (size > 256 * 1024 * 1024) { finish(413, { error: '字幕超过 256MB 上限' }); req.resume(); return; }
+        incomingHash.update(c);
       });
       req.on('error', () => finish(400, { error: '上传中断' }));
       req.on('aborted', () => finish(400, { error: '上传中断' }));
@@ -16125,9 +16124,9 @@ function handleProjectsRoutes(req, res, u) {
         if (deletedProjects.has(id)) return finish(404, { error: '项目已删除' });
         if (collabOwns(id)) return finish(409, { error: COLLAB_BUSY });
         try {
-          // 同一事件循环内完成比较和提交（无 await），项目间上传不互相等待。
+          // 同一事件循环内完成比较和提交（无 await），项目间上传不互相等待；新内容哈希已在流式落盘时算完。
           const current = subtitleRevision(fs.readFileSync(subPath));
-          const revision = subtitleRevision(fs.readFileSync(subTmp));
+          const revision = incomingHash.digest('hex');
           const previous = subtitleCommits.get(id);
           const continuation = identified && previous && previous.client === client && seq > previous.seq
             && previous.revision === current && (base === previous.base || base === previous.revision);
@@ -16251,9 +16250,14 @@ function handleProjectsRoutes(req, res, u) {
         let vp; try { vp = String((JSON.parse(body.toString('utf8')) || {}).videoPath || '').trim(); } catch { vp = ''; }
         let ok = false;
         try {
-          ok = !!vp && path.isAbsolute(vp) && !linkedPath(vp)
-            && fs.lstatSync(vp).isFile() && VIDEO_EXTS.includes(path.extname(vp).toLowerCase())
-            && (MEDIA_ALLOW.has(mediaKey(vp)) || inDir(ROOT, vp));
+          if (vp && path.isAbsolute(vp) && !linkedPath(vp)
+              && fs.lstatSync(vp).isFile() && VIDEO_EXTS.includes(path.extname(vp).toLowerCase())) {
+            const realRoot = fs.realpathSync.native(ROOT);
+            const realVp = fs.realpathSync.native(vp);
+            const rel = path.relative(realRoot, realVp);
+            const underRoot = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+            ok = MEDIA_ALLOW.has(mediaKey(vp)) || MEDIA_ALLOW.has(mediaKey(realVp)) || underRoot;
+          }
         } catch {}
         if (!ok) return sendJson(res, 400, { error: '视频文件不存在、未授权或格式不支持: ' + vp });
         const latest = updateMeta(id, m => { m.video = { path: vp, name: path.basename(vp) }; });
@@ -16401,12 +16405,12 @@ function xmlText(raw) {
 }
 function youtubePowerShellFetch(url, signal) {
   if (process.platform !== 'win32') throw Error('没有可用的系统代理回退');
-  /* URL 已由本站固定域名和编码后的频道/视频 ID 生成。Node 直连失败时读系统代理。 */
-  const script = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -Uri "'
-    + url + '" -UseBasicParsing -TimeoutSec 25).Content';
+  /* URL 已由本站固定域名和编码后的频道/视频 ID 生成；通过环境变量传参避免命令行引号与表达式求值风险。 */
+  const script = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -Uri $env:SUBFABRIC_YT_URL -UseBasicParsing -TimeoutSec 25).Content';
   return new Promise((resolve, reject) => {
     const worker = childProcess.execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
       encoding: 'utf8', timeout: 32000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, signal,
+      env: { ...process.env, SUBFABRIC_YT_URL: String(url) },
     }, (err, output) => { if (err) reject(err); else resolve(output); });
     CHILDREN.add(worker);
     worker.once('close', () => CHILDREN.delete(worker));
@@ -16419,7 +16423,12 @@ async function youtubeFetch(url, signal) {
       signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
     });
     if (!response.ok) throw Error('HTTP ' + response.status);
-    return await readResponseText(response, 4 * 1024 * 1024);
+    if (typeof readResponseText === 'function') return await readResponseText(response, 4 * 1024 * 1024);
+    const cl = Number(response.headers && response.headers.get && response.headers.get('content-length'));
+    if (Number.isFinite(cl) && cl > 4 * 1024 * 1024) throw Error('响应体过大');
+    const text = await response.text();
+    if (text.length > 4 * 1024 * 1024) throw Error('响应体过大');
+    return text;
   } catch (error) {
     if (!signal.aborted) {
       try { return await youtubePowerShellFetch(url, signal); } catch { /* 保留直连错误 */ }
@@ -16914,9 +16923,7 @@ server.listen(PORT, HOST, () => {
     process.send({ type: 'subfabric-ready', pid: process.pid, port: server.address().port, version: APP_VERSION, nodeVersion: process.version });
   }
   // libass 渲染依赖自检：缺了就直说。否则用户只会看到"视频上没有字幕"，
-  // 而列表与时间轴都正常，很难想到是渲染器缺失。
-  // 用 console.error 而不是 console.warn —— 日志面板只包装了 log/error，
-  // warn 既进不了日志也进不了 UI 的日志页（实测踩过）。
+  // 而列表与时间轴都正常，很难想到是渲染器缺失。用 console.error 让启动日志与 UI 日志页醒目提示。
   {
     const miss = libassMissing();
     if (miss.length) {

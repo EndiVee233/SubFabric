@@ -25,7 +25,7 @@ const near = (src, s, before = 120, after = 420) => {
 console.log('== 任务卡结束态收脚注 ==');
 {
   const jd = between(main, 'function jobCardDone(', 'function jobCardHide(');
-  ok(/e\.foot\.hidden = true/.test(jd) && /e\.foot\.innerHTML = ''/.test(jd),
+  ok(/e\.foot\.hidden = true/.test(jd) && /e\.foot\.(?:textContent|innerHTML) = ''/.test(jd),
     'jobCardDone 清掉运行期脚注（失败原因下不再挂「正在重识别这一段…」）');
   ok(/jc-err/.test(jd) && /jc-done/.test(jd), 'jobCardDone 仍切成功/失败样式');
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -15,10 +16,10 @@ function script(kind, purpose, raw = '') {
   const child = new EventEmitter();
   child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
   const context = {
-    path, os: {tmpdir: () => 'temp'}, process: {pid: 123},
+    crypto, path, os: {tmpdir: () => 'temp'}, process: {pid: 123, env: {}},
     fs: {readFileSync: () => raw, unlinkSync() {}},
     normalizePickedPath: (value, folder) => { assert.equal(folder, kind === 'folder'); return value; },
-    MEDIA_ALLOW: new Set(), mediaKey: value => value,
+    MEDIA_ALLOW: new Set(), mediaKey: value => value, CHILDREN: new Set(), killProc() {},
     setTimeout: () => 1, clearTimeout() {},
     spawn(executable, args, options) {
       assert.equal(executable, 'powershell.exe');

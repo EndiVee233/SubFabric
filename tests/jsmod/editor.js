@@ -1588,7 +1588,8 @@ export class EditorPanel {
         const el = this._cardElAt(idx);
         if (el) el.classList.add('playing');
         // 正常跟随受 followPlayback 开关与"用户刚手动滚动"保护；切回字幕页的强制同步不受5秒保护影响。
-        if ((force && this.followPlayback) || (this.followPlayback && performance.now() - (this._userScrollAt || 0) > 5000)) {
+        const canFollow = this.followPlayback !== false;
+        if (canFollow && (force || performance.now() - (this._userScrollAt || 0) > 5000)) {
           const top = this._cardTop(idx), h = this._cardH(idx);
           const st = this.listEl.scrollTop, vh = this.listEl.clientHeight;
           if (top < st || top > st + vh - h) {

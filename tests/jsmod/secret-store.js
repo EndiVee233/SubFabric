@@ -13,8 +13,6 @@ const LOCAL_PREFIX = 'aes:v2:';
 const isEncrypted = s => typeof s === 'string' && (s.startsWith(DPAPI_PREFIX) || s.startsWith(AES_PREFIX));
 const isLegacy = s => typeof s === 'string' && s.startsWith(AES_PREFIX) && !s.startsWith(LOCAL_PREFIX);
 const cache = new Map();
-const recentEncrypted = new Map(); // ciphertext → timestamp，防止并发 preload() 驱逐刚加密但尚未落盘的凭据
-const RECENT_TTL_MS = 60 * 1000;
 const keyPath = path.resolve(__dirname, '../asr/.secret-key');
 const backend = () => process.platform === 'win32' ? 'dpapi' : 'aes';
 const b64 = s => Buffer.from(s, 'utf8').toString('base64');
@@ -111,19 +109,12 @@ async function encrypt(plain) {
     }
   } catch { throw failed(); }
   cache.set(stored, value);
-  recentEncrypted.set(stored, Date.now());
   return stored;
 }
 
 async function preload(values) {
   const current = new Set(values.filter(isEncrypted));
-  const now = Date.now();
-  for (const [item, ts] of recentEncrypted) {
-    if (now - ts > RECENT_TTL_MS) recentEncrypted.delete(item);
-  }
-  for (const item of cache.keys()) {
-    if (!current.has(item) && !recentEncrypted.has(item)) cache.delete(item);
-  }
+  for (const item of cache.keys()) if (!current.has(item)) cache.delete(item);
   const missing = [...current].filter(s => !cache.has(s));
   const windows = missing.filter(s => s.startsWith(DPAPI_PREFIX) && /^[A-Za-z0-9+/]+=*$/.test(s.slice(DPAPI_PREFIX.length)));
   if (windows.length && process.platform === 'win32') {

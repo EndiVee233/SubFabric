@@ -81,7 +81,8 @@ jobs:
           for t in confidence-test draft-role-gap-test fetch-format-test \
                    glommed-split-test frame-units-test npu-decoder-test asr-segment-parity-test \
                    vibevoice-worker-test diarize-wav-test diarize-progress-test parent-watch-test \
-                   fetch-boundary-test whisperx-worker-test android-download-test audit-fixes-test \
+                   fetch-boundary-test fetch-cookie-retry-test qwen-align-shards-test sea-build-test \
+                   whisperx-worker-test android-download-test audit-fixes-test \
                    audit-round2-test; do
             echo "───────── tests/$t.py ─────────"
             python "tests/$t.py"

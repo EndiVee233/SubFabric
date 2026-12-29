@@ -716,7 +716,7 @@
     },
     {
       "file": "editor/js/editor.js",
-      "sha256": "464c16d56c0e988dbfbffb05bf900b137fddbd376e737d141fe2fa0f29863067",
+      "sha256": "87e326f52c56c31b89a5ea5fbd47d8d2d23516b4b1052dc3416cb482684a4e9e",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [
@@ -773,11 +773,11 @@
           "method": "innerHTML"
         },
         {
-          "line": 1650,
+          "line": 1651,
           "method": "createElement"
         },
         {
-          "line": 1657,
+          "line": 1658,
           "method": "innerHTML"
         }
       ],
@@ -1299,7 +1299,7 @@
     },
     {
       "file": "editor/js/karaoke.js",
-      "sha256": "7f83a694884ff921d3fd79443d28eabb26cd5cc0710d745c8fa71e098cea50bb",
+      "sha256": "47261167672a7f9ce81ea4a87bb66b6798fedca5e4cd339ded8f179379994c67",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],

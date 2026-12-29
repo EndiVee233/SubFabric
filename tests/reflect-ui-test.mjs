@@ -73,7 +73,8 @@ ok(/position: fixed; right: 16px; bottom: 16px/.test(CSS), '固定在右下角')
 ok(/\.jc-err/.test(CSS) && /\.jc-done/.test(CSS), '完成/失败有不同配色');
 // 重识别批量进度也要接上（否则卡片只对反思生效）
 ok(/jobCardShow\(isBatch \? '纠错重识别 · 逐段进行'/.test(MJ), '重识别进度也走同一张卡');
-ok(/第 <b>\$\{\(j\.regionIndex \| 0\) \+ 1\}<\/b>\/\$\{j\.regionTotal\} 段/.test(MJ),
+ok(/\(j\.regionIndex \| 0\) \+ 1[\s\S]{0,160}'第 ',\s*\w+,\s*`\/\$\{j\.regionTotal\} 段/.test(MJ)
+  || /第 <b>\$\{\(j\.regionIndex \| 0\) \+ 1\}<\/b>\/\$\{j\.regionTotal\} 段/.test(MJ),
   '批量显示"第 N/M 段"');
 /* 轮询必须走 /reidentify：它的 GET 会过 jobView()，才带 batch/regions/regionDone；
  * /rerecognize 的 GET 直接回原始 job，前端拿不到这些字段（实测踩过）。
@@ -94,7 +95,7 @@ ok(/跟随全局设置/.test(MJ) && /全局设置 → 识别增强/.test(MJ),
   '文案说明来源与去哪改（只读展示，不在预览里改档位）');
 
 console.log('\n== 3. 前端调用了正确接口 ==');
-ok(/\/api\/projects\/\$\{state\.project\.id\}\/reflect/.test(MJ), '调 /reflect');
+ok(/\/api\/projects\/\$\{(?:encodeURIComponent\(pid\)|state\.project\.id)\}\/reflect/.test(MJ), '调 /reflect');
 ok(/\/api\/projects\/\$\{project\.id\}\/reidentify/.test(MJ), '调发起时绑定稿件的 /reidentify');
 ok(/regions:\s*uniq/.test(MJ), '提交时带 regions 数组');
 

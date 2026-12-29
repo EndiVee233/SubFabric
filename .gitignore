@@ -1,39 +1,46 @@
+# Python 字节码与本地虚拟环境
+__pycache__/
+asr/__pycache__/
+asr/.venv/
 
-# (zips→解压→展平到 asr/whisper.cpp/, 见 server.js startRuntimeDownload)
-# Python 字节码
-# SEA 构建产物(build_exe.py 生成: node.exe 副本 175MB + blob + 注入后的 exe)
-# main.py 首次运行会在脚本目录写一份本地设置(字体字号等), 不入库
-# whisper.cpp 运行时二进制(约 77MB): 不入库, 首次使用时由服务端自动下载
-# CrispASR 运行时二进制(约 96MB 解压后, Parakeet Vulkan 通用版用): 不入库, 服务端自动下载
-# 一键安装的内置 Python(Embeddable, 约 60MB): 不入库, 设置里点「一键安装」时下载
-# 下载内核自举日志（ytdlp.ensure() 写的 bootstrap.log）
-# 下载内核自举的 yt-dlp（首次使用时从 PyPI 下到 asr/ytdlp/, 约 3MB, 不入库）
-# 例外: 安装包脚本与两个启动脚本体积极小, 入库 —— build/ 被误删过一次, 新克隆里再也拼不回来
-# 其它
-# 发行版产物: 只发安装包(SubFabric-<版本>-setup.exe), 不再出便携版 zip
-# 工程数据 / 本地测试脚本 / 截图
-# 本地工作目录、一次性脚本和诊断快照，仅限仓库根目录
+# 本地配置、密钥与性能/会话快照（严禁入库）
+config.json
+ui-config.json
+asr/settings.json
+/asr/.secret-key
+asr/perf-result.json
+/.agent-session.json
+/.agent-session.json.*
+.diag.json
+docs/ui-preview-session.json
+/subtables_values.json
+
+# 按需下载的模型权重与运行时（首次使用时由服务端自动下载，体积大、不入库）
+asr/models/
+asr/logs/
+asr/runtime-python/
+asr/runtime-vibevoice/
+asr/runtime-whisperx/
+asr/runtime-whisper-npu/
+asr/whisper.cpp/
+asr/crispasr/
+asr/faster-whisper-xxl/
+asr/ytdlp/
+/tools/ffmpeg/
+
+# 本地渲染依赖（由 node editor/scripts/fetch-vendor.js 下载，约 18MB，不入库）
+editor/vendor/
+
+# 用户项目数据、上传视频与服务端运行日志
+/projects/
+/videos/
+logs/
+outputs/
 /cache/
 /output/
 /tmp/
-/_*.ps1
-/_*.py
-/_*.mjs
-/_*.js
-/_*.png
-/_*.xlsx
-/_*.ndjson
-/_*.json
-/subtables_values.json
-/.agent-session.json
-/.agent-session.json.*
-# 探针/诊断产物: tools/ 下的脚本会往这里写中间文件与对比截图(体积大、可随时重建, 不入库)
-# 服务端诊断快照(/api/diag 由前端上报时写, 不入库)
-# 本地渲染依赖(由 node editor/scripts/fetch-vendor.js 下载, 约 19MB)
-# 本地联调用的视频素材(12 秒英文语音, 供端到端测试)
-# 浏览器兜底通道上传的视频副本(/api/upload-video 存放处)
-# 示例媒体与字幕(体积大, 不入库; 本地测试用)
-# 语音识别(创建初稿): Python 环境 / 模型本体(631MB) / 模型目录配置 都在本地生成
+
+# 示例媒体与本地测试字幕/视频（不入库）
 *.ass
 *.avi
 *.mkv
@@ -42,62 +49,39 @@
 *.srt
 *.ssa
 *.webm
-.DS_Store
-.diag.json
-.workbuddy-ai/
-.workbuddy/
+spoke.mp4
+
+# 本地工作目录、一次性探针脚本和诊断产物（仅限仓库根目录或临时目录）
+/_*.ps1
+/_*.py
+/_*.mjs
+/_*.js
+/_*.png
+/_*.xlsx
+/_*.ndjson
+/_*.json
 /_test/
+_t/
+_testpid.txt
+_tts_probe/
+.staging-testid.txt
+/tmp-test/
+tests/_carry.mjs
+tests/_*.mjs
+
+# 构建产物与发行包（仅发安装包 SubFabric-<版本>-setup.exe，不出便携版 zip）
+node_modules/
+.npm-cache/
+desktop/dist/
 /build/*
 /build/installer/*
-/projects/
-/videos/
 K-ASS-Editor-*.zip
 K-ASS-Editor-*/
 SubFabric-*.zip
 SubFabric-*/
-Thumbs.db
-__pycache__/
-_t/
-_t/
-asr/.venv/
-asr/__pycache__/
-asr/logs/
-asr/models/
-asr/runtime-python/
-asr/runtime-vibevoice/
-asr/runtime-whisperx/
-asr/runtime-whisper-npu/
-asr/settings.json
-/asr/.secret-key
-asr/whisper.cpp/
-asr/crispasr/
-asr/faster-whisper-xxl/
-asr/ytdlp/
-config.json
-ui-config.json
-docs/ui-preview-session.json
-desktop.ini
-editor/vendor/
-node_modules/
-outputs/
-spoke.mp4
-# TRAE 的计划/文档目录（Plan 模式生成的方案文件，本机保留、不入库）
-.trae/
 
-# 本地运行产物（这三条是 fork 补的：上游漏了，实测它们会混进提交）
-#   _testpid.txt          —— 测试脚本写的临时项目 id
-#   asr/perf-result.json  —— 性能测试结果/切片长度基准（内容含本机绝对路径）
-#   logs/                 —— 启动器与服务端日志
-#   _tts_probe/           —— 逐词重对齐功能的临时合成音频/识别结果（用完即删）
-_testpid.txt
-asr/perf-result.json
-logs/
-_tts_probe/
-
-# 安装包脚本与图标: 必须放在 /build/* 与 /build/installer/* 之后
-# (gitignore 是"最后匹配生效", 且父目录被排除后无法再包含其中文件)
-# 应用图标 logo.png 是源图, logo.ico 由 editor/scripts/gen_app_icon.py 生成(多尺寸)
-# —— .iss 的 SetupIconFile 直接引用 logo.ico, 两个都入库, 免得新克隆编不出安装包
+# 安装包脚本与图标例外：必须放在 /build/* 与 /build/installer/* 之后
+# （gitignore "最后匹配生效"，父目录先恢复才能包含其中入库文件）
 !/build/installer/
 !/build/installer/SubFabric.iss
 !/build/installer/start-editor.bat
@@ -105,23 +89,14 @@ _tts_probe/
 !/build/installer/logo.png
 !/build/installer/logo.ico
 
-# 测试临时文件（不该进仓库）
-.staging-testid.txt
-
-# 测试运行时生成的临时模块（不该进仓库）
-tests/_carry.mjs
-tests/_*.mjs
-
-# 本地临时脚本/素材(不入库; 与 /_test/ 同性质)
-/tmp-test/
-
-# Electron local build dependencies and caches; source and lockfile live in desktop/.
-.npm-cache/
-desktop/dist/
-
-# 自动下载的 ffmpeg（约 30MB，按需生成，不入库）
-/tools/ffmpeg/
-
-# Android prototype: downloaded SDK libraries, model weights, local signing key and APKs
+# Android 原型：下载的 SDK 库、模型权重、本地签名密钥与 APK 产物
 /android/.tools/
 /android/out/
+
+# 系统与编辑器/AI 辅助本地目录
+.DS_Store
+Thumbs.db
+desktop.ini
+.trae/
+.workbuddy-ai/
+.workbuddy/

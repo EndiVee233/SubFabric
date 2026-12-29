@@ -48,7 +48,9 @@ const GITHUB_REPO = 'GyanD/codexffmpeg';
 const FALLBACK_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
 const FALLBACK_SHA256_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256';
 const ASSET_RE = /ffmpeg-[\d.]+-essentials_build\.zip$/i;
-const TRUSTED_HOSTS = new Set([
+const GH_MIRRORS = ['https://gh-proxy.com/', 'https://gh.con.sh/'];
+const withGhMirrors = url => [url, ...GH_MIRRORS.map(m => m + url)];
+const OFFICIAL_HOSTS = new Set([
   'api.github.com',
   'github.com',
   'objects.githubusercontent.com',
@@ -56,13 +58,16 @@ const TRUSTED_HOSTS = new Set([
   'www.gyan.dev',
   'gyan.dev',
 ]);
+const ALLOWED_DOWNLOAD_HOSTS = new Set([...OFFICIAL_HOSTS, 'gh-proxy.com', 'gh.con.sh']);
 const MAX_META_BYTES = 2 * 1024 * 1024;
 
-function assertTrustedUrl(rawUrl) {
+function assertTrustedUrl(rawUrl, allowMirrors = true) {
   let u;
   try { u = new URL(rawUrl); } catch { throw new Error('无效的下载地址'); }
-  if (u.protocol !== 'https:' || u.username || u.password || u.port || !TRUSTED_HOSTS.has(u.hostname.toLowerCase())) {
-    throw new Error('下载地址不在官方白名单内: ' + u.hostname);
+  const host = u.hostname.toLowerCase();
+  const allowed = allowMirrors ? ALLOWED_DOWNLOAD_HOSTS : OFFICIAL_HOSTS;
+  if (u.protocol !== 'https:' || u.username || u.password || u.port || !allowed.has(host)) {
+    throw new Error('下载地址不在白名单内: ' + u.hostname);
   }
   return u.toString();
 }
@@ -319,27 +324,29 @@ async function fetchJson(url, timeoutMs = 15000) {
 }
 
 /**
- * 依次尝试的候选下载地址（全部来自官方白名单源，且携带官方 SHA-256 校验来源）。
+ * 依次尝试的候选下载地址（支持 GitHub 官方与国内加速镜像，所有压缩包解压前均按官方 SHA-256 校验）。
  * @returns {Promise<Array<{url:string, name:string, sha256?:string, sha256Url?:string}>>}
  */
 async function downloadSources() {
   const out = [];
   const api = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
-  try {
-    const j = await fetchJson(api);
-    const assets = Array.isArray(j.assets) ? j.assets : [];
-    const asset = assets.find(a => ASSET_RE.test(a.name || ''));
-    if (asset && asset.browser_download_url) {
-      const digestMatch = /^sha256:([0-9a-f]{64})$/i.exec(String(asset.digest || '').trim());
-      const shaAsset = assets.find(a => String(a.name || '').toLowerCase() === (asset.name + '.sha256').toLowerCase());
-      out.push({
-        url: asset.browser_download_url,
-        name: asset.name,
-        sha256: digestMatch ? digestMatch[1].toLowerCase() : '',
-        sha256Url: shaAsset && shaAsset.browser_download_url ? shaAsset.browser_download_url : '',
-      });
-    }
-  } catch { /* 回退到 gyan.dev 官方源 */ }
+  for (const u of withGhMirrors(api)) {
+    try {
+      const j = await fetchJson(u);
+      const assets = Array.isArray(j.assets) ? j.assets : [];
+      const asset = assets.find(a => ASSET_RE.test(a.name || ''));
+      if (asset && asset.browser_download_url) {
+        const digestMatch = /^sha256:([0-9a-f]{64})$/i.exec(String(asset.digest || '').trim());
+        const shaAsset = assets.find(a => String(a.name || '').toLowerCase() === (asset.name + '.sha256').toLowerCase());
+        const sha256 = digestMatch ? digestMatch[1].toLowerCase() : '';
+        const sha256Url = shaAsset && shaAsset.browser_download_url ? shaAsset.browser_download_url : '';
+        for (const url of withGhMirrors(asset.browser_download_url)) {
+          out.push({ url, name: asset.name, sha256, sha256Url });
+        }
+        break;
+      }
+    } catch { /* 换下一个 API 源 */ }
+  }
   out.push({
     url: FALLBACK_URL,
     name: 'ffmpeg-release-essentials.zip',
@@ -471,11 +478,23 @@ async function ensureFfmpeg(onProgress = () => {}) {
     const sources = await downloadSources();
     let lastErr = null;
     let got = false;
+    const shaCache = new Map();
     for (const src of sources) {
       let expectedSha = src.sha256 || '';
       if (!expectedSha && src.sha256Url) {
-        try { expectedSha = parseSha256Text(await fetchText(src.sha256Url, 15000, 'text/plain')); }
-        catch { expectedSha = ''; }
+        if (shaCache.has(src.sha256Url)) {
+          expectedSha = shaCache.get(src.sha256Url);
+        } else {
+          // 优先直连官方源获取 SHA-256 摘要，不可达时再试镜像
+          const shaUrls = src.sha256Url.startsWith('https://github.com/') ? withGhMirrors(src.sha256Url) : [src.sha256Url];
+          for (const su of shaUrls) {
+            try {
+              expectedSha = parseSha256Text(await fetchText(su, 15000, 'text/plain'));
+              if (expectedSha) break;
+            } catch { /* try next */ }
+          }
+          shaCache.set(src.sha256Url, expectedSha);
+        }
       }
       if (!expectedSha) {
         lastErr = new Error('未能获取官方 SHA-256 校验值，已拒绝未校验的安装包');
