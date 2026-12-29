@@ -5731,6 +5731,8 @@ body[data-theme="light"] :is(#editor-panel #cue-list, .cue-measure) {
   border-radius:0; pointer-events:none; z-index:20; background-color:var(--surface);
 }
 
+/* 展开期间保留面板尺寸，不展示上一个稿件的内容。 */
+#app[data-flight-loading] :is(#cue-list, #role-list, #timeline) { visibility:hidden; }
 /* 保留到下一次离开，避免移除转场标记时重新触发原有的错峰入场。 */
 body.sf-studio #home-view[data-flight-return],
 body.sf-studio #home-view[data-flight-return] .home-list > .proj-card { animation:none!important; }

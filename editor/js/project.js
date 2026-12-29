@@ -939,6 +939,7 @@ export function initProjects(ctx) {
   let _openGen = 0;
   async function openProject(pid, startAt) {
     const gen = ++_openGen;
+    const opening = poster?.pid === pid ? flight : null;
     clearInterval(pollTimer); pollTimer = 0;
     let m, rSub;
     /* 右下角先挂"打开稿件"卡：接下来要 flushSave + 两次网络请求，再往后是整段同步解析，
@@ -975,6 +976,12 @@ export function initProjects(ctx) {
       const name = (m.subtitle && (m.subtitle.name || m.subtitle.file)) || 'subtitle.ass';
       openCardLabel(name);
       const text = await rSub.text();
+      // 读取与转场并行。把同步解析、列表和时间轴重建留到最后一帧之后。
+      // 必须在换项目身份之前等待，并防止快速返回时旧请求抢先提交。
+      if (opening && gen === _openGen) {
+        await opening.finished.catch(() => {});
+        if (location.hash !== '#/project/' + pid) return;
+      }
       if (gen !== _openGen) return;
       /* 只做**轻量**校验，不再为"有没有事件"把整份 ASS 解析一遍 ——
        * 后面 routeSub→setAss 本来就要构造 AssDoc；旧实现 `new AssDoc(text).events`
@@ -1012,6 +1019,7 @@ export function initProjects(ctx) {
       timeline.setBlockEntranceWaveExpected?.(!noAudio && (!!m.hasPeaks || !!m.videoExists));
       // 4) 同步解析 + 首次构建（只此一次）
       routeSub(text, name);
+      if (opening) delete $('#app').dataset.flightLoading;
       setSaveState('', '自动保存已开启');
     } catch (e) {
       if (gen !== _openGen) return;
@@ -6738,6 +6746,7 @@ async function renderAsrModels(providedStatus = null) {
   let flight = null, poster = null;
   function clearPoster(fade = false) {
     if (!poster) return;
+    delete $('#app').dataset.flightLoading;
     const { node, abort } = poster;
     poster = null;
     abort.abort();
@@ -6746,6 +6755,7 @@ async function renderAsrModels(providedStatus = null) {
       .finished.then(() => node.remove(), () => node.remove());
   }
   function holdCover(cover, pid) {
+    $('#app').dataset.flightLoading = '';
     const node = cover.cloneNode(true);
     const img = cover.querySelector('img');
     if (img && (!img.naturalWidth || !img.getClientRects().length)) {

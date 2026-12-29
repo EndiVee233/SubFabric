@@ -8,6 +8,7 @@ import { isolatedServer } from '../tests/helpers/isolated-server.mjs';
 import { makeSyntheticAss } from '../tests/ass-fixture.mjs';
 import { launch, sleep } from './lib/cdp.mjs';
 
+const stress = process.argv.includes('--stress');
 const server = await isolatedServer({ prepare(root, editor) {
   for (const file of ['subtitles-octopus.js', 'subtitles-octopus-worker.js', 'subtitles-octopus-worker.wasm', 'fonts/NotoSansCJKsc-Regular.otf']) {
     const source = path.resolve(import.meta.dirname, '../editor/vendor', file);
@@ -23,13 +24,20 @@ const server = await isolatedServer({ prepare(root, editor) {
   const file = path.join(dir, 'test.webm');
   execFileSync('ffmpeg', ['-loglevel','error','-f','lavfi','-i','testsrc2=size=320x180:duration=3',
     '-c:v','libvpx','-threads','2',file,'-frames:v','1',path.join(dir,'cover.png')], { windowsHide: true });
-  fs.writeFileSync(path.join(dir, 'subtitle.ass'), makeSyntheticAss());
+  const ass = makeSyntheticAss();
+  const lines = ass.slice(ass.indexOf('Dialogue:'));
+  const extra = stress ? Array.from({ length: 39 }, (_, i) =>
+    lines.replace(/0:(\d\d):/g, (_, m) => {
+      const minutes = Number(m) + (i + 1) * 4;
+      return Math.floor(minutes / 60) + ':' + String(minutes % 60).padStart(2, '0') + ':';
+    })).join('') : '';
+  fs.writeFileSync(path.join(dir, 'subtitle.ass'), ass + extra);
   fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ id, name: 'Flight', duration: 3,
     video: { path: file, name: 'test.webm' }, cover: { file: 'cover.png' },
     subtitle: { format: 'ass', file: 'subtitle.ass', name: 'subtitle.ass' } }));
 } });
 let b;
-try {
+async function run() {
   const listener = net.createServer();
   await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
   const port = listener.address().port;
@@ -43,12 +51,22 @@ try {
     const start = document.startViewTransition.bind(document);
     document.startViewTransition = cb => {
       const vt = start(cb);
+      if (${stress}) {
+        const frames = [];
+        const tick = t => { if (!window.stats) { frames.push(t); requestAnimationFrame(tick); } };
+        vt.ready.then(() => requestAnimationFrame(tick));
+        vt.finished.then(() => {
+          const gaps = frames.slice(1).map((t,i) => t - frames[i]);
+          window.stats = { frames: frames.length, maxGap: Math.round(Math.max(0,...gaps)),
+            loadedDuringMotion: !!window.__dbg.state.project };
+        });
+      }
       vt.ready.then(() => events.push(document.getAnimations().map(a => [a.effect.pseudoElement,a.effect.getTiming().delay]).filter(a=>a[0])), e => events.push(e.message));
       return vt;
     };
     const get = window.fetch;
     window.fetch = async (...args) => {
-      if (args[0] === '/api/projects/p-flight/subtitle') await new Promise(r=>window.releaseSubtitle=r);
+      if (!${stress} && args[0] === '/api/projects/p-flight/subtitle') await new Promise(r=>window.releaseSubtitle=r);
       return get(...args);
     };
   ` });
@@ -70,6 +88,13 @@ try {
   await click();
   const enter = await animations(0);
   assert.deepEqual(['tools', 'list', 'track'].map(n => enter.get('::view-transition-new(sf-' + n + ')')), [100,180,260]);
+  if (stress) {
+    await b.waitFor('window.stats && window.__dbg.state.project');
+    const stats = await b.eval('window.stats');
+    console.log('16,800 ASS events', stats);
+    assert.equal(stats.loadedDuringMotion, false);
+    return;
+  }
   await b.waitFor(settled + ' && window.releaseSubtitle');
   assert.ok(await b.eval('!!' + poster), 'cover survives slow subtitle load');
   await b.eval('releaseSubtitle()');
@@ -93,7 +118,8 @@ try {
   assert.equal(await b.eval('events.length'), 4);
   assert.equal(await b.eval('!!document.querySelector("[data-flight-card],.sf-preview-poster")'), false);
   console.log('project-flight: opening, delayed seek, reverse, interruption and motion off passed');
-} finally {
+}
+try { await run(); } finally {
   if (b) { await b.send('Browser.close').catch(() => {}); b.close(); }
   await server.close();
 }

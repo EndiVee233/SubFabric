@@ -613,7 +613,8 @@
   与 Noto 字体增加 fastly/gcore jsDelivr 及 GitHub raw 代理。镜像只做透明前缀，不改变文件内容校验。
   `tests/download-mirrors-test.mjs` 覆盖候选源生成与各入口接线；真实弱网/被重置环境未复现验收。
 - **打开稿件的加载路径（2026-10-26 优化）**：`openProject` 先 `flushSave()`，再**并行**取
-  项目元信息与 `subtitle`；ASS 只做轻量的 `Dialogue:` 行校验（旧实现 `new AssDoc(text).events`
+  项目元信息与 `subtitle`。稿件库展开时并行读取字幕文本，等该次转场结束并复核路由与代次后，
+  再同步解析和重建时间轴，等待期间隐藏上一稿的列表与轨道。ASS 只做轻量的 `Dialogue:` 行校验（旧实现 `new AssDoc(text).events`
   把 3~4MB 稿件完整解析两遍）。随后**先装项目身份/保存基线**，同步启动视频、peaks、音频源，
   最后才 `routeSub()` 做唯一一次解析与 `rebuildItemsAndLanes` —— 旧实现先建一次列表、
   `__realignRefresh()` 又整份重建一次；现在 `realignSkip` 在第一次构建时已可读。
