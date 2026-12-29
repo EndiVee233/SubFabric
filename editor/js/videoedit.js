@@ -131,16 +131,32 @@ export class VideoCueEditor {
     sh.addEventListener('click', (e) => {
       // 先清掉"点框外取消"留下的记号（事件本来到不了 <video>，没人替它清就会吃掉下一次正常单击）
       const swallowed = this.consumeClick();
-      if (this.clickAt(e.clientX, e.clientY)) return;    // 点在字幕上 = 编辑手势
       if (swallowed) return;
+      if (this.clickAt(e.clientX, e.clientY)) return;    // 点在字幕上 = 编辑手势
     });
     sh.addEventListener('contextmenu', (e) => {
       if (this.open || !this.video.currentSrc || !this.api.contextAt) return;
       if (this.api.contextAt(e.clientX, e.clientY)) e.preventDefault();
     });
     document.addEventListener('pointermove', this._onShieldMove, { passive: true });
-    // 定时对齐：字幕换行/画面尺寸变化都要跟着走。开销很小（没字幕时直接返回，播放中每帧墨迹只算一次）
+    this._onShieldEvent = () => this._syncShield();
+    this.video.addEventListener('pause', this._onShieldEvent);
+    this.video.addEventListener('seeked', this._onShieldEvent);
+    // 定时对齐：仅在暂停且画面可见时刷新，避免播放中 4Hz GPU→CPU getImageData 拖垮帧率
     this._shieldTimer = setInterval(() => this._syncShield(), 250);
+  }
+
+  dispose() {
+    clearInterval(this._shieldTimer); this._shieldTimer = 0;
+    this.cancelPendingClick();
+    if (this.open) this.close();
+    document.removeEventListener('pointermove', this._onShieldMove);
+    if (this._onShieldEvent) {
+      this.video.removeEventListener('pause', this._onShieldEvent);
+      this.video.removeEventListener('seeked', this._onShieldEvent);
+      this._onShieldEvent = null;
+    }
+    this._dropShield();
   }
 
   /** 按当前画面上可见的字幕行，把接管层摆到"行 ∩ 控制条带"上；不需要就收起来。
@@ -149,7 +165,7 @@ export class VideoCueEditor {
   _syncShield() {
     const sh = this.shield;
     if (!sh) return;
-    if (!this.video.currentSrc) return this._dropShield();
+    if (!this.video.currentSrc || !this.video.paused || this.stage.offsetParent === null) return this._dropShield();
     const pic = this.api.pictureRect();
     if (!pic || !pic.width || !pic.height) return this._dropShield();
     // 先花极小的代价问一句"这一刻有字幕吗"，没有就不必去算几何（也避开墨迹扫描）
@@ -242,8 +258,12 @@ export class VideoCueEditor {
      * 这里必须返回 true 把它按住 —— 否则那一下会被当成"点空白"，
      * 等 240ms 双击窗口过去就把视频切了播放（实测踩过：点 [Wemmbu] 会把视频播起来）。 */
     if (!hit) return true;
+    const srcAtClick = this.video.currentSrc;
+    const tAtClick = Number(this.video.currentTime) || 0;
     this._cueClickTimer = setTimeout(() => {
       this._cueClickTimer = 0;
+      if (!this.video.currentSrc || this.video.currentSrc !== srcAtClick) return;
+      if (Math.abs((Number(this.video.currentTime) || 0) - tAtClick) > 1.0) return;
       // 边播边点时这 240ms 里播放头会走 → 重新命中一次；拿不到就用当初那一击的结果
       const h = this._hitTest(x, y) || hit;
       this.begin(h.item, h.seg);
@@ -563,16 +583,24 @@ export class VideoCueEditor {
       if (bad) return;
       if (node.nodeType === 3) {
         const s = node.nodeValue || '';
-        for (let i = 0; i < s.length; i++) {
+        for (let i = 0; i < s.length;) {
+          const code = s.charCodeAt(i);
+          const step = (code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length
+            && s.charCodeAt(i + 1) >= 0xDC00 && s.charCodeAt(i + 1) <= 0xDFFF) ? 2 : 1;
           const idx = off + i;
-          if (idx >= n) { bad = true; return; }
+          if (idx + step - 1 >= n) { bad = true; return; }
           const rg = document.createRange();
-          rg.setStart(node, i); rg.setEnd(node, i + 1);
+          rg.setStart(node, i); rg.setEnd(node, i + step);
           const b = rg.getBoundingClientRect();
           if (!b.width && !b.height) { bad = true; return; }
           if (idx && b.left < lefts[idx - 1] - 1) { bad = true; return; }   // 折行了 → 逐字模型不成立
           lefts[idx] = b.left - stageLeft;
           widths[idx] = b.width;
+          if (step === 2) {
+            lefts[idx + 1] = lefts[idx] + b.width / 2;
+            widths[idx + 1] = b.width / 2;
+          }
+          i += step;
         }
         off += s.length;
       } else if (node.nodeType === 1) {
@@ -607,6 +635,7 @@ export class VideoCueEditor {
     const weight = styleFlag(st, 'bold') ? 700 : 400;
     const family = safeFontName(st.fontname) || FONT_STACK;
     const fontCss = `${italic}${weight} ${fontPx.toFixed(2)}px ${family}${family === FONT_STACK ? '' : ', ' + FONT_STACK}`;
+    if (!this._mctx) this._mctx = document.createElement('canvas').getContext('2d');
     const metrics = this._mctx ? (this._mctx.font = fontCss, this._mctx.measureText('Mg')) : null;
     const measuredLine = metrics && Number.isFinite(metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent)
       ? metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent : fontPx * 1.2;
@@ -627,12 +656,26 @@ export class VideoCueEditor {
     return { fontPx, lineH, x0, bottom, adv: this._advances(it.plain, x0, fontCss, scaleX, spacing) };
   }
 
-  /** 逐字符累计宽度：adv[i] = 纯文本前 i 个字符的总宽（片段区间直接查表） */
+  /** 逐字符累计宽度：adv[i] = 纯文本前 i 个字符的总宽（按完整码点测量，兼容代理对/emoji） */
   _advances(plain, x0, fontCss, scaleX = 1, spacing = 0) {
     const s = String(plain || '');
     const adv = new Array(s.length + 1);
     adv[0] = 0;
-    for (let i = 0; i < s.length; i++) adv[i + 1] = adv[i] + this._measure(s[i], fontCss, scaleX) + (i ? spacing : 0);
+    let first = true;
+    for (let i = 0; i < s.length;) {
+      const code = s.charCodeAt(i);
+      const step = (code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length
+        && s.charCodeAt(i + 1) >= 0xDC00 && s.charCodeAt(i + 1) <= 0xDFFF) ? 2 : 1;
+      const w = this._measure(s.slice(i, i + step), fontCss, scaleX) + (first ? 0 : spacing);
+      first = false;
+      if (step === 2) {
+        adv[i + 1] = adv[i] + w / 2;
+        adv[i + 2] = adv[i] + w;
+      } else {
+        adv[i + 1] = adv[i] + w;
+      }
+      i += step;
+    }
     return adv;
   }
 
@@ -730,6 +773,7 @@ export class VideoCueEditor {
 
   /** 只收 UI，不动数据、不动播放状态 */
   close() {
+    this.cancelPendingClick();
     this.open = null;
     this.layer.hidden = true;
     this.box.hidden = true;
@@ -782,7 +826,7 @@ export class VideoCueEditor {
   }
 
   _onKey(e) {
-    if (!this.open) return;
+    if (!this.open || e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); this.cancel(); }
     else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       // Ctrl+Enter = 从"改这一段"升级成"改整行"（与列表行内编辑的 Ctrl+Enter 语义一致）
@@ -842,6 +886,7 @@ export class CueTextDialog {
     // 点遮罩空白处 = 取消（与项目其它弹窗一致）
     overlay.addEventListener('pointerdown', (e) => { if (e.target === overlay) this.close(); });
     input.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.save(); }
       else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); this.close(); }
     });
@@ -859,7 +904,15 @@ export class CueTextDialog {
           + '（SRT 行内 <i>/<b> 等标签按纯文本处理，整行改写后不会自动带回来）'
         : '提示：仅替换 ASS 的 Text 字段；行首角色/颜色前缀会自动保留，不应在编辑框中重复输入。可在此输入 ASS 内联标签。';
     }
-    this.inputEl.value = item.plain.slice(item.prefix.length);
+    if (item.kind === 'ass' && item.side === 'zh' && typeof item.raw === 'string') {
+      const noLeadTags = item.raw.replace(/^(?:\s*\{\\[^}]*\})+/, '');
+      const body = item.prefix
+        ? noLeadTags.replace(/^\s*\[[^\]]+\]\s*/, '')
+        : noLeadTags;
+      this.inputEl.value = body;
+    } else {
+      this.inputEl.value = item.plain.slice(item.prefix.length);
+    }
     this.el.hidden = false;
     this.inputEl.focus();
     const n = this.inputEl.value.length;
@@ -877,6 +930,7 @@ export class CueTextDialog {
   }
 
   close() {
+    this.cancelPendingClick();
     this.open = null;
     this.el.hidden = true;
   }

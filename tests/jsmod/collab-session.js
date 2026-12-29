@@ -224,7 +224,7 @@ function createCollabSession({ format, text, persist, now = Date.now }) {
     if (active && lease.memberId !== memberId) return { ok: false, reason: 'locked' };
     const next = { memberId, token: active ? lease.token : randomUUID(), until: instant + LEASE_MS };
     leases.set(entryId, next);
-    return { ok: true, token: next.token, until: next.until };
+    return { ok: true, token: next.token, until: next.until, ttlMs: LEASE_MS };
   }
 
   function release(memberId, entryId, token) {
@@ -246,6 +246,11 @@ function createCollabSession({ format, text, persist, now = Date.now }) {
   function forgetMember(memberId) {
     releaseMember(memberId);
     histories.delete(memberId);
+    for (const [key, record] of receipts) {
+      if (record.memberId !== memberId) continue;
+      receipts.delete(key);
+      receiptBytes = Math.max(0, receiptBytes - (record.size || 0));
+    }
   }
 
   function history(memberId) {
@@ -302,7 +307,6 @@ function createCollabSession({ format, text, persist, now = Date.now }) {
       command.text, command.start, command.end, command.index, command.edge, command.time, command.historyId]);
     const receipt = receipts.get(key);
     if (receipt) return receipt.args === args ? structuredClone(receipt.result) : { ok: false, reason: 'request_reused' };
-    if (receipts.size >= MAX_RECEIPTS) return { ok: false, reason: 'session_limit' };
 
     const direction = ['undo', 'redo'].includes(command.op) ? command.op : null;
     const frame = direction ? histories.get(memberId)?.[direction].at(-1) : null;
@@ -372,7 +376,7 @@ function createCollabSession({ format, text, persist, now = Date.now }) {
     if (frame && unchanged) return { ok: false, reason: 'history_conflict' };
     if (unchanged) result.unchanged = true;
     const size = Buffer.byteLength(key) + Buffer.byteLength(args) + Buffer.byteLength(JSON.stringify(result));
-    if (receiptBytes + size > MAX_RECEIPT_BYTES) return { ok: false, reason: 'session_limit' };
+    if (size > MAX_RECEIPT_BYTES) return { ok: false, reason: 'session_limit' };
 
     let step = frame;
     if (!step && !unchanged) {
@@ -397,7 +401,13 @@ function createCollabSession({ format, text, persist, now = Date.now }) {
       slots = nextSlots;
       if (step) advanceHistory(memberId, direction, step, updated);
     }
-    receipts.set(key, { args, result });
+    while (receipts.size >= MAX_RECEIPTS || (receiptBytes + size > MAX_RECEIPT_BYTES && receipts.size > 0)) {
+      const oldestKey = receipts.keys().next().value;
+      const oldest = receipts.get(oldestKey);
+      receipts.delete(oldestKey);
+      receiptBytes = Math.max(0, receiptBytes - (oldest?.size || 0));
+    }
+    receipts.set(key, { memberId, args, result, size });
     receiptBytes += size;
     return structuredClone(result);
   }

@@ -22,7 +22,7 @@ const crypto = require('crypto');
 
 /** 项目目录里可由源视频/字幕重新生成的中间产物。
  *  字幕、项目元数据、备注与操作日志不在此列 —— 那是用户成果。 */
-const PROJECT_INTERMEDIATE = Object.freeze(['audio.wav', 'peaks.bin', 'asr.json', 'reseg.json', 'draft.log']);
+const PROJECT_INTERMEDIATE = Object.freeze(['audio.wav', 'vocals.wav', 'peaks.bin', 'asr.json', 'reseg.json', 'draft.log']);
 
 /** asr/ 下可整体删除的运行时目录（基础 Python 环境单独保护）。 */
 const RUNTIMES = Object.freeze(['runtime-python', '.venv', 'whisper.cpp', 'crispasr', 'faster-whisper-xxl', 'runtime-vibevoice', 'runtime-whisperx', 'runtime-whisper-npu', 'ytdlp']);
@@ -100,14 +100,37 @@ async function removeDeep(target, attempt = 0) {
     throw error;
   }
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
-    await fsp.unlink(target);
-    return stat.isDirectory() ? 0 : stat.size;
+    try {
+      await fsp.unlink(target);
+    } catch (error) {
+      if (error.code === 'ENOENT') return 0;
+      if (stat.isSymbolicLink() && (error.code === 'EPERM' || error.code === 'EISDIR')) {
+        try {
+          await fsp.rmdir(target);
+          return 0;
+        } catch (rmdirErr) {
+          if (rmdirErr.code === 'ENOENT') return 0;
+          if (['EBUSY', 'EPERM', 'EACCES'].includes(rmdirErr.code) && attempt < 7) {
+            await new Promise(resolve => setTimeout(resolve, 250));
+            return removeDeep(target, attempt + 1);
+          }
+          throw rmdirErr;
+        }
+      }
+      if (['EBUSY', 'EPERM', 'EACCES'].includes(error.code) && attempt < 7) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        return removeDeep(target, attempt + 1);
+      }
+      throw error;
+    }
+    return stat.isDirectory() || stat.isSymbolicLink() ? 0 : stat.size;
   }
   let freed = 0;
-  for (const name of await fsp.readdir(target)) freed += await removeDeep(path.join(target, name), attempt);
+  for (const name of await fsp.readdir(target)) freed += await removeDeep(path.join(target, name), 0);
   try {
     await fsp.rmdir(target);
   } catch (error) {
+    if (error.code === 'ENOENT') return freed;
     if (['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error.code) && attempt < 7) {
       await new Promise(resolve => setTimeout(resolve, 250));
       return freed + await removeDeep(target, attempt + 1);
@@ -121,22 +144,38 @@ class StorageService {
   /**
    * @param {object} options
    * @param {string} options.root         程序目录（projects/、asr/、logs/ 的父目录）
+   * @param {string} [options.modelsDir]  模型根目录（默认 <root>/asr/models）
    * @param {(id:string)=>boolean} [options.isProjectBusy] 项目是否有识别/导出任务在跑
    * @param {(id:string)=>boolean} [options.isModelBusy]   模型是否被当前进程占用
    * @param {Set<string>} [options.protectedModels]        当前选中/重识别的模型 id
    * @param {Set<string>} [options.protectedRuntimes]      当前必需、不允许删除的运行时目录名
+   * @param {()=>Iterable<string>} [options.getProtectedModels]   动态获取受保护模型集合
+   * @param {()=>Iterable<string>} [options.getProtectedRuntimes] 动态获取受保护运行时集合
    * @param {number} [options.logKeepMs]                   日志保留期，默认 7 天
    */
   constructor(options = {}) {
     this.root = path.resolve(options.root || '.');
     this.asrDir = path.join(this.root, 'asr');
-    this.protectedModels = options.protectedModels || new Set();
+    this.modelsDir = options.modelsDir ? path.resolve(options.modelsDir) : this.dir('asr', 'models');
+    this.protectedModels = new Set(options.protectedModels || []);
     this.protectedRuntimes = new Set([...BASE_RUNTIMES, ...(options.protectedRuntimes || [])]);
+    this.getProtectedModels = typeof options.getProtectedModels === 'function' ? options.getProtectedModels : null;
+    this.getProtectedRuntimes = typeof options.getProtectedRuntimes === 'function' ? options.getProtectedRuntimes : null;
     this.isProjectBusy = options.isProjectBusy || (() => false);
     this.isModelBusy = options.isModelBusy || (() => false);
     this.logKeepMs = Number.isFinite(options.logKeepMs) ? options.logKeepMs : LOG_KEEP_MS;
     this.registry = new Map();
     this.scannedAt = 0;
+  }
+
+  currentProtectedModels() {
+    return this.getProtectedModels ? new Set(this.getProtectedModels() || []) : this.protectedModels;
+  }
+
+  currentProtectedRuntimes() {
+    return this.getProtectedRuntimes
+      ? new Set([...BASE_RUNTIMES, ...(this.getProtectedRuntimes() || [])])
+      : this.protectedRuntimes;
   }
 
   dir(...parts) { return path.join(this.root, ...parts); }
@@ -208,23 +247,24 @@ class StorageService {
     }
 
     mark('projects');
-    mark('projects');
     /* ── 语音模型 ─────────────────────────────────────────────── */
-    const modelsDir = this.dir('asr', 'models');
+    const modelsDir = this.modelsDir;
+    const protModels = this.currentProtectedModels();
     let modelEntries = [];
     try { modelEntries = await fsp.readdir(modelsDir, { withFileTypes: true }); } catch { /* 未安装模型 */ }
     for (const entry of modelEntries) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
       const abs = path.join(modelsDir, entry.name);
       const measured = await measure(abs, budget);
-      const busy = this.isModelBusy(entry.name) || this.protectedModels.has(entry.name);
+      const busy = this.isModelBusy(entry.name) || protModels.has(entry.name);
+      const targetRef = within(this.root, abs) ? posix(path.relative(this.root, abs)) : abs;
       push({
         id: itemId('model', entry.name),
         category: 'model',
         name: entry.name,
         detail: busy ? '当前模型或重识别模型' : '重新使用需要再次下载',
-        path: posix(path.join('asr', 'models', entry.name)),
-        targets: [posix(path.join('asr', 'models', entry.name))],
+        path: targetRef,
+        targets: [targetRef],
         size: measured.size,
         files: measured.files,
         mtime: measured.mtime ? new Date(measured.mtime).toISOString() : null,
@@ -236,15 +276,15 @@ class StorageService {
     }
 
     mark('models');
-    mark('models');
     /* ── ASR 运行时 ───────────────────────────────────────────── */
+    const protRuntimes = this.currentProtectedRuntimes();
     for (const name of RUNTIMES) {
       const abs = this.dir('asr', name);
       let stat;
       try { stat = await fsp.lstat(abs); } catch { continue; }
       if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
       const measured = await measure(abs, budget);
-      const busy = this.protectedRuntimes.has(name);
+      const busy = this.isModelBusy(name) || protRuntimes.has(name);
       push({
         id: itemId('runtime', name),
         category: 'runtime',
@@ -318,7 +358,6 @@ class StorageService {
     logs.slice(0, MAX_LOG_ITEMS).forEach(push);
 
     mark('logs');
-    mark('logs');
     /* ── 汇总 ─────────────────────────────────────────────────── */
     items.sort((a, b) => (CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category)) || b.size - a.size);
     const categories = CATEGORY_ORDER.map(category => {
@@ -367,7 +406,7 @@ class StorageService {
     if (!entry || typeof entry !== 'object' || !Array.isArray(entry.targets) || !entry.targets.length) return false;
     const roots = {
       project: [this.dir('projects')],
-      model: [this.dir('asr', 'models')],
+      model: [this.modelsDir],
       runtime: [this.asrDir],
       cache: [this.root],
       log: [this.root],
@@ -386,6 +425,8 @@ class StorageService {
       return { ok: false, error: '扫描结果已过期，请重新扫描' };
     }
     const unique = [...new Set(ids)].slice(0, 200);
+    const protModels = this.currentProtectedModels();
+    const protRuntimes = this.currentProtectedRuntimes();
     const removed = [];
     const failed = [];
     let freed = 0;
@@ -395,6 +436,12 @@ class StorageService {
       if (!entry.removable) { failed.push({ id, name: entry.name, error: entry.reason || '该条目受保护' }); continue; }
       if (entry.category === 'project' && this.isProjectBusy(path.basename(entry.path))) {
         failed.push({ id, name: entry.name, error: '识别或导出进行中' }); continue;
+      }
+      if (entry.category === 'model' && (this.isModelBusy(entry.name) || protModels.has(entry.name))) {
+        failed.push({ id, name: entry.name, error: '正在使用或已选中' }); continue;
+      }
+      if (entry.category === 'runtime' && (this.isModelBusy(entry.name) || protRuntimes.has(entry.name))) {
+        failed.push({ id, name: entry.name, error: '基础环境或当前后端' }); continue;
       }
       let freedHere = 0;
       let error = '';

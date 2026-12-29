@@ -13,20 +13,37 @@ from fetch import bilibili, selector
 MAX_BYTES = 2 * 1024 * 1024 * 1024
 
 
-def validate_url(value):
+def _is_local_host(hostname):
+    host = str(hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return True
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".lan", ".arpa")):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+        return (address.is_private or address.is_loopback or address.is_link_local
+                or address.is_multicast or address.is_reserved or address.is_unspecified)
+    except ValueError:
+        return False
+
+
+def validate_url(value, allow_local=True):
     text = str(value or "").strip()
     if not text or len(text) > 8192 or any(ord(c) < 32 for c in text):
         raise ValueError("链接格式无效")
     parts = urlsplit(text)
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
         raise ValueError("仅支持不含账号密码的 HTTP/HTTPS 链接")
+    local = _is_local_host(parts.hostname)
+    if not allow_local and local:
+        raise ValueError("拒绝访问内网或本机地址")
     if parts.scheme == "http":
         try:
             address = ipaddress.ip_address(parts.hostname)
-            local = address.is_private or address.is_loopback
+            local_http = address.is_private or address.is_loopback
         except ValueError:
-            local = parts.hostname == "localhost"
-        if not local:
+            local_http = parts.hostname == "localhost"
+        if not local_http:
             raise ValueError("公网下载链接必须使用 HTTPS")
     return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
 
@@ -138,11 +155,15 @@ def run(request_json, folder, quickjs, bili_cookie, youtube_cookie, callback):
                   "description": str(info.get("description") or "")[:20000],
                   "duration": info.get("duration"), "id": str(info.get("id") or "")[:200],
                   "site": selector.site_of(url) or "direct", "url": public_url(info.get("webpage_url") or url)}
+        origin_local = _is_local_host(urlsplit(url).hostname)
         thumbnail = info.get("thumbnail")
         if thumbnail:
             try:
                 thumbnail = "https:" + thumbnail if thumbnail.startswith("//") else thumbnail
-                with ydl.urlopen(validate_url(thumbnail)) as image:
+                thumb_url = validate_url(thumbnail, allow_local=origin_local)
+                with ydl.urlopen(thumb_url) as image:
+                    final_url = getattr(image, "url", "") or thumb_url
+                    validate_url(final_url, allow_local=origin_local)
                     data = image.read(2 * 1024 * 1024 + 1)
                 if len(data) <= 2 * 1024 * 1024:
                     (root / "thumbnail.bin").write_bytes(data)
@@ -157,12 +178,12 @@ def run(request_json, folder, quickjs, bili_cookie, youtube_cookie, callback):
     tracks, completed = [], 0
     for index, fmt in enumerate(formats):
         check()
-        validate_url(fmt.get("url", ""))
+        validate_url(fmt.get("url", ""), allow_local=origin_local)
         extension = str(fmt.get("ext") or "bin").lower()
         if not re.fullmatch("[a-z0-9]{1,8}", extension):
             raise DownloadError("媒体格式无效")
-        format_id = re.sub("[^a-zA-Z0-9_-]", "_", str(fmt.get("format_id") or index))[:80]
-        target = root / ("track-" + format_id + "." + extension)
+        format_id = re.sub("[^a-zA-Z0-9_-]", "_", str(fmt.get("format_id") or index))[:72]
+        target = root / f"track-{index}-{format_id}.{extension}"
         if not selector.site_of(url) and target.with_suffix(target.suffix + ".part").exists():
             partial = target.with_suffix(target.suffix + ".part")
             partial.rename(root / (partial.name + ".retry-" + str(request.get("attempt", 0))))

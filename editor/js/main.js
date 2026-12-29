@@ -351,14 +351,24 @@ bindSplit(document.getElementById('vsplit'), (app, dy, dx, startTl, startPw, ctx
 /* ─────────── 波形图(ffmpeg 服务端提取; 视频不在服务端保存) ───────────
  * 本机 ffmpeg 对管道不流式输出进度, 进度提示用客户端计时: "波形生成中… 已用 Ns" */
 let waveToastTimer = null;
+function stopWaveToast() {
+  clearInterval(waveToastTimer);
+  waveToastTimer = null;
+}
 function startWaveToast() {
   const t0 = performance.now();
-  clearInterval(waveToastTimer);
-  waveToastTimer = setInterval(() => {
+  stopWaveToast();
+  const id = setInterval(() => {
     toast('波形生成中… 已用 ' + Math.round((performance.now() - t0) / 1000) + 's（视频越长耗时越久）', 120000);
   }, 500);
+  waveToastTimer = id;
   toast('波形生成中… 已用 0s', 120000);
-  return () => clearInterval(waveToastTimer);
+  return () => {
+    if (waveToastTimer === id) {
+      clearInterval(id);
+      waveToastTimer = null;
+    }
+  };
 }
 /** 等视频元数据就绪拿到时长(波形分辨率按时长自适应, 必须在拿到 duration 后请求) */
 function waitDuration(timeoutMs = 10000) {
@@ -376,10 +386,11 @@ function waitDuration(timeoutMs = 10000) {
 /* 波形加载的"代次"守卫: 切视频/换项目后, 旧请求回来不能再往新状态上挂波形。
  * (曾出现: 切视频的瞬间旧 peaks 返回 → 新视频的时间轴挂上旧视频的波形, 怎么都对不上) */
 let waveLoadGen = 0;
-window.__projectAsyncReset = () => { ++waveLoadGen; };
+window.__projectAsyncReset = () => { ++waveLoadGen; stopWaveToast(); };
 
 async function loadWaveformFromServer() {
   const gen = ++waveLoadGen;
+  stopWaveToast();
   timeline.setPeaks(null);
   timeline.setWaveform(null);
   // 项目模式: 波形来自项目缓存(peaks.bin), 不再对视频重新生成
@@ -388,80 +399,86 @@ async function loadWaveformFromServer() {
     return;
   }
   const stop = startWaveToast();
-  const dur = await waitDuration();
-  if (gen !== waveLoadGen) return;      // 已切走: 提示条归新调用管, 这里不 stop
   try {
-    const name = decodeURIComponent(state.videoUrl.split('/').pop() || '');
-    // 首选峰值数据(矢量绘制, 任意缩放都锐利)
-    const rp = await fetch('/api/peaks?name=' + encodeURIComponent(name) + '&dur=' + dur + '&rate=100');
+    const dur = await waitDuration();
     if (gen !== waveLoadGen) return;
-    if (rp.ok) {
-      const data = new Uint8Array(await rp.arrayBuffer());
-      if (gen !== waveLoadGen) return;
-      timeline.setPeaks({ data, rate: parseFloat(rp.headers.get('X-Peak-Rate') || '100'), ch: +(rp.headers.get('X-Peak-Ch') || 2) });
-      toast('波形已就绪', 2000);
-      clearInterval(waveToastTimer); stop();
-      return;
-    }
-    throw new Error('peaks HTTP ' + rp.status);
-  } catch {
-    // 兜底: 整段波形 PNG
     try {
       const name = decodeURIComponent(state.videoUrl.split('/').pop() || '');
-      const resp = await fetch('/api/waveform?name=' + encodeURIComponent(name) + '&dur=' + dur);
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      const blob = await resp.blob();
+      // 首选峰值数据(矢量绘制, 任意缩放都锐利)
+      const rp = await fetch('/api/peaks?name=' + encodeURIComponent(name) + '&dur=' + dur + '&rate=100');
       if (gen !== waveLoadGen) return;
-      timeline.setWaveform(URL.createObjectURL(blob));
-      toast('波形图已生成', 2000);
-    } catch { if (gen === waveLoadGen) toast('波形生成失败'); }
+      if (rp.ok) {
+        const data = new Uint8Array(await rp.arrayBuffer());
+        if (gen !== waveLoadGen) return;
+        timeline.setPeaks({ data, rate: parseFloat(rp.headers.get('X-Peak-Rate') || '100'), ch: +(rp.headers.get('X-Peak-Ch') || 2) });
+        toast('波形已就绪', 2000);
+        return;
+      }
+      throw new Error('peaks HTTP ' + rp.status);
+    } catch {
+      if (gen !== waveLoadGen) return;
+      // 兜底: 整段波形 PNG
+      try {
+        const name = decodeURIComponent(state.videoUrl.split('/').pop() || '');
+        const resp = await fetch('/api/waveform?name=' + encodeURIComponent(name) + '&dur=' + dur);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const blob = await resp.blob();
+        if (gen !== waveLoadGen) return;
+        timeline.setWaveform(URL.createObjectURL(blob));
+        toast('波形图已生成', 2000);
+      } catch { if (gen === waveLoadGen) toast('波形生成失败'); }
+    }
+  } finally {
+    stop();
   }
-  clearInterval(waveToastTimer);
-  stop();
 }
 async function uploadWaveform(file) {
   const gen = ++waveLoadGen;
+  stopWaveToast();
   timeline.setPeaks(null);
   timeline.setWaveform(null);
   const stop = startWaveToast();
-  const dur = await waitDuration();
-  if (gen !== waveLoadGen) return;
   try {
-    // 首选峰值数据: 视频流式上传到服务端临时文件, 生成后立即删除(不保存)
-    const rp = await fetch('/api/peaks-upload?dur=' + dur + '&rate=100', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: file
-    });
+    const dur = await waitDuration();
     if (gen !== waveLoadGen) return;
-    if (!rp.ok) throw new Error('peaks HTTP ' + rp.status);
-    const data = new Uint8Array(await rp.arrayBuffer());
-    if (gen !== waveLoadGen) return;
-    timeline.setPeaks({ data, rate: parseFloat(rp.headers.get('X-Peak-Rate') || '100'), ch: +(rp.headers.get('X-Peak-Ch') || 2) });
-    toast('波形已就绪', 2000);
-    clearInterval(waveToastTimer); stop();
-    return;
-  } catch {
     try {
-      const resp = await fetch('/api/waveform-upload?dur=' + dur, {
+      // 首选峰值数据: 视频流式上传到服务端临时文件, 生成后立即删除(不保存)
+      const rp = await fetch('/api/peaks-upload?dur=' + dur + '&rate=100', {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream' },
         body: file
       });
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      const blob = await resp.blob();
       if (gen !== waveLoadGen) return;
-      timeline.setWaveform(URL.createObjectURL(blob));
-      toast('波形图已生成', 2000);
-    } catch { if (gen === waveLoadGen) toast('波形生成失败'); }
+      if (!rp.ok) throw new Error('peaks HTTP ' + rp.status);
+      const data = new Uint8Array(await rp.arrayBuffer());
+      if (gen !== waveLoadGen) return;
+      timeline.setPeaks({ data, rate: parseFloat(rp.headers.get('X-Peak-Rate') || '100'), ch: +(rp.headers.get('X-Peak-Ch') || 2) });
+      toast('波形已就绪', 2000);
+      return;
+    } catch {
+      if (gen !== waveLoadGen) return;
+      try {
+        const resp = await fetch('/api/waveform-upload?dur=' + dur, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: file
+        });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const blob = await resp.blob();
+        if (gen !== waveLoadGen) return;
+        timeline.setWaveform(URL.createObjectURL(blob));
+        toast('波形图已生成', 2000);
+      } catch { if (gen === waveLoadGen) toast('波形生成失败'); }
+    }
+  } finally {
+    stop();
   }
-  clearInterval(waveToastTimer);
-  stop();
 }
 
 /* ═══════════ 视频加载 ═══════════ */
 function loadVideoUrl(url, name, streaming = false) {
   ++waveLoadGen;
+  stopWaveToast();
   if (!streaming) setPlaybackAudioMode(null, false);
   // 换视频源前, 释放上一个已确定不再使用的 blob URL(本地文件用完后防泄漏); 同一 URL 不重复 revoke
   const old = state.videoUrl;
@@ -915,7 +932,7 @@ function applyZhEnOrder(order) {
   state.zhEnOrder = order === 'en-top' ? 'en-top' : 'zh-top';
   const t = state.assStyleTargets;
   // 清理外部导入 ASS 残留的逐行 MarginV（如 188/354 vs 120/286），避免其压过行序把重叠字幕钉反
-  const marginCleared = resetEventMarginV(state.assDoc, [t.zh, t.en]) > 0;
+  const marginCleared = resetEventMarginV(state.assDoc, [t.zh, t.en], state.kar?.sentences) > 0;
   // 要显示在下面的是谁：'zh-top' → 英文在下面 → 英文事件排前面
   const bottomStyle = state.zhEnOrder === 'zh-top' ? t.en : t.zh;
   const orderChanged = state.assDoc.orderDialoguesByStyle(bottomStyle);
@@ -1260,7 +1277,7 @@ function applyAssStyleSettings(forceFontReload = false) {
   const fsStyles = [];
   if (Math.round(zhSize) !== oldZhSize) fsStyles.push(targets.zh);
   if (Math.round(enSize) !== oldEnSize) fsStyles.push(targets.en);
-  if (fsStyles.length && stripInlineFontSizeOverrides(state.assDoc, fsStyles) > 0) changed = true;
+  if (fsStyles.length && stripInlineFontSizeOverrides(state.assDoc, fsStyles, state.kar?.sentences) > 0) changed = true;
   // 只改样式轨的 Primary/SecondaryColour 默认色, 不动行内\1c/\c 等覆盖标签 ——
   // 逐词高亮色与角色色是行内标签, 会在下面单独处理。
   const colorFields = [
@@ -1375,8 +1392,8 @@ function applyAssStylePresetObject(preset) {
   const res = applyAssStylePreset(state.assDoc, preset, { zh: zhDest, en: enDest });
   if (!res.ok) return { ok: false, error: res.error };
   // 清理外部导入 ASS 里残留在非排版行上的行内 {\fs...} / {sfSize1} 及逐行 MarginV，确保同方案下重叠行与普通行字号和上下顺序一致
-  stripInlineFontSizeOverrides(state.assDoc, [zhDest, enDest]);
-  resetEventMarginV(state.assDoc, [zhDest, enDest]);
+  stripInlineFontSizeOverrides(state.assDoc, [zhDest, enDest], state.kar?.sentences);
+  resetEventMarginV(state.assDoc, [zhDest, enDest], state.kar?.sentences);
   // 元数据：与面板那条路径同一套常量与语义。
   // ⚠ 未唱默认色只在稿件**确实有 k 卡拉OK行**时才写（面板那边也是这个条件，见
   //   applyAssStyleSettings 的 `kSents.length ? setScriptInfoComment(...) : false`）——
@@ -1614,7 +1631,7 @@ function applySubtitleSchemeStyle(preset) {
     const lang = hasChinese ? 'zh' : 'en';
     const result = applyAssStylePreset(doc, target.style, { [lang]: styleName }, [lang]);
     if (result.ok) {
-      stripInlineFontSizeOverrides(doc, [styleName]);
+      stripInlineFontSizeOverrides(doc, [styleName], state.kar?.sentences);
       const font = doc.getStyle(styleName)?.fontname;
       ensureSystemFont(font).then(() => {
         if (state.assDoc === doc && doc.getStyle(styleName)?.fontname === font) assPlayer.load(doc.serialize(), [font]);
@@ -4832,8 +4849,8 @@ function commitCueWhole(item, body) {
   }
   if (item.side === 'zh') {
     const ev = item.sent.events[0];
-    // 整行弹窗允许直接写 ASS 内联标签 → 不做转义，只把换行转成 \N（与 Text 字段一致）
-    state.assDoc.setEventText(ev, normalizeRoleGap(item.prefix + user.replace(/\n/g, '\\N')));
+    // 整行弹窗允许直接写 ASS 内联标签 → 不做转义，沿用原行首颜色标签并把换行转成 \N
+    state.assDoc.setEventText(ev, buildAnchorText(ev.text, item.prefix + user));
     item.sent.text = assPlainText(ev.text, true);
     afterCueEdit(item.sent);
     return true;
@@ -5774,11 +5791,18 @@ function startRerecogPoll(pid) {
       // 右下角进度卡：批量的显示"第 N/M 段"，单区间的显示阶段与百分比
       if (j.status === 'running') {
         const isBatch = !!j.batch && (j.regionTotal | 0) > 1;
-        const foot = isBatch
-          ? `第 <b>${(j.regionIndex | 0) + 1}</b>/${j.regionTotal} 段 · 已完成 ${j.regionDone | 0} 段`
-          : '正在重识别这一段；可以继续编辑其它字幕';
+        const queueTail = reRecogQueue.length ? ` · 另有 ${reRecogQueue.length} 个任务排队` : '';
+        let foot;
+        if (isBatch) {
+          foot = document.createDocumentFragment();
+          const bNode = document.createElement('b');
+          bNode.textContent = String((j.regionIndex | 0) + 1);
+          foot.append('第 ', bNode, `/${j.regionTotal} 段 · 已完成 ${j.regionDone | 0} 段${queueTail}`);
+        } else {
+          foot = '正在重识别这一段；可以继续编辑其它字幕' + queueTail;
+        }
         jobCardShow(isBatch ? '纠错重识别 · 逐段进行' : '重新识别 · 进行中',
-          j.message || '识别中…', j.progress, foot + (reRecogQueue.length ? ` · 另有 ${reRecogQueue.length} 个任务排队` : ''));
+          j.message || '识别中…', j.progress, foot);
         return;
       }
       stopRerecogPoll();
@@ -5958,8 +5982,14 @@ function jobCardShow(title, msg, pct, foot, onClose, owner) {
   e.box.classList.toggle('jc-indet', indet);
   if (!indet && e.bar) e.bar.style.width = Math.max(0, Math.min(100, pct)) + '%';
   if (e.foot) {
-    if (foot) { e.foot.hidden = false; e.foot.innerHTML = foot; }
-    else { e.foot.hidden = true; e.foot.innerHTML = ''; }
+    if (foot) {
+      e.foot.hidden = false;
+      if (typeof Node !== 'undefined' && foot instanceof Node) e.foot.replaceChildren(foot);
+      else e.foot.textContent = String(foot);
+    } else {
+      e.foot.hidden = true;
+      e.foot.textContent = '';
+    }
   }
 }
 
@@ -5974,7 +6004,7 @@ function jobCardDone(title, msg, ok) {
   e.box.classList.remove('jc-indet');
   e.box.classList.add(ok ? 'jc-done' : 'jc-err');
   if (e.bar) e.bar.style.width = '100%';
-  if (e.foot) { e.foot.hidden = true; e.foot.innerHTML = ''; }
+  if (e.foot) { e.foot.hidden = true; e.foot.textContent = ''; }
   clearTimeout(jobCardHideTimer);
   // 出错多留一会儿（用户要看原因），成功 4 秒足够
   jobCardHideTimer = setTimeout(jobCardHide, ok ? 4000 : 12000);
@@ -6225,15 +6255,20 @@ function reflectUpdateApply() {
  * 反思是同步请求，拿不到真实批次进度，所以用"不确定进度"条纹 + 已耗时秒数，
  * 至少让用户知道它**还在动**（早期只有一条静止的弹窗文案，被当成卡死）。
  */
+let reflectCtrl = null;
 async function startReflect() {
   if (!state.project) { toast('反思纠错需要项目模式（要用项目里保存的音频）', 4600); return; }
   if (reflectApplying) { toast('正在应用上一次的纠错结果，请等它结束', 3800); return; }
+  if (reflectCtrl) reflectCtrl.abort();
+  const ctl = reflectCtrl = new AbortController();
+  const project = state.project, pid = project.id, gen = subtitleWriteGeneration;
   if (reflectEls.btn) reflectEls.btn.disabled = true;
   reflectData = null;
   reflectPicked = new Set();
   reflectShow(false);                 // 先不弹窗：进度看右下角那张卡
   const t0 = Date.now();
   const tick = setInterval(() => {
+    if (ctl.signal.aborted || state.project !== project) return;
     const sec = Math.round((Date.now() - t0) / 1000);
     jobCardShow('反思纠错 · 通读全片', `正在让模型分批通读字幕…（已用 ${sec} 秒）`, null,
       '长稿可能要几分钟；跑完会自动弹出预览清单');
@@ -6241,10 +6276,11 @@ async function startReflect() {
   jobCardShow('反思纠错 · 通读全片', '正在让模型分批通读字幕…', null,
     '长稿可能要几分钟；跑完会自动弹出预览清单');
   try {
-    const r = await fetch(`/api/projects/${state.project.id}/reflect`, { method: 'GET' });
+    const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/reflect`, { method: 'GET', signal: ctl.signal });
     const j = await r.json().catch(() => ({}));
+    if (ctl.signal.aborted || state.project !== project || subtitleWriteGeneration !== gen) return;
     if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-    reflectData = j;
+    reflectData = { ...j, _pid: pid };
     /* 默认勾选"置信度 ≥0.8"的条目 —— 预览优先，但别让用户逐条点。
      * gap（补漏识别）是**确定性检出**的（扫时间轴空档，不靠模型），置信度恒为 0.9，
      * 所以自然会被勾上；不想补的取消即可。 */
@@ -6270,6 +6306,7 @@ async function startReflect() {
     reflectShowConfMode();          // 显示本次重识别会用哪一档置信度（跟随全局）
     reflectRender();
   } catch (e) {
+    if (ctl.signal.aborted || state.project !== project || subtitleWriteGeneration !== gen) return;
     jobCardDone('反思纠错 · 失败', String(e.message || e).slice(0, 160), false);
     // 仍弹窗，让用户在弹窗里看到完整原因（卡片的字体小、两行就截断了）
     reflectShow(true);
@@ -6279,7 +6316,10 @@ async function startReflect() {
     if (reflectEls.reload) reflectEls.reload.hidden = false;
   } finally {
     clearInterval(tick);
-    if (reflectEls.btn) reflectEls.btn.disabled = false;
+    if (reflectCtrl === ctl) {
+      reflectCtrl = null;
+      if (reflectEls.btn) reflectEls.btn.disabled = !state.project;
+    }
   }
 }
 
@@ -6290,7 +6330,7 @@ async function applyReflect() {
   // 很容易再点一次（或双击）—— 第二个请求必然撞上服务端的互斥锁，
   // 弹出"这个稿件已有重新识别任务在跑"，看起来像是上一次失败了。
   if (reflectApplying || !state.project) return;
-  if (!d || !reflectPicked.size) return;
+  if (!d || (d._pid && d._pid !== state.project.id) || !reflectPicked.size) return;
   // 与后端同一套规则：排序后合并重叠/相接的区间（保证每段只跑一次）
   // gap 也是可执行项（补识别那段空档），不再过滤掉
   const picked = [...reflectPicked].map(i => d.findings[i]).filter(Boolean);
@@ -6937,6 +6977,11 @@ function resegRender() {
   });
 }
 
+let resegCtrl = null;
+let resegPid = '';
+function abortReseg() {
+  if (resegCtrl) { resegCtrl.abort(); resegCtrl = null; }
+}
 async function resegOpen(region, opts = {}) {
   const xlong = opts.xlong === true;
   /* 只在拿到真正的区间对象时才按区域处理：按钮的 click 会把 MouseEvent 传进来。 */
@@ -6965,6 +7010,10 @@ async function resegOpen(region, opts = {}) {
     ref: it.ref, zh: resegNorm(resegStrip(it.l1)), en: resegNorm(it.l2), start: it.start, end: it.end,
   }));
   resegPlans = [];
+  abortReseg();
+  const ctl = resegCtrl = new AbortController();
+  const project = state.project, doc = state.assDoc, gen = subtitleWriteGeneration;
+  resegPid = project.id;
   resegBusy = true;
   resegEls.overlay.hidden = false;
   const titleEl = document.querySelector('#reseg-overlay .rn-title');
@@ -6980,12 +7029,16 @@ async function resegOpen(region, opts = {}) {
   resegEls.allWrap.hidden = true;
   resegSync();
   try {
-    const r = await fetch(`/api/projects/${state.project.id}/reseg-plan`, {
+    const signal = typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([ctl.signal, AbortSignal.timeout(600000)])
+      : ctl.signal;
+    const r = await fetch(`/api/projects/${encodeURIComponent(project.id)}/reseg-plan`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ xlong, rows: resegRows.map(({ zh, en, start, end }) => ({ zh, en, start, end })) }),
-      signal: AbortSignal.timeout(600000),
+      signal,
     });
     const j = await r.json().catch(() => ({}));
+    if (ctl.signal.aborted || state.project !== project || state.assDoc !== doc || subtitleWriteGeneration !== gen) return;
     if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
     resegPlans = (Array.isArray(j.plan) ? j.plan : [])
       .filter(p => p && resegRows[p.row] && Array.isArray(p.parts) && p.parts.length >= 2)
@@ -7006,16 +7059,22 @@ async function resegOpen(region, opts = {}) {
     resegRender();
     resegSync();
   } catch (e) {
+    if (ctl.signal.aborted || state.project !== project || state.assDoc !== doc || subtitleWriteGeneration !== gen) return;
     resegEls.msg.textContent = '重分句失败：' + ((e && e.message) || e);
   } finally {
-    resegBusy = false;
-    resegSync();
+    if (resegCtrl === ctl) {
+      resegCtrl = null;
+      resegBusy = false;
+      resegSync();
+    }
   }
 }
 
 async function resegApplyNow() {
   const picked = resegPlans.filter(p => p.picked);
-  if (!picked.length || resegBusy) return;
+  if (!picked.length || resegBusy || !state.project || (resegPid && resegPid !== state.project.id)) return;
+  const project = state.project, doc = state.assDoc, gen = subtitleWriteGeneration;
+  const sameCtx = () => state.project === project && state.assDoc === doc && subtitleWriteGeneration === gen;
   resegBusy = true;
   resegSync();
   let done = 0, failed = 0;
@@ -7023,15 +7082,18 @@ async function resegApplyNow() {
   let cuts = 0;
   try {
     if (Projects && Projects.flushSave) await Projects.flushSave();
+    if (!sameCtx()) return;
     /* 长稿应用会连续切很多次：用右下角进度卡显示进度，并定期让出一帧，避免界面像卡死。 */
     jobCardShow('全片重分句', `正在应用：0/${picked.length} 行…`, 0, '只拆行，不合并；逐词时间按切点分配');
     for (const p of picked) {
+      if (!sameCtx()) return;
       const row = resegRows[p.row];
       let target = row && { ref: row.ref };
       if (!target) { failed++; continue; }
       let enRest = resegNorm(row.en), zhRest = resegNorm(row.zh);
       let ok = true;
       for (let i = 0; i < p.parts.length - 1; i++) {
+        if (!sameCtx()) return;
         const enFirst = resegNorm(p.parts[i].en);
         const zhFirst = resegNorm(p.parts[i].zh);
         if (!enFirst || !zhFirst || !enRest.startsWith(enFirst) || !zhRest.startsWith(zhFirst)) { ok = false; break; }
@@ -7045,23 +7107,28 @@ async function resegApplyNow() {
           jobCardShow('全片重分句', `正在应用：${cuts}/${totalCuts} 处切分（${done + 1}/${picked.length} 行）…`,
             totalCuts ? (cuts / totalCuts) * 100 : null, '只拆行，不合并；逐词时间按切点分配');
           await new Promise(r => setTimeout(r, 0));   // 让出一帧，进度条能刷新
+          if (!sameCtx()) return;
         }
       }
       if (ok) done++; else failed++;
     }
+    if (!sameCtx()) return;
     /* 批量切分期间没有重建列表/播放器：这里统一收尾一次。 */
     rebuildItemsAndLanes(true, true);
     if (state.assDoc) assPlayer.updateNow(state.assDoc.serialize());
     if (done && Projects && Projects.saveNow) await Projects.saveNow();
+    if (!sameCtx()) return;
     resegEls.overlay.hidden = true;
     jobCardDone('全片重分句 · 完成', `已重分句：${done} 行${failed ? `（${failed} 行对不上原文，已跳过）` : ''}`, true);
     if (done) logOp('reseg', `LLM 语义重分句 ${done} 行`,
       '只拆行、不合并；逐词时间按切点原样分配给两半', '按语义/标点边界拆分过长行，中英在同一意思处对应');
   } catch (e) {
-    jobCardDone('全片重分句 · 失败', String((e && e.message) || e).slice(0, 160), false);
+    if (sameCtx()) jobCardDone('全片重分句 · 失败', String((e && e.message) || e).slice(0, 160), false);
   } finally {
-    resegBusy = false;
-    resegSync();
+    if (sameCtx()) {
+      resegBusy = false;
+      resegSync();
+    }
   }
 }
 
@@ -7440,8 +7507,14 @@ function initAdvancedOpMenus() {
 
 function initResegLLM() {
   if (!resegEls.btn || !resegEls.overlay) return;
+  const closeReseg = () => {
+    abortReseg();
+    resegBusy = false;
+    resegEls.overlay.hidden = true;
+    resegSync();
+  };
   resegEls.btn.addEventListener('click', () => resegOpen());
-  if (resegEls.cancel) resegEls.cancel.addEventListener('click', () => { resegEls.overlay.hidden = true; });
+  if (resegEls.cancel) resegEls.cancel.addEventListener('click', closeReseg);
   if (resegEls.apply) resegEls.apply.addEventListener('click', resegApplyNow);
   if (resegEls.all) resegEls.all.addEventListener('change', () => {
     resegPlans.forEach(p => { p.picked = resegEls.all.checked; });
@@ -7451,7 +7524,7 @@ function initResegLLM() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && resegEls.overlay && !resegEls.overlay.hidden) {
       e.preventDefault();
-      resegEls.overlay.hidden = true;
+      closeReseg();
     }
   });
 }
@@ -7518,9 +7591,10 @@ panel.onMergePrev = (item) => {
 async function retranslateRow(item) {
   if (!item) return;
   const row = item.ref;
-  if (!row) return;
+  if (!row || state.format !== 'ass' || !state.assDoc || !row.zh) return;
   const enText = String(row.en ? row.en.text : '').replace(/\s+/g, ' ').trim();
   if (!enText) { toast('这一条没有英文内容，无法翻译'); return; }
+  const project = state.project, doc = state.assDoc, gen = subtitleWriteGeneration;
   toast('正在重新翻译该行…', 2400);
   try {
     const r = await fetch('/api/translate/one', {
@@ -7529,12 +7603,14 @@ async function retranslateRow(item) {
       body: JSON.stringify({ text: enText })
     });
     const m = await r.json().catch(() => ({}));
+    if (state.project !== project || state.assDoc !== doc || subtitleWriteGeneration !== gen) return;
     if (!r.ok || !m.zh) { toast('翻译失败: ' + (m.error || '空结果'), 4600); return; }
+    if (!state.kar?.rows?.includes(row) || !row.zh || !row.zh.events?.length || !doc.events.includes(row.zh.events[0])) return;
     // 行首 {\c...} 颜色标签由 applyAnchorSentence 自动从原事件继承; 这里补回 [角色] 名字前缀
-    const zhRaw = row.zh ? (row.zh.text || '') : '';
+    const zhRaw = row.zh.text || '';
     const tagM = /^\s*(\{\\[^}]*\})*\s*(\[[^\]]+\]\s*)?/.exec(zhRaw);
     const tag = tagM ? tagM[0] : '';
-    if (row.zh) applyAnchorSentence(row.zh, row.start, row.end, (tag + m.zh).trim());
+    applyAnchorSentence(row.zh, row.start, row.end, (tag + m.zh).trim());
     assPlayer.updateNow(state.assDoc.serialize());
     rebuildItemsAndLanes(true, true);
     toast('已重新翻译该行');
@@ -7542,7 +7618,9 @@ async function retranslateRow(item) {
       `英文：「${enText.slice(0, 50)}」→ 中文：「${String(m.zh).slice(0, 50)}」`,
       '用户右键重新翻译该行（调用字幕翻译用的同一个模型）');
   } catch (e) {
-    toast('翻译失败: ' + ((e && e.message) || e), 4600);
+    if (state.project === project && state.assDoc === doc && subtitleWriteGeneration === gen) {
+      toast('翻译失败: ' + ((e && e.message) || e), 4600);
+    }
   }
 }
 /* ═══════════ 逐词时间重对齐（切原片音频重新识别，取实测逐词位置） ═══════════
@@ -7975,6 +8053,19 @@ function resetRealignForProjectSwitch() {
   timeline.touch();
   realignBusy = false;
   reflectApplying = false;
+  if (reflectCtrl) { reflectCtrl.abort(); reflectCtrl = null; }
+  reflectData = null;
+  reflectPicked = new Set();
+  reflectShow(false);
+  if (reflectEls.btn) reflectEls.btn.disabled = !state.project;
+  abortReseg();
+  resegPid = '';
+  resegRows = [];
+  resegPlans = [];
+  resegBusy = false;
+  if (resegEls.overlay) resegEls.overlay.hidden = true;
+  resegSync();
+  if (typeof window.__glossaryReset === 'function') window.__glossaryReset();
   /* 切稿前先把旧项目的后台对齐停掉；否则它继续占着 GPU，用户还以为已经关了。 */
   if (realignRunning && realignPid) cancelRealignJob();
   resetRealignSignatures();                 // 换稿后签名表作废（开始时间会撞车）
@@ -8283,7 +8374,7 @@ if (realignEls.cancel) realignEls.cancel.addEventListener('click', () => {
   }
   realignShow(false);
 });
-if (realignEls.reload) realignEls.reload.addEventListener('click', startRealignFull);
+if (realignEls.reload) realignEls.reload.addEventListener('click', () => startRealignFull());
 if (realignEls.apply) realignEls.apply.addEventListener('click', applyRealignFull);
 if (realignEls.list) {
   realignEls.list.addEventListener('change', (e) => {
@@ -8400,7 +8491,7 @@ function pollDiarize(pid) {
         jobCardDone('说话人分离 · 失败', String(job.error || '未知错误').slice(0, 160), false);
         return;
       }
-      applyDiarizeResult(job);
+      void applyDiarizeResult(job, pid);
     } catch (e) {
       diarizeFinishUi();
       jobCardDone('说话人分离 · 失败', '轮询失败：' + ((e && e.message) || e), false);
@@ -8409,7 +8500,9 @@ function pollDiarize(pid) {
 }
 
 /** 把分离回来的时间段落到字幕：每行取重叠最大的说话人，按首次出现编号 SPK1..N。 */
-function applyDiarizeResult(job) {
+async function applyDiarizeResult(job, pid) {
+  const targetPid = pid || state.project?.id || '';
+  if (targetPid && !await waitForSubtitleInput(targetPid, '说话人分离 · 等待写回', () => state.project?.id === targetPid)) return;
   if (state.format !== 'ass' || !state.kar || !state.assDoc) {
     jobCardDone('说话人分离 · 失败', '当前不是 ASS 稿件，无法写入角色标注', false);
     return;
@@ -8725,10 +8818,12 @@ rngFont.addEventListener('input', () => {
   try { es = new EventSource('/api/lifecycle'); } catch { return; }
   es.addEventListener('shutdown', () => {
     try { es.close(); } catch {}
+    try { window.dispatchEvent(new Event('sf-app-shutdown')); } catch {}
     try { window.dispatchEvent(new Event('beforeunload')); } catch {}
     try { window.close(); } catch {}
     setTimeout(showExited, 1200);
   });
+  window.addEventListener('pagehide', () => { try { es.close(); } catch {} });
 })();
 
 /* 服务日志 → UI「日志」页: EventSource 实时流(连接即回放历史, 之后追加) */
@@ -8757,6 +8852,9 @@ rngFont.addEventListener('input', () => {
     const es = new EventSource('/api/logs/stream');
     es.onmessage = (ev) => { try { append(JSON.parse(ev.data)); } catch {} };
     es.onerror = () => { /* 断线自动重连(EventSource 内置 retry) */ };
+    const closeStream = () => { try { es.close(); } catch {} };
+    window.addEventListener('pagehide', closeStream);
+    window.addEventListener('sf-app-shutdown', closeStream);
   } catch {}
 })();
 
@@ -9501,14 +9599,16 @@ video.addEventListener('timeupdate', () => {
     if (!text) { input.focus(); return; }
     const at = Number(video.currentTime) || 0;
     const danmaku = durSel ? Number(durSel.value) || DUR_DEFAULT : DUR_DEFAULT;
-    const pid = state.project.id;
+    const project = state.project;
+    const pid = project.id;
     sendBtn.disabled = true;
     try {
-      const r = await fetch(`/api/projects/${pid}/notes`, {
+      const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/notes`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ at, text, danmaku }),
       });
       const j = await r.json().catch(() => ({}));
+      if (state.project !== project || state.project?.id !== pid) return;
       if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
       notes = Array.isArray(j.notes) ? j.notes : notes.concat(j.note ? [j.note] : []);
       loadedFor = pid;
@@ -9520,10 +9620,10 @@ video.addEventListener('timeupdate', () => {
       logOp('note', `备注 @${fmtTime(at)}`, text.slice(0, 120), '用户在播放中随手记下（不改字幕）');
       toast(`备注已记在 ${fmtTime(at)}（停留 ${danmaku} 秒）`, 3200);
     } catch (e) {
-      toast('备注保存失败：' + ((e && e.message) || e), 5200);
+      if (state.project === project) toast('备注保存失败：' + ((e && e.message) || e), 5200);
     } finally {
       sendBtn.disabled = false;
-      input.focus();
+      if (state.project === project) input.focus();
     }
   }
 
@@ -9539,20 +9639,26 @@ video.addEventListener('timeupdate', () => {
     listBox.addEventListener('click', async (e) => {
       const del = e.target.closest('[data-del]');
       if (del) {
+        const project = state.project;
+        const pid = project?.id;
+        if (!pid) return;
         const id = del.dataset.del;
         const note = notes.find(n => n.id === id);
         if (!note) return;
         if (!confirm(`删除这条备注？\n\n${note.text.slice(0, 120)}`)) return;
+        if (state.project !== project || state.project?.id !== pid) return;
         try {
-          const pid = state.project.id;
-          const r = await fetch(`/api/projects/${pid}/notes?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+          const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/notes?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
           const j = await r.json().catch(() => ({}));
+          if (state.project !== project || state.project?.id !== pid) return;
           if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
           notes = Array.isArray(j.notes) ? j.notes : notes.filter(n => n.id !== id);
           if (showing && showing.id === id) hideDanmaku();
           renderList();
           toast('已删除该备注', 2400);
-        } catch (err) { toast('删除失败：' + ((err && err.message) || err), 4600); }
+        } catch (err) {
+          if (state.project === project) toast('删除失败：' + ((err && err.message) || err), 4600);
+        }
         return;
       }
       const go = e.target.closest('[data-seek]');
@@ -9631,7 +9737,10 @@ const Projects = initProjects({
 });
 
 // Narrow, renderer-only close/hide hooks: no Node or privileged IPC is exposed to the page.
-window.__subfabricFlushSave = () => Promise.all([Projects.flushSave(), Projects.flushHotwordSettings()]);
+window.__subfabricFlushSave = () => {
+  if (panel && panel.editItem && typeof panel.commitEdit === 'function') panel.commitEdit({ switching: true });
+  return Promise.all([Projects.flushSave(), Projects.flushHotwordSettings()]);
+};
 window.__subfabricPausePlayback = pausePlayback;
 
 /* 术语表校对要用 Projects.openProject() 在应用后重新载入稿件，所以放在 Projects 之后接线。 */

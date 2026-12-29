@@ -37,15 +37,71 @@ const SUPPORTED_EXTS = new Set(['mp3', 'wav', 'flac', 'm4a']);
 
 const crypto = require('crypto');
 const fs = require('fs');
-const os = require('os');
+const { isIP } = require('node:net');
 const path = require('path');
+const zlib = require('zlib');
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MAX_JSON_BYTES = 16 * 1024 * 1024;
+
+function sleep(ms, signal) {
+  if (signal && signal.aborted) return Promise.reject(new Error('已取消'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(new Error('已取消')); };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function readLimitedText(res, maxBytes = MAX_JSON_BYTES) {
+  if (!res || !res.body) return '';
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        throw new Error('剪映响应体超过安全上限');
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function buildSafeVodUrl(hostRaw, storeUriRaw) {
+  const host = String(hostRaw || '').trim().toLowerCase();
+  const storeUri = String(storeUriRaw || '').trim();
+  if (!host || !/^[a-z0-9.-]+$/.test(host) || isIP(host) || !host.includes('.')
+      || host === 'localhost' || /\.(?:localhost|local|internal|lan|arpa)$/.test(host)) {
+    throw new Error('剪映返回了不安全的上传域名');
+  }
+  if (!storeUri || storeUri.startsWith('/') || storeUri.includes('..') || /[?#\\\u0000-\u001f]/.test(storeUri)) {
+    throw new Error('剪映返回了非法的上传路径');
+  }
+  const u = new URL(`https://${host}/${storeUri}`);
+  if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== host || u.port || u.username || u.password) {
+    throw new Error('剪映上传地址校验失败');
+  }
+  return u.toString();
+}
+
 const md5 = (s) => crypto.createHash('md5').update(s).digest('hex');
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 /** CRC32(IEEE) → 8 位十六进制（VOD 上传校验用） */
 function crc32(buf) {
+  if (typeof zlib.crc32 === 'function') {
+    return (zlib.crc32(buf) >>> 0).toString(16).padStart(8, '0');
+  }
   let crc = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
     crc ^= buf[i];
@@ -54,19 +110,12 @@ function crc32(buf) {
   return ((crc ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0');
 }
 
-/** 设备标识 tdid：`fr = 390 + 年份末位` + （偶数年用 MAC 派生，奇数年用固定串）—— 免登录设备指纹 */
+/** 匿名随机请求标识 tdid（不读取本机硬件 MAC 地址） */
 function generateTdid() {
   const y = String(new Date().getFullYear())[3];
   const fr = 390 + Number(y);
   if (Number(y) % 2 !== 0) return `${fr}3278516897751`;
-  let macNum = 0;
-  for (const list of Object.values(os.networkInterfaces())) {
-    for (const d of list || []) {
-      if (d.mac && d.mac !== '00:00:00:00:00:00') { macNum = parseInt(d.mac.replace(/:/g, ''), 16); break; }
-    }
-    if (macNum) break;
-  }
-  return `${fr}${String(macNum).padStart(13, '0')}`;
+  return `${fr}${String(crypto.randomInt(0, 10_000_000_000_000)).padStart(13, '0')}`;
 }
 
 /** 剪映的请求签名：MD5("9e2c|" + 路径末 7 字符 + "|" + pf + "|" + appvr + "|" + 秒级时间 + "|" + tdid + "|11ac") */
@@ -96,7 +145,7 @@ async function uploadSign(tdid, signal) {
     headers: { ...signedHeaders(p, tdid), 'Content-Type': 'application/json' },
     body: JSON.stringify({ biz: 'pc-recognition' }),
   });
-  const text = await res.text().catch(() => '');
+  const text = await readLimitedText(res).catch(() => '');
   if (!res.ok) throw new Error(`剪映取上传凭证失败：HTTP ${res.status} ${text.slice(0, 160)}`);
   let j; try { j = JSON.parse(text); } catch { throw new Error('剪映取上传凭证返回非 JSON：' + text.slice(0, 160)); }
   if (String(j.ret) !== '0') throw new Error(`剪映取上传凭证失败（ret=${j.ret}）：${j.errmsg || '未知原因'}`);
@@ -137,7 +186,7 @@ async function applyUpload(creds, fileSize, signal) {
   const res = await fetch(`${VOD_BASE}/?${requestParams}`, {
     method: 'GET', signal: reqSignal(signal, 30000), headers: { ...headers, authorization },
   });
-  const text = await res.text().catch(() => '');
+  const text = await readLimitedText(res).catch(() => '');
   let j; try { j = JSON.parse(text); } catch { throw new Error(`剪映申请上传位置返回非 JSON（HTTP ${res.status}）：${text.slice(0, 160)}`); }
   const addr = j.Result && j.Result.UploadAddress;
   const info = addr && addr.StoreInfos && addr.StoreInfos[0];
@@ -148,28 +197,35 @@ async function applyUpload(creds, fileSize, signal) {
 
 /** ③④⑤ 上传 + CRC 校验 + 提交 */
 async function uploadFile(buf, st, sessionToken, onProgress, signal) {
-  const base = `https://${st.host}/${st.storeUri}`;
+  const base = buildSafeVodUrl(st.host, st.storeUri);
+  const uploadId = encodeURIComponent(String(st.uploadId || ''));
+  const secToken = encodeURIComponent(String(sessionToken || ''));
   const crc = crc32(buf);
-  const put = await fetch(`${base}?partNumber=1&uploadID=${st.uploadId}`, {
-    method: 'PUT', signal: reqSignal(signal, 600000),
+  const put = await fetch(`${base}?partNumber=1&uploadID=${uploadId}`, {
+    method: 'PUT', signal: reqSignal(signal, 600000), redirect: 'error',
     headers: { 'User-Agent': UA_UPLOAD, Authorization: st.auth, 'Content-CRC32': crc },
     body: buf,
   });
-  const putText = await put.text().catch(() => '');
+  const putText = await readLimitedText(put, 1024 * 1024).catch(() => '');
   if (!put.ok) throw new Error(`剪映音频上传失败：HTTP ${put.status} ${putText.slice(0, 160)}`);
   let ok = true; try { ok = JSON.parse(putText).success === 0; } catch { ok = false; }
   if (!ok) throw new Error('剪映音频上传响应异常：' + putText.slice(0, 160));
 
   onProgress(52, '校验上传 …');
-  await fetch(`${base}?uploadID=${st.uploadId}`, {
-    method: 'POST', signal: reqSignal(signal, 60000),
+  const crcRes = await fetch(`${base}?uploadID=${uploadId}`, {
+    method: 'POST', signal: reqSignal(signal, 60000), redirect: 'error',
     headers: { 'User-Agent': UA_UPLOAD, Authorization: st.auth, 'Content-CRC32': crc },
     body: `1:${crc}`,
-  }).catch(() => {});
+  });
+  if (!crcRes.ok) {
+    const crcText = await readLimitedText(crcRes, 65536).catch(() => '');
+    throw new Error(`剪映上传校验失败：HTTP ${crcRes.status} ${crcText.slice(0, 160)}`);
+  }
 
   // 提交(best-effort): 官方客户端在这里再 PUT 一次同一份数据; 失败也不影响后续识别
-  await fetch(`${base}?uploadID=${st.uploadId}&partNumber=1&x-amz-security-token=${sessionToken}`, {
-    method: 'PUT', signal: reqSignal(signal, 600000),
+  if (signal && signal.aborted) throw new Error('已取消');
+  await fetch(`${base}?uploadID=${uploadId}&partNumber=1&x-amz-security-token=${secToken}`, {
+    method: 'PUT', signal: reqSignal(signal, 600000), redirect: 'error',
     headers: { 'User-Agent': UA_UPLOAD, Authorization: st.auth, 'Content-CRC32': crc },
     body: buf,
   }).catch(() => {});
@@ -193,7 +249,7 @@ async function submitTask(storeUri, tdid, signal) {
     headers: { ...signedHeaders(p, tdid), 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const text = await res.text().catch(() => '');
+  const text = await readLimitedText(res).catch(() => '');
   let j; try { j = JSON.parse(text); } catch { throw new Error('剪映建任务返回非 JSON：' + text.slice(0, 160)); }
   if (String(j.ret) !== '0') throw new Error(`剪映建识别任务失败（ret=${j.ret}）：${j.errmsg || '未知原因'}`);
   const id = j.data && j.data.id;
@@ -209,7 +265,7 @@ async function queryTask(taskId, tdid, signal) {
     headers: { ...signedHeaders(p, tdid), 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: taskId, pack_options: { need_attribute: true } }),
   });
-  const text = await res.text().catch(() => '');
+  const text = await readLimitedText(res).catch(() => '');
   let j; try { j = JSON.parse(text); } catch { throw new Error('剪映查询结果返回非 JSON：' + text.slice(0, 160)); }
   if (String(j.ret) !== '0') throw new Error(`剪映查询结果失败（ret=${j.ret}）：${j.errmsg || '未知原因'}`);
   return j;
@@ -259,7 +315,7 @@ async function transcribe(o) {
   const tdid = generateTdid();
 
   onProgress(32, '取上传凭证 …');
-  log(`音频 ${path.basename(o.audioPath)}（${(buf.length / 1048576).toFixed(1)} MB）→ 剪映云端（tdid=${tdid}）`);
+  log(`音频 ${path.basename(o.audioPath)}（${(buf.length / 1048576).toFixed(1)} MB）→ 剪映云端`);
   const creds = await uploadSign(tdid, signal);
   log('已取到上传凭证');
 
@@ -283,7 +339,7 @@ async function transcribe(o) {
     if (r.data == null) {                       // 还在排队/识别中
       onProgress(Math.min(85, 60 + Math.round(elapsed / 6)), `识别中 … ${elapsed}s`);
       if (elapsed % 15 < 3) log(`识别中（已用 ${elapsed} 秒）`);
-      await sleep(elapsed < 30 ? 2000 : 5000);
+      await sleep(elapsed < 30 ? 2000 : 5000, signal);
       continue;
     }
     if (!Array.isArray(r.data.utterances)) {

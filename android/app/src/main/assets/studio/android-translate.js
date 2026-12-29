@@ -26,7 +26,18 @@ async function chat(cfg,sources,refs,control){
 }
 export async function translate(cfg,sources,refs=[],control={cancelled:false},depth=0){
   try{return await chat(cfg,sources,refs,control);}catch(error){
-    if(control.cancelled||/HTTP (400|401|403|404)|还没配置/.test(error.message))throw error;
+    const msg=String(error?.message||'');
+    if(control.cancelled||/HTTP (400|401|403|404)|还没配置/.test(msg))throw error;
+    if(/HTTP (429|502|503|504)/.test(msg)){
+      for(let attempt=0;attempt<2;attempt++){
+        await wait(1500*(attempt+1));
+        if(control.cancelled)throw new Error('翻译已停止');
+        try{return await chat(cfg,sources,refs,control);}catch(retryErr){
+          if(attempt===1||!/HTTP (429|502|503|504)/.test(String(retryErr?.message||'')))throw retryErr;
+        }
+      }
+      throw error;
+    }
     if(sources.length>1&&depth<5){
       const n=text.nextBatchSize(sources.length),out=[];
       for(let i=0;i<sources.length;i+=n){if(control.cancelled)throw new Error('翻译已停止');out.push(...await translate(cfg,sources.slice(i,i+n),refs,control,depth+1));}
@@ -62,6 +73,8 @@ export async function route(path,method,input){
 let active;
 export async function showTranslation(){
   if(active)throw new Error('翻译任务正在进行');
+  const openDialog=document.querySelector('.android-translation-dialog');
+  if(openDialog){if(!openDialog.open)openDialog.showModal();return;}
   const dbg=window.__dbg,studio=window.androidStudio;
   dbg.panel.commitEdit();await wait(80);await window.__subfabricFlushSave();
   const id=dbg.state.project?.id;if(!id)throw new Error('请先打开字幕');

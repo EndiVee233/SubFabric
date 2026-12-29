@@ -3,6 +3,7 @@
  * 复用 export-video 的主题弹窗类（sf-ev-*）继承进出场动效；自带最小 scoped 样式。 */
 let dialogEl = null, lastFocus = null, hooks = null;
 let curId = null, stage = 'translate', exData = null, busy = false, lockedStage = null;
+let reqGen = 0, reqCtrl = null;
 const $ = (id) => document.getElementById(id);
 const RESEG_LOCKED = '语义分句已完成，无需回填';
 const TRANSLATE_LOCKED = '语义分句未完成：先完成分句才能翻译（顺序不可逆）';
@@ -111,9 +112,9 @@ function setStatus(msg, done) {
   s.classList.toggle('sf-pm-done', !!done);
 }
 
-async function api(action, payload) {
-  const r = await fetch(`/api/projects/${encodeURIComponent(curId)}/${action}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}),
+async function api(action, payload, projectId = curId, signal) {
+  const r = await fetch(`/api/projects/${encodeURIComponent(projectId)}/${action}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}), signal,
   });
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
@@ -145,15 +146,22 @@ function renderExport(ex) {
 }
 
 async function loadExport() {
+  if (reqCtrl) reqCtrl.abort();
+  const ctl = reqCtrl = new AbortController();
+  const gen = ++reqGen, pid = curId, targetStage = stage;
   const info = $('sf-pm-info');
   info.textContent = '正在读取待处理批…';
   setStatus('');
   try {
-    const ex = await api('manual-export', { stage });
+    const ex = await api('manual-export', { stage: targetStage }, pid, ctl.signal);
+    if (gen !== reqGen || ctl.signal.aborted || curId !== pid) return;
     renderExport(ex);
   } catch (e) {
+    if (gen !== reqGen || ctl.signal.aborted || curId !== pid) return;
     info.textContent = '';
     setStatus('读取失败：' + e.message);
+  } finally {
+    if (reqCtrl === ctl) reqCtrl = null;
   }
 }
 
@@ -183,25 +191,34 @@ async function submitResult() {
   if (busy || !exData || exData.done) return;
   const content = $('sf-pm-result').value;
   if (!content.trim()) { setStatus('请先粘贴结果。'); return; }
+  if (reqCtrl) reqCtrl.abort();
+  const ctl = reqCtrl = new AbortController();
+  const gen = ++reqGen, pid = curId, targetStage = stage;
   busy = true;
   $('sf-pm-submit').disabled = true;
   setStatus('正在校验回填…');
   try {
-    const r = await api('manual-import', { stage, content });
+    const r = await api('manual-import', { stage: targetStage, content }, pid, ctl.signal);
+    if (gen !== reqGen || ctl.signal.aborted || curId !== pid) return;
     if (hooks && hooks.toast) hooks.toast(r.done ? '本阶段全部回填完成！点卡片「重试」继续。' : `已回填 ${r.filled || ''}，自动读取下一批…`);
     $('sf-pm-result').value = '';
     if (hooks && hooks.refresh) hooks.refresh();
-    if (r.done) { renderExport({ done: true, stage, batchTotal: r.batchTotal, totalLines: r.totalLines }); }
+    if (r.done) { renderExport({ done: true, stage: targetStage, batchTotal: r.batchTotal, totalLines: r.totalLines }); }
     else await loadExport();
   } catch (e) {
+    if (gen !== reqGen || ctl.signal.aborted || curId !== pid) return;
     setStatus('回填失败：' + e.message);
     $('sf-pm-submit').disabled = false;
   } finally {
-    busy = false;
+    if (reqCtrl === ctl) reqCtrl = null;
+    if (gen === reqGen) busy = false;
   }
 }
 
 function closeDialog() {
+  ++reqGen;
+  if (reqCtrl) { reqCtrl.abort(); reqCtrl = null; }
+  busy = false;
   if (!dialogEl) return;
   dialogEl.inert = true;
   dialogEl.hidden = true;
@@ -212,6 +229,9 @@ function closeDialog() {
 
 /** 打开穷人模式。hooks: { toast(msg), refresh() } 由稿件库注入；draft 用于判定停留阶段。 */
 export async function openPoorMode(projectId, h, draft) {
+  ++reqGen;
+  if (reqCtrl) { reqCtrl.abort(); reqCtrl = null; }
+  busy = false;
   curId = projectId; hooks = h || null;
   const el = ensureDialog();
   if (el.hidden) lastFocus = document.activeElement;
@@ -222,8 +242,8 @@ export async function openPoorMode(projectId, h, draft) {
   const tT = $('sf-pm-tab-translate'), tR = $('sf-pm-tab-reseg');
   tT.disabled = lockedStage !== 'translate';
   tR.disabled = lockedStage !== 'reseg';
-  tT.title = lockedStage === 'translate' ? '' : RESEG_LOCKED;
-  tR.title = lockedStage === 'reseg' ? '' : TRANSLATE_LOCKED;
+  tT.title = lockedStage === 'translate' ? '' : TRANSLATE_LOCKED;
+  tR.title = lockedStage === 'reseg' ? '' : RESEG_LOCKED;
   tT.setAttribute('aria-selected', String(lockedStage === 'translate'));
   tR.setAttribute('aria-selected', String(lockedStage === 'reseg'));
   if (!lockedStage) {

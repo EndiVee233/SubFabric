@@ -26,12 +26,17 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
+import re
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MAX_BODY_BYTES = 4 * 1024 * 1024
+MAX_BATCH_TEXTS = 1000
 
 # NLLB 的语言标记。子集按需扩充即可（NLLB-200 支持 200 种语言）。
 NLLB_LANGS = {
@@ -54,7 +59,6 @@ def tidy_spacing(text: str) -> str:
     out = str(text or "").strip()
     if not out:
         return out
-    import re
     out = re.sub(r"\s+", " ", out)
     if any("\u3000" <= ch <= "\u9fff" or "\uff00" <= ch <= "\uffef" for ch in out):
         out = re.sub(r"\s+(?=[\u3000-\u303f\u3040-\u30ff\u4e00-\u9fff\uff00-\uffef])", "", out)
@@ -76,27 +80,34 @@ class Translator:
         self.intra_threads = intra_threads
         self._ct2 = None
         self._tok = None
+        self._vocab = None
         self._lock = threading.Lock()
         self.load_ms = 0
 
     # ---------------------------------------------------------------- 载入
     def load(self):
         with self._lock:
-            if self._ct2 is not None:
+            if self._ct2 is not None and self._tok is not None:
                 return
             import ctranslate2
             from tokenizers import Tokenizer
 
             t0 = time.time()
+            tok_path = os.path.join(self.model_dir, "tokenizer.json")
+            if not os.path.exists(tok_path):
+                raise RuntimeError("模型目录缺少 tokenizer.json：%s" % self.model_dir)
+            tok = Tokenizer.from_file(tok_path)
+            vocab = tok.get_vocab()
+
             dev = self.device
             if dev == "auto":
                 dev = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
             ct = self.compute_type or ("int8" if dev == "cuda" else "int8")
-            kwargs = {"device": dev, "compute_type": ct}
+            kwargs = {"device": dev, "compute_type": ct, "inter_threads": max(1, int(self.inter_threads or 1))}
             if self.intra_threads:
                 kwargs["intra_threads"] = self.intra_threads
             try:
-                self._ct2 = ctranslate2.Translator(self.model_dir, **kwargs)
+                ct2 = ctranslate2.Translator(self.model_dir, **kwargs)
             except Exception as exc:  # noqa: BLE001
                 if dev != "cpu":
                     sys.stderr.write(json.dumps({
@@ -104,78 +115,81 @@ class Translator:
                         "msg": "在 %s 上加载失败(%s)，回退 CPU" % (dev, str(exc)[:120])}) + "\n")
                     sys.stderr.flush()
                     dev = "cpu"
-                    self._ct2 = ctranslate2.Translator(self.model_dir, device="cpu",
-                                                      compute_type="int8")
+                    fb_kwargs = {"device": "cpu", "compute_type": "int8",
+                                 "inter_threads": max(1, int(self.inter_threads or 1))}
+                    if self.intra_threads:
+                        fb_kwargs["intra_threads"] = self.intra_threads
+                    ct2 = ctranslate2.Translator(self.model_dir, **fb_kwargs)
                 else:
                     raise
             self.device = dev
-
-            tok_path = os.path.join(self.model_dir, "tokenizer.json")
-            if not os.path.exists(tok_path):
-                raise RuntimeError("模型目录缺少 tokenizer.json：%s" % self.model_dir)
-            self._tok = Tokenizer.from_file(tok_path)
-            # tokenizer.json 里没有 src_lang，但 NLLB 需要源语言标记作为输入前缀；
-            # 这里显式设置，保证 encode 出来带 eng_Latn 之类的标记。
+            self._ct2 = ct2
+            self._tok = tok
+            self._vocab = vocab
             self.load_ms = int((time.time() - t0) * 1000)
 
     # ---------------------------------------------------------------- 翻译
     def lang_id(self, code: str) -> str:
         token = NLLB_LANGS.get(code, code)
-        vocab = self._tok.get_vocab()
+        vocab = self._vocab if self._vocab is not None else self._tok.get_vocab()
         if token not in vocab:
             raise RuntimeError("词表里没有语言标记 %s（模型可能不是 NLLB）" % token)
         return token
 
     def translate(self, texts, src: str = "en", tgt: str = "zh", max_new_tokens: int = 256):
         self.load()
-        src_tok, tgt_tok = self.lang_id(src), self.lang_id(tgt)
-        self._tok.no_truncation()
-        self._tok.encode_special_tokens = True
+        max_tokens = max(1, min(2048, int(max_new_tokens or 256)))
+        with self._lock:
+            src_tok, tgt_tok = self.lang_id(src), self.lang_id(tgt)
+            self._tok.no_truncation()
+            self._tok.encode_special_tokens = True
+            if hasattr(self._tok, "set_language"):
+                self._tok.set_language(src_tok)
+            vocab = self._vocab if self._vocab is not None else self._tok.get_vocab()
 
-        def encode_one(text: str):
-            # NLLB 的输入格式：<src_lang> 原文
-            self._tok.set_language(src_tok) if hasattr(self._tok, "set_language") else None
-            enc = self._tok.encode(text, pair=None, is_pretokenized=False)
-            ids = enc.ids
-            vocab = self._tok.get_vocab()
-            inv = {v: k for k, v in vocab.items()}
-            toks = [inv[i] for i in ids]
-            if toks and toks[0] != src_tok:
-                toks = [src_tok] + toks
-            return toks
+            def encode_one(text: str):
+                if not text:
+                    return []
+                enc = self._tok.encode(text, pair=None, is_pretokenized=False)
+                toks = list(enc.tokens)
+                if toks and toks[0] != src_tok:
+                    toks = [src_tok] + toks
+                return toks
 
-        batch = [encode_one(str(t or "").strip()) for t in texts]
-        empty = [i for i, b in enumerate(batch) if not b]
-        results = list(texts)
+            encoded = [encode_one(str(t or "").strip()) for t in texts]
+            non_empty_indices = [i for i, b in enumerate(encoded) if b]
+            results = [""] * len(texts)
 
-        t0 = time.time()
-        if len(batch) > len(empty):
-            out = self._ct2.translate_batch(
-                batch,
-                target_prefix=[[tgt_tok]] * len(batch),
-                max_decoding_length=int(max_new_tokens),
-                beam_size=1,
-                replace_unknowns=True,
-            )
-            vocab = self._tok.get_vocab()
-            for i, res in enumerate(out):
-                if i in empty:
-                    continue
-                toks = list(res.hypotheses[0])
-                # 去掉开头的目标语言标记
-                if toks and toks[0] == tgt_tok:
-                    toks = toks[1:]
-                ids = [vocab[t] for t in toks if t in vocab]
-                results[i] = tidy_spacing(self._tok.decode(ids, skip_special_tokens=True))
-        for i in empty:
-            results[i] = ""
-        return {"texts": results, "ms": int((time.time() - t0) * 1000),
-                "device": self.device, "nllb": {"src": src_tok, "tgt": tgt_tok}}
+            t0 = time.time()
+            if non_empty_indices:
+                non_empty_batch = [encoded[i] for i in non_empty_indices]
+                out = self._ct2.translate_batch(
+                    non_empty_batch,
+                    target_prefix=[[tgt_tok]] * len(non_empty_batch),
+                    max_decoding_length=max_tokens,
+                    beam_size=1,
+                    replace_unknowns=True,
+                )
+                for idx, res in zip(non_empty_indices, out):
+                    toks = list(res.hypotheses[0])
+                    if toks and toks[0] == tgt_tok:
+                        toks = toks[1:]
+                    ids = [vocab[t] for t in toks if t in vocab]
+                    results[idx] = tidy_spacing(self._tok.decode(ids, skip_special_tokens=True))
+            return {"texts": results, "ms": int((time.time() - t0) * 1000),
+                    "device": self.device, "nllb": {"src": src_tok, "tgt": tgt_tok}}
 
 
-def make_handler(translator: Translator):
+def make_handler(translator: Translator, auth_token: str = ""):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            try:
+                self.connection.settimeout(60)
+            except Exception:
+                pass
 
         def log_message(self, *args):        # 静音默认的 stderr 访问日志
             pass
@@ -188,14 +202,36 @@ def make_handler(translator: Translator):
             self.end_headers()
             self.wfile.write(body)
 
+        def _authorized(self) -> bool:
+            if not auth_token:
+                return True
+            got = self.headers.get("X-SubFabric-Token") or ""
+            return hmac.compare_digest(got, auth_token)
+
         def _read_json(self):
-            n = int(self.headers.get("Content-Length") or 0)
-            if n <= 0:
-                return {}
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None or raw_len == "":
+                return {}, None
             try:
-                return json.loads(self.rfile.read(n).decode("utf-8"))
+                n = int(raw_len)
+            except ValueError:
+                return None, (400, "无效的 Content-Length")
+            if n < 0:
+                return None, (400, "无效的 Content-Length")
+            if n > MAX_BODY_BYTES:
+                return None, (413, "请求体超过 4 MiB 上限")
+            if n == 0:
+                return {}, None
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return None, (415, "Content-Type 必须为 application/json")
+            try:
+                parsed = json.loads(self.rfile.read(n).decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    return None, (400, "JSON 请求体必须是对象")
+                return parsed, None
             except Exception:  # noqa: BLE001
-                return {}
+                return None, (400, "JSON 解析失败")
 
         def do_GET(self):  # noqa: N802
             if self.path.split("?")[0] == "/health":
@@ -207,6 +243,8 @@ def make_handler(translator: Translator):
             return self._send(404, {"error": "not found"})
 
         def do_POST(self):  # noqa: N802
+            if not self._authorized():
+                return self._send(403, {"error": "forbidden"})
             path = self.path.split("?")[0]
             if path == "/shutdown":
                 self._send(200, {"ok": True})
@@ -214,16 +252,23 @@ def make_handler(translator: Translator):
                 return
             if path != "/translate":
                 return self._send(404, {"error": "not found"})
-            body = self._read_json()
+            body, err = self._read_json()
+            if err is not None:
+                return self._send(err[0], {"error": err[1]})
             texts = body.get("texts")
-            if not isinstance(texts, list):
-                return self._send(400, {"error": "texts 必须是字符串数组"})
+            if not isinstance(texts, list) or len(texts) > MAX_BATCH_TEXTS:
+                return self._send(400, {"error": "texts 必须是长度不超过 1000 的字符串数组"})
+            try:
+                raw_max = body.get("maxNewTokens", 256)
+                max_toks = max(1, min(2048, int(raw_max)))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "maxNewTokens 必须是整数"})
             try:
                 out = translator.translate(
                     texts,
                     src=str(body.get("src") or "en"),
                     tgt=str(body.get("tgt") or "zh"),
-                    max_new_tokens=int(body.get("maxNewTokens") or 256),
+                    max_new_tokens=max_toks,
                 )
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"error": str(exc)})
@@ -274,9 +319,19 @@ def main() -> int:
     if args.once:
         return run_once(args.model, args.device, args.compute_type, args.request_file)
 
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        from common import watch_parent
+        watch_parent()
+    except Exception:
+        pass
+
+    auth_token = os.environ.get("SUBFABRIC_MT_TOKEN", "")
     tr = Translator(args.model, device=args.device, compute_type=args.compute_type,
                     intra_threads=args.threads)
-    srv = ThreadingHTTPServer((args.host, args.port), make_handler(tr))
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(tr, auth_token=auth_token))
     port = srv.server_address[1]
     # 先把端口告诉调用方（SubFabric 读这行拿到实际端口；用 PORT= 前缀便于解析）
     sys.stdout.write("PORT=%d\n" % port)

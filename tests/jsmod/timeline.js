@@ -277,15 +277,24 @@ class Filmstrip {
     this.failed = new Set();
     this.pending = null;
     this.mainSrc = '';
+    this._gen = 0;
+    this._reqTimer = 0;
   }
   reset(mainVideo) {
     const src = mainVideo && mainVideo.currentSrc;
     if (src === this.mainSrc && this.fv) return;
+    this._gen++;
+    clearTimeout(this._reqTimer); this._reqTimer = 0;
     this.mainSrc = src || '';
     this.cache.clear();
     this.failed.clear();
     this.pending = null;
-    if (this.fv) { this.fv.removeAttribute('src'); this.fv.load(); this.fv = null; }
+    if (this.fv) {
+      this.fv.removeAttribute('src');
+      this.fv.load();
+      this.fv.remove();
+      this.fv = null;
+    }
   }
   _ensure() {
     if (this.fv) return this.fv;
@@ -300,18 +309,30 @@ class Filmstrip {
     return fv;
   }
   _key(step, idx) { return step + '@' + idx; }
-  get(step, idx) { return this.cache.get(this._key(step, idx)) || null; }
+  get(step, idx) {
+    const k = this._key(step, idx);
+    const hit = this.cache.get(k);
+    if (!hit) return null;
+    this.cache.delete(k);
+    this.cache.set(k, hit);
+    return hit;
+  }
   request(step, idx, t) {
     const k = this._key(step, idx);
     if (this.cache.has(k) || this.failed.has(k) || this.pending) return;
     const fv = this._ensure();
     if (!fv) return;
+    const gen = this._gen;
     this.pending = k;
     let settled = false;
+    let timer = 0;
     const finish = (ok) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      if (this._reqTimer === timer) this._reqTimer = 0;
       fv.removeEventListener('seeked', onSeeked);
+      if (gen !== this._gen) return;
       if (ok) {
         try {
           const c = document.createElement('canvas');
@@ -325,8 +346,12 @@ class Filmstrip {
             const dw = vw * r, dh = vh * r;
             ctx.drawImage(fv, (160 - dw) / 2, (90 - dh) / 2, dw, dh);
           }
+          if (this.cache.size >= 256) {
+            const oldest = this.cache.keys().next().value;
+            if (oldest !== undefined) this.cache.delete(oldest);
+          }
           this.cache.set(k, c);
-        } catch (e) { this.failed.add(k); }
+        } catch { this.failed.add(k); }
       } else {
         this.failed.add(k);
       }
@@ -336,8 +361,8 @@ class Filmstrip {
     const onSeeked = () => finish(true);
     fv.addEventListener('seeked', onSeeked);
     try { fv.currentTime = Math.max(0, t); }
-    catch (e) { finish(false); return; }
-    setTimeout(() => { if (!settled) finish(false); }, 4000);
+    catch { finish(false); return; }
+    timer = this._reqTimer = setTimeout(() => { if (!settled) finish(false); }, 4000);
   }
 }
 
@@ -744,9 +769,14 @@ export class Timeline {
     this._viewFromLanes = false;
     // 载入稿件时默认只显示 30 秒；视频不足 30 秒时显示完整视频。
     // 用户可以用“适应全片”或缩放控件主动查看完整时间轴。
+    this._cancelZoomAnim();
     this.subStart = 0;
     this.subEnd = 0;
     this._hideMenu();
+  }
+
+  _cancelZoomAnim() {
+    if (this._zoomAnim) { cancelAnimationFrame(this._zoomAnim); this._zoomAnim = 0; }
   }
 
   /** 字幕内容范围(第一块开始 ~ 最后一块结束): 只在视频时长未知/比字幕短时兜底 */
@@ -784,6 +814,7 @@ export class Timeline {
 
   /** 默认视图: 跨度 = min(30s, 视频时长), 起点固定在 0(视频开头)。 */
   _applyDefaultView() {
+    this._cancelZoomAnim();
     const r = this._contentRange();
     const w = this._cssW();
     if (!r || w <= 0) return;
@@ -795,6 +826,7 @@ export class Timeline {
 
   /** 适配: 视图正好铺满整段视频(即缩放到最远) */
   fit() {
+    this._cancelZoomAnim();
     const r = this._contentRange();
     const w = this._cssW();
     if (!r || w <= 0) return;
@@ -960,6 +992,7 @@ export class Timeline {
   }
   /** 平移: 正数 = 往时间更晚的方向看 */
   _panBy(px) {
+    this._cancelZoomAnim();
     this._dirty = true;
     this._followHoldUntil = performance.now() + 1500;
     this.viewStart += px / this.pxPerSec;
@@ -1239,8 +1272,12 @@ export class Timeline {
       if (d.type === 'word') {
         d.lastT = this.x2t(x) + (d.timeOffset || 0);
         if (this.onWordRetime) this.onWordRetime(d.cue.ref, d.idx, d.lastT, false, d.edge, d.hiLimit, d.loLimit);
-        if (d.edge === 'end') d.cue.end = this.x2t(x);                     // 仅整块边缘同步块宽度；word-end 保持句尾
-        else if (d.edge === 'start' && d.idx === 0) d.cue.start = this.x2t(x);
+        // 与 moveAssWordBoundary 夹紧后的实际句起止保持同步，避免块渲染越界或倒挂
+        if (d.edge === 'end') {
+          d.cue.end = d.cue.row && Number.isFinite(d.cue.row.end) ? d.cue.row.end : Math.max(d.cue.start + 0.02, this._clampT(this.x2t(x)));
+        } else if (d.edge === 'start' && d.idx === 0) {
+          d.cue.start = d.cue.row && Number.isFinite(d.cue.row.start) ? d.cue.row.start : Math.min(d.cue.end - 0.02, this._clampT(this.x2t(x)));
+        }
         return;
       }
       if (d.type === 'range') {
@@ -1323,8 +1360,8 @@ export class Timeline {
         return;
       }
       if (d.type === 'create' && d.moved) {
-        const a = Math.min(d.t0, d.t1), b = Math.max(d.t0, d.t1);
-        if (b - a >= 0.05 && this.onCreate) { this.onCreate(Math.max(0, a), b); return; }
+        const a = this._clampT(Math.min(d.t0, d.t1)), b = this._clampT(Math.max(d.t0, d.t1));
+        if (b - a >= 0.05 && this.onCreate) { this.onCreate(a, b); return; }
       }
       if (this.onSeek) this.onSeek(t);
     };
@@ -2185,11 +2222,13 @@ export class Timeline {
 
   /** 命中某个英文词的起点/终点标记。 */
   _hitWordHandle(x, y) {
-    for (const lane of this.lanes) {
-      const li = this.lanes.indexOf(lane);
+    const spanStart = this.viewStart - 1, spanEnd = this.viewStart + this._cssW() / this.pxPerSec + 1;
+    for (let li = this.lanes.length - 1; li >= 0; li--) {
+      const lane = this.lanes[li];
       const yy = this._laneTop(li), lh = this._laneH(li);
       const t = this.x2t(x);
-      for (const c of lane.cues) {
+      for (let i = lane.cues.length - 1; i >= 0; i--) {
+        const c = lane.cues[i];
         if (!c.words || !c.words.length) continue;
         if (t < c.start - 1 || t > c.end + 1) continue;
         const band = bandOf(c, yy, lh);
@@ -2198,10 +2237,10 @@ export class Timeline {
         // 否则容差会溢出到块外, 抢走**下一条轨**同一时刻的点击。
         if (y < g.top - 4 || y > g.bottom + 4) continue;
         if (y < band.y || y > band.y + band.h) continue;
-        const wpx = this.t2x(Math.min(c.end, this.viewStart + this._cssW() / this.pxPerSec)) - this.t2x(Math.max(c.start, this.viewStart));
+        const x1 = this.t2x(Math.max(c.start, spanStart));
+        const x2 = this.t2x(Math.min(c.end, spanEnd));
+        const wpx = x2 - x1;
         if (wpx / c.words.length <= 8) continue;
-        const x1 = this.t2x(Math.max(c.start, this.viewStart));
-        const x2 = this.t2x(Math.min(c.end, this.viewStart + this._cssW() / this.pxPerSec));
         for (const h of this._wordHandles(c, g, x1, x2)) {
           if (x >= h.x - 2 && x <= h.x + h.w + 2 && y >= h.y && y <= h.y + h.h) {
             return { lane, cue: c, idx: h.idx, edge: h.edge };
@@ -2379,9 +2418,12 @@ export class Timeline {
 
   /** 入场块层：只含所有可见块（透明背景）的离屏位图，逐帧按块裁剪合成。 */
   _ensureEnterSprites(W, H) {
+    const bf = this.blockFonts || {};
     const key = [W, H, window.devicePixelRatio || 1,
       this.viewStart.toFixed(3), this.pxPerSec.toFixed(4), this.duration || 0,
-      this._lanesRev || 0, this.accent || '', this.uwp ? 1 : 0].join('|');
+      this._lanesRev || 0, this.accent || '', this.uwp ? 1 : 0,
+      this.selected ? (this.selected.id || this.selected.start || 1) : 0,
+      bf.zh || '', bf.en || ''].join('|');
     if (this._enterSprites && this._enterSpriteKey === key) return this._enterSprites;
     try {
       const dpr = window.devicePixelRatio || 1;
@@ -2478,9 +2520,14 @@ export class Timeline {
       const yy = this._laneTop(li), lh = this._laneH(li);
       const cues = lane.cues;
       let lo = 0, hi = cues.length;
-      while (lo < hi) { const mid = (lo + hi) >> 1; if (cues[mid].end >= spanStart) hi = mid; else lo = mid + 1; }
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const me = cues[mid]._maxEnd != null ? cues[mid]._maxEnd : cues[mid].end;
+        if (me >= spanStart) hi = mid; else lo = mid + 1;
+      }
       for (let i = lo; i < cues.length && cues[i].start <= spanEnd; i++) {
         const c = cues[i];
+        if (c.end < spanStart) continue;
         const x1 = this.t2x(Math.max(c.start, spanStart));
         const x2 = this.t2x(Math.min(c.end, spanEnd));
         if (!(x2 - x1 >= 1)) continue;
@@ -2538,7 +2585,11 @@ export class Timeline {
       const spanStart = this.viewStart - 1, spanEnd = this.viewStart + W / this.pxPerSec + 1;
       const cues = lane.cues;
       let lo = 0, hi = cues.length;
-      while (lo < hi) { const mid = (lo + hi) >> 1; if (cues[mid].end >= spanStart) hi = mid; else lo = mid + 1; }
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const me = cues[mid]._maxEnd != null ? cues[mid]._maxEnd : cues[mid].end;
+        if (me >= spanStart) hi = mid; else lo = mid + 1;
+      }
 
       const minPx = 2;
       let runStart = null, runEnd = null, runBand = null, runColor = null;
@@ -2573,6 +2624,7 @@ export class Timeline {
       ctx.textAlign = 'left';
       for (let i = lo; i < cues.length && cues[i].start <= spanEnd; i++) {
         const c = cues[i];
+        if (c.end < spanStart) continue;
         const x1 = this.t2x(Math.max(c.start, spanStart));
         const x2 = this.t2x(Math.min(c.end, spanEnd));
         const wpx = x2 - x1;

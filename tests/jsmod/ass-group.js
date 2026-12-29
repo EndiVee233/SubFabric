@@ -43,7 +43,7 @@ const CJK = /[\u3400-\u9fff\uf900-\ufaff]/;
  * 所以规则是：找到高亮标签，**跳过它所在的整个 `{…}` 块**，紧跟其后的、由非 `{` `\` 组成的
  * 那一段就是这个词。
  */
-const WORD_AT_RE = /\{\\1?c&H[0-9a-f]{6}&[^}]*\}([^{}\\]+)\{\\1?c\s*(?:\\[^}]*)?\}/i;
+const WORD_AT_RE = /\{\\1?c&H[0-9a-f]{6}&[^}]*\}((?:\\.|[^{}\\])+)\{\\1?c\s*(?:\\[^}]*)?\}/i;
 const HAS_WORDTAG = (s) => WORD_AT_RE.test(String(s || ''));
 function highlightedWord(text) {
   const m = WORD_AT_RE.exec(String(text || ''));
@@ -129,40 +129,51 @@ function groupAssRows(rows) {
   const sentRows = list.filter(r => !wordStyles.has(r.style));
 
   // ② 把逐词行按"句"聚合
-  //    · 逐词（带高亮标签）：把时间首尾相接、且整句文本相同的一串合成一句
+  //    · 逐词（带高亮标签）：把同样式、时间首尾相接、且整句文本相同的一串合成一句（支持多人重叠并行开口）
   //    · 非逐词但**起止时间完全相同**的多条 = "一屏多行"（换行排版），要合并成一行
   const sortedW = wordRows.slice().sort((a, b) => a.start - b.start || a.end - b.end);
   const sentences = [];
-  let cur = null;
-  let curIsKaraoke = false;
+  const active = [];
   for (const r of sortedW) {
     const t = plain(r.text);
     const tag = HAS_WORDTAG(r.text);
-    if (cur) {
+    // 淘汰已过期的活动句，只保留可能相接/重叠的候选
+    for (let i = active.length - 1; i >= 0; i--) {
+      if (active[i].end < r.start - 1e-3 && Math.abs(active[i].start - r.start) >= 1e-3) active.splice(i, 1);
+    }
+    let matched = null;
+    for (let i = active.length - 1; i >= 0; i--) {
+      const cand = active[i];
+      if (cand.style !== r.style) continue;
       /* 一句英文可能被 buildWordSpecsColor 拆成「词行 + 空档整句行」交替的序列：
        *  词行(带 \c 标签) → 空档整句行(无标签，补词间空隙) → 词行 …
-       * 旧实现只把"带标签且紧接"的词行算作同一句，空档行会把一句切成几十段：
-       * 每段单独导入 → 中英配不上、时间轴上下两半各一块（用户截图里的整排 ⚠）。
-       * 判据仍只看「明文相同 + 时间首尾相接」，其中至少一侧是词行（带标签），
+       * 判据仍只看「同样式 + 明文相同 + 时间首尾相接」，其中至少一侧是词行（带标签），
        * 所以连续两行无标签的独立整句不会被误粘。 */
-      const contiguous = Math.abs(r.start - cur.end) < 1e-3 && t === cur.text;
-      const cont = contiguous && (curIsKaraoke || tag);
-      const sameLine = !tag && !curIsKaraoke
-        && Math.abs(r.start - cur.start) < 1e-3 && Math.abs(r.end - cur.end) < 1e-3;
-      if (cont) {
-        cur.end = Math.max(cur.end, r.end);
-        cur.n++;
-        cur.rows.push(r);
-        curIsKaraoke = curIsKaraoke || tag;
-        continue;
+      const contiguous = Math.abs(r.start - cand.end) < 1e-3 && t === cand.text;
+      if (contiguous && (cand.isKaraoke || tag)) {
+        cand.end = Math.max(cand.end, r.end);
+        cand.n++;
+        cand.rows.push(r);
+        cand.isKaraoke = cand.isKaraoke || tag;
+        matched = cand;
+        break;
       }
-      if (sameLine) { cur.text = cur.text + ' ' + t; cur.n++; cur.rows.push(r); continue; }
-      sentences.push(cur);
+      const sameLine = !tag && !cand.isKaraoke
+        && Math.abs(r.start - cand.start) < 1e-3 && Math.abs(r.end - cand.end) < 1e-3;
+      if (sameLine) {
+        cand.text = cand.text + ' ' + t;
+        cand.n++;
+        cand.rows.push(r);
+        matched = cand;
+        break;
+      }
     }
-    cur = { start: r.start, end: r.end, text: t, n: 1, rows: [r] };
-    curIsKaraoke = tag;
+    if (!matched) {
+      const created = { start: r.start, end: r.end, style: r.style, text: t, n: 1, rows: [r], isKaraoke: tag };
+      sentences.push(created);
+      active.push(created);
+    }
   }
-  if (cur) sentences.push(cur);
 
   // ②b 每句收集**真实的词级时间**：逐词行自己的 start/end 就是那个词的时间。
   //     用真实时间，别在导入时用 recalcWords 自动铺开 —— 那样词序看着对、节奏是假的。
@@ -184,7 +195,9 @@ function groupAssRows(rows) {
     .concat(sentences.filter(s => !(s.words || []).length));
   for (const s of ordered) {
     const covering = sentRows.filter(r => !usedSent.has(r)
-      && Number(r.start) <= s.start + 1e-3 && Number(r.end) >= s.end - 1e-3);
+      && Number(r.start) <= s.start + 1e-3 && Number(r.end) >= s.end - 1e-3)
+      .sort((a, b) => (Number(a.end) - Number(a.start)) - (Number(b.end) - Number(b.start))
+        || Math.abs(Number(a.start) - s.start) - Math.abs(Number(b.start) - s.start));
     /* 优先带中文的覆盖行；像 `[Parrot] Saps！` 这种中文轨里只有名字/感叹号、
      * 没有一个汉字的行，也不能丢——退回第一条覆盖行（sentRows 不会是逐词样式）。
      * 但如果覆盖行的明文与这句完全相同（例如同文本的英文整句副本），不要配对，

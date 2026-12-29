@@ -341,12 +341,17 @@ const HL_SPAN_ALL = new RegExp(HL_SPAN_SRC, 'g');
 /** 行首覆盖标签块（{\...}{\...}…），用于「整行特效」时把标签插在它后面 */
 const LEADING_TAGS_RE = /^(?:\s*\{[^}]*\})+/;
 
-/** 中文字幕行行首的第一个 \c / \1c 就是角色色（Spoke 红、Wemmbu 紫…）。 */
+/** 中文字幕行行首最末一层有效 \c / \1c 就是角色色（Spoke 红、Wemmbu 紫…），跳过 \t(...) 动画参数。 */
 function leadingRoleColor(text) {
   const lead = LEADING_TAGS_RE.exec(text);
   if (!lead) return null;
-  const m = /\\1?c&H([0-9A-Fa-f]{6})&/.exec(lead[0]);
-  return m ? assBgrToHex(m[1]) : null;
+  let last = null;
+  for (const block of lead[0].matchAll(/\{[^}]*\}/g)) {
+    for (const token of block[0].matchAll(/\([^)]*\)|\\1?c&H([0-9A-Fa-f]{1,8})&?(?=\\|\s|\})/gi)) {
+      if (token[0].startsWith('\\') && token[1]) last = token[1];
+    }
+  }
+  return last ? assBgrToHex(last.padStart(6, '0').slice(-6)) : null;
 }
 
 /** 中文字幕行行首覆盖标签之后的 [角色名]；这是身份，不是 Name 栏（Name 是说话人/演员）。 */
@@ -412,7 +417,7 @@ function collectRoleInfo(assText, targets) {
     kColor(start, end, name, pairedColor) {
       const matches = byCue.get(start + '/' + end);
       if (matches) {
-        const key = String(name || '').trim().toLowerCase();
+        const key = String(name || '').trim().replace(/^\[|\]$/g, '').trim().toLowerCase();
         return (key && matches.find(s => s.role.toLowerCase() === key)?.color) || pairedColor || matches[0].color;
       }
       return pairedColor || this.colorFor(start, '');
@@ -1070,7 +1075,7 @@ export function stripEffectTags(assText) {
   if (typeof assText !== 'string' || !assText) return assText;
   const restored = restoreKGroups(assText);
   if (restored == null) return assText;
-  assText = restored.replace(/\{sfPos1\}\{\\pos\(\d+,-?\d+\)\\q2(?:\\fscx\d+)?\}/g, '')
+  assText = restored.replace(/\{sfPos1\}\{\\pos\(\d+(?:\.\d+)?,-?\d+(?:\.\d+)?\)\\q2(?:\\fscx\d+)?\}/g, '')
     .replace(/\{sfWrap1\}\\N/g, '')
     .replace(/\{sfSize1\}\{\\fs\d+\}/g, '')
     .replace(/\{sfGlow1\}\{[^{}]*\}/g, '');

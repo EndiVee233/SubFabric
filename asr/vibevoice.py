@@ -23,6 +23,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from types import MethodType
 import wave
@@ -38,8 +39,11 @@ except Exception:
 
 
 def emit(payload: dict[str, Any]) -> None:
-    sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stderr.flush()
+    try:
+        sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 
 def log(message: str) -> None:
@@ -110,7 +114,10 @@ def probe_runtime() -> dict[str, Any]:
 
 def read_duration(audio: str) -> float:
     with wave.open(audio, "rb") as fh:
-        return float(fh.getnframes()) / float(fh.getframerate() or 1)
+        rate = fh.getframerate()
+        if rate <= 0:
+            raise RuntimeError("音频采样率无效（framerate <= 0）")
+        return float(fh.getnframes()) / float(rate)
 
 
 def parse_time(value: Any) -> float | None:
@@ -448,6 +455,8 @@ def run(args: argparse.Namespace) -> int:
     }
     if args.acoustic_tokenizer_chunk_size <= 0:
         raise RuntimeError("音频编码分块必须大于零")
+    if not (1 <= int(args.max_new_tokens) <= 65536):
+        raise RuntimeError("max_new_tokens 超出有效范围（1–65536）")
     inputs = encode_audio_inputs(model, inputs, torch, int(args.acoustic_tokenizer_chunk_size))
     progress(35, "VibeVoice 4bit CUDA 识别中…")
     class TokenProgress:
@@ -482,8 +491,8 @@ def run(args: argparse.Namespace) -> int:
             raise RuntimeError("VibeVoice 生成结果没有可解码的新增 token")
         generated = generated[:, prompt_len:]
         eos = model.generation_config.eos_token_id
-        eos = eos if isinstance(eos, list) else [eos]
-        if generated.shape[-1] >= args.max_new_tokens and int(generated[0, -1]) not in eos:
+        eos_set = set(eos) if isinstance(eos, (list, tuple, set)) else ({eos} if eos is not None else set())
+        if generated.shape[-1] >= args.max_new_tokens and int(generated[0, -1]) not in eos_set:
             raise RuntimeError("VibeVoice 达到输出长度上限，请缩短识别音频；未保存截断稿件")
     progress(88, "解析 VibeVoice 时间戳…")
     raw = decode_transcription(processor, generated)
@@ -493,8 +502,15 @@ def run(args: argparse.Namespace) -> int:
     payload = {"duration": round(duration, 3), "language": "auto", "segments": segments}
     out = Path(args.out)
     tmp = Path(str(out) + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, out)
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        os.replace(tmp, out)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     progress(100, "VibeVoice 识别完成：%d 行" % len(segments))
     return 0
 
@@ -513,6 +529,22 @@ def main() -> int:
     )
     parser.add_argument("--max-new-tokens", type=int, default=8192)
     args = parser.parse_args()
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        from common import watch_parent
+        watch_parent()
+    except Exception:
+        pass
+
+    def _abort_timeout():
+        emit({"type": "error", "msg": "VibeVoice 运行超过两小时，已停止"})
+        os._exit(1)
+
+    deadline = threading.Timer(7200, _abort_timeout)
+    deadline.daemon = True
+    deadline.start()
     try:
         if args.probe:
             info = probe_runtime()
@@ -527,6 +559,8 @@ def main() -> int:
             message = "CUDA 显存不足，请关闭占用显存的程序或缩短音频；不会回退 CPU。" + message[:180]
         emit({"type": "error", "msg": message})
         return 1
+    finally:
+        deadline.cancel()
 
 
 if __name__ == "__main__":

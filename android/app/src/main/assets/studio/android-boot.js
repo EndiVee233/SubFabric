@@ -37,7 +37,7 @@
     if(type==='media-selection'){nativeMedia=data.files;bindMedia();}
     if(type==='media-picker-cancel'){nativeMedia=changedMedia=null;document.dispatchEvent(new Event('android-media-picker-cancel'));}
   };
-  const rpc=(action,payload={})=>new Promise((resolve,reject)=>{const id='studio-'+(++sequence);waiting.set(id,{resolve,reject});window.SubFabric.call(id,action,JSON.stringify(payload));});
+  const rpc=(action,payload={})=>new Promise((resolve,reject)=>{const body=JSON.stringify(payload);const id='studio-'+(++sequence);waiting.set(id,{resolve,reject});try{window.SubFabric.call(id,action,body);}catch(err){waiting.delete(id);reject(err);}});
   window.androidRpc=rpc;
   const previewFiles=new WeakMap(),createObjectURL=URL.createObjectURL.bind(URL);
   URL.createObjectURL=value=>previewFiles.has(value)?previewFiles.get(value):createObjectURL(value);
@@ -54,7 +54,7 @@
       transfer.items.add(file);
     }
     input.files=transfer.files;
-    [...input.files].forEach((file,index)=>{const descriptor=files[index];if(descriptor.token){mediaTokens.set(file,descriptor.token);previewFiles.set(file,'https://subfabric.local/media/'+descriptor.mediaId);}});
+    [...input.files].forEach((file,index)=>{const descriptor=files[index];if(descriptor.token){mediaTokens.set(file,descriptor.token);previewFiles.set(file,'https://subfabric.local/media/'+descriptor.mediaId);if(Number.isFinite(descriptor.size))Object.defineProperty(file,'size',{value:descriptor.size});}});
     input.dispatchEvent(new Event('change',{bubbles:true}));
   };
   const originalFetch=window.fetch.bind(window);
@@ -68,15 +68,21 @@
   const load=id=>rpc('studioLoad',{id});
   const update=(id,patch,revision)=>rpc('studioUpdate',{id,patch,...(revision!=null?{revision}:{})});
   const jsonBody=async body=>body==null?{}:JSON.parse(typeof body==='string'?body:await body.text());
-  const migrate=(async()=>{
-    if(localStorage.getItem('android-studio-migrated-v1'))return;
-    const previous=await rpc('list'),existing=await rpc('studioList');
-    const {serializeSRT}=await import('/editor/js/srt.js');
-    for(const item of previous){if(existing.some(p=>p.originId===item.id))continue;const p=await rpc('load',{id:item.id});if(!p.cues?.length)continue;
-      const text=serializeSRT(p.cues);await rpc('studioCreate',{project:{name:p.title,subtitleName:'subtitle.srt',text,originalText:text,mediaId:p.media?p.id:'',mediaName:p.title,originId:p.id,notes:[],oplog:[],createdAt:p.updated}});
+  let migratePromise=null;
+  function ensureMigrated(){
+    if(localStorage.getItem('android-studio-migrated-v1'))return Promise.resolve();
+    if(!migratePromise){
+      migratePromise=(async()=>{
+        const previous=await rpc('list'),existing=await rpc('studioList');
+        const {serializeSRT}=await import('/editor/js/srt.js');
+        for(const item of previous){if(existing.some(p=>p.originId===item.id))continue;const p=await rpc('load',{id:item.id});if(!p.cues?.length)continue;
+          const text=serializeSRT(p.cues);await rpc('studioCreate',{project:{name:p.title,subtitleName:'subtitle.srt',text,originalText:text,mediaId:p.media?p.id:'',mediaName:p.title,originId:p.id,notes:[],oplog:[],createdAt:p.updated}});
+        }
+        localStorage.setItem('android-studio-migrated-v1','1');
+      })().catch(err=>{migratePromise=null;throw err;});
     }
-    localStorage.setItem('android-studio-migrated-v1','1');
-  })();
+    return migratePromise;
+  }
   async function api(url,options) {
     const path=url.pathname,method=(options.method||'GET').toUpperCase();
     requests.push({path,method});if(requests.length>300)requests.shift();
@@ -111,7 +117,7 @@
     if(path==='/api/youtube/updates')return response({channels:[],items:[],stale:false});
     if(path==='/api/logs/client'||path==='/api/diag'){if(path==='/api/logs/client'&&options.body)errors.push(String(options.body).slice(0,4000));return response({ok:true});}
     if(path==='/api/projects'){
-      if(method==='GET'){await migrate;const asr=await import('/studio/android-asr.js');return response({projects:(await Promise.all((await rpc('studioList')).filter(p=>!p.archived).map(p=>p.draft?.status==='running'?asr.refresh(p):p))).map(documentMeta)});}
+      if(method==='GET'){await ensureMigrated();const asr=await import('/studio/android-asr.js');return response({projects:(await Promise.all((await rpc('studioList')).filter(p=>!p.archived).map(p=>p.draft?.status==='running'?asr.refresh(p):p))).map(documentMeta)});}
       if(method==='POST'){
         const data=await jsonBody(options.body);
         let media=data.video||{},source=data.source;
@@ -173,7 +179,7 @@
         const byAction={};for(const entry of entries)byAction[entry.action]=(byAction[entry.action]||0)+1;
         return response({ok:true,entries,items:entries,total:entries.length,stats:{total:entries.length,byAction},snapshotTotal:entries.length,nextOffset:entries.length,hasMore:false});
       }
-      if(['realign','realign-full','realign-full-cancel','realign-full-apply','realign-skip'].includes(action)){const align=await import('/studio/android-realign.js');return response(await align.route(id,action,method,await jsonBody(options.body)));}
+      if(['realign','realign-full','realign-full-cancel','realign-full-apply','realign-skip'].includes(action)){const align=await import('/studio/android-realign.js');return response(await align.route(id,action,method,await jsonBody(options.body),options.signal));}
     }
     return response({error:'此功能尚未完成安卓移植，当前先提供完整 ASS 编辑工作流'},501);
   }
@@ -181,7 +187,7 @@
     const url=new URL(typeof input==='string'?input:input.url,location.href);
     if(url.origin!==location.origin||!url.pathname.startsWith('/api/'))return originalFetch(input,options);
     if(url.pathname==='/api/media'||/\/(audio|peaks|thumbnail)$/.test(url.pathname)||url.pathname==='/api/font-file')return originalFetch(input,options);
-    try{return await api(url,options);}catch(error){return response({error:error.message},error.message.startsWith('CONFLICT:')?409:500);}
+    try{return await api(url,options);}catch(error){const msg=String(error?.message||error);return response({error:msg},msg.startsWith('CONFLICT:')?409:500);}
   };
   navigator.sendBeacon=(url,body)=>{window.fetch(url,{method:'POST',body}).catch(()=>{});return true;};
   // Android has no local Node lifecycle/log event stream. Preserve the event interface without network retries.

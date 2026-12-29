@@ -7,7 +7,7 @@ import { parseTime, fmtTimeSrt, escapeHtml } from './util.js';
  */
 export function parseSRT(text) {
   text = text.replace(/^﻿/, '').replace(/\r\n?/g, '\n');
-  const blocks = text.split(/\n{2,}/);
+  const blocks = text.split(/\n(?:[ \t]*\n)+/);
   const cues = [];
   const reTime = /(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})/;
   for (const raw of blocks) {
@@ -40,7 +40,8 @@ export function serializeSRT(cues) {
   cues.forEach((c, i) => {
     out.push(String(i + 1));
     out.push(`${fmtTimeSrt(c.start)} --> ${fmtTimeSrt(c.end)}`);
-    out.push(...c.lines);
+    const lines = (c.lines || []).filter(l => String(l).trim() !== '');
+    out.push(...(lines.length ? lines : ['']));
     out.push('');
   });
   return '﻿' + out.join('\r\n');
@@ -64,10 +65,13 @@ export function srtLineToHtml(line) {
        .replace(tag('b'), '<b>$1</b>')
        .replace(tag('u'), '<u>$1</u>')
        .replace(tag('s'), '<s>$1</s>');
-  s = s.replace(/&lt;font\s+color\s*=\s*"?([^"&>]+?)"?\s*&gt;(.*?)&lt;\/font&gt;/gis,
-    (_, color, inner) => `<span style="color:${color.replace(/[^#0-9a-zA-Z(),.\s%]/g, '')}">${inner}</span>`);
-  // 未闭合的斜体等容错
-  s = s.replace(/&lt;\/?(i|b|u|s)&gt;/gi, (_, t) => `<${t.toLowerCase()}>`);
+  s = s.replace(/&lt;font\s+color\s*=\s*(?:&quot;|&#39;)?([^&<>]+?)(?:&quot;|&#39;)?\s*&gt;(.*?)&lt;\/font&gt;/gis,
+    (_, color, inner) => {
+      const safe = color.replace(/[^#0-9a-zA-Z(),.\s%]/g, '').trim();
+      return safe ? `<span style="color:${safe}">${inner}</span>` : inner;
+    });
+  // 未闭合的斜体等容错：保留闭合斜杠，避免孤立 </i> 变成新的开标签
+  s = s.replace(/&lt;(\/?)(i|b|u|s)&gt;/gi, (_, slash, t) => slash ? '' : `<${t.toLowerCase()}>`);
   return s;
 }
 
@@ -80,5 +84,8 @@ export function srtPlainText(lines) {
 export function editSrtCue(cue, start, end, text) {
   cue.start = start;
   cue.end = end;
-  if (text !== undefined) cue.lines = text.replace(/\r\n?/g, '\n').split('\n');
+  if (text !== undefined) {
+    const lines = text.replace(/\r\n?/g, '\n').split('\n').filter(l => l.trim() !== '');
+    cue.lines = lines.length ? lines : [''];
+  }
 }

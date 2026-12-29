@@ -3,6 +3,11 @@ async function fontIds(){
   const doc=window.__dbg?.state.assDoc,ids=[],fallbackFonts=[];
   if(!doc)return {fontIds:ids,fallbackFonts};
   const names=new Set([...doc.styles.values()].map(style=>style.values[style.format.indexOf('fontname')]).filter(Boolean));
+  for(const ev of doc.events||[]){
+    for(const m of String(ev.text||'').matchAll(/\{[^}]*\\fn([^\\}]+)/g)){
+      const fn=m[1].trim();if(fn)names.add(fn);
+    }
+  }
   for(const name of names){
     if(name.toLowerCase()==='noto sans cjk sc')continue;
     const blob=await window.__dbg.assPlayer._fontBlob(name);

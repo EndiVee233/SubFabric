@@ -29,14 +29,21 @@ async function poll(p){
  const native=await rpc('asrStatus',{id:task.taskId});
  return {...identity(p),...task,status:native.status==='cancelled'?'canceled':native.status==='interrupted'?'error':native.status,pct:native.pct||0,msg:native.stage,error:native.error,total:task.total,usable:native.status==='done'?native.result.cues.length:0,items:results(native)};
 }
-export async function route(id,action,method,input){
+export async function route(id,action,method,input,signal){
  const p=await rpc('studioLoad',{id});
  if(action==='realign-skip'){if(!Array.isArray(input.skip)||input.skip.length>100000||input.skip.some(s=>!/^\d+\.\d{3}$/.test(s)))throw Error('忽略字幕范围无效');await rpc('studioUpdate',{id,patch:{realignSkip:input.skip}});return {ok:true};}
  if(action==='realign-full-cancel'){if(p.androidRealign?.taskId)await rpc('asrCancel',{id:p.androidRealign.taskId});return {ok:true};}
  if(action==='realign'){
   if(!Array.isArray(input.blocks)||!input.blocks.length)throw Error('没有对齐字幕');
   const blocks=input.blocks.map((b,index)=>({...b,index,...identity(p),tokens:splitEnglishWords(b.text)})),job=await start(p,blocks);
-  for(;;){await wait(500);const current=await rpc('asrStatus',{id:job.id});if(current.status==='running')continue;if(current.status!=='done')throw Error(current.error||'对齐已停止，原字幕保留');const blocks=results(current);return {blocks,total:blocks.length,usable:blocks.length};}
+  const deadline=Date.now()+30*60*1000;
+  for(;;){
+   if(signal?.aborted){await rpc('asrCancel',{id:job.id}).catch(()=>{});throw Error('对齐已取消，原字幕保留');}
+   if(Date.now()>deadline){await rpc('asrCancel',{id:job.id}).catch(()=>{});throw Error('对齐等待超时，原字幕保留');}
+   await wait(500);
+   if(signal?.aborted){await rpc('asrCancel',{id:job.id}).catch(()=>{});throw Error('对齐已取消，原字幕保留');}
+   const current=await rpc('asrStatus',{id:job.id});if(current.status==='running')continue;if(current.status!=='done')throw Error(current.error||'对齐已停止，原字幕保留');const blocks=results(current);return {blocks,total:blocks.length,usable:blocks.length};
+  }
  }
  if(action==='realign-full'){
   if(method!=='POST')return {job:await poll(p)};

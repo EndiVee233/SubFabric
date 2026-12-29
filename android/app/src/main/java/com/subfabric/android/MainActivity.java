@@ -30,6 +30,7 @@ public final class MainActivity extends Activity {
     private final ExecutorService llmWorker = Executors.newFixedThreadPool(2);
     private final ExecutorService videoWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService downloadWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService cancelWorker = Executors.newCachedThreadPool();
     private LlmStore llmStore;
     private LlmClient llmClient;
     private AppStorage appStorage;
@@ -101,7 +102,8 @@ public final class MainActivity extends Activity {
                     String asset = path.equals("/") ? "editor/studio.html" : path.substring(1);
                     if (!asset.matches("[a-zA-Z0-9_./-]+") || asset.contains("..")) return empty(403);
                     String mime = asset.endsWith(".js") ? "text/javascript" : asset.endsWith(".css") ? "text/css" : asset.endsWith(".png") ? "image/png" : asset.endsWith(".json") ? "application/json" : asset.endsWith(".wasm")?"application/wasm":asset.endsWith(".otf")?"font/otf":asset.endsWith(".svg")?"image/svg+xml":"text/html";
-                    WebResourceResponse response = new WebResourceResponse(mime, "UTF-8", getAssets().open(asset));
+                    String encoding = (mime.startsWith("text/") || mime.equals("application/json") || mime.equals("image/svg+xml")) ? "UTF-8" : null;
+                    WebResourceResponse response = new WebResourceResponse(mime, encoding, getAssets().open(asset));
                     Map<String,String> headers = new HashMap<>();
                     headers.put("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' blob:; worker-src 'self' blob:; font-src 'self' blob: data:; base-uri 'none'; form-action 'none'; frame-src 'none'");
                     headers.put("X-Content-Type-Options", "nosniff");
@@ -159,13 +161,15 @@ public final class MainActivity extends Activity {
             if (destroyed || id == null || id.length() > 80) return;
             if(json.length()>32*1024*1024){reply(id,false,"内容超过安卓传输上限");return;}
             if (action.equals("cancel")) { cancelled.set(true); reply(id, true, new JSONObject()); return; }
+            if(action.equals("asrCancel")){
+                cancelWorker.execute(()->{try{AsrManager.get(MainActivity.this).cancel(new JSONObject(json).getString("id"));reply(id,true,new JSONObject());}catch(Throwable error){reply(id,false,message(error));}});return;
+            }
             if(action.startsWith("asr")){
                 downloadWorker.execute(()->{try{JSONObject arg=new JSONObject(json);AsrManager manager=AsrManager.get(MainActivity.this);Object result;
                     switch(action){
                         case "asrModelStatus":result=AsrManager.modelStatus(MainActivity.this);break;
                         case "asrStart":if(busy.get()||pickerId!=null||fileChooser!=null)throw new IOException("请先完成当前媒体或模型导入");result=manager.start(arg);break;
                         case "asrStatus":result=manager.status(arg.getString("id"));break;
-                        case "asrCancel":manager.cancel(arg.getString("id"));result=new JSONObject();break;
                         case "asrActive":result=manager.active();if(result==null)result=JSONObject.NULL;break;
                         default:throw new IOException("未知本机识别操作");
                     }reply(id,true,result);
@@ -173,6 +177,9 @@ public final class MainActivity extends Activity {
             }
             if(action.equals("storageScan")||action.equals("storageClean")){
                 worker.execute(()->{try{if(appStorage==null)appStorage=new AppStorage(MainActivity.this,studio);JSONObject arg=new JSONObject(json);String protectedProject=arg.optString("protectedProject");reply(id,true,action.equals("storageScan")?appStorage.scan(protectedProject):appStorage.clean(arg.getJSONArray("ids"),protectedProject));}catch(Throwable e){reply(id,false,message(e));}});return;
+            }
+            if(action.equals("downloadCancel")){
+                cancelWorker.execute(()->{try{DownloadManager.get(MainActivity.this).cancel(new JSONObject(json).getString("id"));reply(id,true,new JSONObject());}catch(Throwable e){reply(id,false,message(e));}});return;
             }
             if(action.startsWith("download")){
                 if(action.equals("downloadStart")&&android.os.Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED)runOnUiThread(()->requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},45));
@@ -183,7 +190,6 @@ public final class MainActivity extends Activity {
                         case "downloadRetry":result=manager.retry(arg.getString("id"));break;
                         case "downloadStatus":result=manager.status(arg.getString("id"));break;
                         case "downloadList":result=manager.list();break;
-                        case "downloadCancel":manager.cancel(arg.getString("id"));result=new JSONObject();break;
                         case "downloadDebugCrash":manager.debugCrash(arg.getString("id"));result=new JSONObject();break;
                         case "downloadDebugDiagnostic":result=manager.diagnostic(arg.getString("id"));break;
                         case "downloadSettings":DownloadSettings config=new DownloadSettings(MainActivity.this);result=arg.has("patch")?config.update(arg.getJSONObject("patch")):config.publicConfig();break;
@@ -279,7 +285,9 @@ public final class MainActivity extends Activity {
                     switch (action) {
                         case "studioExportPack":result=android.util.Base64.encodeToString(StudioPack.export(studio.load(arg.getString("id"))),android.util.Base64.NO_WRAP);break;
                         case "studioPrepare": {
-                            String pid=arg.getString("id");busy.set(true);cancelled.set(false);deadline=System.currentTimeMillis()+30*60*1000;progress("正在生成音频与波形",-1);
+                            String pid=arg.getString("id");
+                            if(!busy.compareAndSet(false,true))throw new IOException("任务进行中，请先等待或停止");
+                            cancelled.set(false);deadline=System.currentTimeMillis()+30*60*1000;progress("正在生成音频与波形",-1);
                             try{AudioTools.prepare(mediaFile(arg.getString("mediaId")),studio.file(pid,".audio.wav"),studio.file(pid,".peaks.bin"),()->cancelled.get()||destroyed||System.currentTimeMillis()>deadline);
                                 JSONObject patch=new JSONObject().put("hasAudio",true).put("hasPeaks",true).put("prepare",new JSONObject().put("status","done"));result=studio.call("studioUpdate",new JSONObject().put("id",pid).put("patch",patch));
                             }finally{busy.set(false);}break;
@@ -353,10 +361,11 @@ public final class MainActivity extends Activity {
         if(request==INPUT_FILES){
             final String id=pickerId;pickerId=null;final boolean video=inputVideo;inputVideo=false;
             if(id==null)return;final Uri[] uris=MediaPicker.result(result,data);if(uris==null||uris.length==0){reply(id,true,JSONObject.NULL);return;}
-            busy.set(true);cancelled.set(false);deadline=System.currentTimeMillis()+15*60*1000;
+            if(!busy.compareAndSet(false,true)){reply(id,false,"任务进行中，请先等待或停止");return;}
+            cancelled.set(false);deadline=System.currentTimeMillis()+15*60*1000;
             worker.execute(()->{try{
                 JSONArray files=new JSONArray();for(Uri uri:uris){
-                    String name="导入的文件";long size=0;try(Cursor cursor=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)){if(cursor!=null&&cursor.moveToFirst()){name=cursor.getString(0);size=cursor.getLong(1);}}
+                    String name="导入的文件";long size=0;try(Cursor cursor=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)){if(cursor!=null&&cursor.moveToFirst()){String n=cursor.getString(0);if(n!=null&&!n.isEmpty())name=n;size=cursor.isNull(1)?0:cursor.getLong(1);}}
                     JSONObject file=new JSONObject().put("name",name).put("size",size).put("type",getContentResolver().getType(uri));
                     if(video){String token=UUID.randomUUID().toString();JSONObject imported=importPickedMedia(uri,name);selectedFiles.put(token,uri);selectedNames.put(token,name);importedFiles.put(token,imported);file.put("token",token).put("mediaId",imported.getString("id")).put("size",mediaFile(imported.getString("id")).length());}
                     else{ByteArrayOutputStream bytes=new ByteArrayOutputStream();try(InputStream input=getContentResolver().openInputStream(uri)){copy(input,bytes,32L*1024*1024,"正在读取文件");}file.put("base64",android.util.Base64.encodeToString(bytes.toByteArray(),android.util.Base64.NO_WRAP));}
@@ -381,7 +390,8 @@ public final class MainActivity extends Activity {
         Uri uri = data.getData();
         String output = exportText; exportText = null;
         String bytes64=exportBase64;exportBase64=null;
-        busy.set(true); cancelled.set(false); deadline=System.currentTimeMillis()+15*60*1000;
+        if(!busy.compareAndSet(false,true)){reply(id,false,"任务进行中，请先等待或停止");return;}
+        cancelled.set(false); deadline=System.currentTimeMillis()+15*60*1000;
         worker.execute(() -> {
             try {
                 Object response;
@@ -391,7 +401,7 @@ public final class MainActivity extends Activity {
                 } else if (request == MEDIA) {
                     String projectId = UUID.randomUUID().toString(); File target=mediaFile(projectId);
                     String name = "导入的媒体";
-                    try(Cursor cursor=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)) { if(cursor!=null && cursor.moveToFirst()) name=cursor.getString(0); }
+                    try(Cursor cursor=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)) { if(cursor!=null && cursor.moveToFirst()) { String n=cursor.getString(0); if(n!=null&&!n.isEmpty()) name=n; } }
                     try(InputStream input=getContentResolver().openInputStream(uri); OutputStream out=new FileOutputStream(target)) {
                         copy(input,out,2L*1024*1024*1024,"正在导入媒体");
                     } catch(Throwable e) { target.delete(); throw e; }
@@ -403,7 +413,7 @@ public final class MainActivity extends Activity {
                     ByteArrayOutputStream out=new ByteArrayOutputStream();
                     try(InputStream input=getContentResolver().openInputStream(uri)) { copy(input,out,8*1024*1024,"正在导入字幕"); }
                     String name="subtitle.ass";
-                    try(Cursor cursor=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(cursor!=null&&cursor.moveToFirst())name=cursor.getString(0);}
+                    try(Cursor cursor=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(cursor!=null&&cursor.moveToFirst()){String n=cursor.getString(0);if(n!=null&&!n.isEmpty())name=n;}}
                     byte[] bytes=out.toByteArray();String text;
                     if(bytes.length>=2&&(bytes[0]&255)==255&&(bytes[1]&255)==254)text=new String(bytes,2,bytes.length-2,java.nio.charset.StandardCharsets.UTF_16LE);
                     else if(bytes.length>=2&&(bytes[0]&255)==254&&(bytes[1]&255)==255)text=new String(bytes,2,bytes.length-2,java.nio.charset.StandardCharsets.UTF_16BE);
@@ -438,5 +448,5 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed(){if(nativeStudio!=null&&nativeStudio.back())return;if(web!=null)web.evaluateJavascript("window.androidBack?window.androidBack():history.back()",null);else super.onBackPressed();}
     @Override protected void onResume(){super.onResume();if(nativeStudio!=null)nativeStudio.visible(true);}
     @Override protected void onPause(){if(nativeStudio!=null)nativeStudio.visible(false);super.onPause();}
-    @Override protected void onDestroy() { destroyed=true;if(nativeStudio!=null)nativeStudio.close();if(fileChooser!=null)completeWebChooser(null); cancelled.set(true); handler.removeCallbacks(watchdog); worker.shutdownNow();llmClient.close();llmWorker.shutdownNow();videoWorker.shutdownNow();downloadWorker.shutdownNow();storeWorker.shutdownNow(); if(web!=null) {web.removeJavascriptInterface("SubFabric"); web.destroy();} super.onDestroy(); }
+    @Override protected void onDestroy() { destroyed=true;if(nativeStudio!=null)nativeStudio.close();if(fileChooser!=null)completeWebChooser(null); cancelled.set(true); handler.removeCallbacks(watchdog); worker.shutdownNow();llmClient.close();llmWorker.shutdownNow();videoWorker.shutdownNow();downloadWorker.shutdownNow();cancelWorker.shutdownNow();storeWorker.shutdownNow(); if(web!=null) {web.removeJavascriptInterface("SubFabric"); web.destroy();} super.onDestroy(); }
 }

@@ -22,13 +22,60 @@
  * ⚠ 这是逆向出来的非公开接口，官方改协议就会失效：所有失败都要带原始 code/message 报出来。
  */
 
+const { isIP } = require('node:net');
+
 const API_BASE = 'https://member.bilibili.com/x/bcut/rubick-interface';
 const MODEL_ID = 7;
 /** 必剪只收这几种音频（视频要先抽音频） */
 const SUPPORTED_EXTS = new Set(['flac', 'aac', 'm4a', 'mp3', 'wav']);
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36';
+const MAX_JSON_BYTES = 16 * 1024 * 1024;
+const MAX_UPLOAD_PARTS = 2048;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function sleep(ms, signal) {
+  if (signal && signal.aborted) return Promise.reject(new Error('已取消'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(new Error('已取消')); };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function assertSafeUploadUrl(rawUrl) {
+  let u;
+  try { u = new URL(String(rawUrl || '')); } catch { throw new Error('必剪返回的分片上传地址无效'); }
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (u.protocol !== 'https:' || u.username || u.password || u.port || !host || isIP(host)
+      || !host.includes('.') || host === 'localhost' || /\.(?:localhost|local|internal|lan|arpa)$/.test(host)) {
+    throw new Error('必剪返回了不安全的分片上传地址');
+  }
+  return u.toString();
+}
+
+async function readLimitedText(res, maxBytes = MAX_JSON_BYTES) {
+  if (!res || !res.body) return '';
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        throw new Error('必剪响应体超过安全上限');
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 /** 单次请求的超时(必剪接口偶发卡住; 整体超时由 deadline 管) */
 function reqSignal(signal, ms) {
@@ -37,7 +84,10 @@ function reqSignal(signal, ms) {
 }
 
 async function readJson(res, label) {
-  const text = await res.text().catch(() => '');
+  const text = await readLimitedText(res).catch((e) => {
+    if (e && /安全上限/.test(e.message)) throw e;
+    return '';
+  });
   if (!res.ok) throw new Error(`必剪${label}失败：HTTP ${res.status} ${text.slice(0, 200)}`);
   let j;
   try { j = JSON.parse(text); } catch {
@@ -65,14 +115,17 @@ async function resourceCreate(name, size, ext, signal) {
 
 /** ②③ 逐片上传 + 提交（返回 download_url） */
 async function uploadParts(buf, d, onProgress, signal) {
-  const per = Number(d.per_size) || buf.length;
+  if (d.upload_urls.length > MAX_UPLOAD_PARTS) throw new Error('必剪返回的分片数量异常');
+  const per = d.per_size == null ? buf.length : Number(d.per_size);
+  if (!Number.isFinite(per) || per <= 0) throw new Error('必剪返回的分片大小无效');
   const etags = [];
   for (let i = 0; i < d.upload_urls.length; i++) {
     if (signal && signal.aborted) throw new Error('已取消');
+    const partUrl = assertSafeUploadUrl(d.upload_urls[i]);
     const start = i * per;
     const chunk = buf.subarray(start, Math.min(start + per, buf.length));
-    const res = await fetch(d.upload_urls[i], {
-      method: 'PUT', signal: reqSignal(signal, 300000),
+    const res = await fetch(partUrl, {
+      method: 'PUT', signal: reqSignal(signal, 300000), redirect: 'error',
       headers: { 'User-Agent': UA, 'Content-Type': 'application/octet-stream' },
       body: chunk,
     });
@@ -202,10 +255,11 @@ async function transcribe(o) {
       return { segments };
     }
     if (state === 3) throw new Error('必剪识别失败：' + (r.remark || '接口未给出原因'));
+    if (state !== 0 && state !== 1) throw new Error(`必剪返回未知任务状态（state=${r.state}）：${r.remark || '接口协议可能已变化'}`);
     const pct = Math.min(85, 60 + Math.round(elapsed / 6));
     onProgress(pct, (state === 0 ? '排队等待识别 …' : '识别中 …') + ` ${elapsed}s` + (r.remark ? `（${r.remark}）` : ''));
     if (elapsed % 15 < 3) log(`识别中（${state === 0 ? '排队' : '进行中'}，已用 ${elapsed} 秒）`);
-    await sleep(elapsed < 30 ? 2000 : 5000);
+    await sleep(elapsed < 30 ? 2000 : 5000, signal);
   }
 }
 

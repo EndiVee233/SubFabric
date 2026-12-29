@@ -46,7 +46,11 @@ function pickInRange(cues, start, end, active) {
     .filter(c => c && Number.isFinite(Number(c.start)) && Number.isFinite(Number(c.end)))
     .sort((a, b) => Number(a.start) - Number(b.start) || Number(a.end) - Number(b.end));
   if (!active) return list.map(c => Object.assign({}, c));
-  return list.filter(c => overlaps(Number(c.start), Number(c.end), start, end)).map(c => Object.assign({}, c));
+  return list.filter(c => {
+    const cs = Number(c.start), ce = Number(c.end);
+    if (cs === ce) return cs >= start && cs <= end;
+    return overlaps(cs, ce, start, end);
+  }).map(c => Object.assign({}, c));
 }
 
 /** 这两个区间有重叠吗（用与 itemsInRange 一致的容差，避免边界抖动误判） */
@@ -76,9 +80,9 @@ function planRegionMerge(cues, existing, start, end) {
   if (!src.length) {
     return { ok: false, error: '这个文件里没解析出字幕行', range: null, items: [], conflicts: [], stretched: 0, outOfOrder: 0, picked: 0 };
   }
-  const s = Number(start) || 0;
+  const s = start == null || start === '' ? 0 : Number(start);
   const e = Number(end);
-  if (!Number.isFinite(e) || e <= s) {
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) {
     return { ok: false, error: '结束时间必须大于开始时间', range: null, items: [], conflicts: [], stretched: 0, outOfOrder: 0, picked: 0 };
   }
   const ex = (Array.isArray(existing) ? existing : [])

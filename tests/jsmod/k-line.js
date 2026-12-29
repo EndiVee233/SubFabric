@@ -22,9 +22,10 @@ const escAss = (s) => String(s == null ? '' : s)
 
 /** 颜色切片和卡拉 OK 共用的厘秒边界。每个词至少留一格，末尾固定在句尾。 */
 function wordBoundaries(words, start, end) {
+  if (!Array.isArray(words) || !words.length) return null;
   const startCs = Math.round(start * 100);
   const endCs = Math.round(end * 100);
-  if (!words.length || !Number.isFinite(endCs - startCs) || endCs - startCs < words.length) return null;
+  if (!Number.isFinite(endCs - startCs) || endCs - startCs < words.length) return null;
   const boundaries = [startCs];
   for (let i = 1; i < words.length; i++) {
     const earliest = boundaries[i - 1] + 1;

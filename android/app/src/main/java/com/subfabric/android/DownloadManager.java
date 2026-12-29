@@ -30,12 +30,12 @@ public final class DownloadManager {
     private ScheduledFuture<?> watchdog;
     private boolean working;
     private long lastProgress;
-    private DownloadManager(Context context){this.context=context;root=new File(context.getFilesDir(),"download-jobs");root.mkdirs();settings=new DownloadSettings(context);boolean isChild=false;for(ActivityManager.RunningAppProcessInfo p:context.getSystemService(ActivityManager.class).getRunningAppProcesses())if(p.pid==Process.myPid())isChild=p.processName.equals(context.getPackageName()+":download");child=isChild;}
+    private DownloadManager(Context context){this.context=context;root=new File(context.getFilesDir(),"download-jobs");root.mkdirs();settings=new DownloadSettings(context);boolean isChild=false;ActivityManager am=context.getSystemService(ActivityManager.class);List<ActivityManager.RunningAppProcessInfo> procs=am!=null?am.getRunningAppProcesses():null;if(procs!=null)for(ActivityManager.RunningAppProcessInfo p:procs)if(p.pid==Process.myPid())isChild=p.processName.equals(context.getPackageName()+":download");child=isChild;}
     File folder(String id) throws IOException {if(!id.matches("[0-9a-f-]{36}"))throw new IOException("下载任务 ID 无效");return new File(root,id);}
     private JSONObject read(String id,String name) throws Exception {return new JSONObject(new String(Files.readAllBytes(new File(folder(id),name).toPath()),StandardCharsets.UTF_8));}
     private void write(String id,String name,JSONObject data) throws Exception {File file=new File(folder(id),name),temp=new File(file.getPath()+".tmp");try(FileOutputStream out=new FileOutputStream(temp)){out.write(data.toString().getBytes(StandardCharsets.UTF_8));out.getFD().sync();}Files.move(temp.toPath(),file.toPath(),StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);}
-    @SuppressWarnings("deprecation") private boolean alive(){for(ActivityManager.RunningServiceInfo s:context.getSystemService(ActivityManager.class).getRunningServices(64))if(s.service.getClassName().equals(DownloadService.class.getName())&&s.pid>0)return true;return false;}
-    @SuppressWarnings("deprecation") private boolean ownerAlive(JSONObject job){for(ActivityManager.RunningServiceInfo s:context.getSystemService(ActivityManager.class).getRunningServices(64))if(s.service.getClassName().equals(DownloadService.class.getName())&&s.pid>0&&(!job.has("pid")||job.optInt("pid")==s.pid))return true;return false;}
+    @SuppressWarnings("deprecation") private boolean alive(){ActivityManager am=context.getSystemService(ActivityManager.class);List<ActivityManager.RunningServiceInfo> list=am!=null?am.getRunningServices(64):null;if(list!=null)for(ActivityManager.RunningServiceInfo s:list)if(s.service.getClassName().equals(DownloadService.class.getName())&&s.pid>0)return true;return false;}
+    @SuppressWarnings("deprecation") private boolean ownerAlive(JSONObject job){ActivityManager am=context.getSystemService(ActivityManager.class);List<ActivityManager.RunningServiceInfo> list=am!=null?am.getRunningServices(64):null;if(list!=null)for(ActivityManager.RunningServiceInfo s:list)if(s.service.getClassName().equals(DownloadService.class.getName())&&s.pid>0&&(!job.has("pid")||job.optInt("pid")==s.pid))return true;return false;}
     private synchronized void persist() throws Exception {current.put("updatedAt",System.currentTimeMillis());write(current.getString("id"),"job.json",current);DownloadService.progress(context,current);}
     static String url(String value) throws Exception {
         String raw=value.trim();if(!raw.contains("://"))raw="https://"+raw;
@@ -65,7 +65,9 @@ public final class DownloadManager {
     }
     synchronized JSONObject retry(String id) throws Exception {
         JSONObject job=status(id);if(!job.optString("kind").equals("download")||!job.optString("status").matches("error|cancelled|interrupted"))throw new IOException("此任务无法重新下载");
-        if(alive())throw new IOException("已有下载或解析任务进行中");
+        String active=context.getSharedPreferences("download",0).getString("active","");
+        if(alive()||(!active.isEmpty()&&!active.equals(id)&&status(active).optString("status").equals("running")))throw new IOException("已有下载或解析任务进行中");
+        File dir=folder(id);File[] stale=dir.listFiles((d,n)->n.equals("complete.mp4")||n.equals("thumbnail.bin")||n.equals("error.enc"));if(stale!=null)for(File f:stale)f.delete();
         JSONObject request=read(id,"request.json");request.put("settings",settings.read()).put("attempt",request.optInt("attempt")+1);
         job.remove("error");job.remove("cancelRequested");job.remove("pid");job.put("status","running").put("stage","正在重新下载").put("pct",0).put("bytes",0).put("startedAt",System.currentTimeMillis());
         write(id,"request.json",request);write(id,"job.json",job);context.getSharedPreferences("download",0).edit().putString("active",id).commit();
@@ -125,11 +127,15 @@ public final class DownloadManager {
             try{FFmpegKitConfig.ffmpegExecute(merge);check();if(merge.getReturnCode()==null||!ReturnCode.isSuccess(merge.getReturnCode()))throw new IOException("媒体合并失败");}finally{limit.cancel(false);session=null;}
         }
         check();if(output.length()==0||output.length()>2L*1024*1024*1024)throw new IOException("下载媒体体积无效");
-        android.media.MediaExtractor extractor=new android.media.MediaExtractor();boolean hasVideo=false,hasAudio=false;try{extractor.setDataSource(output.getPath());for(int i=0;i<extractor.getTrackCount();i++){String type=extractor.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME);hasVideo|=type.startsWith("video/");hasAudio|=type.startsWith("audio/");}}finally{extractor.release();}if(!hasVideo&&!hasAudio)throw new IOException("安卓无法读取下载媒体");
+        android.media.MediaExtractor extractor=new android.media.MediaExtractor();boolean hasVideo=false,hasAudio=false;try{extractor.setDataSource(output.getPath());for(int i=0;i<extractor.getTrackCount();i++){String type=extractor.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME);if(type!=null){hasVideo|=type.startsWith("video/");hasAudio|=type.startsWith("audio/");}}}finally{extractor.release();}if(!hasVideo&&!hasAudio)throw new IOException("安卓无法读取下载媒体");
         String mediaId=UUID.randomUUID().toString();File media=new File(context.getFilesDir(),"media");media.mkdirs();File destination=new File(media,mediaId+".media");Files.move(output.toPath(),destination.toPath(),StandardCopyOption.ATOMIC_MOVE);
+        for(File f:files)if(f.isFile())f.delete();
         JSONObject source=result.getJSONObject("source");String name=source.optString("title","在线素材")+".mp4",mime=hasVideo?"video/mp4":"audio/mp4";
         JSONObject legacy=new JSONObject().put("id",mediaId).put("title",name).put("mime",mime).put("media",true).put("cues",new JSONArray()).put("updated",System.currentTimeMillis());
-        File metadata=new File(context.getFilesDir(),"projects/"+mediaId+".json");Files.write(metadata.toPath(),legacy.toString().getBytes(StandardCharsets.UTF_8));
+        File projDir=new File(context.getFilesDir(),"projects");projDir.mkdirs();
+        File metadata=new File(projDir,mediaId+".json"),metaTmp=new File(projDir,mediaId+".json.tmp");
+        try(FileOutputStream out=new FileOutputStream(metaTmp)){out.write(legacy.toString().getBytes(StandardCharsets.UTF_8));out.getFD().sync();}
+        Files.move(metaTmp.toPath(),metadata.toPath(),StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);
         return new JSONObject().put("mediaId",mediaId).put("mediaName",name).put("source",source).put("bytes",destination.length()).put("hasVideo",hasVideo).put("hasAudio",hasAudio);
     }
     void stopped(String id){try{if(child&&current!=null&&current.optString("id").equals(id)&&running())cancel(id);}catch(Exception ignored){}}

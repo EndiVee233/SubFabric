@@ -29,7 +29,7 @@ export async function attach(result,id){
 }
 function element(tag,text,parent){const node=document.createElement(tag);if(text)node.textContent=text;parent?.append(node);return node;}
 export async function showDownload({flush,open,library=()=>{location.hash='#/home';},status}){
-  const previous=document.querySelector('.android-download-dialog');if(previous){previous.showModal();return;}
+  const previous=document.querySelector('.android-download-dialog');if(previous){if(!previous.open)previous.showModal();return;}
   const dialog=element('dialog');dialog.className='android-download-dialog';
   const header=element('header',null,dialog);element('h2','下载素材',header);
   const close=element('button','关闭',header);close.type='button';close.onclick=()=>dialog.close();
@@ -63,6 +63,8 @@ export async function showDownload({flush,open,library=()=>{location.hash='#/hom
     if(closed||fetching)return;fetching=true;
     try{
       const list=await rpc('downloadList');
+      const liveIds=new Set(list.map(job=>job.id));
+      for(const card of [...jobs.querySelectorAll('[data-job]')])if(!liveIds.has(card.dataset.job))card.remove();
       // Keep keyboard focus and pointer targets stable while polling.
       for(const job of list){
         let card=jobs.querySelector('[data-job="'+job.id+'"]');

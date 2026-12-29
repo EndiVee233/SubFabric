@@ -35,14 +35,21 @@
  * 绝不自动写入热词表 —— 用户勾选后才加。
  */
 
-/** 分词：CJK 逐字成 token，西文按"字母数字连字符撇号"成词，其余当分隔符 */
+const CJK_CHAR = /[\u3400-\u9fff\uf900-\ufaff]/;
+
+/** 分词：CJK 逐字成 token，西文按"字母数字连字符撇号点"成词（剥掉句尾/词首标点点号），其余当分隔符 */
 function tokenize(s) {
   const out = [];
   const src = String(s || '');
   let buf = '';
-  const flush = () => { if (buf) { out.push(buf); buf = ''; } };
+  const flush = () => {
+    if (!buf) return;
+    const cleaned = buf.replace(/^\.+|\.+$/g, '');
+    if (cleaned) out.push(cleaned);
+    buf = '';
+  };
   for (const ch of src) {
-    if (/[\u3400-\u9fff\uf900-\ufaff]/.test(ch)) {
+    if (CJK_CHAR.test(ch)) {
       flush();
       out.push(ch);
     } else if (/[A-Za-z0-9'\-.]/.test(ch)) {
@@ -125,14 +132,27 @@ function mineFromDetail(detail) {
     // 被替换掉的那些（old 有、new 没有）—— 作为"原来听成了什么"的依据
     const droppedAll = a.filter(t => !newAll.has(t.toLowerCase()));
     const seen = new Set();
-    for (const tok of b) {
-      if (oldAll.has(tok.toLowerCase())) continue;        // 旧文本里就有 → 不是新词
-      if (!looksLikeTerm(tok)) continue;
-      const k = tok.toLowerCase();
-      if (seen.has(k)) continue;
+    const pushTerm = (term) => {
+      if (!looksLikeTerm(term)) return;
+      const k = term.toLowerCase();
+      if (seen.has(k)) return;
       seen.add(k);
-      found.push({ term: tok, replaced: droppedAll.slice(0, 4).join(' ') });
+      found.push({ term, replaced: droppedAll.slice(0, 4).join(' ') });
+    };
+    let cjkRun = '';
+    const flushCjk = () => {
+      if (cjkRun) { pushTerm(cjkRun); cjkRun = ''; }
+    };
+    for (const tok of b) {
+      if (oldAll.has(tok.toLowerCase())) { flushCjk(); continue; }        // 旧文本里就有 → 不是新词
+      if (CJK_CHAR.test(tok) && tok.length === 1) {
+        cjkRun += tok;
+        continue;
+      }
+      flushCjk();
+      pushTerm(tok);
     }
+    flushCjk();
   }
   return found;
 }
@@ -165,9 +185,10 @@ function mineHotwords(entries, opts = {}) {
     for (const f of mineFromDetail(e.detail)) {
       const k = f.term.toLowerCase();
       if (exclude.has(k)) continue;
-      if (!byTerm.has(k)) byTerm.set(k, { term: f.term, count: 0, edits: 0, samples: [], lastAt: 0 });
+      if (!byTerm.has(k)) byTerm.set(k, { term: f.term, count: 0, edits: 0, samples: [], lastAt: 0, _targets: new Set() });
       const c = byTerm.get(k);
       c.count++;
+      c._targets.add(e.target || String(editEntries));
       if (c.samples.length < 3) {
         c.samples.push({ target: e.target || '', replaced: f.replaced, at: e.t || 0 });
       }
@@ -175,8 +196,11 @@ function mineHotwords(entries, opts = {}) {
       if (ts > c.lastAt) c.lastAt = ts;
     }
   }
-  // 同一条 edit 里重复出现只算一次 edits
-  for (const c of byTerm.values()) c.edits = new Set(c.samples.map(s => s.target)).size || 1;
+  // 同一条 edit 里重复出现只算一次 edits（基于全部命中目标统计，不受 samples 上限 3 截断）
+  for (const c of byTerm.values()) {
+    c.edits = c._targets.size || 1;
+    delete c._targets;
+  }
 
   const now = opts.now || Date.now();
   const candidates = [...byTerm.values()].map(c => {

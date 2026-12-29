@@ -41,9 +41,10 @@ def load_runtime():
     # CTranslate2 on Windows also needs the CUDA/cuDNN DLLs shipped with this torch wheel.
     if os.name == "nt":
         lib = Path(torch.__file__).parent / "lib"
-        os.environ["PATH"] = str(lib) + os.pathsep + os.environ.get("PATH", "")
-        if hasattr(os, "add_dll_directory"):
-            _DLL_HANDLES.append(os.add_dll_directory(str(lib)))
+        if lib.is_dir():
+            os.environ["PATH"] = str(lib) + os.pathsep + os.environ.get("PATH", "")
+            if hasattr(os, "add_dll_directory"):
+                _DLL_HANDLES.append(os.add_dll_directory(str(lib)))
     import whisperx
     from whisperx.asr import load_model
     from whisperx.alignment import load_align_model, align
@@ -88,6 +89,8 @@ def normalized_segments(result, duration):
         start, end = finite(raw.get("start")), finite(raw.get("end"))
         if start is None or end is None:
             raise ValueError("WhisperX 返回了缺少句时间的字幕段")
+        if start >= duration and start <= duration + 0.05 and end >= start:
+            continue
         start, end = max(0.0, start), min(duration, end)
         if end <= start:
             raise ValueError("WhisperX 返回了无效的句时间范围")
@@ -100,7 +103,7 @@ def normalized_segments(result, duration):
             if ws is None or we is None or ws < start - 0.02 or we > end + 0.02 or we <= ws or ws < previous - 0.001:
                 complete = False
                 continue
-            ws, we = max(start, ws), min(end, we)
+            ws, we = max(previous, start, ws), min(end, we)
             if we <= ws:
                 complete = False
                 continue
@@ -141,6 +144,7 @@ def transcribe(args, runtime):
     if rate != 16000:
         raise ValueError("WhisperX 输入必须是项目准备阶段生成的 16kHz WAV")
     audio = np.ascontiguousarray(data.mean(axis=1))
+    del data
     duration = len(audio) / rate
     if not len(audio):
         return {"segments": [], "language": args.language, "engine": "whisperx"}
@@ -155,6 +159,8 @@ def transcribe(args, runtime):
     result = model.transcribe(audio, batch_size=args.batch_size, chunk_size=args.chunk_size,
                               progress_callback=lambda p: emit("progress", "WhisperX 批量识别中…", pct=20 + min(100, max(0, p)) * 0.4))
     language = result.get("language") or language
+    if isinstance(language, str):
+        language = language.strip().lower().replace("_", "-").split("-")[0]
     del model
     gc.collect()
     torch.cuda.empty_cache()
@@ -216,37 +222,50 @@ def main():
     deadline = threading.Timer(7200, abort_timeout)
     deadline.daemon = True
     deadline.start()
-    configure_cache(args.cache_dir)
-    socket.setdefaulttimeout(60)
-    with contextlib.redirect_stdout(sys.stderr):
-        try:
-            runtime = load_runtime()
-        except Exception:
-            # Installation markers are a cache, not evidence that broken dependencies still work.
-            mark_path = Path(args.cache_dir).parent / "ready.json"
+    try:
+        configure_cache(args.cache_dir)
+        socket.setdefaulttimeout(60)
+        with contextlib.redirect_stdout(sys.stderr):
             try:
-                mark = json.loads(mark_path.read_text(encoding="utf-8"))
-                if isinstance(mark, dict) and mark.get("version") == VERSION and Path(mark.get("python", "")).resolve() == Path(sys.executable).resolve():
-                    mark_path.unlink()
-            except (OSError, ValueError, TypeError):
-                pass
-            raise
-        if args.prepare_runtime:
-            validate_nltk()
+                runtime = load_runtime()
+            except Exception:
+                # Installation markers are a cache, not evidence that broken dependencies still work.
+                mark_path = Path(args.cache_dir).parent / "ready.json"
+                try:
+                    mark = json.loads(mark_path.read_text(encoding="utf-8"))
+                    if isinstance(mark, dict) and mark.get("version") == VERSION and Path(mark.get("python", "")).resolve() == Path(sys.executable).resolve():
+                        mark_path.unlink()
+                except (OSError, ValueError, TypeError):
+                    pass
+                raise
+            if args.prepare_runtime:
+                validate_nltk()
+            if args.probe or args.prepare_runtime:
+                result = {"version": VERSION, "cuda": True}
+            else:
+                if not all((args.model, args.audio, args.out)):
+                    raise ValueError("缺少 --model / --audio / --out")
+                if not 1 <= args.batch_size <= 32 or not 1 <= args.beam_size <= 10 or not 5 <= args.chunk_size <= 30:
+                    raise ValueError("WhisperX 参数超出有效范围")
+                if (not math.isfinite(args.vad_onset) or not math.isfinite(args.vad_offset)
+                        or not (0.0 <= args.vad_offset <= args.vad_onset <= 1.0)):
+                    raise ValueError("WhisperX VAD 阈值无效（须满足 0 <= vad_offset <= vad_onset <= 1）")
+                result = transcribe(args, runtime)
+                destination = Path(args.out)
+                temp = destination.with_name(destination.name + ".tmp")
+                try:
+                    temp.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+                    os.replace(temp, destination)
+                except Exception:
+                    try:
+                        temp.unlink()
+                    except OSError:
+                        pass
+                    raise
         if args.probe or args.prepare_runtime:
-            result = {"version": VERSION, "cuda": True}
-        else:
-            if not all((args.model, args.audio, args.out)):
-                raise ValueError("缺少 --model / --audio / --out")
-            if not 1 <= args.batch_size <= 32 or not 1 <= args.beam_size <= 10 or not 5 <= args.chunk_size <= 30:
-                raise ValueError("WhisperX 参数超出有效范围")
-            result = transcribe(args, runtime)
-            destination = Path(args.out)
-            temp = destination.with_name(destination.name + ".tmp")
-            temp.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), encoding="utf-8")
-            os.replace(temp, destination)
-    if args.probe or args.prepare_runtime:
-        print(json.dumps(result), flush=True)
+            print(json.dumps(result), flush=True)
+    finally:
+        deadline.cancel()
 
 
 if __name__ == "__main__":

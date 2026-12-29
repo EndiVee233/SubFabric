@@ -11,8 +11,10 @@
  * 否则删除/修改字幕后视频区会停留在旧画面 —— 详见下面 patchWorkerSetTrack()。
  */
 'use strict';
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const netProxy = require('../net-proxy.js');
 
 const VENDOR = path.resolve(__dirname, '..', 'vendor');
 const FONTS = path.join(VENDOR, 'fonts');
@@ -26,14 +28,63 @@ const fontUrls = [
 ];
 
 const FILES = [
-  { urls: npmUrls('subtitles-octopus.js'), dest: path.join(VENDOR, 'subtitles-octopus.js'), min: 50000 },
-  { urls: npmUrls('subtitles-octopus-worker.js'), dest: path.join(VENDOR, 'subtitles-octopus-worker.js'), min: 300000 },
-  { urls: npmUrls('subtitles-octopus-worker.wasm'), dest: path.join(VENDOR, 'subtitles-octopus-worker.wasm'), min: 2000000 },
-  { urls: fontUrls, dest: path.join(FONTS, 'NotoSansCJKsc-Regular.otf'), min: 10000000 }
+  {
+    urls: npmUrls('subtitles-octopus.js'),
+    dest: path.join(VENDOR, 'subtitles-octopus.js'),
+    min: 50000,
+    sha256: '34529687bafd19622763e0cc57749c51d64d47dd898ad898f48ce502cb89f25b',
+  },
+  {
+    urls: npmUrls('subtitles-octopus-worker.js'),
+    dest: path.join(VENDOR, 'subtitles-octopus-worker.js'),
+    min: 300000,
+    sha256: 'f95f2186c6ea37701cd2badb65568d3e501404deaab7e8460722435cd37f8d56',
+    patchedSha256: '031d0341813030703cc4c5afd35ad7e0e6090e7a82bbec68f159fcf565cdc51c',
+  },
+  {
+    urls: npmUrls('subtitles-octopus-worker.wasm'),
+    dest: path.join(VENDOR, 'subtitles-octopus-worker.wasm'),
+    min: 2000000,
+    sha256: '62892886b4a75dbc6a92e12fcd794c7ddaf95f395e09d4a75612c572612f42a9',
+  },
+  {
+    urls: fontUrls,
+    dest: path.join(FONTS, 'NotoSansCJKsc-Regular.otf'),
+    min: 10000000,
+    sha256: '2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b',
+  },
 ];
 
+function readConfiguredProxy() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'asr', 'settings.json'), 'utf8'));
+    return String((raw && raw.fetch && raw.fetch.proxy) || '').trim();
+  } catch { return ''; }
+}
+
+function sha256Buf(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function sha256File(p) {
+  try { return sha256Buf(fs.readFileSync(p)); } catch { return ''; }
+}
+
+function atomicWrite(dest, content, encoding) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = `${dest}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    if (encoding) fs.writeFileSync(tmp, content, encoding);
+    else fs.writeFileSync(tmp, content);
+    fs.renameSync(tmp, dest);
+  } catch (e) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
+}
+
 function sizeOf(p) {
-  try { return fs.statSync(p).size; } catch (e) { return -1; }
+  try { return fs.statSync(p).size; } catch { return -1; }
 }
 
 /* ── worker 补丁: setTrack 之后强制重绘 ────────────────────────────────────
@@ -79,34 +130,62 @@ function patchWorkerSetTrack() {
     return false;
   }
   const tail = src.indexOf(SET_TRACK_TAIL, head);
-  if (tail === -1) {
+  if (tail === -1 || tail - head > 4096) {
     console.error('✗ worker 的 setTrack 末尾结构与预期不符，补丁未打');
     return false;
   }
   const out = src.slice(0, tail) + SET_TRACK_PATCHED + src.slice(tail + SET_TRACK_TAIL.length);
-  fs.writeFileSync(dest, out, 'latin1');
+  atomicWrite(dest, out, 'latin1');
   console.log('✓ 已给 worker 打补丁: setTrack 后强制重绘');
   console.log('  (否则删除/修改字幕后视频区可能一直停留在旧画面)');
   return true;
 }
 
+async function fetchBuffer(url) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(new Error('下载超时')), 120000);
+  let streamObj = null;
+  try {
+    streamObj = await netProxy.openHttpStream(url, {
+      explicitProxy: readConfiguredProxy(),
+      headers: { 'User-Agent': 'SubFabric/1.0' },
+      connectTimeoutMs: 25000,
+      signal: ctl.signal,
+      fallbackDirectOnProxyFail: true,
+    });
+    if (streamObj.status < 200 || streamObj.status >= 300) throw new Error(`HTTP ${streamObj.status}`);
+    const chunks = [];
+    for await (const c of streamObj.stream) chunks.push(c);
+    return Buffer.concat(chunks);
+  } finally {
+    clearTimeout(timer);
+    if (streamObj) streamObj.destroy();
+  }
+}
+
 async function download(f) {
   const existing = sizeOf(f.dest);
   if (existing >= f.min) {
-    console.log(`✓ 已存在, 跳过: ${path.relative(process.cwd(), f.dest)} (${(existing / 1048576).toFixed(1)}MB)`);
-    return true;
+    const existingSha = sha256File(f.dest);
+    if (!f.sha256 || existingSha === f.sha256 || (f.patchedSha256 && existingSha === f.patchedSha256)) {
+      console.log(`✓ 已存在且 SHA-256 校验通过, 跳过: ${path.relative(process.cwd(), f.dest)} (${(existing / 1048576).toFixed(1)}MB)`);
+      return true;
+    }
+    console.log(`! 已存在但 SHA-256 不匹配, 重新下载: ${path.relative(process.cwd(), f.dest)}`);
   }
   process.stdout.write(`↓ 下载 ${path.basename(f.dest)} … `);
   let lastErr = '';
   for (const url of f.urls) {
     try {
-      const resp = await fetch(url, { signal: AbortSignal.timeout(60000) });
-      if (!resp.ok) { lastErr = `HTTP ${resp.status}`; continue; }
-      const buf = Buffer.from(await resp.arrayBuffer());
+      const buf = await fetchBuffer(url);
       if (buf.length < f.min) { lastErr = `体积异常: ${buf.length} 字节`; continue; }
-      fs.mkdirSync(path.dirname(f.dest), { recursive: true });
-      fs.writeFileSync(f.dest, buf);
-      console.log(`完成 (${(buf.length / 1048576).toFixed(1)}MB)`);
+      const digest = sha256Buf(buf);
+      if (f.sha256 && digest !== f.sha256) {
+        lastErr = `SHA-256 校验失败（实际 ${digest.slice(0, 12)}…）`;
+        continue;
+      }
+      atomicWrite(f.dest, buf);
+      console.log(`完成 (${(buf.length / 1048576).toFixed(1)}MB, SHA-256 ok)`);
       return true;
     } catch (e) { lastErr = String((e && e.message) || e); }
   }

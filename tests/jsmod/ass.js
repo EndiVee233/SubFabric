@@ -93,8 +93,9 @@ export class AssDoc {
           const nameIdx = this.styleFormat.indexOf('name');
           const name = String(values[nameIdx === -1 ? 0 : nameIdx] || '').trim();
           if (name) {
-            this.styleNames.push(name);
-            this.styles.set(name.toLowerCase(), {
+            const key = name.toLowerCase();
+            if (!this.styles.has(key)) this.styleNames.push(name);
+            this.styles.set(key, {
               name, lineIdx: i, format: this.styleFormat.slice(), values
             });
           }
@@ -115,6 +116,7 @@ export class AssDoc {
       }
     }
     // 按开始时间排序的索引(原文顺序保留在 lineIdx)
+    this._eventsRev = (this._eventsRev || 0) + 1;
     this.sorted = this.events.slice().sort((a, b) => a.start - b.start || a.end - b.end);
   }
 
@@ -177,22 +179,25 @@ export class AssDoc {
 
   setEventTime(ev, start, end) {
     this._assertLiveEvents([ev]);
-    ev.start = Math.max(0, start);
-    ev.end = Math.max(ev.start + 0.01, end);
+    const s = Number.isFinite(Number(start)) ? Math.max(0, Number(start)) : 0;
+    const e = Number.isFinite(Number(end)) ? Math.max(s + 0.01, Number(end)) : s + 0.01;
+    ev.start = s;
+    ev.end = e;
+    ev.bad = null;
     this._rebuildLine(ev);
     this.sorted = this.events.slice().sort((a, b) => a.start - b.start || a.end - b.end);
   }
 
   setEventText(ev, text) {
     this._assertLiveEvents([ev]);
-    ev.text = text;
+    ev.text = String(text == null ? '' : text).replace(/\r\n?|\n/g, '\\N');
     this._rebuildLine(ev);
   }
 
   /** 修改事件的 Name(说话人)栏, 如 '[Spoke]' → '[___]'; 同步 _rawParts 供重建 */
   setEventName(ev, name) {
     this._assertLiveEvents([ev]);
-    ev.name = name != null ? String(name) : '';
+    ev.name = name != null ? String(name).replace(/[\r\n,]/g, '') : '';
     if (ev._rawParts) {
       const i = this.format.indexOf('name');
       if (i !== -1) ev._rawParts[i] = ev.name;
@@ -218,11 +223,16 @@ export class AssDoc {
       }
     });
     const line = 'Dialogue: ' + parts.join(',');
-    this.lines.splice(ev.lineIdx + 1, 0, line);
-    for (const e of this.events) if (e.lineIdx > ev.lineIdx) e.lineIdx++;
-    const newEv = this._parseDialogue(parts.join(','), this.format, ev.lineIdx + 1);
+    const insertIdx = ev.lineIdx + 1;
+    this.lines.splice(insertIdx, 0, line);
+    for (const e of this.events) if (e.lineIdx >= insertIdx) e.lineIdx++;
+    for (const style of this.styles.values()) if (style.lineIdx >= insertIdx) style.lineIdx++;
+    if (this.styleFormatLineIdx != null && this.styleFormatLineIdx >= insertIdx) this.styleFormatLineIdx++;
+    if (this.eventsFormatLineIdx != null && this.eventsFormatLineIdx >= insertIdx) this.eventsFormatLineIdx++;
+    const newEv = this._parseDialogue(parts.join(','), this.format, insertIdx);
     if (!newEv) return null;
     this.events.push(newEv);
+    this._eventsRev = (this._eventsRev || 0) + 1;
     this.sorted = this.events.slice().sort((a, b) => a.start - b.start || a.end - b.end);
     return newEv;
   }
@@ -239,7 +249,10 @@ export class AssDoc {
     this.lines.splice(index, 0, line);
     for (const other of this.events) if (other.lineIdx >= index) other.lineIdx++;
     for (const style of this.styles.values()) if (style.lineIdx >= index) style.lineIdx++;
+    if (this.styleFormatLineIdx != null && this.styleFormatLineIdx >= index) this.styleFormatLineIdx++;
+    if (this.eventsFormatLineIdx != null && this.eventsFormatLineIdx >= index) this.eventsFormatLineIdx++;
     this.events.push(ev);
+    this._eventsRev = (this._eventsRev || 0) + 1;
     this.sorted = this.events.slice().sort((a, b) => a.start - b.start || a.end - b.end);
     return ev;
   }
@@ -249,6 +262,7 @@ export class AssDoc {
     this.lines[ev.lineIdx] = null; // 序列化时剔除
     const i = this.events.indexOf(ev);
     if (i !== -1) this.events.splice(i, 1);
+    this._eventsRev = (this._eventsRev || 0) + 1;
     this.sorted = this.events.slice().sort((a, b) => a.start - b.start || a.end - b.end);
   }
 
@@ -258,21 +272,23 @@ export class AssDoc {
     for (const ev of oldEvents) this.lines[ev.lineIdx] = null;
     const set = new Set(oldEvents);
     this.events = this.events.filter(e => !set.has(e));
+    this._eventsRev = (this._eventsRev || 0) + 1;
     this.sorted = this.events.slice().sort((a, b) => a.start - b.start || a.end - b.end);
   }
 
   /** 按格式构造 Dialogue 行 */
   _buildDialogueLine(spec) {
+    const cleanField = (v) => String(v).replace(/[\r\n,]/g, '');
     const parts = this.format.map(col => {
       switch (col) {
-        case 'layer': return spec.layer != null ? String(spec.layer) : '0';
+        case 'layer': return spec.layer != null ? cleanField(spec.layer) : '0';
         case 'start': return fmtTimeAss(spec.start);
         case 'end': return fmtTimeAss(spec.end);
-        case 'style': return spec.style || 'Default';
-        case 'name': return spec.name != null ? String(spec.name) : '';
-        case 'effect': return spec.effect != null ? String(spec.effect) : '';
-        case 'text': return spec.text;
-        default: return (spec.margins && spec.margins[col] != null) ? String(spec.margins[col]) : '0';
+        case 'style': return cleanField(spec.style || 'Default');
+        case 'name': return spec.name != null ? cleanField(spec.name) : '';
+        case 'effect': return spec.effect != null ? cleanField(spec.effect) : '';
+        case 'text': return String(spec.text == null ? '' : spec.text).replace(/\r\n?|\n/g, '\\N');
+        default: return (spec.margins && spec.margins[col] != null) ? cleanField(spec.margins[col]) : '0';
       }
     });
     return 'Dialogue: ' + parts.join(',');
@@ -298,14 +314,20 @@ export class AssDoc {
     const delta = newLines.length - (contiguous ? idxs.length : 0);
     const oldSet = new Set(oldEvents);
     this.events = this.events.filter(e => !oldSet.has(e));
-    // first 之后的**所有**事件都位移(非连续场景下, 夹在首尾之间的其它事件同样被挤开)
-    for (const e of this.events) if (e.lineIdx >= first) e.lineIdx += delta;
+    // first 之后的**所有**事件及样式行都位移(非连续场景下, 夹在首尾之间的其它事件同样被挤开)
+    if (delta) {
+      for (const e of this.events) if (e.lineIdx >= first) e.lineIdx += delta;
+      for (const style of this.styles.values()) if (style.lineIdx >= first) style.lineIdx += delta;
+      if (this.styleFormatLineIdx != null && this.styleFormatLineIdx >= first) this.styleFormatLineIdx += delta;
+      if (this.eventsFormatLineIdx != null && this.eventsFormatLineIdx >= first) this.eventsFormatLineIdx += delta;
+    }
     const newEvents = [];
     newLines.forEach((line, k) => {
       const ev = this._parseDialogue(line.slice('Dialogue: '.length), this.format, first + k);
       if (ev) newEvents.push(ev);
     });
     this.events.push(...newEvents);
+    this._eventsRev = (this._eventsRev || 0) + 1;
     this.sorted = this.events.slice().sort((a, b) => a.start - b.start || a.end - b.end);
     return newEvents;
   }
@@ -313,8 +335,9 @@ export class AssDoc {
   /** 过期引用不能写回旧行号，否则会覆盖样式/文件头或其它字幕。先完整校验，再修改。 */
   _assertLiveEvents(events) {
     // 连续改色/改时间时复用集合，避免每个切片都分配整个文档的集合。
-    if (this._liveEventsSource !== this.events || this._liveEventsCount !== this.events.length) {
+    if (this._liveEventsSource !== this.events || this._liveEventsRev !== this._eventsRev || this._liveEventsCount !== this.events.length) {
       this._liveEventsSource = this.events;
+      this._liveEventsRev = this._eventsRev;
       this._liveEventsCount = this.events.length;
       this._liveEvents = new Set(this.events);
     }
@@ -343,7 +366,7 @@ export class AssDoc {
     for (const [key, value] of Object.entries(fields || {})) {
       const idx = rec.format.indexOf(String(key).toLowerCase());
       if (idx === -1 || value == null) continue;
-      const next = String(value);
+      const next = String(value).replace(/[\r\n,]/g, '');
       if (values[idx] !== next) { values[idx] = next; changed = true; }
     }
     if (!changed) return false;
@@ -402,16 +425,17 @@ export class AssDoc {
       idx.sort((a, b) => (rank(a.ev) - rank(b.ev)) || (a.i - b.i));
       for (const { ev } of idx) ordered.push(ev);
     }
-    // 与现有顺序一致就不用动
-    let same = ordered.length === this.events.length;
-    for (let i = 0; same && i < ordered.length; i++) if (ordered[i] !== this.events[i]) same = false;
+    // 与现有文件行序一致就不用动（不能比 this.events 数组顺序，replaceEvents 后它与 lineIdx 可能分叉）
+    const byLine = this.events.slice().sort((a, b) => a.lineIdx - b.lineIdx);
+    let same = ordered.length === byLine.length;
+    for (let i = 0; same && i < ordered.length; i++) if (ordered[i] !== byLine[i]) same = false;
     if (same) return false;
 
     /* 把这些事件的行**按新顺序重新填回它们原本占用的那些行号**（行号集合不变，
      * 所以 [Events] 段的位置、以及其它行都不动 —— 不需要动整个文件的行号）。
      * 直接搬 `_rawParts`（原始的逐列内容），只把 style 列换成新事件的样式：
      * 这样 margin/effect 等列原样保留，也不会碰任何文本。 */
-    const slots = this.events.map(ev => ev.lineIdx).sort((a, b) => a - b);
+    const slots = byLine.map(ev => ev.lineIdx);
     const styleCol = this.format.indexOf('style');
     ordered.forEach((ev, i) => {
       const parts = (ev._rawParts || []).slice();
@@ -423,6 +447,7 @@ export class AssDoc {
     // 行序调整必须保留事件身份。列表/时间轴/逐词句仍引用这些对象，重解析会让
     // 它们的行号永久停在旧位置；随后分句会把 Dialogue 写进文件头。
     this.events = ordered;
+    this._eventsRev = (this._eventsRev || 0) + 1;
     this.sorted = ordered.slice().sort((a, b) => a.start - b.start || a.end - b.end);
     return true;
   }
@@ -433,6 +458,7 @@ export class AssDoc {
     const out = [];
     let inStyles = false;
     for (let i = 0; i < this.lines.length; i++) {
+      if (this.lines[i] == null) continue;
       const t = this.lines[i].trim();
       const sec = /^\[(.+)\]$/.exec(t);
       if (sec) { inStyles = /^v4\+? styles$/i.test(sec[1].trim()); continue; }
@@ -454,6 +480,7 @@ export class AssDoc {
     const safe = String(key || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     let section = '';
     for (const line of this.lines) {
+      if (line == null) continue;
       const sec = /^\s*\[(.+)\]\s*$/.exec(line);
       if (sec) { section = sec[1].toLowerCase(); continue; }
       if (section !== 'script info') continue;
@@ -465,16 +492,19 @@ export class AssDoc {
 
   /** 在 [Script Info] 写入 SubFabric 私有注释元数据(其它 ASS 播放器会忽略)。 */
   setScriptInfoComment(key, value) {
-    const safe = String(key || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const cleanKey = String(key || '').replace(/[\r\n]/g, '');
+    const cleanVal = String(value == null ? '' : value).replace(/[\r\n]/g, ' ');
+    const safe = cleanKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp('^\\s*;\\s*' + safe + '\\s*:', 'i');
     let header = -1, end = this.lines.length;
     for (let i = 0; i < this.lines.length; i++) {
+      if (this.lines[i] == null) continue;
       const sec = /^\s*\[(.+)\]\s*$/.exec(this.lines[i]);
       if (!sec) continue;
       if (sec[1].toLowerCase() === 'script info') { header = i; continue; }
       if (header !== -1 && i > header) { end = i; break; }
     }
-    const comment = `; ${key}: ${value}`;
+    const comment = `; ${cleanKey}: ${cleanVal}`;
     if (header === -1) {
       this.lines.unshift('[Script Info]', comment, '');
       for (const ev of this.events) ev.lineIdx += 3;

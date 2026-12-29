@@ -98,21 +98,28 @@ export function readZip(buffer) {
   const files = new Map();
   let at = cdOffset;
   for (let i = 0; i < count; i++) {
-    if (viewU32(b, at) !== 0x02014b50) throw new Error('ZIP 目录损坏');
+    if (at + 46 > b.length || viewU32(b, at) !== 0x02014b50) throw new Error('ZIP 目录损坏');
     const method = viewU16(b, at + 10);
+    const expectedCrc = viewU32(b, at + 16);
     const compSize = viewU32(b, at + 20);
+    const uncompSize = viewU32(b, at + 24);
     const nameLen = viewU16(b, at + 28);
     const extraLen = viewU16(b, at + 30);
     const commentLen = viewU16(b, at + 32);
     const localOffset = viewU32(b, at + 42);
-    const name = dec.decode(b.subarray(at + 46, at + 46 + nameLen));
+    if (at + 46 + nameLen + extraLen + commentLen > b.length) throw new Error('ZIP 目录越界');
+    const name = dec.decode(b.subarray(at + 46, at + 46 + nameLen)).replace(/\\/g, '/');
+    if (!name || name.startsWith('/') || name.split('/').some(p => p === '..' || p === '.')) throw new Error('ZIP 文件名无效');
     if (method !== 0) throw new Error(`压缩包里的 ${name} 使用了不支持的压缩方式；请用本应用重新导出`);
+    if (compSize !== uncompSize) throw new Error('ZIP 条目长度不一致');
     if (localOffset + 30 > b.length || viewU32(b, localOffset) !== 0x04034b50) throw new Error('ZIP 文件头损坏');
     const localNameLen = viewU16(b, localOffset + 26);
     const localExtraLen = viewU16(b, localOffset + 28);
     const start = localOffset + 30 + localNameLen + localExtraLen;
     if (start + compSize > b.length) throw new Error('ZIP 文件内容越界');
-    files.set(name, b.slice(start, start + compSize));
+    const data = b.slice(start, start + compSize);
+    if (crc32(data) !== expectedCrc) throw new Error(`ZIP 文件校验失败：${name}`);
+    files.set(name, data);
     at += 46 + nameLen + extraLen + commentLen;
   }
   return files;

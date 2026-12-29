@@ -112,8 +112,32 @@ export function initWorkloadPanel({ element, getItems, getDuration, onSeek }) {
   }
   syncWeights();
 
+  function renderChartOnly() {
+    if (!model) return;
+    const pageCount = Math.max(1, Math.ceil(model.segments.length / PAGE_SIZE));
+    page = Math.max(0, Math.min(page, pageCount - 1));
+    const first = page * PAGE_SIZE;
+    const pageSegments = model.segments.slice(first, first + PAGE_SIZE);
+    controls.chart.hidden = options.chart === 'hidden' || !model.known || !model.segments.length;
+    /* 图表始终画全部分段（一屏看完），分页器只翻下面的列表；
+     * 宽度按面板实测值给，隐藏/折叠时量不到宽度则退回原来的 352。 */
+    const measured = Math.round((controls.chart.clientWidth || 0) - 20);
+    controls.chart.innerHTML = controls.chart.hidden ? '' : chartMarkup(model.segments, model, options, {
+      width: measured >= 200 ? measured : 352,
+      page: { from: first, to: first + pageSegments.length, index: page }, pageCount,
+    });
+  }
+  let chartFrame = 0;
+  function scheduleChartOnly() {
+    if (!visible || !model || dirty) return schedule();
+    if (!chartFrame) chartFrame = requestAnimationFrame(() => {
+      chartFrame = 0;
+      if (visible && model && element.getClientRects().length) renderChartOnly();
+    });
+  }
   function render() {
     frame = 0;
+    if (chartFrame) { cancelAnimationFrame(chartFrame); chartFrame = 0; }
     if (!visible || !element.getClientRects().length) return;
     if (dirty) {
       try {
@@ -140,14 +164,7 @@ export function initWorkloadPanel({ element, getItems, getDuration, onSeek }) {
     page = Math.max(0, Math.min(page, pageCount - 1));
     const first = page * PAGE_SIZE;
     const pageSegments = model.segments.slice(first, first + PAGE_SIZE);
-    controls.chart.hidden = options.chart === 'hidden' || !model.known || !model.segments.length;
-    /* 图表始终画全部分段（一屏看完），分页器只翻下面的列表；
-     * 宽度按面板实测值给，隐藏/折叠时量不到宽度则退回原来的 352。 */
-    const measured = Math.round((controls.chart.clientWidth || 0) - 20);
-    controls.chart.innerHTML = controls.chart.hidden ? '' : chartMarkup(model.segments, model, options, {
-      width: measured >= 200 ? measured : 352,
-      page: { from: first, to: first + pageSegments.length, index: page }, pageCount,
-    });
+    renderChartOnly();
     controls.summary.textContent = copy('◇ 句 · ◇ 句纳入预测 · 预计修改 ◇ 次', model.total, model.belowThreshold, model.operations);
     controls.list.innerHTML = pageSegments.map(segment => {
       const color = segment.heat <= 0.5
@@ -198,8 +215,8 @@ export function initWorkloadPanel({ element, getItems, getDuration, onSeek }) {
   }, true);
   controls.previous.addEventListener('click', () => { page--; schedule(); });
   controls.next.addEventListener('click', () => { page++; schedule(); });
-  // 图表按实测宽度画一屏，窗口变宽变窄后要重算 viewBox（否则文字会被缩放）
-  window.addEventListener('resize', schedule);
+  // 图表按实测宽度画一屏，窗口变宽变窄后只需重算图表 viewBox，避免重建下方详情卡片
+  window.addEventListener('resize', scheduleChartOnly);
   return {
     invalidate() { dirty = true; schedule(); },
     setVisible(on) {

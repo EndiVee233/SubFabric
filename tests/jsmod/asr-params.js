@@ -195,11 +195,14 @@ function coerce(spec, raw) {
     return undefined;
   }
   if (spec.type === 'number') {
+    if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean'
+        || (typeof raw === 'string' && !raw.trim())) return undefined;
     const n = Number(raw);
     if (!Number.isFinite(n)) return undefined;
     const min = spec.min == null ? -Infinity : spec.min;
     const max = spec.max == null ? Infinity : spec.max;
     let v = Math.min(max, Math.max(min, n));
+    if (spec.step === 1) v = Math.min(max, Math.max(min, Math.round(v)));
     // multipleOf: 某些运行时只接受固定步长（VibeVoice 分块必须是 3200 的倍数）。
     const q = Number(spec.multipleOf);
     if (q > 0) v = Math.min(max, Math.max(min, Math.round(v / q) * q));
@@ -245,11 +248,10 @@ function normalizeFor(model, input) {
 }
 
 function summaryFor(model, values) {
+  const v = resolveFor(model, values);
   if (model && model.engine === 'openvino') {
-    const v = values || defaultsFor(model);
     return `blank 惩罚 ${v.blankPenalty} · 单帧 ${v.maxSymbolsPerFrame} token · ${v.normalizationScope}`;
   }
-  const v = resolveFor(model, values);
   if (model && model.engine === 'whisper-npu') return `OpenVINO INT8 · Intel NPU · ${v.language}`;
   if (model && model.engine === 'whisperx') return `WhisperX · ${v.language} · 批量 ${v.batchSize} · ${v.computeType} · MDX ${v.vocalExtract ? '开' : '关'} · wav2vec2 对齐`;
   if (model && model.engine === 'faster-whisper') {

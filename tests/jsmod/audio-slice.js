@@ -21,17 +21,20 @@ function detectSilences(ffmpeg, wav, timeoutMs = 10 * 60 * 1000, durationSec = 0
   const filter = options.nearDigital ? 'silencedetect=noise=-88dB:d=0.1' : 'silencedetect=noise=-35dB:d=0.35';
   return new Promise((resolve) => {
     let err = '';
+    let timedOut = false;
     let p;
     try {
       p = spawnImpl(ffmpeg, ['-hide_banner', '-nostats', '-i', wav,
         '-af', filter, '-f', 'null', '-'], { windowsHide: true });
     } catch { return resolve([]); }
-    const t = setTimeout(() => { try { p.kill(); } catch {} }, timeoutMs);
+    if (p.stdout) p.stdout.resume();
+    const t = setTimeout(() => { timedOut = true; try { p.kill(); } catch {} }, timeoutMs);
     p.stderr.on('data', (d) => { if (err.length < 200000) err += String(d); });
     p.on('error', () => { clearTimeout(t); resolve([]); });
     p.on('close', code => {
       clearTimeout(t);
-      if (options.nearDigital && (code !== 0 || err.length >= 200000)) return resolve([]);
+      if (timedOut || code !== 0) return resolve([]);
+      if (options.nearDigital && err.length >= 200000) return resolve([]);
       resolve(asrChunks.parseSilences(err, durationSec));
     });
   });
@@ -39,21 +42,31 @@ function detectSilences(ffmpeg, wav, timeoutMs = 10 * 60 * 1000, durationSec = 0
 
 /** 从音频切出 [start,end) 到 out；asMp3=true 时直接转 16k 单声道 64kbps mp3（云端用） */
 function sliceAudio(ffmpeg, src, start, end, out, asMp3) {
+  const s = Number(start), e = Number(end);
+  if (!Number.isFinite(s) || !Number.isFinite(e) || s < 0 || e <= s) {
+    return Promise.reject(new Error(`音频切片时间无效: ${start} ~ ${end}`));
+  }
   return new Promise((resolve, reject) => {
     const args = ['-hide_banner', '-loglevel', 'error', '-y',
-      '-ss', String(start), '-t', String(end - start), '-i', src, '-vn'];
+      '-ss', String(s), '-t', String(e - s), '-i', src, '-vn'];
     if (asMp3) args.push('-ac', '1', '-ar', '16000', '-b:a', '64k');
     args.push(out);
     let err = '';
+    let timedOut = false;
+    const cleanup = () => { try { if (fs.existsSync(out)) fs.unlinkSync(out); } catch {} };
     const p = spawnImpl(ffmpeg, args, { windowsHide: true });
-    const t = setTimeout(() => { try { p.kill(); } catch {} }, 30 * 60 * 1000);
+    if (p.stdout) p.stdout.resume();
+    const t = setTimeout(() => { timedOut = true; try { p.kill(); } catch {} }, 30 * 60 * 1000);
     p.stderr.on('data', (d) => { if (err.length < 800) err += String(d); });
-    p.on('error', (e) => { clearTimeout(t); reject(new Error('ffmpeg 不可用: ' + e.message)); });
+    p.on('error', (ex) => { clearTimeout(t); cleanup(); reject(new Error('ffmpeg 不可用: ' + ex.message)); });
     p.on('close', (c) => {
       clearTimeout(t);
-      if (c !== 0) return reject(new Error('切片失败: ' + err.slice(-200)));
+      if (timedOut || c !== 0) {
+        cleanup();
+        return reject(new Error(timedOut ? '切片超时' : '切片失败: ' + err.slice(-200)));
+      }
       try { if (!fs.statSync(out).size) throw new Error('空文件'); }
-      catch (e) { return reject(new Error('切片结果异常: ' + e.message)); }
+      catch (ex) { cleanup(); return reject(new Error('切片结果异常: ' + ex.message)); }
       resolve(out);
     });
   });

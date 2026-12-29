@@ -36,7 +36,8 @@ final class NativeStudio {
     private final Cues cues=new Cues();
     private JSONObject state=new JSONObject();
     private String route="",tab="",section="",project="",modalId="",editId="",playing="",selected="";
-    private AlertDialog modal,editDialog,filterDialog;
+    private AlertDialog modal,editDialog,filterDialog,auxiliaryDialog;
+    private final List<VideoView> previews=new ArrayList<>();
     private boolean editor,applying,closed;
     private int lastWidth,lastHeight;
     private long manualUntil;
@@ -67,7 +68,7 @@ final class NativeStudio {
         seek=new SeekBar(activity);seek.setMax(100000);player.addView(seek,new LinearLayout.LayoutParams(0,dp(40),1));seek.setContentDescription("播放进度");
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar b){seeking=true;}public void onStopTrackingTouch(SeekBar b){seeking=false;command(obj("kind","seek","time",state.optDouble("duration")*b.getProgress()/100000));lastFollow="";manualUntil=0;}public void onProgressChanged(SeekBar b,int value,boolean user){}});
         mute=button("♪",()->send("mute"));mute.setContentDescription("切换静音");player.addView(mute,new LinearLayout.LayoutParams(dp(44),dp(40)));
-        rate=button("1×",()->{String[] values={"0.5×","0.75×","1×","1.25×","1.5×","2×"};double[] speeds={.5,.75,1,1.25,1.5,2};new AlertDialog.Builder(activity).setTitle("播放速度").setItems(values,(d,i)->command(obj("kind","rate","value",speeds[i]))).show();});player.addView(rate,new LinearLayout.LayoutParams(dp(50),dp(40)));
+        rate=button("1×",()->{String[] values={"0.5×","0.75×","1×","1.25×","1.5×","2×"};double[] speeds={.5,.75,1,1.25,1.5,2};if(auxiliaryDialog!=null)auxiliaryDialog.dismiss();auxiliaryDialog=new AlertDialog.Builder(activity).setTitle("播放速度").setItems(values,(d,i)->command(obj("kind","rate","value",speeds[i]))).create();auxiliaryDialog.setOnDismissListener(d->{if(auxiliaryDialog==d)auxiliaryDialog=null;});auxiliaryDialog.show();});player.addView(rate,new LinearLayout.LayoutParams(dp(50),dp(40)));
         FrameLayout.LayoutParams playerLayout=new FrameLayout.LayoutParams(-1,dp(40),Gravity.BOTTOM);playerLayout.bottomMargin=dp(140);surface.addView(player,playerLayout);
         editorBody=column();panel=column();panel.setBackgroundColor(BG);
         tabs=motion.new Pivot();tabs.setGravity(Gravity.CENTER_VERTICAL);panel.addView(tabs,new LinearLayout.LayoutParams(-1,dp(48)));
@@ -96,7 +97,7 @@ final class NativeStudio {
     private static JSONObject obj(Object... values){JSONObject o=new JSONObject();try{for(int i=0;i<values.length;i+=2)o.put((String)values[i],values[i+1]);}catch(JSONException e){throw new IllegalArgumentException(e);}return o;}
     private void send(String kind){command(obj("kind",kind));}
     private void command(JSONObject action){if(closed)return;try{action.put("routeOwner",route);if(editor&&!action.has("project"))action.put("project",project);}catch(JSONException ignored){}web.evaluateJavascript("window.androidNative?.command("+action.toString()+")",null);}
-    private void blur(){Dialog owner=editDialog!=null?editDialog:modal!=null?modal:filterDialog!=null&&filterDialog.isShowing()?filterDialog:null;View focus=owner!=null?owner.getCurrentFocus():activity.getCurrentFocus();InputMethodManager input=(InputMethodManager)activity.getSystemService(Context.INPUT_METHOD_SERVICE);if(focus!=null){if(input!=null)input.hideSoftInputFromWindow(focus.getWindowToken(),0);focus.clearFocus();}View target=owner!=null?owner.getWindow().getDecorView():root;target.setFocusableInTouchMode(true);target.requestFocus();pending=null;}
+    private void blur(){Dialog owner=editDialog!=null&&editDialog.isShowing()?editDialog:modal!=null&&modal.isShowing()?modal:filterDialog!=null&&filterDialog.isShowing()?filterDialog:null;View focus=owner!=null?owner.getCurrentFocus():activity.getCurrentFocus();InputMethodManager input=(InputMethodManager)activity.getSystemService(Context.INPUT_METHOD_SERVICE);if(focus!=null){if(input!=null)input.hideSoftInputFromWindow(focus.getWindowToken(),0);focus.clearFocus();}activeInput=null;View target=owner!=null?owner.getWindow().getDecorView():root;target.setFocusableInTouchMode(true);target.requestFocus();JSONObject deferred=pending;pending=null;if(deferred!=null&&!closed)accept(deferred);}
 
     void accept(JSONObject next){
         if(closed)return;
@@ -123,7 +124,7 @@ final class NativeStudio {
         String[][] choices={{"subs","字幕"},{"roles","角色"},{"settings","工具"}};
         if(tabs.getChildCount()==0){
             for(String[] choice:choices){Button b=button(choice[1],()->command(obj("kind","tab","tab",choice[0])));b.setBackground(background(BG,Color.TRANSPARENT));tabs.addView(b,new LinearLayout.LayoutParams(0,dp(48),1));}
-            Button filter=button("⌕",()->{if(filterDialog!=null)filterDialog.dismiss();filterDialog=dialog("筛选字幕",state.optJSONArray("controls"),null);});filter.setContentDescription("筛选字幕");tabs.addView(filter,new LinearLayout.LayoutParams(dp(44),dp(48)));
+            Button filter=button("⌕",()->{if(filterDialog!=null)filterDialog.dismiss();filterDialog=dialog("筛选字幕",state.optJSONArray("controls"),null);filterDialog.setOnDismissListener(d->{if(filterDialog==d)filterDialog=null;});});filter.setContentDescription("筛选字幕");tabs.addView(filter,new LinearLayout.LayoutParams(dp(44),dp(48)));
         }
         for(int i=0;i<choices.length;i++){Button b=(Button)tabs.getChildAt(i);boolean active=tab.equals(choices[i][0]);b.setActivated(active);motion.color(b,active?0xff48b8ff:MUTED);if(active)tabs.select(i);}
         tabs.getChildAt(3).setVisibility(tab.equals("subs")?View.VISIBLE:View.GONE);
@@ -169,7 +170,7 @@ final class NativeStudio {
         if(id.equals(modalId)){if(modalRows!=null&&!contents.equals(modalContents)&&!(modal.getCurrentFocus() instanceof EditText)){modalRows.set(data.optJSONArray("controls"));modalContents=contents;}return;}
         if(modal!=null){modal.dismiss();modal=null;}modalId=id;
         modalRows=null;modalContents=contents;
-        if(data!=null){modal=dialog(data.optString("title","操作"),data.optJSONArray("controls"),()->command(obj("kind","dismiss","id",id)));modalRows=lastDialogRows;}
+        if(data!=null){modal=dialog(data.optString("title","操作"),data.optJSONArray("controls"),()->command(obj("kind","dismiss","id",id)));modal.setOnDismissListener(d->{if(modal==d){modal=null;modalRows=null;modalId="";modalContents="";}});modalRows=lastDialogRows;}
     }
     private void syncEdit(JSONObject data){
         String id=data==null?"":data.optString("id");if(id.equals(editId))return;
@@ -179,14 +180,17 @@ final class NativeStudio {
         EditText l1=input(fields,"中文",data.optString("l1"),true),l2=input(fields,"英文",data.optString("l2"),true);
         ScrollView scroll=new ScrollView(activity);scroll.addView(fields);
         editDialog=new AlertDialog.Builder(activity).setTitle("编辑字幕").setView(scroll).setPositiveButton("保存",null).setNegativeButton("取消",(d,w)->{blur();send("editCancel");}).create();
-        editDialog.setOnCancelListener(d->{blur();send("editCancel");});editDialog.show();editDialog.getWindow().setBackgroundDrawable(background(SURFACE,0xff666666));
+        editDialog.setOnCancelListener(d->{blur();send("editCancel");});
+        editDialog.setOnDismissListener(d->{if(editDialog==d){editDialog=null;editId="";}});
+        editDialog.show();editDialog.getWindow().setBackgroundDrawable(background(SURFACE,0xff666666));
         editDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{command(obj("kind","editApply","l1",l1.getText().toString(),"l2",l2.getText().toString(),"start",start.getText().toString(),"end",end.getText().toString()));blur();});
         editDialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
     }
     private EditText input(LinearLayout parent,String label,String value,boolean multi){parent.addView(text(label,12,MUTED));EditText input=new EditText(activity);input.setTextColor(FG);input.setTextSize(16);input.setText(value);input.setSingleLine(!multi);input.setMinHeight(dp(48));input.setPadding(dp(10),dp(8),dp(10),dp(8));input.setBackground(background(SURFACE,0xff666666));parent.addView(input,new LinearLayout.LayoutParams(-1,-2));return input;}
-    boolean back(){if(editDialog!=null){send("editCancel");return true;}if(modal!=null){command(obj("kind","dismiss","id",modalId));return true;}if(filterDialog!=null&&filterDialog.isShowing()){filterDialog.dismiss();return true;}blur();send("back");return true;}
+    private void stopPreviews(){for(VideoView v:previews){try{v.stopPlayback();}catch(Exception ignored){}}previews.clear();}
+    boolean back(){if(auxiliaryDialog!=null&&auxiliaryDialog.isShowing()){auxiliaryDialog.dismiss();return true;}if(editDialog!=null&&editDialog.isShowing()){send("editCancel");return true;}if(modal!=null&&modal.isShowing()){command(obj("kind","dismiss","id",modalId));return true;}if(filterDialog!=null&&filterDialog.isShowing()){filterDialog.dismiss();return true;}blur();send("back");return true;}
     void visible(boolean visible){motion.visible(visible);}
-    void close(){closed=true;motion.close();handler.removeCallbacksAndMessages(null);if(modal!=null)modal.dismiss();if(editDialog!=null)editDialog.dismiss();if(filterDialog!=null)filterDialog.dismiss();}
+    void close(){closed=true;motion.close();handler.removeCallbacksAndMessages(null);stopPreviews();if(auxiliaryDialog!=null)auxiliaryDialog.dismiss();if(modal!=null)modal.dismiss();if(editDialog!=null)editDialog.dismiss();if(filterDialog!=null)filterDialog.dismiss();}
 
     private final class Cues extends BaseAdapter {
         private JSONArray data=new JSONArray();
@@ -208,7 +212,7 @@ final class NativeStudio {
     private final class Rows extends BaseAdapter {
         private JSONArray data=new JSONArray();
         private final Map<String,Integer> progressValues=new HashMap<>();
-        void set(JSONArray next){if(next==null)next=new JSONArray();if(data.toString().equals(next.toString()))return;data=next;Set<String> keep=new HashSet<>();for(int i=0;i<data.length();i++){JSONObject node=data.optJSONObject(i);if(node!=null&&node.optString("kind").equals("progress"))keep.add(node.optString("id",String.valueOf(i)));}progressValues.keySet().retainAll(keep);notifyDataSetChanged();}
+        void set(JSONArray next){if(next==null)next=new JSONArray();if(data.toString().equals(next.toString()))return;stopPreviews();data=next;Set<String> keep=new HashSet<>();for(int i=0;i<data.length();i++){JSONObject node=data.optJSONObject(i);if(node!=null&&node.optString("kind").equals("progress"))keep.add(node.optString("id",String.valueOf(i)));}progressValues.keySet().retainAll(keep);notifyDataSetChanged();}
         public int getCount(){return data.length();}public Object getItem(int i){return data.optJSONObject(i);}public long getItemId(int i){return i;}
         public View getView(int position,View old,ViewGroup parent){
             JSONObject node=data.optJSONObject(position);String kind=node.optString("kind"),id=node.optString("id"),name=node.optString("text");
@@ -219,7 +223,7 @@ final class NativeStudio {
                 for(int i=0;choices!=null&&i<choices.length();i++){if(i%columns==0){line=row();wrap.addView(line);}JSONObject choice=choices.optJSONObject(i);String target=choice.optString("id");Button b=button(choice.optString("text"),()->command(obj("kind","click","id",target)));b.setTextSize(13);b.setPadding(dp(4),0,dp(4),0);b.setEnabled(!choice.optBoolean("disabled"));if(choice.optString("tone").equals("primary"))b.setBackground(background(ACCENT,ACCENT));b.setActivated(choice.optBoolean("active"));if(choice.optBoolean("active"))b.setTextColor(0xff48b8ff);LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(48),1);p.setMargins(dp(2),dp(2),dp(2),dp(2));line.addView(b,p);}
             }
             else if(kind.equals("video")){
-                String mediaId=node.optString("mediaId");if(mediaId.matches("[0-9a-f-]{36}")){VideoView preview=new VideoView(activity);preview.setVideoPath(new java.io.File(activity.getFilesDir(),"media/"+mediaId+".media").getPath());MediaController controls=new MediaController(activity);preview.setMediaController(controls);controls.setAnchorView(preview);preview.setOnPreparedListener(media->preview.seekTo(1));wrap.addView(preview,new LinearLayout.LayoutParams(-1,dp(200)));}
+                String mediaId=node.optString("mediaId");if(mediaId.matches("[0-9a-f-]{36}")){VideoView preview=new VideoView(activity);previews.add(preview);preview.setVideoPath(new java.io.File(activity.getFilesDir(),"media/"+mediaId+".media").getPath());MediaController controls=new MediaController(activity);preview.setMediaController(controls);controls.setAnchorView(preview);preview.setOnPreparedListener(media->preview.seekTo(1));wrap.addView(preview,new LinearLayout.LayoutParams(-1,dp(200)));}
             }
             else if(kind.equals("heading")){TextView t=text(name,node.optBoolean("large")?30:20,FG);t.setTypeface(Typeface.create("sans-serif-light",Typeface.NORMAL));t.setPadding(0,dp(16),0,dp(6));wrap.addView(t);}
             else if(kind.equals("text")){TextView t=text(name,14,MUTED);t.setTextIsSelectable(true);wrap.addView(t);}
@@ -236,8 +240,8 @@ final class NativeStudio {
                 Spinner spinner=new Spinner(activity);ArrayAdapter<String> adapter=new ArrayAdapter<String>(activity,android.R.layout.simple_spinner_item,labels);adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);spinner.setAdapter(adapter);spinner.setSelection(active,false);spinner.setMinimumHeight(dp(48));spinner.setEnabled(!node.optBoolean("disabled"));final int initial=active;
                 spinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){int previous=initial;public void onNothingSelected(android.widget.AdapterView<?> v){}public void onItemSelected(android.widget.AdapterView<?> v,View view,int index,long row){if(index!=previous&&options!=null&&!options.optJSONObject(index).optBoolean("disabled")){previous=index;command(obj("kind","value","id",id,"value",options.optJSONObject(index).optString("value")));}}});wrap.addView(spinner);
             }else if(kind.equals("range")){
-                wrap.addView(text(name+" · "+node.optString("value"),12,MUTED));SeekBar bar=new SeekBar(activity);double min=node.optDouble("min",0),max=node.optDouble("max",100),step=node.optDouble("step",1);if(step<=0)step=1;final double increment=step;bar.setMax((int)Math.min(10000,Math.ceil((max-min)/step)));bar.setProgress((int)Math.round((node.optDouble("value")-min)/step));bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){command(obj("kind","value","id",id,"value",min+b.getProgress()*increment));}public void onProgressChanged(SeekBar b,int p,boolean user){}});wrap.addView(bar,new LinearLayout.LayoutParams(-1,dp(48)));
-            }else if(kind.equals("color")){Button color=button(name+"  "+node.optString("value"),()->{EditText input=new EditText(activity);input.setText(node.optString("value"));new AlertDialog.Builder(activity).setTitle(name).setView(input).setPositiveButton("确定",(d,w)->command(obj("kind","value","id",id,"value",input.getText().toString()))).setNegativeButton("取消",null).show();});wrap.addView(color);}
+                wrap.addView(text(name+" · "+node.optString("value"),12,MUTED));SeekBar bar=new SeekBar(activity);double min=node.optDouble("min",0),max=node.optDouble("max",100),step=node.optDouble("step",1);if(step<=0)step=1;final double increment=step;bar.setMax((int)Math.min(10000,Math.ceil((max-min)/step)));bar.setProgress((int)Math.round((node.optDouble("value")-min)/step));bar.setEnabled(!node.optBoolean("disabled"));bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){command(obj("kind","value","id",id,"value",min+b.getProgress()*increment));}public void onProgressChanged(SeekBar b,int p,boolean user){}});wrap.addView(bar,new LinearLayout.LayoutParams(-1,dp(48)));
+            }else if(kind.equals("color")){Button color=button(name+"  "+node.optString("value"),()->{EditText input=new EditText(activity);input.setText(node.optString("value"));if(auxiliaryDialog!=null)auxiliaryDialog.dismiss();auxiliaryDialog=new AlertDialog.Builder(activity).setTitle(name).setView(input).setPositiveButton("确定",(d,w)->command(obj("kind","value","id",id,"value",input.getText().toString()))).setNegativeButton("取消",null).create();auxiliaryDialog.setOnDismissListener(d->{if(auxiliaryDialog==d)auxiliaryDialog=null;});auxiliaryDialog.show();});wrap.addView(color);}
             else if(kind.equals("progress")){ProgressBar progress=new ProgressBar(activity,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(1000);String key=node.optString("id",String.valueOf(position));int value=(int)(1000*node.optDouble("value")/Math.max(1,node.optDouble("max",1)));progress.setProgress(progressValues.containsKey(key)?progressValues.get(key):value);progress.setProgress(value,motion.enabled());progressValues.put(key,value);progress.setIndeterminate(node.optBoolean("indeterminate")&&motion.enabled());wrap.addView(progress);}
             return wrap;
         }

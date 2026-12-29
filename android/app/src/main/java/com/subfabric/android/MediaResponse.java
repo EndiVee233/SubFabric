@@ -36,7 +36,7 @@ final class MediaResponse {
                 if(len==0)return 0;if(remaining==0)return -1;
                 int n=super.read(b,off,(int)Math.min(len,remaining));if(n>0)remaining-=n;return n;
             }
-            @Override public long skip(long n) throws IOException{if(n<=0)return 0;long skipped=super.skip(Math.min(n,remaining));remaining-=skipped;return skipped;}
+            @Override public long skip(long n) throws IOException{if(n<=0||remaining<=0)return 0;long skipped=super.skip(Math.min(n,remaining));if(skipped>0){remaining-=skipped;return skipped;}return 0;}
         };
         Map<String,String> headers=new HashMap<>();headers.put("Accept-Ranges","bytes");headers.put("Cache-Control","no-store");
         if(partial)headers.put("Content-Range","bytes "+start+"-"+end+"/"+size);

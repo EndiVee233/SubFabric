@@ -33,8 +33,7 @@ function normWord(w) {
   return String(s == null ? '' : s)
     .toLowerCase()
     .replace(/[\u2018\u2019\u02bc]/g, "'")     // 弯引号 → 直引号
-    .replace(/^[^a-z0-9']+/, '')
-    .replace(/[^a-z0-9']+$/, '');
+    .replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '');
 }
 
 /**
@@ -82,7 +81,7 @@ function alignSequences(orig, rec, opts) {
   const A = orig.map(normWord);
   const B = rec.map(normWord);
   const n = A.length, m = B.length;
-  if (!n || !m) return [];
+  if (!n || !m || n * m > 4_000_000) return [];
 
   const score = (a, b) => {
     if (!a || !b) return GAP;
@@ -175,6 +174,7 @@ function mapTimes(origTokens, recWords, pairs, start, end, rawTimes) {
   const n = origTokens.length;
   if (!n) return [];
   const lo = Number(start), hi = Number(end);
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return evenSplit(origTokens, Number.isFinite(lo) ? lo : 0, 0);
   const dur = Math.max(0, hi - lo);
   if (!(dur > 0)) return evenSplit(origTokens, lo, 0);
 
@@ -211,14 +211,25 @@ function mapTimes(origTokens, recWords, pairs, start, end, rawTimes) {
     const parts = splitByChars(origTokens, from, to, rs, re);
     for (let m = from; m <= to; m++) raw[m] = parts[m - from];
   }
-  // 落单词（锚点之前，或两个锚点区间之间理论上不会有；保险起见插值补齐）
+  // 落单词（首锚点之前，或锚点之间未覆写段）：按字符权重在可用空隙里均摊，避免全部塌成零宽
+  if (mono[0].oi > 0) {
+    const leadEnd = mono[0].rs;
+    const leadStart = (rawTimes && leadEnd > lo)
+      ? lo
+      : Math.max(0, leadEnd - mono[0].oi * MIN_REF_SEC);
+    const parts = splitByChars(origTokens, 0, mono[0].oi - 1, leadStart, Math.max(leadStart, leadEnd));
+    for (let m = 0; m < mono[0].oi; m++) raw[m] = parts[m];
+  }
   for (let k = 0; k < n; k++) {
     if (raw[k]) continue;
-    let p = k - 1; while (p >= 0 && !raw[p]) p--;
-    let q = k + 1; while (q < n && !raw[q]) q++;
-    const t0 = p >= 0 ? raw[p].e : mono[0].rs;
-    const t1 = q < n ? raw[q].s : Math.max(mono[mono.length - 1].re, t0 + 1e-6);
-    raw[k] = { oi: k, s: t0, e: Math.max(t0, t1) };
+    let q = k;
+    while (q + 1 < n && !raw[q + 1]) q++;
+    const p = k - 1;
+    const t0 = p >= 0 && raw[p] ? raw[p].e : mono[0].rs;
+    const t1 = q + 1 < n && raw[q + 1] ? raw[q + 1].s : Math.max(mono[mono.length - 1].re, t0 + (q - k + 1) * MIN_REF_SEC);
+    const parts = splitByChars(origTokens, k, q, t0, Math.max(t0, t1));
+    for (let m = k; m <= q; m++) raw[m] = parts[m - k];
+    k = q;
   }
 
   /* ② 整体缩放到原块 —— **只有合成语音需要**这一步：TTS 的语速与停顿跟被念的原文
@@ -238,9 +249,9 @@ function mapTimes(origTokens, recWords, pairs, start, end, rawTimes) {
   }));
 }
 
-/** 自动分配时按英文字母数把 [start, start+dur] 铺满。 */
+/** 自动分配时按字母/数字/文字字符数把 [start, start+dur] 铺满。 */
 function wordWeight(token) {
-  return Math.max(1, (normWord(token).match(/[a-z]/g) || []).length);
+  return Math.max(1, (normWord(token).match(/[\p{L}\p{N}]/gu) || []).length);
 }
 function evenSplit(tokens, start, dur) {
   const total = tokens.reduce((s, t) => s + wordWeight(t), 0) || 1;
@@ -378,6 +389,10 @@ function planBlock(text, block, recWords, opts) {
     .filter(w => w && Number.isFinite(Number(w.start)) && Number.isFinite(Number(w.end)))
     .map(w => ({ word: String(w.word == null ? '' : w.word), start: Number(w.start), end: Number(w.end) }));
   if (!toks.length) return { words: [], anchors: 0, ratio: 0, ok: false, note: '这条字幕没有可念的文本' };
+  const lo = Number(block && block.start), hi = Number(block && block.end);
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+    return { words: [], anchors: 0, anchorIdx: [], ratio: 0, ok: false, note: '字幕时间范围无效', confidence: 0 };
+  }
   if (!rec.length) return { words: [], anchors: 0, ratio: 0, ok: false, note: '合成语音没识别出任何词' };
 
   const pairs = alignSequences(toks, rec);
@@ -406,6 +421,7 @@ function planBlock(text, block, recWords, opts) {
 
 /** 夹到 [lo,hi] 内、且保证 s<e、首尾相对有序 */
 function enforceMonotonic(words, lo, hi) {
+  if (!Array.isArray(words) || !Number.isFinite(lo) || !Number.isFinite(hi)) return [];
   const out = [];
   const span = Math.max(1e-3, hi - lo);
   for (let k = 0; k < words.length; k++) {

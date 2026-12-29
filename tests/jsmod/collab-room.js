@@ -63,7 +63,7 @@ async function api(path, data, auth = token, signal = AbortSignal.timeout(8000))
   const res = await fetch('/api/' + path, { headers, method: data === undefined ? 'GET' : 'POST',
     body: data === undefined ? undefined : JSON.stringify(data), signal });
   if (!res.ok) {
-    const result = await res.json();
+    const result = await res.json().catch(() => ({}));
     throw Object.assign(new Error(reasons[result.reason] || '房间暂时无法处理这个请求。'), result);
   }
   return res;
@@ -137,7 +137,9 @@ function seekRoomMedia(time) {
   if (!snapshot?.hasPlayback) return;
   if (roomVideo.readyState < 1) { mediaSeek = time; return; }
   mediaSeek = null;
-  roomVideo.currentTime = Math.min(time, roomVideo.duration);
+  const dur = roomVideo.duration;
+  const clamped = Number.isFinite(dur) && dur > 0 ? Math.min(Math.max(0, time), dur) : Math.max(0, time);
+  roomVideo.currentTime = clamped;
 }
 roomVideo.addEventListener('loadedmetadata', () => { if (mediaSeek != null) seekRoomMedia(mediaSeek); });
 for (const event of ['pause', 'waiting', 'seeking', 'ended']) roomVideo.addEventListener(event, () => roomAudio.pause());
@@ -483,11 +485,19 @@ async function connect() {
           if (done) break;
           clearTimeout(deadline);
           deadline = setTimeout(() => controller.abort(), 30_000);
-          buffered += decoder.decode(value, { stream: true });
+          buffered += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
           let end;
           while ((end = buffered.indexOf('\n\n')) >= 0) {
-            const event = JSON.parse(buffered.slice(6, end));
+            const block = buffered.slice(0, end);
             buffered = buffered.slice(end + 2);
+            const dataLines = [];
+            for (const line of block.split('\n')) {
+              if (!line || line.startsWith(':')) continue;
+              if (line.startsWith('data:')) dataLines.push(line.slice(line[5] === ' ' ? 6 : 5));
+            }
+            if (!dataLines.length) continue;
+            let event;
+            try { event = JSON.parse(dataLines.join('\n')); } catch { continue; }
             if (event.closed) { ended = true; break; }
             if (!snapshot || !connected || event.revision > snapshot.revision || event.accessVersion > snapshot.accessVersion) await refresh();
             connected = true;
@@ -519,10 +529,18 @@ function capture() {
   render();
 }
 
+function localLeaseUntil(result) {
+  if (Number.isFinite(result?.ttlMs) && result.ttlMs > 0) return Date.now() + result.ttlMs;
+  if (Number.isFinite(result?.serverNow) && Number.isFinite(result?.until)) {
+    return Date.now() + Math.max(0, result.until - result.serverNow);
+  }
+  return Date.now() + 15_000;
+}
+
 async function getLease() {
-  if (lease && lease.until > Date.now() + 2000) return lease;
+  if (lease && lease.entryId === rowId && lease.localUntil > Date.now() + 2000) return lease;
   const result = await (await api('lock', { entryId: rowId })).json();
-  lease = { ...result, entryId: rowId };
+  lease = { ...result, entryId: rowId, localUntil: localLeaseUntil(result) };
   return lease;
 }
 
@@ -602,7 +620,7 @@ window.addEventListener('keydown', event => {
 $('filter').addEventListener('input', () => { if (snapshot) listRows(); render(); });
 $('cues').addEventListener('click', async event => {
   const button = event.target.closest('button[data-id]');
-  if (!button || busy || !connected || (hasDraft() && button.dataset.id !== rowId)) return;
+  if (!button || busy || !connected || historyPending || (hasDraft() && button.dataset.id !== rowId)) return;
   if (rowId === button.dataset.id && hasDraft()) return;
   busy = true;
   render();
@@ -633,8 +651,10 @@ editor.addEventListener('submit', async event => {
       const command = { ...draft };
       for (const field of ['start', 'end', 'time']) {
         if (field in command) {
-          if (command[field] === '') return note('请填写时间。');
-          command[field] = Number(command[field]);
+          const raw = String(command[field] ?? '').trim();
+          const num = Number(raw);
+          if (!raw || !Number.isFinite(num)) return note('请填写时间。');
+          command[field] = num;
         }
       }
       const lock = await getLease();
@@ -697,12 +717,13 @@ $('exit').addEventListener('click', async () => {
   } catch (err) { note(err.message); }
 });
 
-setInterval(async () => {
-  if (!connected || ended || busy || !lease) return;
+const leaseTimer = setInterval(async () => {
+  if (ended) { clearInterval(leaseTimer); return; }
+  if (!connected || busy || !lease) return;
   const prior = lease;
   try {
     const result = await (await api('lock', { entryId: prior.entryId, token: prior.token })).json();
-    if (lease === prior) lease = { ...result, entryId: prior.entryId };
+    if (lease === prior) lease = { ...result, entryId: prior.entryId, localUntil: localLeaseUntil(result) };
   } catch {
     if (lease === prior) lease = null;
   }
@@ -742,17 +763,26 @@ async function awaitApproval() {
   const message = $('join-status');
   message.hidden = false;
   message.textContent = '正在等待管理员批准。';
+  let failures = 0;
   for (;;) {
-    const outcome = await (await api('join-status')).json();
-    if (outcome.status === 'approved') return enterRoom();
-    if (outcome.status === 'rejected') throw new Error('管理员拒绝了加入申请。');
+    try {
+      const outcome = await (await api('join-status')).json();
+      failures = 0;
+      if (outcome.status === 'approved') return enterRoom();
+      if (outcome.status === 'rejected') throw Object.assign(new Error('管理员拒绝了加入申请。'), { reason: 'rejected' });
+    } catch (err) {
+      if (['unauthorized', 'ended', 'join_expired', 'rejected'].includes(err.reason)) throw err;
+      if (++failures >= 5) throw err;
+    }
     await new Promise(resolve => setTimeout(resolve, 1250));
   }
 }
 
 function showJoinError(err) {
-  cache(credentialKey, null);
-  token = '';
+  if (!err?.reason || ['unauthorized', 'ended', 'join_expired', 'rejected'].includes(err.reason)) {
+    cache(credentialKey, null);
+    token = '';
+  }
   $('join-submit').disabled = false;
   const message = $('join-status');
   message.hidden = false;

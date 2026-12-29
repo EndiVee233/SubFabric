@@ -294,7 +294,12 @@ export function initProjects(ctx) {
         prompt: e.prompt ? e.prompt.value : undefined,
       };
       /* 详情页改的是**本稿件**的参数；新建页还没有稿件，改的才是全局默认。 */
-      const dtPid = scope === 'dt' && state.project && state.project.id;
+      const dtPid = scope === 'dt' ? (detailProjectId || (state.project && state.project.id) || '') : '';
+      if (scope === 'dt' && !dtPid) {
+        toast('保存失败', 4000);
+        genSetState(scope, '保存失败');
+        return;
+      }
       const jobs = [
         fetch(dtPid ? `/api/projects/${encodeURIComponent(dtPid)}/translate-config` : '/api/translate/config', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -705,12 +710,13 @@ export function initProjects(ctx) {
    *   而文件其实早就是最新的（哈希比对过，内容没变）。用户就会以为没保存上。
    *   现在：saveNow() 无论保存与否都给状态一个明确结论。 */
   let pendingText = null;
-  function scheduleSave() {
+  let saveFailCount = 0;
+  function scheduleSave(delayMs = 1200) {
     if (!state.project || saveConflict) return;
     pendingText = currentText();
     setSaveState('', '● 有未保存更改');
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(saveNow, 1200);
+    saveTimer = setTimeout(saveNow, delayMs);
   }
   async function saveNow() {
     if (savePromise) return savePromise;
@@ -719,6 +725,9 @@ export function initProjects(ctx) {
   }
   async function flushSave() {
     const project = state.project;
+    if (panel && panel.editItem && typeof panel.commitEdit === 'function') {
+      panel.commitEdit({ switching: true });
+    }
     clearTimeout(saveTimer);
     await waitForEffectSave();
     if (!project) return;
@@ -739,29 +748,45 @@ export function initProjects(ctx) {
       return;
     }
     saving = true;
+    let transientFailure = false;
     const project = state.project;
     const revision = saveRevision, sequence = ++saveSequence;
     setSaveState('saving', '保存中…');
     try {
-      const r = await fetch(`/api/projects/${project.id}/subtitle?revision=${revision}&client=${saveClient}&seq=${sequence}`, {
+      const r = await fetch(`/api/projects/${encodeURIComponent(project.id)}/subtitle?revision=${encodeURIComponent(revision)}&client=${encodeURIComponent(saveClient)}&seq=${sequence}`, {
         method: 'PUT', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: text
       });
       if (r.ok) {
-        const d = await r.json().catch(() => ({}));
+        const d = await r.json().catch(() => null);
         if (state.project !== project) return;
         lastSavedText = text;
-        saveRevision = d.revision;
-        if (project.meta) project.meta.modifiedAt = d.savedAt;
+        saveFailCount = 0;
+        if (d && typeof d.revision === 'string' && d.revision) saveRevision = d.revision;
+        if (project.meta && d && d.savedAt) project.meta.modifiedAt = d.savedAt;
         setSaveState('saved', '已保存 ' + new Date().toTimeString().slice(0, 5));
       } else if (state.project === project) {
         saveConflict = r.status === 409 || r.status === 428;
+        transientFailure = !saveConflict;
         setSaveState('', saveConflict ? t('⚠ 稿件已在其他窗口更新；请备份当前内容并重新打开项目') : '⚠ 保存失败(稍后自动重试)');
       }
     } catch {
-      if (state.project === project) setSaveState('', '⚠ 保存失败(稍后自动重试)');
+      if (state.project === project) {
+        transientFailure = true;
+        setSaveState('', '⚠ 保存失败(稍后自动重试)');
+      }
     } finally { saving = false; }
+    if (state.project !== project || saveConflict) return;
+    if (transientFailure) {
+      saveFailCount = Math.min(saveFailCount + 1, 5);
+      const retryMs = Math.min(30000, 1500 * (2 ** (saveFailCount - 1)));
+      if (currentText() !== lastSavedText) {
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(saveNow, retryMs);
+      }
+      return;
+    }
     /* 保存期间又改了（pendingText 与刚存的不一致）→ 立刻再存一轮，别等下一次触发 */
-    if (state.project === project && pendingText && pendingText !== lastSavedText) scheduleSave();
+    if (pendingText && pendingText !== lastSavedText) scheduleSave();
   }
   // 页面关闭/刷新兜底: 未保存的改动用 sendBeacon 补一刀(服务端 PUT/POST 都收)
   window.addEventListener('beforeunload', () => {
@@ -972,6 +997,7 @@ export function initProjects(ctx) {
       lastSavedText = text;
       saveRevision = (rSub.headers.get('ETag') || '').replace(/^"|"$/g, '');
       saveConflict = false;
+      saveFailCount = 0;
       pendingText = null;
       // 2) 视频: 按保存的路径经服务端 Range 流式播放; 失效则要求重选
       pendingPlayback = { id: pid, time: startAt ?? readPlayback(pid) };
@@ -990,8 +1016,7 @@ export function initProjects(ctx) {
     } catch (e) {
       if (gen !== _openGen) return;
       if (state.project && state.project.id === pid) {
-        state.project = null;    // 解析失败：不要留下指向新项目却没有完整文档的半状态
-        onProjectChanged();
+        detachProject();    // 解析失败：完整清理定时器/音频态，不要留下半状态
         location.hash = '#/home';
       }
       openCardFail('项目字幕读取失败：' + e.message);
@@ -1244,7 +1269,16 @@ export function initProjects(ctx) {
     if (typeof window.__projectAsyncReset === 'function') window.__projectAsyncReset();
     video.pause();
     if (state.project) {
-      try { await flushSave(); } catch (e) { toast(e.message, 5000); }
+      const leaving = state.project;
+      try {
+        await flushSave();
+      } catch (e) {
+        toast(e.message, 5000);
+        if (gen === _openGen && state.project === leaving) {
+          location.hash = '#/project/' + encodeURIComponent(leaving.id);
+        }
+        return;
+      }
       if (gen !== _openGen) return;
       detachProject();
     }
@@ -1252,6 +1286,7 @@ export function initProjects(ctx) {
     renderList();
   }
   let listPoll = 0;
+  let renderListGen = 0;
   let listAnim = false;                             // 入场动画开关(轮询刷新时不重播, 否则每 1.5s 抖一次)
   const lastSig = new Map();                        // 项目 id → 上次渲染内容的签名(定点更新用)
   const pctAnimations = new WeakMap();              // 新进度使旧动画失效，避免快速轮询时两个动画互相写数字
@@ -1319,6 +1354,7 @@ export function initProjects(ctx) {
     }
   }
   async function renderList() {
+    const gen = ++renderListGen;
     // 骨架屏（只在**首绘**时铺）：形状和真实卡片一致, 比"读取中…"那行字少一次布局跳动
     const firstPaint = !elList.querySelector('.proj-card');
     if (firstPaint) {
@@ -1330,7 +1366,12 @@ export function initProjects(ctx) {
     listAnim = false;
     let data;
     try { data = await (await fetch('/api/projects')).json(); }
-    catch { elList.innerHTML = '<div class="home-loading">读取失败，本地服务可能没启动</div>'; return; }
+    catch {
+      if (gen !== renderListGen) return;
+      elList.innerHTML = '<div class="home-loading">读取失败，本地服务可能没启动</div>';
+      return;
+    }
+    if (gen !== renderListGen) return;
     const ps = data.projects || [];
     if (firstPaint) { elList.innerHTML = ''; lastSig.clear(); }
     elEmpty.hidden = ps.length > 0;
@@ -1450,7 +1491,7 @@ export function initProjects(ctx) {
         e.stopPropagation();
         openCard();
       });
-      card.addEventListener('click', openCard);
+      card.onclick = openCard;
       card.onkeydown = (e) => {
         if (e.target !== card || (e.key !== 'Enter' && e.key !== ' ')) return;
         e.preventDefault();
@@ -1671,12 +1712,14 @@ export function initProjects(ctx) {
   }
 
   $('#dp-retry').addEventListener('click', async () => {
+    const pid = dpId;
+    if (!pid) return;
     const btn = $('#dp-retry');
     const label = btn.textContent;
     btn.disabled = true; btn.textContent = '重试中…';
     try {
       const sel = document.querySelector('#dt-model-sel');
-      const r = await fetch('/api/projects/' + dpId + '/retry', {
+      const r = await fetch('/api/projects/' + encodeURIComponent(pid) + '/retry', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ modelId: sel ? sel.value : '' }),
       });
@@ -1684,35 +1727,41 @@ export function initProjects(ctx) {
       if (!r.ok) { toast(m.error || '重试失败', 4600); return; }
       const from = m.from === 'translate' ? '翻译' : (m.from === 'asr' ? '语音识别' : (m.from === 'reseg' ? '语义分句' : (m.from === 'fetch' ? '下载' : '音频提取')));
       toast('已从「' + from + '」继续，已完成的进度不会丢', 4200);
-      startDp();
+      if (dpId === pid) startDp();
     } catch (e) { toast('重试失败: ' + e.message, 3600); }
     finally { btn.disabled = false; btn.textContent = label; }
   });
 
   $('#dp-skip').addEventListener('click', async () => {
+    const pid = dpId;
+    if (!pid) return;
     const btn = $('#dp-skip');
     btn.disabled = true;
     try {
-      const r = await fetch('/api/projects/' + dpId + '/skip', { method: 'POST' });
+      const r = await fetch('/api/projects/' + encodeURIComponent(pid) + '/skip', { method: 'POST' });
       const m = await r.json();
       if (!r.ok) { toast(m.error || '跳过失败', 4600); return; }
       const d2 = m.draft || {};
       toast(d2.diarizeSkipped ? '已跳过说话人分离：不写角色标注，流水线继续'
         : '已跳过翻译：保留语音识别结果，之后仍可点「翻译」补中文', 4800);
-      startDp();
+      if (dpId === pid) startDp();
     } catch (e) { toast('跳过失败: ' + e.message, 3600); }
     finally { btn.disabled = false; }
   });
 
   function startDp() {
     stopDp();
+    if (!dpId) return;
     tickDp();
     dpTimer = setInterval(tickDp, 1200);
   }
 
   async function tickDp() {
+    const pid = dpId;
+    if (!pid) { stopDp(); return; }
     let m;
-    try { m = await (await fetch('/api/projects/' + dpId + '/draft')).json(); } catch { return; }
+    try { m = await (await fetch('/api/projects/' + encodeURIComponent(pid) + '/draft')).json(); } catch { return; }
+    if (dpId !== pid) return;
     const d = m.draft || {};
     dpRunning = d.status === 'running';
     // 可重试/可开始翻译：彻底失败、等待翻译(paused)、或翻译只完成了一部分
@@ -1956,7 +2005,7 @@ export function initProjects(ctx) {
   async function batchRefreshOptions() {
     try {
       const [ar, sr] = await Promise.all([fetch('/api/asr/status'), fetch('/api/translate/schemes')]);
-      const ad = await ar.json().catch(() => ({}));
+      const ad = filterStatusModels(await ensureHardware(await ar.json().catch(() => ({}))));
       const sd = await sr.json().catch(() => ({}));
       batchState.models = ((ad && ad.models) || []).filter(m => m.ready && m.draftAllowed !== false);
       batchState.schemes = Array.isArray(sd.schemes) ? sd.schemes : [];
@@ -2114,7 +2163,7 @@ export function initProjects(ctx) {
         const payload = {
           name: item.name, video: { path: um.path, name: um.name || item.file.name }, draft: true,
           modelId: opts.modelId, wordLevel: opts.wordLevel, align: opts.align, extremeReseg: opts.extremeReseg,
-          speakers: opts.speakers && opts.wordLevel, speakerCount: 6, confidence: 'full',
+          speakers: opts.speakers && (opts.wordLevel || opts.align), speakerCount: 6, confidence: 'full',
         };
         if (desiredScheme) payload.translateSchemeId = desiredScheme;
         if (payload.wordLevel || payload.align) payload.karaokeStyle = 'color';
@@ -2983,10 +3032,13 @@ async function benchInstallRuntime(btn) {
       let d = null;
       try { d = await (await fetch('/api/asr/status')).json(); } catch { continue; }
       const dl = (d.downloads || []).find(x => x && x.key === dlKey);
-      const ready = fix.includes('vibevoice')
-        ? !!(d.vibevoice && d.vibevoice.ok && d.vibevoice.cuda && d.vibevoice.bitsandbytes
-          && d.vibevoice.bnbCudaKernel)
-        : !!(d.fasterWhisperRuntime && d.fasterWhisperRuntime.ok);
+      const ready = fix === 'runtime:whisperx'
+        ? !!((d.models || []).some(m => m && m.runtime && m.runtime.key === 'runtime:whisperx' && m.runtime.ok)
+          || (d.whisperxRuntime && d.whisperxRuntime.ok))
+        : fix.includes('vibevoice')
+          ? !!(d.vibevoice && d.vibevoice.ok && d.vibevoice.cuda && d.vibevoice.bitsandbytes
+            && d.vibevoice.bnbCudaKernel)
+          : !!(d.fasterWhisperRuntime && d.fasterWhisperRuntime.ok);
       if (ready) {
         setStatus('✓ 运行时已就绪，点「开始测试」重新跑一次');
         btn.textContent = '已就绪';
@@ -5557,13 +5609,14 @@ async function renderAsrModels(providedStatus = null) {
     ++_openGen;
     clearTimeout(saveTimer);
     clearInterval(pollTimer); pollTimer = 0;
+    stopVideoDownloadPolling();
     state.project = null;
     onProjectChanged();
     /* 离开项目时把仍在跑的重校对/说话人分离停掉。以前只断轮询，服务端 worker
      * 会继续占 GPU（用户实测退出/切走后还有 Python 在跑）。 */
     if (typeof window.__realignReset === 'function') window.__realignReset();
     window.__sfCurrentProjectId = null;   // 脱离项目后「导出视频」没有可导出的对象
-    pendingText = null; saveRevision = ''; saveConflict = false;
+    pendingText = null; saveRevision = ''; saveConflict = false; saveFailCount = 0;
     if (typeof window.__notesReload === 'function') window.__notesReload();
     if (typeof window.__projectAsyncReset === 'function') window.__projectAsyncReset();
     setPlaybackAudioMode(null, false);          // 脱离项目: 播放恢复视频原声
@@ -6706,6 +6759,7 @@ async function renderAsrModels(providedStatus = null) {
     }
     /* 离开新建页就停掉它的进度轮询；回到 #/new 时若作业还在，用户可以从项目列表/详情页继续看。 */
     if (h !== '#/new') stopNpDraft();
+    if (h !== '#/home' && h !== '#/dashboard') { clearTimeout(listPoll); listPoll = 0; }
     if (detailsMatch) {
       const id = detailsMatch[1];
       if (previousRoute !== h) {
@@ -6732,7 +6786,18 @@ async function renderAsrModels(providedStatus = null) {
     } else if (h === '#/editor') {
       setAudioControlsVisible(false);
       setPlaybackAudioMode(null, false);
-      if (state.project) { saveNow(); detachProject(); }
+      if (state.project) {
+        const leaving = state.project;
+        void flushSave().then(
+          () => { if (state.project === leaving && location.hash === '#/editor') detachProject(); },
+          (e) => {
+            toast(e.message, 5000);
+            if (state.project === leaving && location.hash === '#/editor') {
+              location.hash = '#/project/' + encodeURIComponent(leaving.id);
+            }
+          }
+        );
+      }
     } else if (h === '#/dashboard') {
       setAudioControlsVisible(false);
       if (previousRoute !== h) showHome();

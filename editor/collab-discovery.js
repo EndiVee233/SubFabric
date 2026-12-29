@@ -39,10 +39,12 @@ function encodePacket(data) {
   return Buffer.from(JSON.stringify({ protocol: SIGNATURE, ...data }));
 }
 
+const TRANSIENT_UDP_ERRORS = new Set(['ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'EACCES', 'EPERM']);
+
 function advertiseRoom(adapter, { roomId, name, port }) {
   const socket = dgram.createSocket('udp4');
   let windowAt = 0, replies = 0;
-  let stopped = false;
+  let stopped = false, bound = false;
   const close = () => {
     if (stopped) return;
     stopped = true;
@@ -59,8 +61,12 @@ function advertiseRoom(adapter, { roomId, name, port }) {
       () => {});
   });
   return new Promise(resolve => {
-    socket.on('error', () => { close(); resolve(null); });
-    socket.bind(DISCOVERY_PORT, '0.0.0.0', () => { socket.unref(); resolve(close); });
+    socket.on('error', (err) => {
+      if (bound && err && TRANSIENT_UDP_ERRORS.has(err.code)) return;
+      close();
+      if (!bound) resolve(null);
+    });
+    socket.bind(DISCOVERY_PORT, '0.0.0.0', () => { bound = true; socket.unref(); resolve(close); });
   });
 }
 
@@ -70,7 +76,7 @@ function discoverRooms(interfaces = adapters()) {
     const socket = dgram.createSocket('udp4');
     const nonce = randomBytes(12).toString('hex');
     const found = new Map();
-    let finished = false;
+    let finished = false, bound = false;
     function finish() {
       if (finished) return;
       finished = true;
@@ -79,7 +85,10 @@ function discoverRooms(interfaces = adapters()) {
       resolve([...found.values()]);
     }
     const timer = setTimeout(finish, 1000);
-    socket.on('error', finish);
+    socket.on('error', (err) => {
+      if (bound && err && TRANSIENT_UDP_ERRORS.has(err.code)) return;
+      finish();
+    });
     socket.on('message', (bytes, remote) => {
       if (found.size >= 32 || remote.port !== DISCOVERY_PORT ||
           !interfaces.some(adapter => belongsTo(remote.address, adapter))) return;
@@ -91,6 +100,7 @@ function discoverRooms(interfaces = adapters()) {
       found.set(result.roomId + '|' + url, { id: result.roomId, name: result.name, url });
     });
     socket.bind(0, '0.0.0.0', () => {
+      bound = true;
       try { socket.setBroadcast(true); } catch { /* 同机直连的探测仍可用。 */ }
       const request = encodePacket({ kind: 'find', nonce });
       const destinations = new Set();

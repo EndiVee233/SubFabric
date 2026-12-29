@@ -73,16 +73,17 @@ export async function projectRoute(id,action,method,input){
  throw Error('未知安卓识别操作');
 }
 
-let modelTimer,detail='';
+let modelTimer,modelRenderGen=0,detail='';
 const element=(tag,text,cls)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e;};
 export function renderSettings(data){
+ clearTimeout(modelTimer);modelTimer=0;const renderGen=++modelRenderGen;
  const models=$('st-models'),family=$('sf-asr-families');if(!models||!family)return;
  $('st-hardware').textContent=data.native.gpu.available?'Vulkan GPU · '+data.native.gpu.device+' · CPU 识别回退已禁用':'Vulkan GPU 不可用 · CPU 识别已禁用';
  family.replaceChildren();
  const all=[...data.models,...data.aligners];
  for(const m of all){const tile=element('button',null,'sf-asr-family');tile.type='button';tile.id=m.id===modelId?'android-parakeet-tile':m.id;for(const [cls,text]of [['sf-asr-family-name',m.name],['sf-asr-family-desc',m.kind===3?'Qwen 对齐 · Vulkan':'离线识别 · Vulkan'],['sf-asr-count',m.ready?'已就绪':m.filesOk?'GPU 不可用':'下载或导入模型'],['sf-asr-arrow','↗']])tile.append(element('span',text,cls));tile.onclick=()=>{detail=m.id;renderSettings(data);};family.append(tile);}
  family.hidden=!!detail;$('sf-asr-detail').hidden=!detail;models.closest('.st-card').hidden=!detail;$('sf-asr-detail-title').textContent=all.find(m=>m.id===detail)?.name||'';
- $('sf-asr-back').onclick=()=>{detail='';renderSettings(data);};
+ $('sf-asr-back').onclick=()=>{clearTimeout(modelTimer);modelTimer=0;modelRenderGen++;detail='';renderSettings(data);};
  for(const id of ['st-model-dir','st-runtime-env','dual-ratio-row','sf-asr-rerecog-mount']){const el=$(id);if(el)(id.startsWith('st-')?el.closest('.st-card'):el).hidden=true;}
  models.replaceChildren();if(!detail)return;
  const m=all.find(m=>m.id===detail);if(!m){detail='';return;}
@@ -91,8 +92,8 @@ export function renderSettings(data){
  const card=element('div',null,'sm-model android-parakeet-model');
  if(m.kind!==3){for(const [key,label]of [['android-asr-model','设为默认识别模型'],['android-asr-rerecog','设为重识别模型']]){const button=element('button',label,'btn');button.type='button';button.disabled=!m.ready;button.onclick=()=>{localStorage.setItem(key,m.id);state.textContent=label+'：'+m.name;};card.append(button);}}card.append(element('h3',m.name+' · Vulkan'),element('p',m.desc+'。模型约 '+Math.round(m.totalBytes/1048576)+' MiB；许可 '+m.license+'。识别每段最多 10 分钟，结果合并到同一稿件。'),state,download,local,stop);models.append(card);
  let jobId='';const enabled=()=>{download.disabled=local.disabled=false;stop.hidden=true;};
- async function poll(){clearTimeout(modelTimer);try{const job=await rpc('asrStatus',{id:jobId});state.textContent=(job.stage||job.error||job.status)+' · '+Math.round(job.pct||0)+'%';if(job.status==='running')modelTimer=setTimeout(poll,800);else{enabled();if(job.status==='done')renderSettings(await status());}}catch(e){state.textContent=e.message;enabled();}}
- rpc('asrActive').then(job=>{if(job?.kind==='model'){download.disabled=local.disabled=true;if(job.modelId===m.id){jobId=job.id;stop.hidden=false;poll();}else state.textContent='另一模型正在下载，请完成或停止后继续';}}).catch(()=>{});
+ async function poll(){clearTimeout(modelTimer);if(renderGen!==modelRenderGen)return;try{const job=await rpc('asrStatus',{id:jobId});if(renderGen!==modelRenderGen)return;state.textContent=(job.stage||job.error||job.status)+' · '+Math.round(job.pct||0)+'%';if(job.status==='running')modelTimer=setTimeout(poll,800);else{enabled();if(job.status==='done')renderSettings(await status());}}catch(e){if(renderGen!==modelRenderGen)return;state.textContent=e.message;enabled();}}
+ rpc('asrActive').then(job=>{if(renderGen!==modelRenderGen)return;if(job?.kind==='model'){download.disabled=local.disabled=true;if(job.modelId===m.id){jobId=job.id;stop.hidden=false;poll();}else state.textContent='另一模型正在下载，请完成或停止后继续';}}).catch(()=>{});
  download.onclick=async()=>{download.disabled=local.disabled=true;try{const job=await rpc('asrStart',{kind:'model',modelId:m.id});jobId=job.id;stop.hidden=false;await poll();}catch(e){state.textContent=e.message;enabled();}};
  stop.onclick=()=>rpc('asrCancel',{id:jobId}).catch(e=>state.textContent=e.message);
  local.onclick=async()=>{download.disabled=local.disabled=true;try{await rpc('pickModel',{modelId:m.id});renderSettings(await status());}catch(e){state.textContent=e.message;}finally{enabled();}};
@@ -116,6 +117,6 @@ export function init(){
  stop.onclick=async()=>{const id=stop.dataset.project;if(id){stop.disabled=true;try{await window.fetch('/api/projects/'+id+'/asr-cancel',{method:'POST',body:'{}'});}finally{stop.disabled=false;}}};
  const detailStop=stop.cloneNode(true);detailStop.id='android-asr-detail-stop';document.querySelector('.dp-actions')?.append(detailStop);
  detailStop.onclick=async()=>{const id=/^#\/details\/([0-9a-f-]{36})$/.exec(location.hash)?.[1];if(id){detailStop.disabled=true;try{await window.fetch('/api/projects/'+id+'/asr-cancel',{method:'POST',body:'{}'});}finally{detailStop.disabled=false;}}};
- // A persisted draft can be resumed after Activity/WebView recreation; polling never launches another task.
- let reading=false;setInterval(async()=>{if(reading||document.hidden)return;reading=true;try{const list=await rpc('studioList');for(const p of list.filter(p=>p.draft?.status==='running'))await refresh(p);const current=list.find(p=>p.draft?.status==='running');stop.hidden=!current;if(current)stop.dataset.project=current.id;const detailId=/^#\/details\/([0-9a-f-]{36})$/.exec(location.hash)?.[1];detailStop.hidden=!list.some(p=>p.id===detailId&&p.draft?.status==='running');}catch{}finally{reading=false;}},1500);explain();
+ // A persisted draft can be resumed after Activity/WebView recreation; polling checks lightweight asrActive first.
+ let reading=false,needListSync=true;setInterval(async()=>{if(reading||document.hidden)return;reading=true;try{const activeJob=await rpc('asrActive');if(!activeJob&&!needListSync){stop.hidden=true;detailStop.hidden=true;return;}const list=await rpc('studioList');const running=list.filter(p=>p.draft?.status==='running');for(const p of running)await refresh(p);const current=running[0];needListSync=!!activeJob||running.length>0;stop.hidden=!current;if(current)stop.dataset.project=current.id;const detailId=/^#\/details\/([0-9a-f-]{36})$/.exec(location.hash)?.[1];detailStop.hidden=!running.some(p=>p.id===detailId);}catch{}finally{reading=false;}},1500);explain();
 }

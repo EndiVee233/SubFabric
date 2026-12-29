@@ -20,7 +20,7 @@ export function bindModalDrag(surface, handle) {
   handle.classList.add('modal-drag-handle');
 
   const keepInViewport = () => {
-    if (!surface.classList.contains('modal-dragged') || surface.hidden) return;
+    if (!surface.classList.contains('modal-dragged') || surface.hidden || surface.offsetParent === null) return;
     const rect = surface.getBoundingClientRect();
     const maxLeft = Math.max(EDGE_GAP, window.innerWidth - rect.width - EDGE_GAP);
     const maxTop = Math.max(EDGE_GAP, window.innerHeight - rect.height - EDGE_GAP);

@@ -24,7 +24,12 @@ def find_node_exe():
         return which
     base = os.path.join(os.path.expanduser('~'), '.workbuddy', 'binaries', 'node', 'versions')
     try:
-        for v in sorted(os.listdir(base), reverse=True):
+        versions = sorted(
+            os.listdir(base),
+            key=lambda v: tuple(int(x) for x in re.findall(r'\d+', v)),
+            reverse=True,
+        )
+        for v in versions:
             p = os.path.join(base, v, 'node.exe')
             if os.path.exists(p):
                 return p
@@ -36,7 +41,7 @@ def find_node_exe():
     sys.exit('未找到 node.exe: 请安装 Node >= 22, 或用 SUBFABRIC_NODE 环境变量指定路径')
 
 
-NODE_EXE = find_node_exe()
+NODE_EXE = None
 LAUNCHER = os.path.join(ROOT, 'editor', 'scripts', 'sea-launcher.cjs')
 OUT = os.path.join(BUILD, 'SubFabric.exe')
 CACHE = os.path.join(BUILD, 'node-binary.exe')
@@ -55,7 +60,8 @@ RCEDIT_URL = 'https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit
 def app_version():
     """从 editor/server.js 取 APP_VERSION —— 版本号只维护一处。"""
     try:
-        src = open(os.path.join(ROOT, 'editor', 'server.js'), encoding='utf-8').read()
+        with open(os.path.join(ROOT, 'editor', 'server.js'), encoding='utf-8') as f:
+            src = f.read()
         m = re.search(r"APP_VERSION\s*=\s*'([^']+)'", src)
         return m.group(1) if m else ''
     except Exception:
@@ -70,13 +76,30 @@ def app_file_version():
     rcedit 拿到 "2.1.12-fork.1" 会失败或写出错乱的版本信息。
     取不到就退回 APP_VERSION（上游的单一路径仍然能用）。"""
     try:
-        src = open(os.path.join(ROOT, 'editor', 'server.js'), encoding='utf-8').read()
+        with open(os.path.join(ROOT, 'editor', 'server.js'), encoding='utf-8') as f:
+            src = f.read()
         m = re.search(r"APP_FILE_VERSION\s*=\s*'([^']+)'", src)
         if m and re.fullmatch(r'\d+(\.\d+){1,3}', m.group(1)):
             return m.group(1)
     except Exception:
         pass
     return app_version()
+
+
+def _download_atomic(url, dest, timeout=60):
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp = dest + '.tmp'
+    req = urllib.request.Request(url, headers={'User-Agent': 'SubFabric/1.0'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, 'wb') as out:
+            shutil.copyfileobj(resp, out, 256 * 1024)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def ensure_icon():
@@ -103,7 +126,7 @@ def ensure_rcedit():
         return RCEDIT
     os.makedirs(TOOLS, exist_ok=True)
     print('下载 rcedit:', RCEDIT_URL)
-    urllib.request.urlretrieve(RCEDIT_URL, RCEDIT)
+    _download_atomic(RCEDIT_URL, RCEDIT, timeout=120)
     return RCEDIT
 
 
@@ -152,11 +175,14 @@ def patch_gui_subsystem(exe_path):
     import struct
     with open(exe_path, 'rb') as f:
         data = bytearray(f.read())
+    if len(data) < 64 or bytes(data[:2]) != b'MZ':
+        print('警告: 不是有效的 MZ 可执行文件, 跳过 GUI 子系统修改')
+        return
     e_lfanew = struct.unpack_from('<I', data, 0x3C)[0]
-    if bytes(data[e_lfanew:e_lfanew + 4]) != b'PE\x00\x00':
+    opt = e_lfanew + 24
+    if opt + 70 > len(data) or bytes(data[e_lfanew:e_lfanew + 4]) != b'PE\x00\x00':
         print('警告: PE 签名异常, 跳过 GUI 子系统修改')
         return
-    opt = e_lfanew + 24
     magic = struct.unpack_from('<H', data, opt)[0]
     if magic not in (0x10B, 0x20B):
         print('警告: 未知 Optional Header magic, 跳过 GUI 子系统修改')
@@ -181,17 +207,23 @@ def strip_invalid_signature(exe_path):
     import struct
     with open(exe_path, 'rb') as f:
         data = bytearray(f.read())
+    if len(data) < 64 or bytes(data[:2]) != b'MZ':
+        print('警告: 不是有效的 MZ 可执行文件, 跳过证书表清理')
+        return
     e_lfanew = struct.unpack_from('<I', data, 0x3C)[0]
-    if bytes(data[e_lfanew:e_lfanew + 4]) != b'PE\x00\x00':
+    opt = e_lfanew + 24
+    if opt + 152 > len(data) or bytes(data[e_lfanew:e_lfanew + 4]) != b'PE\x00\x00':
         print('警告: PE 签名异常, 跳过证书表清理')
         return
-    opt = e_lfanew + 24
     magic = struct.unpack_from('<H', data, opt)[0]
     if magic not in (0x10B, 0x20B):
         print('警告: 未知 Optional Header magic, 跳过证书表清理')
         return
     dd = opt + (112 if magic == 0x20B else 96)
     sec_entry = dd + 4 * 8          # data directory[4] = IMAGE_DIRECTORY_ENTRY_SECURITY
+    if sec_entry + 8 > len(data):
+        print('警告: PE 证书表目录越界, 跳过证书表清理')
+        return
     cert_off, cert_size = struct.unpack_from('<II', data, sec_entry)   # noqa: F841 — off 仅用于日志排查
     if not cert_size:
         print('证书表为空, 无需清理:', exe_path)
@@ -230,6 +262,9 @@ def validate_sea_exe(exe_path):
 
 
 def main():
+    global NODE_EXE
+    if not NODE_EXE:
+        NODE_EXE = find_node_exe()
     os.makedirs(BUILD, exist_ok=True)
 
     # 1. 生成 SEA 配置(节点 22 要求 assets 键值; 入口必须是 cjs)
@@ -248,10 +283,10 @@ def main():
         if os.path.exists(src):
             print('复制本机 node.exe 作为底版:', src)
             with open(src, 'rb') as a, open(CACHE, 'wb') as b:
-                b.write(a.read())
+                shutil.copyfileobj(a, b, 256 * 1024)
         else:
             print('下载 node.exe:', NODE_URL)
-            urllib.request.urlretrieve(NODE_URL, CACHE)
+            _download_atomic(NODE_URL, CACHE, timeout=300)
 
     # 4. 复制底版 → 输出名, 先写图标/版本信息, 再注入 blob
     #    顺序不能反: blob 是作为 PE 资源注入的, rcedit 重建 .rsrc 会把它抹掉

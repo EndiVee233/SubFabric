@@ -29,7 +29,7 @@ final class StudioStore {
         switch(action) {
             case "studioList": {
                 JSONArray list=new JSONArray(); File[] files=directory.listFiles((d,n)->n.matches("[0-9a-f-]{36}\\.json"));
-                if(files!=null) {Arrays.sort(files,(a,b)->Long.compare(b.lastModified(),a.lastModified()));for(File f:files){JSONObject p=load(f.getName().replace(".json","")); p.remove("text");p.remove("originalText");p.remove("srtOriginalText");p.remove("packExtras");p.remove("oplog");p.remove("notes");list.put(p);}}
+                if(files!=null) {Arrays.sort(files,(a,b)->Long.compare(b.lastModified(),a.lastModified()));for(File f:files){try{JSONObject p=load(f.getName().replace(".json","")); p.remove("text");p.remove("originalText");p.remove("srtOriginalText");p.remove("packExtras");p.remove("oplog");p.remove("notes");list.put(p);}catch(Exception ignored){}}}
                 return list;
             }
             case "studioLoad": return load(args.getString("id"));
@@ -38,7 +38,8 @@ final class StudioStore {
                 List<JSONObject> output=new ArrayList<>();File[] files=directory.listFiles((d,n)->n.matches("[0-9a-f-]{36}\\.json"));
                 if(files!=null)for(File f:files){
                     if(System.currentTimeMillis()>deadline)throw new IOException("操作统计读取超时，请稍后重试");
-                    JSONObject p=load(f.getName().substring(0,36));if(p.optBoolean("archived"))continue;JSONArray logs=p.optJSONArray("oplog");int count=0;
+                    JSONObject p;try{p=load(f.getName().substring(0,36));}catch(Exception ignored){continue;}
+                    if(p.optBoolean("archived"))continue;JSONArray logs=p.optJSONArray("oplog");int count=0;
                     if(logs!=null)for(int i=0;i<logs.length();i++){JSONObject entry=logs.optJSONObject(i);if(entry==null)continue;try{if(java.time.Instant.parse(entry.optString("t")).toEpochMilli()>=cutoff)count++;}catch(Exception ignored){}}
                     if(count>0){total+=count;output.add(new JSONObject().put("id",p.getString("id")).put("name",p.optString("name")).put("count",count).put("modifiedAt",p.optLong("modifiedAt")));}
                 }
@@ -51,7 +52,7 @@ final class StudioStore {
             }
             case "studioUpdate": {
                 JSONObject p=load(args.getString("id")); JSONObject patch=args.getJSONObject("patch");
-                if(patch.has("text") && args.has("revision") && !args.getString("revision").equals(p.optString("revision"))) throw new IOException("CONFLICT: 稿件已被更新，请重新打开");
+                if(patch.has("text") && (!args.has("revision") || !args.getString("revision").equals(p.optString("revision")))) throw new IOException("CONFLICT: 稿件已被更新，请重新打开");
                 for(Iterator<String> keys=patch.keys();keys.hasNext();) {String key=keys.next();if(!key.equals("id")&&!key.equals("revision"))p.put(key,patch.get(key));}
                 if(patch.has("text"))p.put("revision",revision(p.getString("text")));
                 p.put("modifiedAt",System.currentTimeMillis());write(p);return p;

@@ -33,7 +33,7 @@ final class AppStorage {
         if(android.os.Build.VERSION.SDK_INT>=27)value+=":"+s.st_mtim.tv_nsec+":"+s.st_ctim.tv_nsec;
         return value;
     }
-    @SuppressWarnings("deprecation") private boolean mediaTask(){for(ActivityManager.RunningServiceInfo s:context.getSystemService(ActivityManager.class).getRunningServices(64))if(s.pid>0&&(s.service.getClassName().equals(ExportService.class.getName())||s.service.getClassName().equals(DownloadService.class.getName())||s.service.getClassName().equals(AsrService.class.getName())))return true;return false;}
+    @SuppressWarnings("deprecation") private boolean mediaTask(){ActivityManager am=context.getSystemService(ActivityManager.class);List<ActivityManager.RunningServiceInfo> list=am!=null?am.getRunningServices(64):null;if(list!=null)for(ActivityManager.RunningServiceInfo s:list)if(s.pid>0&&(s.service.getClassName().equals(ExportService.class.getName())||s.service.getClassName().equals(DownloadService.class.getName())||s.service.getClassName().equals(AsrService.class.getName())))return true;return false;}
     private void item(JSONArray items,String category,String name,String detail,long bytes,Entry entry) throws Exception {
         if(bytes==0)return;String id=UUID.randomUUID().toString();if(entry!=null){entry.id=id;registered.put(id,entry);}
         items.put(new JSONObject().put("id",id).put("category",category).put("name",name).put("detail",detail).put("size",bytes).put("removable",entry!=null));
@@ -60,7 +60,7 @@ final class AppStorage {
         for(String dir:new String[]{"app_webview","shared_prefs","databases","code_cache","cache"})other+=size(new File(context.getDataDir(),dir));
         item(items,"cache","配置、浏览器数据及其它应用文件","包含登录配置、导入字体与界面偏好，均受保护",other,null);
         File apk=new File(context.getApplicationInfo().sourceDir);item(items,"runtime","应用安装包","应用代码与内置组件，受系统管理",apk.length(),null);
-        long nativeBytes=0;File[] libraries=new File(context.getApplicationInfo().nativeLibraryDir).listFiles();if(libraries!=null)for(File f:libraries)if(f.isFile()&&!Files.isSymbolicLink(f.toPath()))nativeBytes+=f.length();
+        long nativeBytes=0;String nativeDir=context.getApplicationInfo().nativeLibraryDir;File[] libraries=nativeDir!=null?new File(nativeDir).listFiles():null;if(libraries!=null)for(File f:libraries)if(f.isFile()&&!Files.isSymbolicLink(f.toPath()))nativeBytes+=f.length();
         item(items,"runtime","原生组件","系统安装的应用原生组件，受保护",nativeBytes,null);
         StatFs disk=new StatFs(context.getFilesDir().getPath());long total=disk.getTotalBytes(),free=disk.getAvailableBytes();
         return new JSONObject().put("items",items).put("disk",new JSONObject().put("total",total).put("free",free).put("used",total-free)).put("truncated",truncated).put("android",true).put("scannedAt",System.currentTimeMillis());

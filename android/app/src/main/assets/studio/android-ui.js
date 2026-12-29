@@ -9,7 +9,7 @@ const dbg=window.__dbg;
 const mediaPrototype=HTMLMediaElement.prototype,video=dbg.video;
 const noMedia=()=>!video.hasAttribute('src')&&!!dbg.state.assDoc;
 const descriptors=Object.fromEntries(['currentTime','duration','paused','currentSrc','readyState'].map(key=>[key,Object.getOwnPropertyDescriptor(mediaPrototype,key)]));
-let previewTime=0,previewPaused=true,lastFrame=performance.now();
+let previewTime=0,previewPaused=true,lastFrame=performance.now(),previewRaf=0;
 for(const key of ['videoWidth','videoHeight']) {
   const descriptor=Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype,key);
   Object.defineProperty(video,key,{configurable:true,get(){return noMedia()?(key==='videoWidth'?dbg.state.assDoc.playResX:dbg.state.assDoc.playResY):descriptor.get.call(video);}});
@@ -18,9 +18,17 @@ const previewDuration=()=>Math.max(1,...(dbg.state.items||[]).map(item=>item.end
 for(const key of ['duration','paused','currentSrc','readyState'])Object.defineProperty(video,key,{configurable:true,get(){return noMedia()?({duration:previewDuration(),paused:previewPaused,currentSrc:'android:subtitle-preview',readyState:4})[key]:descriptors[key].get.call(video);}});
 Object.defineProperty(video,'currentTime',{configurable:true,get(){return noMedia()?previewTime:descriptors.currentTime.get.call(video);},set(value){if(!noMedia())return descriptors.currentTime.set.call(video,value);previewTime=Math.max(0,Math.min(previewDuration(),Number(value)||0));video.dispatchEvent(new Event('timeupdate'));queueMicrotask(()=>video.dispatchEvent(new Event('seeked')));dbg.assPlayer.seek(previewTime);}});
 const nativePlay=video.play.bind(video),nativePause=video.pause.bind(video);
-video.play=()=>{if(!noMedia())return nativePlay();previewPaused=false;lastFrame=performance.now();video.dispatchEvent(new Event('play'));return Promise.resolve();};
-video.pause=()=>{if(!noMedia())return nativePause();previewPaused=true;video.dispatchEvent(new Event('pause'));};
-function frame(now){if(noMedia()&&!previewPaused){video.currentTime=previewTime+(now-lastFrame)/1000;if(previewTime>=previewDuration())video.pause();}lastFrame=now;requestAnimationFrame(frame);}requestAnimationFrame(frame);
+function stopPreviewLoop(){if(previewRaf){cancelAnimationFrame(previewRaf);previewRaf=0;}}
+function frame(now){
+  previewRaf=0;
+  if(!noMedia()||previewPaused)return;
+  video.currentTime=previewTime+(now-lastFrame)/1000;
+  lastFrame=now;
+  if(previewTime>=previewDuration()){video.pause();return;}
+  previewRaf=requestAnimationFrame(frame);
+}
+video.play=()=>{if(!noMedia())return nativePlay();previewPaused=false;lastFrame=performance.now();video.dispatchEvent(new Event('play'));if(!previewRaf)previewRaf=requestAnimationFrame(frame);return Promise.resolve();};
+video.pause=()=>{if(!noMedia())return nativePause();previewPaused=true;stopPreviewLoop();video.dispatchEvent(new Event('pause'));};
 let previewProject='';
 setInterval(()=>{if(!noMedia())return;document.body.classList.add('android-subtitle-only');$('stage-hint').hidden=true;if(previewProject!==dbg.state.project?.id){previewProject=dbg.state.project?.id;dbg.timeline.setDuration(previewDuration());video.dispatchEvent(new Event('loadedmetadata'));dbg.assPlayer.seek(previewTime);}},250);
 video.addEventListener('loadstart',()=>document.body.classList.remove('android-subtitle-only'));
@@ -54,7 +62,7 @@ button('翻译字幕',async()=>{const translation=await import('./android-transl
 button('翻译设置',async()=>{await window.__androidWorkspace.settings('translate');});
 button('逐词对齐',async()=>{await flush();$('btn-realign-full').click();});
 button('导出视频',async()=>{await flush();const id=dbg.state.project?.id;if(!id)throw new Error('请先打开字幕');const {openExportVideoDialog}=await import('/editor/js/export-video.js');await openExportVideoDialog(id);});
-button('导出原件',async()=>{const id=dbg.state.project?.id;if(!id)throw new Error('请先打开字幕');const p=await native.load(id);await native.rpc('export',{name:'original-'+(p.originalSubtitleName||p.subtitleName),text:p.originalText??p.text,mime:'text/plain'});});
+button('导出原件',async()=>{const id=dbg.state.project?.id;if(!id)throw new Error('请先打开字幕');const p=await native.load(id);await native.rpc('export',{name:'original-'+(p.originalSubtitleName||p.subtitleName),text:p.originalText||p.text,mime:'text/plain'});});
 button('导入项目包',async()=>{await flush();const p=await native.rpc('pickPack');if(p){await library();status('项目包已导入，请从稿件库打开');}});
 for(const [label,direction]of[['撤销','undo'],['重做','redo']])button(label,async()=>{
   await flush();const id=dbg.state.project?.id,h=native.history.get(id);if(!h?.[direction]?.length)throw new Error('没有可恢复的编辑');

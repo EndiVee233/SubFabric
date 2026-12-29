@@ -3,7 +3,7 @@ import {twoFingerMode,pinchView} from './android-gesture.js';
 export function initTouch({timeline,panel}){
   const canvas=timeline.canvas,replayed=new WeakSet(),points=new Map();
   let gesture=null,listPress=null,suppressUntil=0,suppressTarget=null,swallowClick=false,twoFrame=0;
-  const position=e=>{const r=canvas.getBoundingClientRect();return {x:(e.clientX-r.left)*timeline._cssW()/r.width,y:(e.clientY-r.top)*timeline._cssH()/r.height,clientX:e.clientX,clientY:e.clientY};};
+  const position=e=>{const r=canvas.getBoundingClientRect();const x=r.width>0?(e.clientX-r.left)*timeline._cssW()/r.width:0,y=r.height>0?(e.clientY-r.top)*timeline._cssH()/r.height:0;return {x,y,clientX:e.clientX,clientY:e.clientY};};
   function feedback(cue){
     timeline.androidPressedCue=cue;timeline._enterBaseKey='';timeline._enterSpriteKey='';timeline.touch();
   }

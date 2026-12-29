@@ -20,10 +20,11 @@
  */
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const netProxy = require('./net-proxy.js');
 
 function readConfiguredProxy() {
@@ -45,9 +46,99 @@ const TOOL_DIR = path.resolve(__dirname, '..', 'tools', 'ffmpeg');
  */
 const GITHUB_REPO = 'GyanD/codexffmpeg';
 const FALLBACK_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
+const FALLBACK_SHA256_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256';
 const ASSET_RE = /ffmpeg-[\d.]+-essentials_build\.zip$/i;
 const GH_MIRRORS = ['https://gh-proxy.com/', 'https://gh.con.sh/'];
 const withGhMirrors = url => [url, ...GH_MIRRORS.map(m => m + url)];
+const OFFICIAL_HOSTS = new Set([
+  'api.github.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'www.gyan.dev',
+  'gyan.dev',
+]);
+const ALLOWED_DOWNLOAD_HOSTS = new Set([...OFFICIAL_HOSTS, 'gh-proxy.com', 'gh.con.sh']);
+const MAX_META_BYTES = 2 * 1024 * 1024;
+
+function assertTrustedUrl(rawUrl, allowMirrors = true) {
+  let u;
+  try { u = new URL(rawUrl); } catch { throw new Error('无效的下载地址'); }
+  const host = u.hostname.toLowerCase();
+  const allowed = allowMirrors ? ALLOWED_DOWNLOAD_HOSTS : OFFICIAL_HOSTS;
+  if (u.protocol !== 'https:' || u.username || u.password || u.port || !allowed.has(host)) {
+    throw new Error('下载地址不在白名单内: ' + u.hostname);
+  }
+  return u.toString();
+}
+
+function killChild(child) {
+  if (!child || child.exitCode !== null || child.killed) return;
+  try {
+    if (process.platform === 'win32' && child.pid) {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 });
+    } else {
+      child.kill('SIGKILL');
+    }
+  } catch { /* ignore */ }
+}
+
+function runAsync(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      windowsHide: true,
+      env: opts.env || process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const maxOut = opts.maxOutBytes || MAX_META_BYTES;
+    const outChunks = [];
+    const errChunks = [];
+    let outLen = 0, errLen = 0, settled = false, timedOut = false;
+    const timer = opts.timeoutMs ? setTimeout(() => {
+      timedOut = true;
+      killChild(child);
+    }, opts.timeoutMs) : null;
+    if (timer && timer.unref) timer.unref();
+    child.stdout.on('data', (chunk) => {
+      if (outLen + chunk.length <= maxOut) { outChunks.push(chunk); outLen += chunk.length; }
+    });
+    child.stderr.on('data', (chunk) => {
+      if (errLen + chunk.length <= 65536) { errChunks.push(chunk); errLen += chunk.length; }
+    });
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(err);
+    });
+    child.once('close', (code) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({
+        status: timedOut ? -1 : code,
+        timedOut,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+      });
+    });
+  });
+}
+
+function sha256File(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const rs = fs.createReadStream(filePath);
+    rs.on('data', chunk => hash.update(chunk));
+    rs.once('error', reject);
+    rs.once('end', () => resolve(hash.digest('hex').toLowerCase()));
+  });
+}
+
+function parseSha256Text(text) {
+  const m = /\b([0-9a-f]{64})\b/i.exec(String(text || ''));
+  return m ? m[1].toLowerCase() : '';
+}
 
 const DOWNLOAD = {
   win32: {
@@ -79,6 +170,7 @@ function runnable(bin) {
  * @param {'node'|'powershell'} via
  */
 async function downloadOne(url, dest, report, via) {
+  const safeUrl = assertTrustedUrl(url);
   if (via === 'node') {
     /* 卡死检测：实测遇到过连接建立后只下到 19MB 就不再出数据、也不报错的死连接。
      * 只靠一个"总超时"会干等 30 分钟，所以这里用"无数据 60 秒即中止"的看门狗：
@@ -92,7 +184,7 @@ async function downloadOne(url, dest, report, via) {
     };
     let streamObj = null;
     try {
-      streamObj = await netProxy.openHttpStream(url, {
+      streamObj = await netProxy.openHttpStream(safeUrl, {
         explicitProxy: readConfiguredProxy(),
         headers: { 'User-Agent': 'SubFabric/1.0' },
         connectTimeoutMs: 20000,
@@ -104,35 +196,56 @@ async function downloadOne(url, dest, report, via) {
       const ws = fs.createWriteStream(dest);
       let done = 0;
       let lastTick = 0;
-      try {
-        await new Promise((resolve, reject) => {
-          const fail = (err) => {
-            try { streamObj?.destroy(); } catch { /* ignore */ }
-            try { ws.destroy(); } catch { /* ignore */ }
-            reject(err);
-          };
-          streamObj.stream.on('data', (chunk) => {
-            bump();
-            done += chunk.length;
-            if (!ws.write(chunk)) {
-              streamObj.stream.pause();
-              ws.once('drain', () => { try { streamObj.stream.resume(); } catch { /* ignore */ } });
-            }
-            const now = Date.now();
-            if (now - lastTick > 200) {          // 节流，别把前端刷爆
-              lastTick = now;
-              report(total ? 3 + (done / total) * 80 : 10,
-                `下载中 ${(done / 1048576).toFixed(1)}${total ? ' / ' + (total / 1048576).toFixed(1) : ''} MB`);
-            }
-          });
-          streamObj.stream.once('error', fail);
-          ws.once('error', fail);
-          streamObj.stream.once('end', () => ws.end(e => (e ? reject(e) : resolve())));
+      await new Promise((resolve, reject) => {
+        let finished = false;
+        let ended = false;
+        const finishErr = (err) => {
+          if (finished) return;
+          finished = true;
+          ctl.signal.removeEventListener('abort', onAbort);
+          try { streamObj?.destroy(); } catch { /* ignore */ }
+          if (ws.closed || ws.destroyed) return reject(err);
+          ws.once('close', () => reject(err));
+          ws.destroy();
+        };
+        const onAbort = () => finishErr(ctl.signal.reason instanceof Error ? ctl.signal.reason : new Error('下载已中止'));
+        if (ctl.signal.aborted) return onAbort();
+        ctl.signal.addEventListener('abort', onAbort, { once: true });
+        streamObj.stream.on('data', (chunk) => {
+          if (finished) return;
+          bump();
+          done += chunk.length;
+          if (!ws.write(chunk)) {
+            streamObj.stream.pause();
+            ws.once('drain', () => { try { streamObj.stream.resume(); } catch { /* ignore */ } });
+          }
+          const now = Date.now();
+          if (now - lastTick > 200) {          // 节流，别把前端刷爆
+            lastTick = now;
+            report(total ? 3 + (done / total) * 80 : 10,
+              `下载中 ${(done / 1048576).toFixed(1)}${total ? ' / ' + (total / 1048576).toFixed(1) : ''} MB`);
+          }
         });
-      } catch (e) {
-        try { ws.destroy(); } catch { /* ignore */ }
-        throw e;
-      }
+        streamObj.stream.once('error', finishErr);
+        ws.once('error', finishErr);
+        streamObj.stream.once('end', () => {
+          ended = true;
+          if (finished) return;
+          if (total > 0 && done !== total) {
+            return finishErr(new Error(`下载不完整（已收 ${done} / 预期 ${total} 字节）`));
+          }
+          ws.end((e) => {
+            if (finished) return;
+            finished = true;
+            ctl.signal.removeEventListener('abort', onAbort);
+            if (e) reject(e);
+            else resolve();
+          });
+        });
+        streamObj.stream.once('close', () => {
+          if (!ended && !finished) finishErr(new Error('下载连接意外中断'));
+        });
+      });
       return;
     } finally {
       clearTimeout(stallTimer);
@@ -140,68 +253,79 @@ async function downloadOne(url, dest, report, via) {
     }
   }
 
-  // PowerShell：拿不到总大小（Invoke-WebRequest 不回报），靠轮询文件大小显示已下载量
+  // PowerShell：拿不到总大小（Invoke-WebRequest 不回报），通过环境变量传参且异步执行不阻塞事件循环
   if (process.platform !== 'win32') throw new Error('PowerShell 兜底仅适用于 Windows');
-  const esc = (s) => String(s).replace(/'/g, "''");
   const ps = [
     '$ErrorActionPreference = "Stop"',
     '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
-    `Invoke-WebRequest -Uri '${esc(url)}' -OutFile '${esc(dest)}' -UseBasicParsing`,
+    'Invoke-WebRequest -Uri $env:SF_DL_URL -OutFile $env:SF_DL_DEST -UseBasicParsing',
   ].join('; ');
-  const child = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
-    windowsHide: true, timeout: 30 * 60 * 1000, encoding: 'utf8',
+  const child = await runAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+    timeoutMs: 30 * 60 * 1000,
+    env: Object.assign({}, process.env, { SF_DL_URL: safeUrl, SF_DL_DEST: dest }),
   });
   if (child.status !== 0) {
-    throw new Error('PowerShell 下载失败: ' + String(child.stderr || '').trim().split(/\r?\n/).slice(-1)[0]);
+    throw new Error('PowerShell 下载失败: ' + (child.timedOut ? '下载超时' : String(child.stderr || '').trim().split(/\r?\n/).slice(-1)[0]));
   }
   report(83, '下载完成');
 }
 
 /**
- * 取一段 JSON。Node 的 fetch 在缺中间证书的机器上会挂，此时用 PowerShell 再试一次
+ * 取一段文本（上限 2 MiB）。Node 的 fetch 在缺中间证书的机器上会挂，此时用 PowerShell 再试一次
  * （走 Windows 证书库）。这样即使 Node 的 TLS 有问题，也能解析到 GitHub 的快源地址。
  */
-async function fetchJson(url, timeoutMs = 15000) {
+async function fetchText(url, timeoutMs = 15000, accept = 'application/vnd.github+json') {
+  const safeUrl = assertTrustedUrl(url);
   try {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(new Error('请求超时')), timeoutMs);
     let streamObj = null;
     try {
-      streamObj = await netProxy.openHttpStream(url, {
+      streamObj = await netProxy.openHttpStream(safeUrl, {
         explicitProxy: readConfiguredProxy(),
-        headers: { 'User-Agent': 'SubFabric/1.0', Accept: 'application/vnd.github+json' },
+        headers: { 'User-Agent': 'SubFabric/1.0', Accept: accept },
         connectTimeoutMs: timeoutMs,
         signal: ctl.signal,
         fallbackDirectOnProxyFail: true,
       });
       if (streamObj.status < 200 || streamObj.status >= 300) throw new Error('HTTP ' + streamObj.status);
       const chunks = [];
-      for await (const c of streamObj.stream) chunks.push(c);
-      return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      let total = 0;
+      for await (const c of streamObj.stream) {
+        total += c.length;
+        if (total > MAX_META_BYTES) throw new Error('响应体过大');
+        chunks.push(c);
+      }
+      return Buffer.concat(chunks).toString('utf8');
     } finally {
       clearTimeout(timer);
       if (streamObj) streamObj.destroy();
     }
   } catch (e) {
     if (process.platform !== 'win32') throw e;
-    const esc = (s) => String(s).replace(/'/g, "''");
     const ps = [
       '$ErrorActionPreference = "Stop"',
       '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
-      `$r = Invoke-WebRequest -Uri '${esc(url)}' -UseBasicParsing -Headers @{'User-Agent'='SubFabric/1.0'}`,
+      '$r = Invoke-WebRequest -Uri $env:SF_DL_URL -UseBasicParsing -Headers @{\'User-Agent\'=\'SubFabric/1.0\'}',
       '$r.Content',
     ].join('; ');
-    const child = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
-      windowsHide: true, timeout: timeoutMs + 5000, encoding: 'utf8',
+    const child = await runAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      timeoutMs: timeoutMs + 5000,
+      maxOutBytes: MAX_META_BYTES,
+      env: Object.assign({}, process.env, { SF_DL_URL: safeUrl }),
     });
     if (child.status !== 0) throw e;
-    return JSON.parse(child.stdout);
+    return child.stdout;
   }
 }
 
+async function fetchJson(url, timeoutMs = 15000) {
+  return JSON.parse(await fetchText(url, timeoutMs));
+}
+
 /**
- * 依次尝试的候选下载地址。
- * @returns {Promise<Array<{url:string, name:string}>>}
+ * 依次尝试的候选下载地址（支持 GitHub 官方与国内加速镜像，所有压缩包解压前均按官方 SHA-256 校验）。
+ * @returns {Promise<Array<{url:string, name:string, sha256?:string, sha256Url?:string}>>}
  */
 async function downloadSources() {
   const out = [];
@@ -209,14 +333,26 @@ async function downloadSources() {
   for (const u of withGhMirrors(api)) {
     try {
       const j = await fetchJson(u);
-      const asset = (j.assets || []).find(a => ASSET_RE.test(a.name || ''));
+      const assets = Array.isArray(j.assets) ? j.assets : [];
+      const asset = assets.find(a => ASSET_RE.test(a.name || ''));
       if (asset && asset.browser_download_url) {
-        for (const url of withGhMirrors(asset.browser_download_url)) out.push({ url, name: asset.name });
+        const digestMatch = /^sha256:([0-9a-f]{64})$/i.exec(String(asset.digest || '').trim());
+        const shaAsset = assets.find(a => String(a.name || '').toLowerCase() === (asset.name + '.sha256').toLowerCase());
+        const sha256 = digestMatch ? digestMatch[1].toLowerCase() : '';
+        const sha256Url = shaAsset && shaAsset.browser_download_url ? shaAsset.browser_download_url : '';
+        for (const url of withGhMirrors(asset.browser_download_url)) {
+          out.push({ url, name: asset.name, sha256, sha256Url });
+        }
         break;
       }
     } catch { /* 换下一个 API 源 */ }
   }
-  out.push({ url: FALLBACK_URL, name: 'ffmpeg-release-essentials.zip' });
+  out.push({
+    url: FALLBACK_URL,
+    name: 'ffmpeg-release-essentials.zip',
+    sha256: '',
+    sha256Url: FALLBACK_SHA256_URL,
+  });
   return out;
 }
 
@@ -342,13 +478,39 @@ async function ensureFfmpeg(onProgress = () => {}) {
     const sources = await downloadSources();
     let lastErr = null;
     let got = false;
+    const shaCache = new Map();
     for (const src of sources) {
+      let expectedSha = src.sha256 || '';
+      if (!expectedSha && src.sha256Url) {
+        if (shaCache.has(src.sha256Url)) {
+          expectedSha = shaCache.get(src.sha256Url);
+        } else {
+          // 优先直连官方源获取 SHA-256 摘要，不可达时再试镜像
+          const shaUrls = src.sha256Url.startsWith('https://github.com/') ? withGhMirrors(src.sha256Url) : [src.sha256Url];
+          for (const su of shaUrls) {
+            try {
+              expectedSha = parseSha256Text(await fetchText(su, 15000, 'text/plain'));
+              if (expectedSha) break;
+            } catch { /* try next */ }
+          }
+          shaCache.set(src.sha256Url, expectedSha);
+        }
+      }
+      if (!expectedSha) {
+        lastErr = new Error('未能获取官方 SHA-256 校验值，已拒绝未校验的安装包');
+        continue;
+      }
       for (const via of ['node', 'powershell']) {
         try {
           report(3, `连接 ${src.url.includes('github') ? 'GitHub' : 'gyan.dev'}（${via === 'node' ? '直连' : '系统证书'}）…`);
           await downloadOne(src.url, zip, report, via);
           const size = fs.statSync(zip).size;
           if (size < 10 * 1024 * 1024) throw new Error(`文件太小（${size} 字节），可能不是完整的 ffmpeg 包`);
+          report(84, '校验安装包完整性…');
+          const actualSha = await sha256File(zip);
+          if (actualSha !== expectedSha) {
+            throw new Error(`安装包 SHA-256 校验失败（期望 ${expectedSha.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…）`);
+          }
           got = true;
           break;
         } catch (e) {
@@ -365,11 +527,9 @@ async function ensureFfmpeg(onProgress = () => {}) {
      * 项目打包项目包（project-pack.js）用的也是它，所以这不是新依赖。 */
     const unpackDir = path.join(tmpDir, 'unpack');
     fs.mkdirSync(unpackDir, { recursive: true });
-    const tar = spawnSync('tar', ['-xf', zip, '-C', unpackDir], {
-      encoding: 'utf8', windowsHide: true, timeout: 180000,
-    });
+    const tar = await runAsync('tar', ['-xf', zip, '-C', unpackDir], { timeoutMs: 180000 });
     if (tar.status !== 0) {
-      throw new Error('解压失败（系统 tar 不可用或压缩包损坏）: ' + String(tar.stderr || '').slice(0, 200));
+      throw new Error('解压失败（系统 tar 不可用或压缩包损坏）: ' + (tar.timedOut ? '解压超时' : String(tar.stderr || '').slice(0, 200)));
     }
 
     const srcFfmpeg = findIn(unpackDir, spec.ffmpeg);
@@ -377,11 +537,22 @@ async function ensureFfmpeg(onProgress = () => {}) {
     if (!srcFfmpeg || !srcFfprobe) throw new Error('解压后没找到 ffmpeg.exe / ffprobe.exe');
 
     report(94, '安装中…');
-    // 放在 bin/ 子目录，与管理其它工具的习惯一致
+    // 放在 bin/ 子目录，与管理其它工具的习惯一致；先写临时文件再原子替换
     const binDir = path.join(TOOL_DIR, 'bin');
     fs.mkdirSync(binDir, { recursive: true });
-    fs.copyFileSync(srcFfmpeg, path.join(binDir, spec.ffmpeg));
-    fs.copyFileSync(srcFfprobe, path.join(binDir, spec.probe));
+    const atomicInstall = (srcFile, name) => {
+      const dst = path.join(binDir, name);
+      const tmp = path.join(binDir, `.${name}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+      try {
+        fs.copyFileSync(srcFile, tmp);
+        fs.renameSync(tmp, dst);
+      } catch (err) {
+        try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+        throw err;
+      }
+    };
+    atomicInstall(srcFfmpeg, spec.ffmpeg);
+    atomicInstall(srcFfprobe, spec.probe);
 
     const after = locate();
     if (!after.ok) throw new Error('安装完成但 ffmpeg 仍无法运行');

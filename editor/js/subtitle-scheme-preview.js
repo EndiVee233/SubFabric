@@ -221,7 +221,10 @@ export function initSubtitleSchemePreview({ ensureFont, enhanceFontInput, rememb
     else {
       clearTimeout(timer);
       generation++;
+      shouldPlay = false;
+      fontKey = '';
       video.pause();
+      if (video.getAttribute('src')) { video.removeAttribute('src'); video.load(); }
       player.dispose();
       sample.dataset.previewReady = 'false';
     }

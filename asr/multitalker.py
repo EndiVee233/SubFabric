@@ -19,15 +19,19 @@
                            [--threads 4] [--provider cuda]
 """
 import argparse
+import importlib.util
 import json
+import math
 import os
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import asr as asrlib          # 复用: 音频读取 / 断句 / 日志协议 —— 两个引擎输出保持一致
+from common import watch_parent
 
 emit, log, progress = asrlib.emit, asrlib.log, asrlib.progress
 
@@ -76,7 +80,7 @@ def free_ram_gb():
 MIN_RAM_GB = 6.0
 
 
-def load_model(model_dir, provider):
+def load_model(model_dir, provider, threads=4):
     """加载 NeMo 权重。**拒绝 CPU 推理** —— multitalker 只认 N 卡(CUDA)。"""
     import torch
     from nemo.collections.asr.models import ASRModel
@@ -86,6 +90,7 @@ def load_model(model_dir, provider):
     if not torch.cuda.is_available():
         raise RuntimeError("未检测到可用的 CUDA GPU（torch.cuda.is_available()=False）——"
                            "该模型不支持 CPU 推理，请使用 NVIDIA 显卡并安装 CUDA 版 PyTorch")
+    torch.set_num_threads(max(1, min(32, int(threads or 4))))
 
     avail = free_ram_gb()
     if avail is not None and avail < MIN_RAM_GB:
@@ -102,10 +107,10 @@ def load_model(model_dir, provider):
     except Exception:
         model = ASRModel.from_pretrained(nemo_path)
     model.eval()
-    try:
-        model = model.to("cuda")
-    except Exception:
-        pass
+    model = model.to("cuda")
+    for param in model.parameters():
+        if param.device.type != "cuda":
+            raise RuntimeError("Multitalker 模型参数未全部位于 CUDA，拒绝非 CUDA 推理")
     log("权重加载完成: %s" % type(model).__name__)
     return model
 
@@ -127,14 +132,22 @@ def load_diar_model(model_dir):
 
 
 def cfg_from_official(model_dir):
-    """官方配置类(随模型一起下载) —— 单说话人模式 + 流式参数都在里面。"""
-    if model_dir not in sys.path:
-        sys.path.insert(0, model_dir)
+    """官方配置类(随模型一起下载) —— 通过绝对路径精确加载，不污染 sys.path。"""
+    cfg_path = os.path.join(model_dir, "multitalker_transcript_config.py")
+    if not os.path.isfile(cfg_path):
+        raise RuntimeError("缺少 multitalker_transcript_config.py（应在模型目录里）: %s" % cfg_path)
     try:
-        from multitalker_transcript_config import MultitalkerTranscriptionConfig
+        spec = importlib.util.spec_from_file_location("sf_multitalker_transcript_config", cfg_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("无法构造配置模块加载器")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls = getattr(mod, "MultitalkerTranscriptionConfig", None)
+        if cls is None:
+            raise RuntimeError("配置模块中缺少 MultitalkerTranscriptionConfig")
+        return cls
     except Exception as e:
-        raise RuntimeError("缺少 multitalker_transcript_config.py（应在模型目录里）: %s" % e)
-    return MultitalkerTranscriptionConfig
+        raise RuntimeError("加载 multitalker_transcript_config.py 失败: %s" % e) from e
 
 
 def streaming_transcribe(model, model_dir, wav, sample_rate):
@@ -201,34 +214,29 @@ def segments_from_seglst(seglst):
                 en = float(w.get("end", w.get("end_time")))
             except (TypeError, ValueError):
                 continue
+            if not (math.isfinite(st) and math.isfinite(en) and st >= 0 and en > st):
+                continue
             words.append({"word": txt, "start": st, "end": en})
     if not words:
-        # 没拿到词级时间: 退化成一个整段(下游仍可按行处理)
+        # 没拿到词级时间: 退化成一个整段(仅保留有限且有效的起止时间，不伪造 0..0)
         spans = []
         for item in seglst:
             txt = (item.get("text") or item.get("transcript") or "").strip()
             if not txt:
                 continue
             try:
-                spans.append({"start": float(item.get("start", 0.0)), "end": float(item.get("end", 0.0)), "text": txt})
+                st = float(item.get("start"))
+                en = float(item.get("end"))
             except (TypeError, ValueError):
                 continue
+            if not (math.isfinite(st) and math.isfinite(en) and st >= 0 and en > st):
+                continue
+            spans.append({"start": st, "end": en, "text": txt})
         spans.sort(key=lambda x: x["start"])
         return [{"id": i, "start": s["start"], "end": s["end"], "text": s["text"], "words": []}
                 for i, s in enumerate(spans)]
     words.sort(key=lambda w: w["start"])
     return asrlib.words_to_segments(words)
-
-
-def offline_transcribe(model, wav):
-    """兜底: NeMo 标准 transcribe（部分版本不支持该模型的非流式路径, 失败就抛给上层）。"""
-    log("尝试 NeMo 标准 transcribe（兜底路径）…")
-    hyps = model.transcribe([wav], batch_size=1, verbose=False)
-    out = []
-    for i, h in enumerate(hyps):
-        text = getattr(h, "text", None) or str(h)
-        out.append({"start": 0.0, "end": 0.0, "text": text.strip()})
-    return out
 
 
 def main():
@@ -240,7 +248,15 @@ def main():
     ap.add_argument("--provider", default="cuda", choices=["cuda"],
                     help="只允许 cuda —— 该模型不支持 CPU 推理")
     args = ap.parse_args()
+    watch_parent()
 
+    def _abort_timeout():
+        emit({"type": "error", "msg": "Multitalker 运行超过两小时，已停止"})
+        os._exit(1)
+
+    deadline = threading.Timer(7200, _abort_timeout)
+    deadline.daemon = True
+    deadline.start()
     try:
         log("读取音频 …")
         samples, sr = asrlib.read_wav_mono16k(args.audio)
@@ -250,28 +266,29 @@ def main():
             raise RuntimeError("音频过短或无有效采样")
 
         progress(10, "asr", "加载多说话人模型（NeMo）…")
-        model = load_model(args.model, args.provider)
+        model = load_model(args.model, args.provider, threads=args.threads)
 
         progress(28, "asr", "开始流式识别（单说话人模式）…")
         t0 = time.time()
-        try:
-            raw = streaming_transcribe(model, args.model, args.audio, sr)
-            segments = segments_from_seglst(raw)
-        except Exception as e:
-            log("流式路径不可用(%s)，改用标准 transcribe 兜底" % str(e)[:200])
-            spans = offline_transcribe(model, args.audio)
-            segments = [{"id": i, "start": s["start"], "end": s["end"], "text": s["text"], "words": []}
-                        for i, s in enumerate(spans)]
+        raw = streaming_transcribe(model, args.model, args.audio, sr)
+        segments = segments_from_seglst(raw)
         if not segments:
-            raise RuntimeError("未识别到语音内容(模型输出为空)")
+            raise RuntimeError("未识别到带有效时间戳的语音内容(模型输出为空)")
         log("识别完成 %d 行, 耗时 %.1fs" % (len(segments), time.time() - t0))
 
         progress(92, "asr", "写入结果 …")
         tmp = args.out + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"duration": round(dur, 3), "language": "en", "segments": segments},
-                      f, ensure_ascii=False)
-        os.replace(tmp, args.out)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"duration": round(dur, 3), "language": "en", "segments": segments},
+                          f, ensure_ascii=False, allow_nan=False)
+            os.replace(tmp, args.out)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         progress(100, "asr", "识别完成: %d 行" % len(segments))
         log("结果已写入 %s" % args.out)
         return 0
@@ -285,6 +302,8 @@ def main():
         msg = str(e).strip() or type(e).__name__
         emit({"type": "error", "msg": msg})
         return 1
+    finally:
+        deadline.cancel()
 
 
 if __name__ == "__main__":

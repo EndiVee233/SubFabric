@@ -19,6 +19,7 @@ function openFontDb() {
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
     } catch { resolve(null); }
   });
 }
@@ -247,7 +248,8 @@ export class AssPlayer {
   seek(time) {
     if (!this.instance || !this.ready) return false;
     try {
-      this.instance.setCurrentTime(Number(time) || 0);
+      const t = Number(time);
+      this.instance.setCurrentTime(Number.isFinite(t) && t >= 0 ? t : 0);
       return true;
     } catch { return false; }
   }
@@ -270,13 +272,16 @@ export class AssPlayer {
       this.instance.setTrack(textToRender);
       // setTrack 会重建 libass track。显式同步当前播放时刻，确保暂停画面也立即重绘。
       if (typeof this.instance.setCurrentTime === 'function') {
-        this.instance.setCurrentTime(Number(this.video.currentTime) || 0);
+        const t = Number(this.video.currentTime);
+        this.instance.setCurrentTime(Number.isFinite(t) && t >= 0 ? t : 0);
       }
     } catch (e) { console.warn('setTrack failed', e); }
   }
 
   dispose() {
     this._generation++;
+    this.ready = false;
+    this.error = null;
     if (this.instance) {
       const worker = this.instance.worker;
       if (worker && this._workerReadyHandler) {

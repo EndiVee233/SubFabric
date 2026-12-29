@@ -144,25 +144,28 @@ function readWavDuration(file) {
     if (fs.readSync(fd, head, 0, 12, 0) !== 12) return 0;
     if (head.toString('ascii', 0, 4) !== 'RIFF' || head.toString('ascii', 8, 12) !== 'WAVE') return 0;
     // 逐个 chunk 找 fmt（采样率/位深/声道）与 data（数据长度）
-    let pos = 12, byteRate = 0, blockAlign = 0, dataLen = 0;
+    const fileSize = fs.fstatSync(fd).size;
+    let pos = 12, byteRate = 0, sampleRate = 0, blockAlign = 0, dataLen = 0;
     const hdr = Buffer.alloc(8);
-    while (pos + 8 <= fs.fstatSync(fd).size) {
+    while (pos + 8 <= fileSize) {
       if (fs.readSync(fd, hdr, 0, 8, pos) !== 8) break;
       const id = hdr.toString('ascii', 0, 4);
       const size = hdr.readUInt32LE(4);
       if (id === 'fmt ' && size >= 16) {
         const f = Buffer.alloc(16);
-        fs.readSync(fd, f, 0, 16, pos + 8);
-        byteRate = f.readUInt32LE(8);
-        blockAlign = f.readUInt16LE(12);
+        if (fs.readSync(fd, f, 0, 16, pos + 8) === 16) {
+          sampleRate = f.readUInt32LE(4);
+          byteRate = f.readUInt32LE(8);
+          blockAlign = f.readUInt16LE(12);
+        }
       } else if (id === 'data') {
-        dataLen = size;
+        dataLen = Math.min(size, Math.max(0, fileSize - (pos + 8)));
         break;
       }
       pos += 8 + size + (size % 2);          // chunk 按偶数字节对齐
     }
     if (byteRate > 0) return dataLen / byteRate;
-    if (dataLen > 0 && blockAlign > 0) return dataLen / blockAlign;   // 退路
+    if (dataLen > 0 && sampleRate > 0 && blockAlign > 0) return dataLen / (sampleRate * blockAlign);   // 退路
     return 0;
   } catch {
     return 0;

@@ -28,9 +28,12 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
+import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,6 +42,11 @@ import time
 import wave
 
 import numpy as np
+
+try:
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -50,6 +58,24 @@ SAMPLE_RATE = 16000
 
 # 与单引擎路径完全一致的后处理（同一份实现，避免两个后端行为漂移）
 import asr as A            # noqa: E402  refine_word_ends / words_to_segments / read_wav_mono16k
+from common import watch_parent  # noqa: E402
+
+_ACTIVE_PROCS: set[subprocess.Popen] = set()
+_ACTIVE_PROCS_LOCK = threading.Lock()
+
+
+def _cleanup_active_procs():
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for p in procs:
+        try:
+            if p.poll() is None:
+                p.kill()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_active_procs)
 
 
 def emit(obj):
@@ -73,6 +99,10 @@ def progress(pct, stage, msg):
 # --------------------------------------------------------------------------
 def plan_slices(total_sec, slice_sec):
     """返回 [(index, start, end)]。最后一片可能短一些。"""
+    if not (math.isfinite(slice_sec) and slice_sec >= 1.0):
+        raise ValueError(f"slice_sec 必须为 >= 1.0 的有限数，收到 {slice_sec!r}")
+    if not (math.isfinite(total_sec) and total_sec >= 0.0):
+        raise ValueError(f"total_sec 必须为非负有限数，收到 {total_sec!r}")
     out = []
     i, t = 0, 0.0
     while t < total_sec - 1e-6:
@@ -190,6 +220,8 @@ def run_engine(name, script, model, extra, python_exe, slices, tmpdir, out_path)
     t0 = time.time()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, encoding="utf-8", errors="replace", bufsize=1)
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
     # 看门狗（红线: 后台任务必须有超时）: NPU 编译 / CUDA 原生层挂死是本项目注释里
     # 反复出现的故障形态 —— 没有超时的话, 编排进程会永久卡在下面的管道读取循环上
     # 变成僵尸。预算 = 模型加载 120s + 音频时长×10（正常远快于实时, 10 倍已很宽松）,
@@ -214,14 +246,31 @@ def run_engine(name, script, model, extra, python_exe, slices, tmpdir, out_path)
     watchdog.daemon = True
     watchdog.start()
     try:
-        for line in proc.stdout:                 # 把子进程日志透传出去（进度条靠它）
-            line = line.rstrip()
-            if line:
-                sys.stderr.write(line + "\n")
-                sys.stderr.flush()
-        proc.wait()
+        try:
+            for line in proc.stdout:                 # 把子进程日志透传出去（进度条靠它）
+                line = line.rstrip()
+                if line:
+                    sys.stderr.write(line + "\n")
+                    sys.stderr.flush()
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            killed["flag"] = True
     finally:
         watchdog.cancel()
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
     dt = time.time() - t0
     if killed["flag"]:
         raise RuntimeError(f"{name} 引擎超过 {int(budget)}s 没跑完（疑似 NPU/CUDA 原生层挂死），已强制终止")
@@ -278,9 +327,10 @@ def probe(audio, args):
         log(f"GPU 引擎：3 片 {t_gpu[0]:.2f}s → {total / t_gpu[0]:.1f}x 实时（纯解码）")
     except Exception as exc:  # noqa: BLE001
         log(f"GPU 测速失败：{exc}")
-    if t_npu and t_gpu:
+    if t_npu and t_gpu and t_npu[0] > 0 and t_gpu[0] > 0:
         ratio = t_npu[0] / t_gpu[0]          # GPU 比 NPU 快多少（耗时比）
-        log(f"耗时比 GPU:NPU = {ratio:.2f} → 建议 --ratio {max(1, round(ratio))}:1"
+        rec_ratio = f"{max(1, round(ratio))}:1" if ratio >= 1.0 else f"1:{max(1, round(1.0 / ratio))}"
+        log(f"耗时比 GPU:NPU = {ratio:.2f} → 建议 --ratio {rec_ratio}"
             f"（GPU 承担 {ratio / (ratio + 1) * 100:.0f}% 的分片）")
         # 上面测的是纯解码吞吐；真实路径还含模型加载与（full 档）加噪重跑，
         # 两个引擎都会被拖慢，所以分工**比例**仍可用，但绝对值不能当预期。
@@ -335,6 +385,17 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--probe", action="store_true", help="只测两个引擎的速度并给比例建议")
     args = ap.parse_args()
+    watch_parent()
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, lambda *_a: (_cleanup_active_procs(), sys.exit(1)))
+            except Exception:
+                pass
+    if not math.isfinite(args.slice_sec) or args.slice_sec < 1.0:
+        log(f"--slice-sec 必须 >= 1.0 秒，收到：{args.slice_sec}")
+        return 1
 
     # ── 推导两套模型目录，并检查存在性（缺一套就只用另一套，不直接失败）──
     root = args.models_root
@@ -474,14 +535,18 @@ def main() -> int:
                 t.join()
 
             # 累积结果 + 算下一轮比例
+            # ⚠ 必须先登记所有派发给引擎的分片到 want，再跳过失败引擎 —— 否则某引擎失败时
+            #   它的分片从 want 里消失，merge() 会把缺片当成 0 失败静默丢弃整段音频。
             per_slice = {}
             for name in ("gpu", "npu"):
+                if parts[name]:
+                    want.setdefault(name, []).extend(s["index"] for s in parts[name])
                 if name not in got:
                     continue
                 dt, data = got[name]
                 data_by_engine.setdefault(name, {"slices": {}})
                 data_by_engine[name]["slices"].update(data.get("slices") or {})
-                want.setdefault(name, []).extend(s["index"] for s in parts[name])
+                data_by_engine[name]["__wall"] = data_by_engine[name].get("__wall", 0.0) + dt
                 n = max(1, len(parts[name]))
                 load = _parse_load_sec_of(data)     # 从结果里拿不到就按 0 估
                 per_slice[name] = max(1e-4, (dt - load) / n)

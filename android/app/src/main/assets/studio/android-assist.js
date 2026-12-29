@@ -6,6 +6,7 @@ import {planResegRows} from '/editor/android-reseg-plan.js';
 
 const rpc=(action,arg)=>window.androidRpc(action,arg),native=window.androidStudio;
 const active=new Map(),previews=new Map();
+let applyingGlossary=false;
 const snapshot=()=>window.__dbg?.state.assDoc?.serialize()||JSON.stringify(window.__dbg?.state.items.map(row=>[row.start,row.end,row.l1,row.l2]));
 const cfgSignature=cfg=>JSON.stringify({id:cfg.activeSchemeId,cfg:cfg.cfg});
 async function assertCurrent(job,checkConfig=true){
@@ -82,7 +83,12 @@ async function apply(job,input){
 export async function route(id,action,method,input,signal){
   if(method!=='POST')throw new Error('字幕辅助接口仅支持 POST');
   if(action==='glossary-apply-project'){
-    const job=previews.get('glossary');if(!job||job.id!==id)throw new Error('请先重新生成术语预览');return apply(job,input);
+    if(applyingGlossary)throw new Error('正在应用术语替换，请稍候');
+    const job=previews.get('glossary');if(!job||job.id!==id)throw new Error('请先重新生成术语预览');
+    previews.delete('glossary');
+    applyingGlossary=true;
+    try{return await apply(job,input);}
+    finally{applyingGlossary=false;}
   }
   const kind=action==='glossary-review'?'glossary':'reseg',job=await begin(id,kind,signal);
   try{

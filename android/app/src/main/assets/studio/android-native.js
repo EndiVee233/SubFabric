@@ -7,7 +7,7 @@ export function initNative({dbg,flush,status,workspace}){
   // Views own page/form transitions. Offscreen DOM view-transition callbacks can reorder draft resets.
   const viewTransition=document.startViewTransition;document.startViewTransition=undefined;
   const body=document.body,ids=new WeakMap(),nodes=new Map(),items=new WeakMap(),itemNodes=new Map();
-  let serial=0,itemSerial=0,last='',edit=null,stopped=false,editGeneration=0;
+  let serial=0,itemSerial=0,last='',lastTick='',edit=null,stopped=false,editGeneration=0;
   const key=node=>{if(!ids.has(node)){const id=String(++serial);ids.set(node,id);nodes.set(id,node);}return ids.get(node);};
   const itemKey=item=>{if(!items.has(item)){const id=String(++itemSerial);items.set(item,id);itemNodes.set(id,item);}return items.get(item);};
   const clean=s=>(s||'').replace(/\s+/g,' ').trim();
@@ -76,7 +76,7 @@ export function initNative({dbg,flush,status,workspace}){
     return candidates.filter(n=>n&&n.id!=='welcome-view').sort((a,b)=>(b.id==='note-bar'?-1:Number(getComputedStyle(b).zIndex)||0)-(a.id==='note-bar'?-1:Number(getComputedStyle(a).zIndex)||0))[0];
   }
   function snapshot(){
-    if(stopped)return;
+    if(stopped||document.hidden)return;
     workspace.sync();
     for(const [id,node]of nodes)if(!node.isConnected)nodes.delete(id);
     const current=new Set(dbg.state.items||[]);for(const [id,item]of itemNodes)if(!current.has(item)&&edit?.item!==item)itemNodes.delete(id);
@@ -110,10 +110,11 @@ export function initNative({dbg,flush,status,workspace}){
     return state;
   }
   function playing(){
-    if(stopped||!/^#\/project\//.test(location.hash))return;
+    if(stopped||document.hidden||!/^#\/project\//.test(location.hash))return;
     const time=dbg.video.currentTime,rows=dbg.panel.filtered||dbg.state.items||[];
     const it=rows.find(i=>time>=i.start&&time<i.end);
-    window.SubFabric.ui(JSON.stringify({tick:true,playing:it?itemKey(it):'',selected:dbg.state.selected?itemKey(dbg.state.selected):'',follow:!!dbg.panel.followPlayback,paused:dbg.video.paused,time,duration:dbg.video.duration,muted:dbg.video.muted,rate:dbg.video.playbackRate}));
+    const payload=JSON.stringify({tick:true,playing:it?itemKey(it):'',selected:dbg.state.selected?itemKey(dbg.state.selected):'',follow:!!dbg.panel.followPlayback,paused:dbg.video.paused,time:Math.round((Number(time)||0)*20)/20,duration:Number(dbg.video.duration)||0,muted:dbg.video.muted,rate:dbg.video.playbackRate});
+    if(payload!==lastTick){lastTick=payload;window.SubFabric.ui(payload);}
   }
   async function beginEdit(item){
     const generation=++editGeneration,projectId=dbg.state.project?.id;
@@ -135,7 +136,7 @@ export function initNative({dbg,flush,status,workspace}){
       else if(action.kind==='mute'){dbg.video.muted=!dbg.video.muted;}
       else if(action.kind==='rate'){dbg.video.playbackRate=Number(action.value)||1;}
       else if(action.kind==='tab'){if(!editorTabs.has(action.tab))throw Error('此页签已从安卓界面移除');await flush();dbg.panel.showTab(action.tab);}
-      else if(action.kind==='back'){if(edit)edit=null;else await window.androidBack();}
+      else if(action.kind==='back'){if(edit){++editGeneration;const item=edit.item;edit=null;if(dbg.panel.editItem===item)dbg.panel.editItem=null;if(item?.isNew&&!item.l1&&!item.l2)dbg.panel.onEmptyNew?.(item);}else await window.androidBack();}
       else if(action.kind==='export')document.getElementById('btn-export').click();
       else if(['select','seekCue','edit','menu','rowAction'].includes(action.kind)){
         if(!item||!dbg.state.items.includes(item))throw Error('字幕已变化，请重新选择');
@@ -155,7 +156,8 @@ export function initNative({dbg,flush,status,workspace}){
         if(!Number.isFinite(parseTime(action.start))||!Number.isFinite(parseTime(action.end))||parseTime(action.start)<0||parseTime(action.end)<=parseTime(action.start))throw Error('请输入有效的字幕起止时间');
         const current=await window.androidStudio.load(owner.project);
         if(dbg.state.project?.id!==owner.project||dbg.state.assDoc!==owner.doc||current.revision!==owner.revision||!dbg.state.items.includes(owner.item)||owner.item.start!==owner.start||owner.item.end!==owner.end||owner.item.l1!==owner.l1||owner.item.l2!==owner.l2)throw Error('字幕已变化，保留输入后重新打开编辑');
-        const l1=String(action.l1||'').replace(/\s+/g,' ').trim(),l2=String(action.l2||'').replace(/\s+/g,' ').trim();
+        const cleanLines=s=>String(s||'').replace(/\r\n?/g,'\n').split('\n').map(line=>line.replace(/[ \t]+/g,' ').trim()).filter(Boolean).join('\n');
+        const l1=cleanLines(action.l1),l2=cleanLines(action.l2);
         const text=(owner.tag&&!/^\[/.test(l1)?owner.tag:'')+l1+'\n'+l2;
         if(dbg.panel.editItem===owner.item)dbg.panel.editItem=null;
         if(text!==(owner.l1||'')+'\n'+(owner.l2||''))dbg.panel.onApply({item:owner.item,start:action.start,end:action.end,dur:'',text});
@@ -200,6 +202,6 @@ export function initNative({dbg,flush,status,workspace}){
   dbg.panel.startEdit=item=>{beginEdit(item).then(snapshot).catch(error=>{status(error.message);window.SubFabric.ui(JSON.stringify({error:error.message}));});};
   const clickInput=HTMLInputElement.prototype.click;
   HTMLInputElement.prototype.click=function(){if(this.type==='file'){window.androidChooseInput(this).catch(error=>{status(error.message);window.SubFabric.ui(JSON.stringify({error:error.message}));});return;}return clickInput.call(this);};
-  setInterval(snapshot,350);setInterval(playing,200);snapshot();
-  return ()=>{stopped=true;document.startViewTransition=viewTransition;};
+  const snapTimer=setInterval(snapshot,350),playTimer=setInterval(playing,200);snapshot();
+  return ()=>{stopped=true;clearInterval(snapTimer);clearInterval(playTimer);document.startViewTransition=viewTransition;};
 }

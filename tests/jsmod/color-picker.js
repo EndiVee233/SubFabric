@@ -230,7 +230,7 @@ function makePopup() {
   });
   el.querySelector('[data-field="hex"]').addEventListener('change', (ev) => {
     const v = ev.target.value.trim();
-    if (/^#?[0-9a-f]{3,6}$/i.test(v)) setFromHex(v);
+    if (/^#?(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(v)) setFromHex(v);
     else ev.target.value = hsvToHex(state.h, state.s, state.v).toUpperCase();
   });
   for (const id of ['r', 'g', 'b']) el.querySelector('[data-field="' + id + '"]').addEventListener('change', () => {
@@ -287,7 +287,8 @@ function placePopup() {
 }
 
 export function open(input, point = null) {
-  if (!input) return;
+  if (!input || input.disabled || input.closest?.('fieldset:disabled')) return;
+  if (activeInput && activeInput !== input && popup && !popup.hidden) close(false);
   if (!popup) makePopup();
   activeInput = input;
   swatchButton = input.parentElement?.querySelector('.sscp-trigger') || null;

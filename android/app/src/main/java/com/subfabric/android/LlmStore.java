@@ -65,6 +65,9 @@ final class LlmStore {
         cfg.put("contextRows",Math.max(0,Math.min(200,cfg.optInt("contextRows",0))));
         double temperature=cfg.optDouble("temperature",.3);cfg.put("temperature",Double.isFinite(temperature)?Math.max(0,Math.min(2,temperature)):.3);
         cfg.put("provider",provider).put("autoTranslate",cfg.optBoolean("autoTranslate",true));
+        String prevOrigin=LlmClient.originOf(previous),nextOrigin=LlmClient.originOf(cfg);
+        String prevProvider=previous.optString("provider","");
+        if((!prevOrigin.isEmpty()&&!prevOrigin.equals(nextOrigin))||(!prevProvider.isEmpty()&&!prevProvider.equals(provider)))cfg.remove("apiKeyEnc");
         if(input.optBoolean("apiKeyClear"))cfg.remove("apiKeyEnc");
         String secret=input.optString("apiKey").trim();
         if(secret.length()>8192)throw new IOException("API Key 过长");

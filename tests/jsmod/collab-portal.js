@@ -31,7 +31,7 @@ export function initCollabPortal() {
   const activeCard = $('collab-active');
   const projectSelect = $('collab-host-project');
   const localVideo = $('collab-host-local-video');
-  let scanning = null, active = null;
+  let scanning = null, active = null, optionsGen = 0;
   let localProjects = new Set();
   const setNotice = (id, message) => { $(id).textContent = message; };
   function updateLocalVideo(reset) {
@@ -76,7 +76,9 @@ export function initCollabPortal() {
   }
 
   async function loadRoomOptions() {
+    const gen = ++optionsGen;
     const { adapters, active: room } = await getJSON('/api/collab/options');
+    if (gen !== optionsGen) return;
     active = room;
     const host = room && roomUrl(room.hostUrl);
     const invite = room && roomUrl(room.inviteUrl);
@@ -96,6 +98,7 @@ export function initCollabPortal() {
     network.replaceChildren(new window.Option('仅本机', ''), ...adapters.map(item => new window.Option(item.name + ' · ' + item.address, item.address)));
     if (adapters.some(item => item.address === previous)) network.value = previous;
     const data = await getJSON('/api/projects');
+    if (gen !== optionsGen) return;
     const projects = Array.isArray(data) ? data : data.projects || [];
     const selected = projectSelect.value;
     const ready = projects.filter(item => ['srt', 'ass', 'ssa'].includes(item.format) && typeof item.id === 'string');

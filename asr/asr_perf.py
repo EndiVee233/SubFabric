@@ -28,12 +28,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 
@@ -49,6 +51,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import asr as A                      # noqa: E402  read_wav_mono16k
+from common import watch_parent      # noqa: E402
 
 # 要评估的配比（GPU:NPU 的分片数之比）
 RATIOS = ["1:0", "0:1", "1:1", "2:1", "1:2"]
@@ -75,6 +78,10 @@ def progress(pct, msg):
 
 def plan_slices(total_sec, slice_sec):
     """与 asr_dual.py 同一套切法（末片太短就并进上一片）。"""
+    if not (math.isfinite(slice_sec) and slice_sec >= 1.0):
+        raise ValueError(f"slice_sec 必须为 >= 1.0 的有限数，收到 {slice_sec!r}")
+    if not (math.isfinite(total_sec) and total_sec >= 0.0):
+        raise ValueError(f"total_sec 必须为非负有限数，收到 {total_sec!r}")
     out, t, i = [], 0.0, 0
     while t < total_sec - 1e-6:
         end = min(total_sec, t + slice_sec)
@@ -160,8 +167,12 @@ def plan_budget(lengths, audio_sec, total_avail, min_slices=15):
     为什么需要：60 秒音频在 28s 分片下只有 2 片，加载时间（~3s）完全主导，
     测出来的"每片净耗时"是噪声。片数不够的测量没有意义。
     """
+    if not lengths:
+        raise ValueError("lengths 不能为空")
     out = {}
     for sec in lengths:
+        if not (math.isfinite(sec) and sec >= 1.0):
+            raise ValueError(f"分片长度必须为 >= 1.0 的有限数，收到 {sec!r}")
         need = max(audio_sec, sec * min_slices)
         out[sec] = min(need, total_avail)
     return out
@@ -217,6 +228,7 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--out", default="", help="结果 JSON 路径")
     args = ap.parse_args()
+    watch_parent()
 
     t_start = time.time()
     samples, sr = A.read_wav_mono16k(args.audio)
@@ -225,9 +237,16 @@ def main() -> int:
     if use_sec < 20:
         log(f"音频太短（{total_avail:.1f}s），至少需要 20 秒")
         return 1
-    log(f"测试素材 {args.audio}（取前 {use_sec:.0f} 秒）")
+    log(f"测试素材 {args.audio}（基准取前 {use_sec:.0f} 秒，总长 {total_avail:.0f} 秒）")
 
-    lengths = [float(s) for s in args.slices.split(",") if s.strip()]
+    try:
+        lengths = [float(s) for s in args.slices.split(",") if s.strip()]
+    except ValueError:
+        log(f"--slices 参数无效：{args.slices}")
+        return 1
+    if not lengths or any(not math.isfinite(x) or x < 1.0 for x in lengths):
+        log(f"--slices 必须包含至少一个 >= 1.0 的有效秒数：{args.slices}")
+        return 1
     tmpdir = tempfile.mkdtemp(prefix="perf-")
     results = []
     try:
@@ -238,7 +257,7 @@ def main() -> int:
             need = budget[sec]
             plan = plan_slices(need, sec)
             n = len(plan)
-            log(f"── 分片 {sec:g}s：共 {n} 片（{use_sec:.0f}s 音频）")
+            log(f"── 分片 {sec:g}s：共 {n} 片（{need:.0f}s 音频）")
             sd = os.path.join(tmpdir, f"s{str(sec).replace('.', '_')}")
             os.makedirs(sd, exist_ok=True)
             slices = []
@@ -252,7 +271,7 @@ def main() -> int:
                 step += 1
                 progress(5 + step / max(1, n_steps) * 88, label)
 
-            entry = {"sliceSec": sec, "slices": n, "audioSec": round(use_sec, 1)}
+            entry = {"sliceSec": sec, "slices": n, "audioSec": round(need, 1)}
             # ── 基线 1：只用 GPU ──
             step_done(f"{sec:g}s：测 GPU 单引擎…")
             g = run_one_engine("gpu", os.path.join(HERE, "asr.py"), args.model_gpu,
@@ -291,7 +310,6 @@ def main() -> int:
             gs = slices[:n_g]
             ns = slices[n_g:n_g + n_n]
             t0 = time.time()
-            import threading
             errs = {}
 
             # ⚠ go 定义在 for sec 循环**内部**：errs 是每轮新建的字典，闭包会晚绑定。
@@ -330,20 +348,28 @@ def main() -> int:
                           "ratios": preds, "bestRatio": best})
             results.append(entry)
 
-        # ── 总推荐：在**验证过的**配比里挑实测最快的 ──
+        # ── 总推荐：按 RTF（耗时/音频秒）在验证通过的配比里挑吞吐最高的 ──
+        validated = [e for e in results if e["ratios"][e["bestRatio"]].get("measuredSec") is not None]
+        pool = validated or results
+
         def score(e):
             r = e["ratios"][e["bestRatio"]]
-            return r.get("measuredSec") or r["predictedSec"]
-        win = min(results, key=score)
+            sec_used = r.get("measuredSec") if r.get("measuredSec") is not None else r["predictedSec"]
+            audio_sec = max(1e-6, float(e.get("audioSec") or use_sec))
+            return sec_used / audio_sec
+
+        win = min(pool, key=score)
         wr = win["ratios"][win["bestRatio"]]
-        best_measured = wr.get("measuredSec") or wr["predictedSec"]
+        best_measured = wr.get("measuredSec") if wr.get("measuredSec") is not None else wr["predictedSec"]
         npu_only = win["ratios"]["0:1"].get("measuredSec") or win["ratios"]["0:1"]["predictedSec"]
         gpu_only = win["ratios"]["1:0"].get("measuredSec") or win["ratios"]["1:0"]["predictedSec"]
         rec = {
             "sliceSec": win["sliceSec"],
             "ratio": win["bestRatio"],
+            "audioSec": win["audioSec"],
             "predictedSec": wr["predictedSec"],
             "measuredSec": wr.get("measuredSec"),
+            "rtf": round(best_measured / max(1e-6, win["audioSec"]), 4) if best_measured else None,
             "speedupVsNpu": round(npu_only / best_measured, 2) if best_measured else None,
             "speedupVsGpu": round(gpu_only / best_measured, 2) if best_measured else None,
             "command": format_cmd(win["sliceSec"], win["bestRatio"],
@@ -352,15 +378,24 @@ def main() -> int:
         }
         payload = {"audio": {"path": args.audio, "usedSec": round(use_sec, 1)},
                    "sliceLengths": results, "recommend": rec}
-        out_path = args.out or os.path.join(tmpdir, "perf.json")
-        with open(out_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        out_path = args.out or os.path.join(REPO, "asr", "perf-result.json")
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        tmp_out = out_path + ".tmp"
+        try:
+            with open(tmp_out, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2, allow_nan=False)
+            os.replace(tmp_out, out_path)
+        except Exception:
+            try:
+                os.unlink(tmp_out)
+            except OSError:
+                pass
+            raise
         log(f"推荐：分片 {rec['sliceSec']:g}s、配比 {rec['ratio']}，"
-            f"实测 {rec['measuredSec']}s（比只用 NPU 快 {rec['speedupVsNpu']}×）")
+            f"实测 {rec['measuredSec']}s / {rec['audioSec']}s 音频"
+            f"（比只用 NPU 快 {rec['speedupVsNpu']}×）")
         emit({"type": "result", "path": out_path, "data": payload})
         progress(100, "测试完成")
-        if not args.out:
-            shutil.copy(out_path, os.path.join(REPO, "asr", "perf-result.json"))
         return 0
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

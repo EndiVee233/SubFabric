@@ -19,10 +19,10 @@ const llmText = require('./llm-text.js');
 const MAX_SPEAKERS = 12;          // 与 UI/后端的 1~12 一致
 const CAST_MAX = 12;
 
-/* ─────────── 通用: 从文本里取第一个完整闭合的 JSON 对象 ─────────── */
-function extractJsonObject(text) {
+/* ─────────── 通用: 从文本里取完整闭合的 JSON 对象 ─────────── */
+function extractJsonObject(text, fromIndex = 0) {
   const s = String(text == null ? '' : text);
-  const start = s.indexOf('{');
+  const start = s.indexOf('{', fromIndex);
   if (start < 0) return null;
   let depth = 0, inStr = false, esc = false;
   for (let i = start; i < s.length; i++) {
@@ -43,18 +43,37 @@ function extractJsonObject(text) {
   return null;
 }
 
+function parseFirstJsonObject(text) {
+  const s = String(text == null ? '' : text);
+  let pos = 0;
+  while (pos < s.length) {
+    const start = s.indexOf('{', pos);
+    if (start < 0) return null;
+    const cand = extractJsonObject(s, start);
+    if (!cand) return null;
+    try {
+      const v = JSON.parse(cand);
+      if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+    } catch { /* 跳过正文里的非 JSON 花括号，继续扫描下一个 */ }
+    pos = start + 1;
+  }
+  return null;
+}
+
 /** 文本 → 对象。先剥思维链, 再剥 ```围栏, 再平衡扫描; 失败返回 null。 */
 function parseJsonObject(text) {
   const cleaned = llmText.stripReasoning(text);
   if (!cleaned) return null;
   const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned);
   const body = fence ? fence[1].trim() : cleaned;
-  const cand = extractJsonObject(body) || extractJsonObject(cleaned);
-  if (!cand) return null;
-  try {
-    const v = JSON.parse(cand);
-    return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
-  } catch { return null; }
+  return parseFirstJsonObject(body) || (body !== cleaned ? parseFirstJsonObject(cleaned) : null);
+}
+
+function sanitizeRoleName(raw) {
+  return String(raw || '')
+    .replace(/[\r\n\0{}\[\]\\]/g, '')
+    .trim()
+    .replace(/\s{2,}/g, ' ');
 }
 
 /* ─────────── ① 阵容推断 ─────────── */
@@ -106,13 +125,13 @@ function normalizeCharacter(raw) {
     aliases = Array.isArray(al) ? al : String(al || '').split(/[、,，/]/);
     evidence = raw.evidence || raw.reason || raw['依据'] || '';
   }
-  name = String(name || '').trim().replace(/^\[|\]$/g, '').replace(/\s{2,}/g, ' ');
+  name = sanitizeRoleName(name);
   if (!name) return null;
   if (name.length > 40) name = name.slice(0, 40);
   // "未知/不确定/无法判断" 这类占位不算角色
   if (/^(未知|不确定|无法判断|无法确定|unknown|n\/?a|none|待定|\?+)$/i.test(name)) return null;
   aliases = (aliases || [])
-    .map((x) => String(x || '').trim())
+    .map((x) => sanitizeRoleName(x))
     .filter((x) => x && x !== name && x.length <= 40)
     .slice(0, 6);
   return { name, aliases, evidence: String(evidence || '').trim().slice(0, 200) };
@@ -183,8 +202,10 @@ function sampleBySpeaker(segments, opts) {
   const bySpk = new Map();
   const list = Array.isArray(segments) ? segments : [];
   for (const s of list) {
-    if (s == null || s.speaker == null) continue;
-    const key = 'SPK' + (Number(s.speaker) + 1);
+    if (s == null || s.speaker == null || s.speaker === '' || typeof s.speaker === 'boolean') continue;
+    const spkNum = Number(s.speaker);
+    if (!Number.isFinite(spkNum) || spkNum < 0) continue;
+    const key = 'SPK' + (spkNum + 1);
     let e = bySpk.get(key);
     if (!e) { e = { key, lines: [], seconds: 0, first: null, count: 0 }; bySpk.set(key, e); }
     e.count++;
@@ -295,7 +316,7 @@ function parseMapReply(text, spkKeys, castNames) {
     if (!valid.has(k)) continue;                              // 不认识/多余的键丢掉
     const v = p[1];
     if (v === null || v === undefined) continue;              // 明确 null = 不映射（保留 SPKn）
-    const name = String(v).trim().replace(/^\[|\]$/g, '');
+    const name = sanitizeRoleName(v);
     if (!name || /^(null|none|未知|不确定|无法判断|unknown)$/i.test(name)) continue;
     map[k] = name.slice(0, 40);
     if (known.size && !known.has(name.toLowerCase())) unlisted.push(k + '→' + name);
@@ -357,7 +378,8 @@ async function mapSpeakers(p) {
     out.error = '对应角色失败: ' + ((e && e.message) || e);
     return out;
   }
-  const parsed = parseMapReply(reply, keys, characters.map((c) => c.name));
+  const knownNames = characters.flatMap((c) => [c.name, ...(Array.isArray(c.aliases) ? c.aliases : [])]);
+  const parsed = parseMapReply(reply, keys, knownNames);
   if (parsed.error) { out.error = parsed.error; return out; }
   out.map = parsed.map;
   out.extra = parsed.extra;

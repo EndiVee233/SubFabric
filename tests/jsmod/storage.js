@@ -75,6 +75,7 @@ export function createStoragePage({ themes, getPrefs, applyPrefs, notify }) {
     loading: false, error: '', note: '', open: false, busy: false,
   };
   let wired = false;
+  let loadGen = 0;
 
   function allItems() { return [...state.items, ...state.residue]; }
   function visibleItems() {
@@ -182,6 +183,20 @@ export function createStoragePage({ themes, getPrefs, applyPrefs, notify }) {
     });
   }
 
+  function syncSelectionUi() {
+    const visible = visibleItems();
+    const visibleRemovable = visible.filter(item => item.removable);
+    const selectedVisible = visibleRemovable.filter(item => state.selected.has(item.id)).length;
+    const all = $('stg-select-all');
+    all.checked = visibleRemovable.length > 0 && selectedVisible === visibleRemovable.length;
+    all.indeterminate = selectedVisible > 0 && selectedVisible < visibleRemovable.length;
+    all.disabled = visibleRemovable.length === 0;
+    $('stg-toolbar-note').textContent = visibleRemovable.length
+      ? `${visibleRemovable.length} 项可清理` : '当前分类全部受保护';
+    $('stg-recommend').disabled = !allItems().some(item => item.removable && RECOMMENDED.has(item.category));
+    renderFoot();
+  }
+
   function renderList() {
     const visible = visibleItems();
     $('stg-visible-count').textContent = visible.length + ' 项';
@@ -195,7 +210,7 @@ export function createStoragePage({ themes, getPrefs, applyPrefs, notify }) {
       list.innerHTML = '<div class="stg-empty"><b>这一类没有可清理内容</b><span>切换其它分类，或重新扫描查看最新占用。</span></div>';
     } else {
       list.innerHTML = visible.map(item => {
-        const meta = CATEGORY_META[item.category];
+        const meta = CATEGORY_META[item.category] || { name: item.category || '其它', icon: 'file', note: '' };
         const checked = state.selected.has(item.id);
         return `<label class="stg-row${item.removable ? '' : ' is-protected'}${checked ? ' is-checked' : ''}" data-id="${esc(item.id)}">
           <span class="stg-check"><input type="checkbox" data-select="${esc(item.id)}" ${checked ? 'checked' : ''} ${item.removable ? '' : 'disabled'}><span class="stg-box"></span></span>
@@ -209,19 +224,12 @@ export function createStoragePage({ themes, getPrefs, applyPrefs, notify }) {
         input.addEventListener('change', () => {
           if (input.checked) state.selected.add(input.dataset.select);
           else state.selected.delete(input.dataset.select);
-          render();
+          input.closest('.stg-row')?.classList.toggle('is-checked', input.checked);
+          syncSelectionUi();
         });
       });
     }
-    const visibleRemovable = visible.filter(item => item.removable);
-    const selectedVisible = visibleRemovable.filter(item => state.selected.has(item.id)).length;
-    const all = $('stg-select-all');
-    all.checked = visibleRemovable.length > 0 && selectedVisible === visibleRemovable.length;
-    all.indeterminate = selectedVisible > 0 && selectedVisible < visibleRemovable.length;
-    all.disabled = visibleRemovable.length === 0;
-    $('stg-toolbar-note').textContent = visibleRemovable.length
-      ? `${visibleRemovable.length} 项可清理` : '当前分类全部受保护';
-    $('stg-recommend').disabled = !allItems().some(item => item.removable && RECOMMENDED.has(item.category));
+    syncSelectionUi();
   }
 
   function renderFoot() {
@@ -295,7 +303,7 @@ export function createStoragePage({ themes, getPrefs, applyPrefs, notify }) {
       groups.get(item.category).push(item);
     }
     $('stg-dialog-list').innerHTML = [...groups].map(([category, items]) => `
-      <li><b>${esc(CATEGORY_META[category].name)}</b><span>${items.length} 项 · ${formatBytes(items.reduce((sum, item) => sum + (Number(item.size) || 0), 0))}</span>
+      <li><b>${esc((CATEGORY_META[category] && CATEGORY_META[category].name) || category)}</b><span>${items.length} 项 · ${formatBytes(items.reduce((sum, item) => sum + (Number(item.size) || 0), 0))}</span>
         <em>${items.map(item => esc(item.name)).join('、')}</em></li>`).join('');
     const hasProject = selected.some(item => item.category === 'project');
     const warn = $('stg-dialog-warn');
@@ -369,12 +377,14 @@ export function createStoragePage({ themes, getPrefs, applyPrefs, notify }) {
 
   async function load(force) {
     if (state.loading && !force) return;
+    const gen = ++loadGen;
     state.loading = true; state.error = '';
     syncResidue();
     render();
     try {
       const response = await fetch('/api/storage', { cache: 'no-store' });
       const result = await response.json().catch(() => ({}));
+      if (gen !== loadGen) return;
       if (!response.ok) throw Error(result.error || ('扫描失败（HTTP ' + response.status + '）'));
       state.scan = result;
       state.items = Array.isArray(result.items) ? result.items : [];
@@ -382,12 +392,15 @@ export function createStoragePage({ themes, getPrefs, applyPrefs, notify }) {
       if (result.truncated) setNote('目录过大，部分条目只做了不完全统计；清理前建议重新扫描。', 'warn');
       else if (force) setNote('已重新扫描', 'ok');
     } catch (error) {
+      if (gen !== loadGen) return;
       state.error = error.message || String(error);
       state.scan = null; state.items = [];
     } finally {
-      state.loading = false;
-      syncResidue();
-      render();
+      if (gen === loadGen) {
+        state.loading = false;
+        syncResidue();
+        render();
+      }
     }
   }
 

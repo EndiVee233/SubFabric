@@ -1,7 +1,7 @@
 /** 右侧编辑面板: 虚拟滚动卡片列表(中英双行) + 列表内行内编辑(无独立编辑框) */
 import { fmtTime, escapeHtml, bisectStart, popOrigin } from './util.js';
 import { t } from './i18n.js';
-import { splitEnglishWords } from './karaoke.js';
+import { splitEnglishWords, splitEnglishWordsWithSpans } from './karaoke.js';
 
 /* ─────────── 虚拟滚动参数 ───────────
  * 卡片高度由内容决定(1~3 行), 所以不能按固定行高算位置: 每条的真实高度实测一次后缓存,
@@ -396,6 +396,7 @@ export class EditorPanel {
 
   setItems(items, keepView = false) {
     this.closeEdit();
+    this._cancelMeasureQueue();
     const keepTop = this.listEl ? this.listEl.scrollTop : 0;
     this.items = items;
     this.selected = null;
@@ -789,6 +790,7 @@ export class EditorPanel {
   showConfirm(title, msg, yesText, noText, onYes) {
     const ov = document.getElementById('confirm-overlay');
     if (!ov) return;
+    if (this._confirmCleanup) this._confirmCleanup();
     document.getElementById('confirm-title').textContent = t(title || '确认');
     document.getElementById('confirm-msg').textContent = t(msg || '');
     const yesBtn = document.getElementById('confirm-yes');
@@ -796,15 +798,21 @@ export class EditorPanel {
     yesBtn.textContent = t(yesText || '确定');
     noBtn.textContent = t(noText || '取消');
     ov.hidden = false;
+    const cleanup = () => {
+      document.removeEventListener('keydown', onKey, true);
+      if (this._confirmCleanup === cleanup) this._confirmCleanup = null;
+    };
     const done = (ok) => {
       ov.hidden = true;
-      document.removeEventListener('keydown', onKey, true);
+      cleanup();
       if (ok && onYes) onYes();
     };
     const onKey = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
       else if (e.key === 'Enter') { e.preventDefault(); done(true); }
     };
+    this._confirmCleanup = cleanup;
     document.addEventListener('keydown', onKey, true);
     yesBtn.onclick = () => done(true);
     noBtn.onclick = () => done(false);
@@ -819,6 +827,7 @@ export class EditorPanel {
     const colorWrap = document.getElementById('role-new-colors');
     const customEl = document.getElementById('role-new-color');
     if (!ov || !nameEl) return;
+    if (this._addRoleCleanup) this._addRoleCleanup();
     const PALETTE = ['#e50b0b', '#ff7a45', '#ffd54a', '#4fd1a5', '#00aaff', '#8b7cf6', '#ff00d0', '#ffffff', '#c2c2c2', '#5b6472'];
     let picked = PALETTE[0];
     colorWrap.innerHTML = PALETTE.map((c, i) =>
@@ -834,18 +843,24 @@ export class EditorPanel {
       s.onclick = () => { picked = s.dataset.c; syncSwatches(); };
     });
     customEl.oninput = () => { picked = customEl.value; syncSwatches(); };
+    const cleanup = () => {
+      document.removeEventListener('keydown', onKey, true);
+      if (this._addRoleCleanup === cleanup) this._addRoleCleanup = null;
+    };
     const finish = (ok) => {
       const name = (nameEl.value || '').trim();
       if (ok && !name) { nameEl.focus(); return; }     // 名称必填: 不关闭弹窗
       // 回调返回 false(如重名) → 保持弹窗打开, 让用户改名字
       if (ok && onSubmit && onSubmit({ name, color: picked }) === false) return;
       ov.hidden = true;
-      document.removeEventListener('keydown', onKey, true);
+      cleanup();
     };
     const onKey = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
       else if (e.key === 'Enter') { e.preventDefault(); finish(true); }
     };
+    this._addRoleCleanup = cleanup;
     document.addEventListener('keydown', onKey, true);
     document.getElementById('role-new-cancel').onclick = () => finish(false);
     document.getElementById('role-new-ok').onclick = () => finish(true);
@@ -860,26 +875,33 @@ export class EditorPanel {
     const titleEl = document.getElementById('pick-title');
     const cancelBtn = document.getElementById('pick-cancel');
     if (!ov || !list) return;
+    if (this._rowPickerCleanup) this._rowPickerCleanup();
     titleEl.textContent = title;
     list.innerHTML = rows.map((r, i) => {
-      const tone = r.color ? roleTone(r.color) : null;
+      const safeColor = hexRgb(r.color) ? r.color : '';
+      const tone = safeColor ? roleTone(safeColor) : null;
       const cs = tone ? ` style="color:${tone.css}"` : '';
-      const dot = `<span class="pick-dot" style="background:${r.color || '#5b6472'}"></span>`;
+      const dot = `<span class="pick-dot" style="background:${safeColor || '#5b6472'}"></span>`;
       return `<button type="button" class="pick-row" data-i="${i}">
         <span class="pick-text"${cs}>${escapeHtml(r.label)}</span>
         <span class="pick-meta">${dot}<span${cs}>${escapeHtml(r.name || '(无角色)')}</span></span>
       </button>`;
     }).join('');
     ov.hidden = false;
+    const cleanup = () => {
+      document.removeEventListener('keydown', onKey, true);
+      if (this._rowPickerCleanup === cleanup) this._rowPickerCleanup = null;
+    };
     const finish = (idx) => {
       ov.hidden = true;
       list.innerHTML = '';
-      document.removeEventListener('keydown', onKey, true);
+      cleanup();
       if (idx !== null && rows[idx] && onPick) onPick(rows[idx].row);
     };
     const onKey = (e) => {
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(null); }
     };
+    this._rowPickerCleanup = cleanup;
     document.addEventListener('keydown', onKey, true);
     list.querySelectorAll('.pick-row').forEach(btn => {
       btn.addEventListener('click', () => finish(parseInt(btn.dataset.i, 10)));
@@ -893,6 +915,7 @@ export class EditorPanel {
   showFix(no, issues, needConfirm, prefill, onFix) {
     const ov = document.getElementById('fix-overlay');
     if (!ov) return;
+    if (this._fixCleanup) this._fixCleanup();
     const titleEl = document.getElementById('fix-title');
     const listEl = document.getElementById('fix-list');
     const inputWrap = document.getElementById('fix-input-wrap');
@@ -910,7 +933,7 @@ export class EditorPanel {
     listEl.innerHTML = keys.map(k => {
       let extra = '';
       if (k === 'wordsMismatch') extra = `（逐词 ${issues[k].have} 个 / 文本 ${issues[k].need} 词）`;
-      return `<div class="fix-issue"><span class="fix-ico">🔧</span><span>${labels[k] || k}${extra}</span></div>`;
+      return `<div class="fix-issue"><span class="fix-ico">🔧</span><span>${escapeHtml(labels[k] || k)}${escapeHtml(extra)}</span></div>`;
     }).join('');
     // 逐词与文本不一致 / 英文行重复 → 必须让用户确认这句话到底是什么
     if (needConfirm) {
@@ -920,22 +943,28 @@ export class EditorPanel {
       inputWrap.hidden = true;
     }
     ov.hidden = false;
+    const cleanup = () => {
+      document.removeEventListener('keydown', onKey, true);
+      if (this._fixCleanup === cleanup) this._fixCleanup = null;
+    };
     const finish = (ok) => {
       if (ok && needConfirm && !inputEl.value.trim()) {
         inputEl.focus();   // 需要确认原句, 不允许空着修复
         return;
       }
       ov.hidden = true;
-      document.removeEventListener('keydown', onKey, true);
+      cleanup();
       if (ok) {
         const txt = needConfirm ? inputEl.value.trim() : null;
         onFix(txt);
       }
     };
     const onKey = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
       else if (e.key === 'Enter' && !needConfirm) { e.preventDefault(); finish(true); }
     };
+    this._fixCleanup = cleanup;
     document.addEventListener('keydown', onKey, true);
     document.getElementById('fix-cancel').onclick = () => finish(false);
     okBtn.onclick = () => finish(true);
@@ -1032,6 +1061,7 @@ export class EditorPanel {
       };
       if (okBtn) okBtn.addEventListener('click', commit);
       this.renameInput.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter') { e.preventDefault(); commit(); }
         else if (e.key === 'Escape') { e.preventDefault(); this._hideRenameBox(); }
       });
@@ -1105,14 +1135,29 @@ export class EditorPanel {
     return true;
   }
 
+  _cancelMeasureQueue() {
+    if (this._measureTimer) { clearTimeout(this._measureTimer); this._measureTimer = 0; }
+    this._measureQueue = null;
+    if (this._measurePending) this._measurePending.clear();
+  }
+
   /** 重算过滤结果; restoreTop 为重建后要恢复的滚动位置(默认回到顶部) */
   _applyFilter(restoreTop = 0) {
+    this._cancelMeasureQueue();
     const q = this._filterText;
     this.filtered = this.items.filter(it => {
       if (!this._matchMode(it)) return false;
       if (!q) return true;
       return ((it.l1 || '').toLowerCase().includes(q)) || ((it.l2 || '').toLowerCase().includes(q));
     });
+    const maxEnd = new Float64Array(this.filtered.length);
+    let mEnd = -Infinity;
+    for (let i = 0; i < this.filtered.length; i++) {
+      const e = Number(this.filtered[i].end) || 0;
+      if (e > mEnd) mEnd = e;
+      maxEnd[i] = mEnd;
+    }
+    this._filteredMaxEnd = maxEnd;
     // 条数提示已按需求移除(工具栏不再显示 "17 / 658 条")
     this._metricsDirty = true;      // 条目集变了 → 位置表作废
     this.listEl.scrollTop = restoreTop;
@@ -1257,12 +1302,12 @@ export class EditorPanel {
     if (q) { q.items.push(...items); q.keys.push(...keys); return; }
     this._measureQueue = { items: items.slice(), keys: keys.slice() };
     const width = this._hW;
+    const mode = this._mode;
     const run = () => {
       const queue = this._measureQueue;
       if (!queue) return;
-      /* 测量期间面板宽度变了（拖分栏/换主题/窗口缩放）→ 已量的高度都作废，
-         交给下一次 _rebuildMetrics 按新宽度重来（清掉挂起集合，别让它们永远不被量）。 */
-      if (this._hW !== width) {
+      /* 测量期间面板宽度或显示模式变了 → 已排队测量作废，交给下一次 _rebuildMetrics 重来。 */
+      if (this._hW !== width || this._mode !== mode) {
         for (const k of queue.keys) pending.delete(k);
         this._measureQueue = null;
         this._measureTimer = 0;
@@ -1328,7 +1373,7 @@ export class EditorPanel {
      * 切回字幕页时再按真实宽度重测所有卡片 —— 实测 1200 行约 500ms，表现就是
      * 「点完人物立刻点字幕列表会卡一下」。宽度为 0 时保留原缓存与 _metricsDirty，
      * 等列表可见、拿到真实宽度后再校正（宽度真的变了才清）。 */
-    if (w && this._hW !== w) { this._h.clear(); this._hW = w; }   // 面板宽度变了 → 换行变了 → 高度作废
+    if (w && this._hW !== w) { this._cancelMeasureQueue(); this._h.clear(); this._hW = w; }   // 面板宽度变了 → 换行变了 → 高度作废
     if (this._h.size > 200000) this._h.clear();                // 极端长会话积累的旧指纹, 兜底清一次(阈值要够大, 否则大稿件每次操作都被清表重测)
 
     const keys = new Array(n);
@@ -1468,16 +1513,15 @@ export class EditorPanel {
 
   /** 按播放时间定位到对应条目: 二分找 start<=t<end 的 item, 仅在**完全不可见**时滚到视野 */
   selectByTime(t) {
-    const arr = this.items;
+    const arr = this.filtered && this.filtered.length ? this.filtered : this.items;
     if (!arr || !arr.length) return;
-    let lo = 0, hi = arr.length - 1, idx = -1;
-    while (lo <= hi) {
-      const m = (lo + hi) >> 1;
-      if (arr[m].start <= t) { idx = m; lo = m + 1; } else hi = m - 1;
+    const maxEnd = arr === this.filtered ? this._filteredMaxEnd : null;
+    const idx = bisectStart(arr, t);
+    for (let k = idx; k >= 0; k--) {
+      if (maxEnd && maxEnd[k] <= t) break;
+      const it = arr[k];
+      if (t >= it.start && t < it.end) { this.select(it, 'keep'); return; }
     }
-    if (idx < 0) return;
-    const it = arr[idx];
-    if (t >= it.start && t < it.end) this.select(it, 'keep');
   }
 
   /**
@@ -1494,20 +1538,22 @@ export class EditorPanel {
       const pe = this._cardElAt(this.filtered.indexOf(prev));
       if (pe) pe.classList.remove('selected');
     }
-    if (scroll && item) {
+    if (item) {
       const idx = this.filtered.indexOf(item);
       if (idx >= 0) {
         const el = this._cardElAt(idx);
         if (el) el.classList.add('selected');
-        const top = this._cardTop(idx), h = this._cardH(idx);
-        const st = this.listEl.scrollTop, vh = this.listEl.clientHeight;
-        const need = scroll === 'keep'
-          ? (top + h <= st || top >= st + vh)
-          : (top < st || top > st + vh);
-        if (need) {
-          this._progScroll = true;
-          this.listEl.scrollTop = Math.max(0, top + h / 2 - vh / 2);
-          this._render();     // 窗口外的卡片不在 DOM 里 → 滚动后必须重算窗口
+        if (scroll) {
+          const top = this._cardTop(idx), h = this._cardH(idx);
+          const st = this.listEl.scrollTop, vh = this.listEl.clientHeight;
+          const need = scroll === 'keep'
+            ? (top + h <= st || top >= st + vh)
+            : (top < st || top > st + vh);
+          if (need) {
+            this._progScroll = true;
+            this.listEl.scrollTop = Math.max(0, top + h / 2 - vh / 2);
+            this._render();     // 窗口外的卡片不在 DOM 里 → 滚动后必须重算窗口
+          }
         }
       }
     }
@@ -1518,11 +1564,13 @@ export class EditorPanel {
   setPlayingByTime(t, force = false) {
     this._playingT = t;
     if (!this.items.length) return;
-    const arr = this._filterText || this._mode !== 'bi' ? this.filtered : this.items;
+    const arr = this.filtered;
+    const maxEnd = this._filteredMaxEnd;
     let found = null;
     const i = bisectStart(arr, t);
-    for (let k = i; k >= 0 && arr[k].end > t; k--) {
-      if (arr[k].start <= t) { found = arr[k]; break; }
+    for (let k = i; k >= 0; k--) {
+      if (maxEnd && maxEnd[k] <= t) break;
+      if (arr[k].start <= t && arr[k].end > t) { found = arr[k]; break; }
     }
     if (found === this.playingItem && !force) return;
     const prevPlaying = this.playingItem;
@@ -1539,8 +1587,8 @@ export class EditorPanel {
       if (idx >= 0) {
         const el = this._cardElAt(idx);
         if (el) el.classList.add('playing');
-        // 正常跟随受"用户刚手动滚动"保护；切回字幕页的强制同步不受它影响。
-        if (force || performance.now() - (this._userScrollAt || 0) > 5000) {
+        // 正常跟随受 followPlayback 开关与"用户刚手动滚动"保护；切回字幕页的强制同步不受5秒保护影响。
+        if ((force && this.followPlayback) || (this.followPlayback && performance.now() - (this._userScrollAt || 0) > 5000)) {
           const top = this._cardTop(idx), h = this._cardH(idx);
           const st = this.listEl.scrollTop, vh = this.listEl.clientHeight;
           if (top < st || top > st + vh - h) {
@@ -1673,7 +1721,7 @@ export class EditorPanel {
         else this._focusLine(1);                                  // 已在行首 → 切中文行
         return;
       }
-      if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         this.commitEdit();            // 回车 = 直接提交
       }
@@ -1826,11 +1874,18 @@ export class EditorPanel {
     if (!el || !el.classList || !el.classList.contains('ie-line')) return -1;
     const sel = window.getSelection();
     if (!sel || !sel.rangeCount) return -1;
-    const n = el.firstChild;
-    if (!n || n.nodeType !== Node.TEXT_NODE) return el.textContent ? -1 : 0;   // 空行 → 偏移 0
     const r = sel.getRangeAt(0);
     if (!el.contains(r.startContainer)) return -1;
-    return r.startOffset;
+    try {
+      const pre = document.createRange();
+      pre.selectNodeContents(el);
+      pre.setEnd(r.startContainer, r.startOffset);
+      return pre.toString().length;
+    } catch {
+      const n = el.firstChild;
+      if (!n || n.nodeType !== Node.TEXT_NODE) return el.textContent ? -1 : 0;
+      return r.startOffset;
+    }
   }
 
   /** 计算「在光标处分句」的切点: 返回 {k, sp} =
@@ -1839,32 +1894,17 @@ export class EditorPanel {
    *  光标落在哪一半就切在哪一半的**词边界**上(光标在词中间时, 该词归前半)。
    *  切点落在首/尾(会切出一个空半句) → 返回 null, 调用方改为普通提交。 */
   _splitPoint(text, caret) {
-    // 与 recalcWords 同一分词口径（空白 + , . ? !），否则"在光标处分句"切出来的词数与切片对不上
-    const toks = splitEnglishWords(text);
-    if (toks.length < 2) return null;
+    // 与 recalcWords / buildWordSpecs 同一分词与定位口径（处理前导空格、\N 与粘连标点）
+    const spans = splitEnglishWordsWithSpans(text);
+    if (spans.length < 2) return null;
     const at = (caret == null || caret < 0) ? text.length : caret;
-    // 词首 / 词尾字符位置表
-    const starts = [], ends = [];
-    let pos = 0;
-    for (const t of toks) {
-      starts.push(pos);
-      pos += t.length;
-      ends.push(pos);
-      const sp = text.slice(pos).match(/^\s+/);
-      pos += sp ? sp[0].length : 0;
-    }
-    // 光标归属按**词首**判断（start < 光标 的词全归前半）:
-    //   · 光标在词中间 → 该词归前半（原行为）
-    //   · 光标在两个词之间的**空白里** → 归前一个词之后（空格左边 / 右边同一刀）
-    // 旧实现按词尾判断（ends >= 光标），光标落在空白**右侧**时会多吃一个词 ——
-    // 用户报的「January▕Twelve」与「January ▕Twelve」切出不同结果就是这条。
     let k = 0;
-    for (const s of starts) if (s < at) k++;
+    for (const s of spans) if (s.start < at) k++;
     if (k < 1) k = 1;
-    if (k > toks.length - 1) k = toks.length - 1;    // 不能切出空白的后半
+    if (k > spans.length - 1) k = spans.length - 1;    // 不能切出空白的后半
     if (k < 1) return null;
     // 切分点: 第 k 个词的结束位置(其后空白留给后半, 两半各自 trim)
-    let sp = ends[k - 1];
+    let sp = spans[k - 1].end;
     const m = text.slice(sp).match(/^\s+/);
     if (m) sp += m[0].length;
     return { k, sp };

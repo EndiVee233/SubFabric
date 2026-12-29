@@ -329,6 +329,8 @@ function mergeFindings(allFindings, _total) {
     if (last && f.start <= last.end + 0.5) {
       last.end = Math.max(last.end, f.end);
       last.dur = +(last.end - last.start).toFixed(3);
+      if (Number.isFinite(f.from)) last.from = Number.isFinite(last.from) ? Math.min(last.from, f.from) : f.from;
+      if (Number.isFinite(f.to)) last.to = Number.isFinite(last.to) ? Math.max(last.to, f.to) : f.to;
       last.confidence = Math.max(last.confidence, f.confidence);
       if (f.reason && !last.reason.includes(f.reason)) last.reason = `${last.reason}；${f.reason}`;
       if (f.fromWave) last.fromWave = true;
@@ -378,29 +380,32 @@ function planRegions(rows, findings, opts) {
 
   const spans = [];
   for (const f of action) {
-    let t0, t1, lo, hi;
+    let t0, t1, lo, hi, targetStart, targetEnd;
     if (f.kind === 'gap') {
       // 空档本身：findTimeGaps 已给出精确的词边界时间
       if (!Number.isFinite(f.start) || !Number.isFinite(f.end) || f.end <= f.start) continue;
       t0 = f.start; t1 = f.end;
       if (t1 - t0 > maxSec) t1 = t0 + maxSec;
       lo = Math.max(1, f.from); hi = Math.min(n, f.to);
+      targetStart = t0; targetEnd = t1;
     } else {
       lo = Math.max(1, f.from);
       hi = Math.min(n, f.to);
-      t0 = Math.max(0, (Number(rows[lo - 1].start) || 0) - padSec);
-      t1 = (Number(rows[hi - 1].end) || 0) + padSec;
+      targetStart = Number(rows[lo - 1].start) || 0;
+      targetEnd = Number(rows[hi - 1].end) || 0;
+      t0 = Math.max(0, targetStart - padSec);
+      t1 = targetEnd + padSec;
       // 单段上限：超长的建议（或前后被撑得过大）截到目标行本身 + 上限的一半，
       // 保证"这段音频至少包含目标行"，同时不无限膨胀。
       if (t1 - t0 > maxSec) {
-        const mid = ((Number(rows[lo - 1].start) || 0) + (Number(rows[hi - 1].end) || 0)) / 2;
+        const mid = (targetStart + targetEnd) / 2;
         t0 = Math.max(0, mid - maxSec / 2);
         t1 = t0 + maxSec;
       }
     }
     if (!(t1 > t0)) continue;
-    spans.push({ lo, hi, start: t0, end: t1, kinds: [f.kind], reasons: [f.reason],
-                 confidence: f.confidence });
+    spans.push({ lo, hi, start: t0, end: t1, _targetStart: targetStart, _targetEnd: targetEnd,
+                 kinds: [f.kind], reasons: [f.reason], confidence: f.confidence });
   }
   if (!spans.length) return [];
   spans.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -408,19 +413,36 @@ function planRegions(rows, findings, opts) {
   const out = [];
   for (const s of spans) {
     const prev = out[out.length - 1];
-    // 只有**真的重叠或相接**才并（时间上挨着）——不再因为"上下文窗口重叠"就无限连成一片
+    // 只有**真的重叠或相接**且合并后不超 maxSec 才并；超上限时在目标行之间切开上下文，保证互不重叠且不超上限
     if (prev && s.start <= prev.end + 0.001) {
-      prev.end = Math.max(prev.end, s.end);
-      prev.lo = Math.min(prev.lo, s.lo);
-      prev.hi = Math.max(prev.hi, s.hi);
-      for (const k of s.kinds) if (!prev.kinds.includes(k)) prev.kinds.push(k);
-      prev.reasons.push(...s.reasons);
-      prev.confidence = Math.max(prev.confidence, s.confidence);
+      const mergedEnd = Math.max(prev.end, s.end);
+      if (mergedEnd - prev.start <= maxSec + 0.001) {
+        prev.end = mergedEnd;
+        prev._targetEnd = Math.max(prev._targetEnd, s._targetEnd);
+        prev.lo = Math.min(prev.lo, s.lo);
+        prev.hi = Math.max(prev.hi, s.hi);
+        for (const k of s.kinds) if (!prev.kinds.includes(k)) prev.kinds.push(k);
+        prev.reasons.push(...s.reasons);
+        prev.confidence = Math.max(prev.confidence, s.confidence);
+      } else {
+        const gapMid = (prev._targetEnd + s._targetStart) / 2;
+        const eps = prev._targetEnd < s._targetStart ? Math.min(0.001, (s._targetStart - prev._targetEnd) / 4) : 5e-7;
+        const split = prev._targetEnd <= s._targetStart
+          ? Math.max(prev._targetEnd, Math.min(s._targetStart, gapMid))
+          : Math.min(prev.end, prev.start + maxSec);
+        prev.end = Math.min(prev.end, split - eps);
+        const nextStart = Math.max(s.start, split + eps);
+        if (s.end > nextStart) {
+          out.push(Object.assign({}, s, { start: nextStart, kinds: s.kinds.slice(), reasons: s.reasons.slice() }));
+        }
+      }
     } else {
       out.push(Object.assign({}, s, { kinds: s.kinds.slice(), reasons: s.reasons.slice() }));
     }
   }
   for (const r of out) {
+    delete r._targetStart;
+    delete r._targetEnd;
     r.reasons = [...new Set(r.reasons)].slice(0, 3);
     r.dur = Math.round((r.end - r.start) * 100) / 100;
   }

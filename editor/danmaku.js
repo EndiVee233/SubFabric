@@ -42,10 +42,13 @@ function pickDanmaku(notes, time, current) {
   const t = Number(time);
   if (!Number.isFinite(t) || !Array.isArray(notes) || !notes.length) return null;
 
-  // 1) 正在显示的还在窗口内 → 保持不动（关键：暂停时位置不变，就不会走到这里以外）
+  // 1) 正在显示的仍在 notes 中且还在窗口内 → 保持不动（关键：暂停时位置不变，就不会走到这里以外；但若该备注已删则立即退出）
   if (current) {
-    const at = Number(current.at);
-    if (Number.isFinite(at) && t >= at && t <= at + danmakuDuration(current)) return current;
+    const alive = notes.some(n => n === current || (current.id != null && n && n.id === current.id));
+    if (alive) {
+      const at = Number(current.at);
+      if (Number.isFinite(at) && t >= at && t <= at + danmakuDuration(current)) return current;
+    }
   }
   // 2) 找"已到点、且还没过期"里**最晚**的一条
   let best = null;

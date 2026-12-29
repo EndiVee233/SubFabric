@@ -19,8 +19,10 @@ final class LlmClient {
     static URL endpoint(JSONObject cfg) throws Exception {
         URI uri;
         try{uri=new URI(cfg.optString("baseUrl").trim());}catch(Exception e){throw new IOException("请填写有效的 API 接口地址");}
-        String scheme=uri.getScheme(),host=uri.getHost();
-        if(host==null||uri.getUserInfo()!=null||uri.getFragment()!=null||(!"http".equals(scheme)&&!"https".equals(scheme)))throw new IOException("API 地址只支持 HTTP/HTTPS，凭证请填入 API Key");
+        String rawScheme=uri.getScheme(),rawHost=uri.getHost();
+        String scheme=rawScheme==null?"":rawScheme.toLowerCase(java.util.Locale.ROOT);
+        String host=rawHost==null?"":rawHost.toLowerCase(java.util.Locale.ROOT);
+        if(host.isEmpty()||uri.getUserInfo()!=null||uri.getFragment()!=null||(!"http".equals(scheme)&&!"https".equals(scheme)))throw new IOException("API 地址只支持 HTTP/HTTPS，凭证请填入 API Key");
         // Plain HTTP is explicitly limited to local engines / development loopback, never a public endpoint.
         if("http".equals(scheme)&&!localHost(host))throw new IOException("公网 API 地址必须使用 HTTPS；HTTP 仅支持本机或局域网地址");
         String path=uri.getPath()==null?"":uri.getPath().replaceAll("/+$","");
@@ -28,13 +30,29 @@ final class LlmClient {
         else if(!path.endsWith("/chat/completions"))path+="/chat/completions";
         return new URI(scheme,null,host,uri.getPort(),path,uri.getQuery(),null).toURL();
     }
-    private static boolean localHost(String host){
-        if(host.equals("localhost")||host.equals("[::1]")||host.equals("::1"))return true;
-        if(!host.matches("\\d{1,3}(\\.\\d{1,3}){3}"))return false;
-        try{InetAddress a=InetAddress.getByName(host);return a.isLoopbackAddress()||a.isSiteLocalAddress();}catch(Exception e){return false;}
+    static String originOf(JSONObject cfg){
+        if(cfg==null)return "";
+        String raw=cfg.optString("baseUrl","").trim();
+        if(raw.isEmpty())return "";
+        try{
+            URI uri=new URI(raw);
+            String scheme=uri.getScheme()==null?"":uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+            String host=uri.getHost()==null?"":uri.getHost().toLowerCase(java.util.Locale.ROOT);
+            if(scheme.isEmpty()||host.isEmpty())return "";
+            int port=uri.getPort();
+            boolean defaultPort=(port<0)||("https".equals(scheme)&&port==443)||("http".equals(scheme)&&port==80);
+            return defaultPort?(scheme+"://"+host):(scheme+"://"+host+":"+port);
+        }catch(Exception e){return "";}
     }
-    static boolean ready(JSONObject cfg){return !cfg.optString("baseUrl").isEmpty()&&!cfg.optString("model").isEmpty()&&(!cfg.optString("apiKeyEnc").isEmpty()||isLocal(cfg));}
-    private static boolean isLocal(JSONObject cfg){try{return localHost(new URI(cfg.optString("baseUrl")).getHost());}catch(Exception e){return false;}}
+    private static boolean localHost(String host){
+        if(host==null)return false;
+        String lower=host.toLowerCase(java.util.Locale.ROOT);
+        if(lower.equals("localhost")||lower.equals("[::1]")||lower.equals("::1"))return true;
+        if(!lower.matches("\\d{1,3}(\\.\\d{1,3}){3}"))return false;
+        try{InetAddress a=InetAddress.getByName(lower);return a.isLoopbackAddress()||a.isSiteLocalAddress();}catch(Exception e){return false;}
+    }
+    static boolean ready(JSONObject cfg){return !cfg.optString("baseUrl").trim().isEmpty()&&!cfg.optString("model").trim().isEmpty()&&(!cfg.optString("apiKeyEnc").isEmpty()||isLocal(cfg));}
+    private static boolean isLocal(JSONObject cfg){try{String host=new URI(cfg.optString("baseUrl").trim()).getHost();return host!=null&&localHost(host);}catch(Exception e){return false;}}
     void cancel(String id){Call call=active.get(id);if(call!=null)call.cancel();}
     void close(){closed=true;for(Call call:active.values())call.cancel();timer.shutdownNow();}
     JSONObject chat(JSONObject arg,boolean test) throws Exception {
@@ -72,7 +90,7 @@ final class LlmClient {
             try(InputStream in=conn.getInputStream()){byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))!=-1){if(call.cancelled.get()||closed)throw new IOException("翻译已停止或请求超时");if(data.size()+n>2*1024*1024)throw new IOException("翻译响应超过上限");data.write(buffer,0,n);}}
             JSONObject result=new JSONObject(new String(data.toByteArray(),StandardCharsets.UTF_8));String content="",finish="";
             if(anthropic){JSONArray blocks=result.optJSONArray("content");if(blocks!=null)for(int i=0;i<blocks.length();i++){JSONObject block=blocks.getJSONObject(i);if(block.optString("type").equals("text"))content+=block.optString("text");}finish=result.optString("stop_reason");}
-            else {JSONObject choice=result.getJSONArray("choices").getJSONObject(0);content=choice.getJSONObject("message").optString("content");finish=choice.optString("finish_reason");}
+            else {JSONObject choice=result.getJSONArray("choices").getJSONObject(0);JSONObject msg=choice.getJSONObject("message");content=msg.isNull("content")?"":msg.optString("content","");finish=choice.isNull("finish_reason")?"":choice.optString("finish_reason","");}
             if(finish.equals("length")||finish.equals("max_tokens"))throw new IOException("输出被截断，请减小每批行数后重试");
             if(content.trim().isEmpty())throw new IOException("接口返回内容为空");
             // Do not propagate an accidentally echoed credential through a successful provider response either.

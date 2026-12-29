@@ -28,8 +28,13 @@ export function initGlossaryReview({ state, toast, projects, logOp }) {
   let rows = [];      // { src, dst, known }
   let scheme = null;
   let busy = false;
+  let openCtrl = null;
+  let openPid = '';
 
-  const show = (on) => { els.overlay.hidden = !on; };
+  const show = (on) => {
+    els.overlay.hidden = !on;
+    if (!on && openCtrl) { openCtrl.abort(); openCtrl = null; }
+  };
 
   function syncApply() {
     const n = rows.filter(r => r.src.trim() && r.dst.trim()).length;
@@ -76,15 +81,23 @@ export function initGlossaryReview({ state, toast, projects, logOp }) {
     if (busy) return;
     if (!state.project) { toast('先打开一个稿件，再做全片术语表校对', 3600); return; }
     reset();
+    if (openCtrl) openCtrl.abort();
+    const ctl = openCtrl = new AbortController();
+    const pid = state.project.id;
+    openPid = pid;
     busy = true;
     els.msg.textContent = '正在让模型通读全片，找出中英文专有名词…（长片可能要几十秒）';
     show(true);
     syncApply();
     try {
-      const r = await fetch(`/api/projects/${state.project.id}/glossary-review`, {
-        method: 'POST', signal: AbortSignal.timeout(300000),
+      const signal = typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([ctl.signal, AbortSignal.timeout(300000)])
+        : ctl.signal;
+      const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/glossary-review`, {
+        method: 'POST', signal,
       });
       const j = await r.json().catch(() => ({}));
+      if (ctl.signal.aborted || state.project?.id !== pid) return;
       if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
       scheme = j.scheme || null;
       rows = (Array.isArray(j.terms) ? j.terms : [])
@@ -106,24 +119,29 @@ export function initGlossaryReview({ state, toast, projects, logOp }) {
       els.scheme.textContent = scheme ? `（${scheme.name}）` : '（当前翻译配置）';
       syncApply();
     } catch (e) {
+      if (ctl.signal.aborted || state.project?.id !== pid) return;
       els.msg.textContent = '校对失败：' + ((e && e.message) || e);
     } finally {
-      busy = false;
-      syncApply();
+      if (openCtrl === ctl) {
+        openCtrl = null;
+        busy = false;
+        syncApply();
+      }
     }
   }
 
   async function apply() {
-    if (!state.project) return;
+    if (busy || !state.project || (openPid && state.project.id !== openPid)) return;
     const pid = state.project.id;
     const terms = rows.map(r => ({ src: r.src.trim(), dst: r.dst.trim() })).filter(t => t.src && t.dst);
     if (!terms.length) { toast('没有可应用的术语：原文和译法都要填', 3600); return; }
     busy = true; syncApply();
     try {
       /* 先把稿件的未保存修改落盘，再让服务端改字幕；否则 openProject() 的 flush 会把
-         刚替换好的内容用旧文本覆盖回去。 */
-      if (projects && projects.flushSave) { try { await projects.flushSave(); } catch {} }
-      const r = await fetch(`/api/projects/${pid}/glossary-apply-project`, {
+         刚替换好的内容用旧文本覆盖回去。保存失败则中止，避免覆盖未保存编辑。 */
+      if (projects && projects.flushSave) await projects.flushSave();
+      if (state.project?.id !== pid) return;
+      const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/glossary-apply-project`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ terms, saveToScheme: els.save.checked }),
       });
@@ -137,16 +155,24 @@ export function initGlossaryReview({ state, toast, projects, logOp }) {
         toast(`已应用到该视频：替换 ${j.replaced} 处（${j.rows} 行）${savedNote}`, 5200);
         if (logOp) logOp('glossary', '全片术语表', `替换 ${j.replaced} 处（${j.rows} 行）`);
         /* 即使方案术语表保存失败，字幕文件已经改好，也必须重载让界面同步。 */
-        if (projects && projects.openProject) { try { await projects.openProject(pid); } catch {} }
+        if (state.project?.id === pid && projects && projects.openProject) { try { await projects.openProject(pid); } catch {} }
       } else {
         toast(`没有在中文轨里找到可替换的原文，字幕未改动${savedNote}`, 5200);
       }
     } catch (e) {
-      toast('应用到该视频失败：' + ((e && e.message) || e), 5600);
+      if (state.project?.id === pid) toast('应用到该视频失败：' + ((e && e.message) || e), 5600);
     } finally {
       busy = false; syncApply();
     }
   }
+
+  window.__glossaryReset = () => {
+    if (openCtrl) { openCtrl.abort(); openCtrl = null; }
+    openPid = '';
+    busy = false;
+    reset();
+    show(false);
+  };
 
   btn.addEventListener('click', open);
   els.cancel.addEventListener('click', () => show(false));

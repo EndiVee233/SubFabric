@@ -97,6 +97,7 @@ function buildArgs(opts) {
     '--print_progress',
   ];
   if (o.vocalExtract) args.push(...mdxArgs(o.helpText));
+  if (o.vocalExtract && o.dumpAudio) args.push('--ff_dump');
   const prompt = String(o.prompt || '').trim();
   if (prompt) args.push('--initial_prompt', prompt.slice(0, 300));
   return args;
@@ -148,10 +149,12 @@ function toSegments(raw) {
         if (!word) continue;
         let start = Number(w.start), end = Number(w.end);
         if (!Number.isFinite(start)) start = segStart;
-        if (!Number.isFinite(end) || end <= start) end = start + 0.2;
+        if (!Number.isFinite(start)) continue;
+        const s = Math.max(0, start);
+        const e = (!Number.isFinite(end) || end <= s) ? s + 0.2 : Math.max(s + 0.01, end);
         const probability = Number(w.probability);
         words.push({
-          word, start: Math.max(0, start), end: Math.max(start + 0.01, end),
+          word, start: s, end: e,
           probability: Number.isFinite(probability) ? probability : undefined,
         });
       }
@@ -211,6 +214,7 @@ function toSegments(raw) {
   });
   for (let i = 1; i < segments.length; i++) {
     if (segments[i].start < segments[i - 1].end) segments[i].start = segments[i - 1].end;
+    if (segments[i].end < segments[i].start) segments[i].end = +(segments[i].start + 0.01).toFixed(3);
   }
   return { segments, language: 'en' };
 }

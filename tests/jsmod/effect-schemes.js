@@ -58,6 +58,7 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
   });
   let selection = null;
   let pending = null;
+  let assPutChain = Promise.resolve();
   let editId = '';
   let draftConfig = null;
 
@@ -117,10 +118,11 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
       const project = getProject();
       if (project) {
         if (project.meta) project.meta.effectScheme = snapshot;
-        fetch(`/api/projects/${project.id}/effect-scheme`, {
+        const pid = project.id;
+        assPutChain = assPutChain.catch(() => {}).then(() => fetch(`/api/projects/${encodeURIComponent(pid)}/effect-scheme`, {
           method: 'PUT', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(snapshot), signal: AbortSignal.timeout(8000),
-        }).catch(() => {});
+        })).catch(() => {});
       }
       applyConfig(cloneConfig(snapshot.config), true, snapshot.overlayFontScale);
       saveSubtitle();
@@ -132,7 +134,7 @@ export function initEffectSchemes({ getProject, getDocument, getFormat, captureP
       let saved = snapshot;
       try {
         if (project) {
-          const response = await fetch(`/api/projects/${project.id}/effect-scheme`, {
+          const response = await fetch(`/api/projects/${encodeURIComponent(project.id)}/effect-scheme`, {
             method: 'PUT', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(snapshot), signal: AbortSignal.timeout(8000),
           });

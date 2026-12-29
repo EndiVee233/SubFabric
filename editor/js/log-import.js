@@ -60,7 +60,7 @@ export function changedCues(cues, log, since = -Infinity, until = Infinity) {
   const records = log.records.slice().sort((a, b) => a.time - b.time);
   for (const record of records) for (const op of record.ops) {
     const id = op.group_uuid || op.groupUuid || op.line_uuid || op.lineUuid;
-    const globalRole = ['role_color_replace', 'role_rename'].includes(op.op);
+    const globalRole = ['role_color_replace', 'role_rename'].includes(op.op || op.action);
     const anchorId = id && !globalRole ? 'id:' + id : 'op:' + anchors.size;
     const inWindow = record.time > since && record.time <= until;
     // Later edits may move a selected sentence. Track its final position without selecting

@@ -195,11 +195,12 @@ export function replaceKaraokeTag(doc, style, tag, eventScope = null) {
 
 /** 清除指定样式轨非手工排版行（不含 \pos/\move/\org/\p 绘图）上残留的行内 \fs 字号覆盖与 {sfSize1} 标记，
  *  避免外部导入的 ASS 自带 {\fs54}/{\fs49} 导致同一字幕方案下重叠句与普通句字号不一致。 */
-export function stripInlineFontSizeOverrides(doc, styles) {
+export function stripInlineFontSizeOverrides(doc, styles, sentences) {
   if (!doc || !Array.isArray(doc.events)) return 0;
   const allow = new Set((Array.isArray(styles) ? styles : [styles]).map(s => String(s || '').toLowerCase()).filter(Boolean));
   if (!allow.size) return 0;
   let changed = 0;
+  const touched = new Set();
   for (const ev of doc.events) {
     if (!allow.has(String(ev.style || '').toLowerCase())) continue;
     const text = String(ev.text || '');
@@ -212,7 +213,13 @@ export function stripInlineFontSizeOverrides(doc, styles) {
       const t = s.trim();
       return t ? '{' + t + '}' : '';
     });
-    if (next !== text) { doc.setEventText(ev, next); changed++; }
+    if (next !== text) { doc.setEventText(ev, next); touched.add(ev); changed++; }
+  }
+  if (Array.isArray(sentences) && touched.size) {
+    for (const sent of sentences) {
+      if (!sent || !sent.kHead || !(sent.events || []).some(ev => touched.has(ev))) continue;
+      sent.kHead = sent.kHead.replace(/\\fs\d+(?:\.\d+)?/g, '').trim();
+    }
   }
   return changed;
 }
@@ -220,13 +227,14 @@ export function stripInlineFontSizeOverrides(doc, styles) {
 /** 将指定样式轨非手工排版行（不含 \pos/\move/\org/\an/\p 绘图）的行级非零 MarginV 归零，
  *  使其继承 Style 表头的 MarginV；避免外部导入 ASS 的逐行 MarginV（如中文 188/354、英文 120/286）
  *  强行把中文钉在英文上方，导致方案的「中文在下」在重叠句上失效。 */
-export function resetEventMarginV(doc, styles) {
+export function resetEventMarginV(doc, styles, sentences) {
   if (!doc || !Array.isArray(doc.events)) return 0;
   const mvCol = Array.isArray(doc.format) ? doc.format.indexOf('marginv') : -1;
   if (mvCol < 0) return 0;
   const allow = new Set((Array.isArray(styles) ? styles : [styles]).map(s => String(s || '').toLowerCase()).filter(Boolean));
   if (!allow.size) return 0;
   let changed = 0;
+  const touched = new Set();
   for (const ev of doc.events) {
     if (!allow.has(String(ev.style || '').toLowerCase())) continue;
     const parts = ev._rawParts;
@@ -238,7 +246,14 @@ export function resetEventMarginV(doc, styles) {
     if (ev.lineIdx >= 0 && ev.lineIdx < doc.lines.length) {
       doc.lines[ev.lineIdx] = 'Dialogue: ' + parts.join(',');
     }
+    touched.add(ev);
     changed++;
+  }
+  if (Array.isArray(sentences) && touched.size) {
+    for (const sent of sentences) {
+      if (!sent || !sent.proto?.margins || !(sent.events || []).some(ev => touched.has(ev))) continue;
+      sent.proto.margins.marginv = '0';
+    }
   }
   return changed;
 }
@@ -398,11 +413,14 @@ function insertIntoKHead(text, tag) {
  *  已有该标签 → 换值；没有 → 插入头部块（`\c` 与 `\1c` 等价，已唱位优先改已有的 `\c`，
  *  免得同一行留下两个互相打架的"已唱色"）。 */
 function patchKHeadColor(text, tag, bgr) {
+  const firstK = text.search(/\\[kK]/);
+  const head = firstK === -1 ? text : text.slice(0, firstK);
+  const tail = firstK === -1 ? '' : text.slice(firstK);
   const re = new RegExp('\\\\' + tag + '&H[0-9A-Fa-f]{6}&');
-  if (re.test(text)) return text.replace(re, '\\' + tag + '&H' + bgr + '&');
+  if (re.test(head)) return head.replace(re, '\\' + tag + '&H' + bgr + '&') + tail;
   if (tag === '1c') {
-    const c = /\\c&H[0-9A-Fa-f]{6}&/.exec(text);
-    if (c) return text.slice(0, c.index) + '\\c&H' + bgr + '&' + text.slice(c.index + c[0].length);
+    const c = /\\c&H[0-9A-Fa-f]{6}&/.exec(head);
+    if (c) return head.slice(0, c.index) + '\\c&H' + bgr + '&' + head.slice(c.index + c[0].length) + tail;
   }
   return insertIntoKHead(text, '\\' + tag + '&H' + bgr + '&');
 }
@@ -460,6 +478,10 @@ export function parseKLine(text, evStart, evEnd) {
         }
       }
       if (any) {
+        if (!sawK) {
+          const rest = inner.replace(/\\[kK](?:[fo]?|t)\s*\d+/g, '').trim();
+          if (rest) headParts.push(rest);
+        }
         sawK = true;
         if (open && lead) { open.text = lead + open.text; open.pStart = leadStart; open.pEnd = plainLen; lead = ''; }
       } else if (!sawK) {
@@ -640,7 +662,7 @@ export function analyzeKaraoke(doc, events = doc.sorted, draftColor) {
     let lo = 0, hi = anchors.length - 1, ans = -1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      if (anchors[mid].start <= sl.start + 0.02) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+      if (anchors[mid].start <= sl.start + 0.05) { ans = mid; lo = mid + 1; } else hi = mid - 1;
     }
     let best = null, bestExact = false, bestStartErr = Infinity, bestEndErr = Infinity, bestSpan = Infinity;
     for (let i = ans; i >= 0; i--) {
@@ -983,7 +1005,7 @@ export function pairRows(sentences, wordStyle) {
       if (anchors[mid].start <= w.start + EPS) { pos = mid; lo = mid + 1; } else hi = mid - 1;
     }
     let best = null;
-    for (let i = pos; i >= 0 && anchors[i].start >= w.start - 5; i--) {
+    for (let i = pos; i >= 0 && anchors[i].start >= w.start - 300; i--) {
       const z = anchors[i];
       if (taken && taken.has(z)) continue;
       if (w.start < z.start - EPS || w.end > z.end + EPS) continue;
@@ -1181,12 +1203,16 @@ export function orderOverlappingBilingualCues(text, onOverlap, order) {
 
     // English overlap can outlast a translation or have no translation at all.
     // A running maximum also catches short sentences nested in a long one.
+    const pairByEn = new Map(pairs.map(p => [p.en, p.zh]));
     const english = classified.filter(s => s.style === 'en');
     for (const en of overlappingSentences(english)) {
       if (replacements.has(en.events[0].lineIdx)) continue;
       collapseOverlap(doc, en.events);
       for (const ev of en.events) replacements.set(ev.lineIdx, doc.lines[ev.lineIdx]);
-      if (onOverlap) onOverlap(doc, [{ en }], new Map(en.events.map(ev => [ev, ev.lineIdx])), compact.has(en), zhBelow);
+      const zh = pairByEn.get(en) || null;
+      const entry = zh ? { zh, en } : { en };
+      const posMap = new Map((zh ? [...zh.events, ...en.events] : en.events).map(ev => [ev, ev.lineIdx]));
+      if (onOverlap) onOverlap(doc, [entry], posMap, compact.has(en), zhBelow);
     }
   }
 
@@ -1489,9 +1515,9 @@ function buildWordSpecsColor(sentence) {
   for (let k = 0; k < words.length; k++) {
     const w = words[k];
     const sp = spans[k];
-    // 原位包裹: 把 tag 插到该词的开头、{\c} 插到词尾 —— 词以外的一个字符都不动
+    // 原位包裹: 把 tag 插到该词的开头、{\c} 插到词尾 —— 词以外的一个字符（含空格与 \N）都不动
     const marked = sp
-      ? sentence.text.slice(0, sp.start) + tag + sp.w + '{\\c}' + sentence.text.slice(sp.end)
+      ? sentence.text.slice(0, sp.start) + tag + sentence.text.slice(sp.start, sp.end) + '{\\c}' + sentence.text.slice(sp.end)
       : sentence.text;
     push(w.s, w.e, marked);
     const nx = words[k + 1];
@@ -1682,10 +1708,9 @@ export function mergeRowParts(prev, row) {
 
   const pw = (P.en && Array.isArray(P.en.words)) ? P.en.words : [];
   const cw = (R.en && Array.isArray(R.en.words)) ? R.en.words : [];
-  const enWords = [];
+  let enWords = [];
   for (const w of pw) enWords.push({ w: w.w, s: w.s, e: w.e });
   for (const w of cw) enWords.push({ w: w.w, s: w.s, e: w.e });
-  const MIN = 0.01;                                        // ASS 时间精度：每片至少 1 厘秒
   if (enWords.length) {
     if (pw.length && cw.length) {
       const bi = pw.length - 1;
@@ -1696,15 +1721,8 @@ export function mergeRowParts(prev, row) {
     } else {
       enWords[0].s = Math.min(enWords[0].s, start);                                // 上句没有词级时间
     }
-    // 兜底：全部夹进 [start,end]、每片 ≥1 厘秒、相邻不重叠（normalizeWords 同口径的轻量版）
-    for (const w of enWords) {
-      w.s = Math.min(Math.max(w.s, start), Math.max(start, end - MIN));
-      w.e = Math.min(Math.max(w.e, w.s + MIN), Math.max(start + MIN, end));
-    }
-    for (let i = 1; i < enWords.length; i++) {
-      if (enWords[i].s < enWords[i - 1].e) enWords[i].s = enWords[i - 1].e;
-      if (enWords[i].e < enWords[i].s + MIN) enWords[i].e = Math.min(end, enWords[i].s + MIN);
-    }
+    // 兜底：全部夹进 [start,end]、每片 ≥1 厘秒、相邻不重叠（与 normalizeWords 同口径）
+    enWords = normalizeWords(enWords, start, end);
   }
   return { start, end, zhText, enText, enWords };
 }
@@ -1970,8 +1988,21 @@ export function clearRoleAnnotations(doc, rows, name = null) {
       }
       if (sent.proto) sent.proto.name = remainingName(sent.proto.name);
       if (textChanged) {
-        if (sent.words?.length) sent.text = stripSpeakerTag(sent.text).text;
-        else sent.text = assPlainText(sent.events[0].text, true);
+        if (sent.words?.length) {
+          const nextText = stripSpeakerTag(sent.text).text;
+          sent.text = nextText;
+          if (sent.karStyle === 'k' && sent.events[0]) {
+            const parsed = parseKLine(sent.events[0].text, sent.start, sent.end);
+            if (parsed.words.length) sent.words = parsed.words;
+          } else {
+            const spans = splitEnglishWordsWithSpans(nextText);
+            if (spans.length === sent.words.length - 1 && /^\s*\[[^\]]+\]\s*$/.test(String(sent.words[0]?.w || ''))) {
+              sent.words = sent.words.slice(1);
+            } else if (spans.length === sent.words.length) {
+              sent.words = sent.words.map((w, i) => ({ ...w, w: spans[i].w }));
+            }
+          }
+        } else sent.text = assPlainText(sent.events[0].text, true);
       }
       sent.speaker = speakerTagOf(sent);
       sent.color = speakerColorOf(sent);
@@ -2114,7 +2145,7 @@ export const WORD_MIN_GAP = 0.02;
 export function moveAssWordBoundary(doc, row, idx, t, edge, duration = Infinity, hiLimit, loLimit) {
   const en = row && row.en;
   const words = en && en.words;
-  if (!words || !words[idx]) return false;
+  if (!words || !words[idx] || !Number.isFinite(t)) return false;
   const w = words[idx];
   if (edge === 'word-end') {
     // 独立词尾拖柄只改该词，不带动下一词或整句边界。
@@ -2124,7 +2155,7 @@ export function moveAssWordBoundary(doc, row, idx, t, edge, duration = Infinity,
     w.e = Math.min(Math.max(t, lo), hi);
   } else if (edge === 'end') {
     // 拖末词的**结束**边界: 字幕块最后面 = 末词结束时间(块 end 同步延伸, 中英同行)
-    const lo = w.s + WORD_MIN_GAP;                           // 不能压过自己的开始
+    const lo = Math.max(w.s + WORD_MIN_GAP, row.zh ? row.zh.start + WORD_MIN_GAP : 0);
     let hi = duration;
     if (hiLimit != null) hi = Math.min(hi, hiLimit);         // 不越过后一个字幕块
     const nt = Math.min(Math.max(t, lo), Math.max(lo, hi));
@@ -2145,7 +2176,8 @@ export function moveAssWordBoundary(doc, row, idx, t, edge, duration = Infinity,
           : Math.max(row.start, en.start));                  // 词把柄拖动: 保持原约束(不超出字幕块)
     const hiRaw = Math.min(
       w.e - WORD_MIN_GAP,                                    // 不能晚于自己的结束
-      (idx + 1 < words.length) ? words[idx + 1].s - WORD_MIN_GAP : Infinity   // 不能压过下一个词的起点
+      (idx + 1 < words.length) ? words[idx + 1].s - WORD_MIN_GAP : Infinity,   // 不能压过下一个词的起点
+      (blockEdge && row.zh) ? row.zh.end - WORD_MIN_GAP : Infinity
     );
     if (edge === 'word-start' && hiRaw < lo) return false;
     const hi = Math.max(lo, hiRaw);

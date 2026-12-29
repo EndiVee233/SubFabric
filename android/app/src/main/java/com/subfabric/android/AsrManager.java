@@ -149,7 +149,8 @@ final class AsrManager {
             try{
                 URL url=new URL(spec.url);
                 for(int hop=0;hop<=5;hop++){
-                    check();if(!url.getProtocol().equals("https")||url.getUserInfo()!=null)throw new IOException("模型下载重定向无效");
+                    check();String host=url.getHost()==null?"":url.getHost().toLowerCase(Locale.ROOT);
+                    if(!url.getProtocol().equals("https")||url.getUserInfo()!=null||url.getPort()!=-1||host.isEmpty()||!host.contains(".")||host.equals("localhost")||host.endsWith(".local")||host.endsWith(".internal")||host.matches("\\d{1,3}(\\.\\d{1,3}){3}")||host.contains(":"))throw new IOException("模型下载重定向无效");
                     connection=(HttpsURLConnection)url.openConnection();connection.setConnectTimeout(15000);connection.setReadTimeout(30000);connection.setInstanceFollowRedirects(false);connection.setRequestProperty("Accept-Encoding","identity");
                     int status=connection.getResponseCode();if(status>=300&&status<400){String location=connection.getHeaderField("Location");connection.disconnect();connection=null;if(location==null||hop==5)throw new IOException("模型下载重定向过多");url=new URL(url,location);continue;}
                     if(status!=200)throw new IOException("模型下载失败（HTTP "+status+"）");break;
@@ -173,7 +174,7 @@ final class AsrManager {
         if(!Double.isFinite(value)||value<=start||value-start>14400)throw new IOException("音轨时长无效，单次识别最长四小时");return value;
     }
     private double duration(File source)throws Exception{
-        FFprobeSession probe=FFprobeSession.create(new String[]{"-v","error","-show_entries","format=duration","-of","json",source.getPath()});decodeSession=probe.getSessionId();
+        FFprobeSession probe=FFprobeSession.create(new String[]{"-v","error","-protocol_whitelist","file,pipe","-show_entries","format=duration","-of","json",source.getPath()});decodeSession=probe.getSessionId();
         ScheduledFuture<?> timer=clock.schedule(()->FFmpegKit.cancel(probe.getSessionId()),120,TimeUnit.SECONDS);
         try{FFmpegKitConfig.ffprobeExecute(probe);check();if(!ReturnCode.isSuccess(probe.getReturnCode()))throw new IOException("无法读取音轨时长或读取超时");
             double value=new JSONObject(probe.getOutput()).getJSONObject("format").optDouble("duration",Double.NaN);if(!Double.isFinite(value)||value<=0)throw new IOException("音轨时长无效");return value;
@@ -182,9 +183,10 @@ final class AsrManager {
     private File decodePcm(File source,double start,double seconds)throws Exception{
         check();if(seconds<=0||seconds>600.001)throw new IOException("解码分段必须在 10 分钟内");
         File pcm=new File(folder(current.getString("id")),"audio.f32");
-        FFmpegSession session=FFmpegSession.create(new String[]{"-hide_banner","-loglevel","error","-nostdin","-y","-ss",Double.toString(start),"-i",source.getPath(),"-t",Double.toString(seconds),"-vn","-ac","1","-ar","16000","-f","f32le",pcm.getPath()});decodeSession=session.getSessionId();
+        FFmpegSession session=FFmpegSession.create(new String[]{"-hide_banner","-loglevel","error","-nostdin","-y","-protocol_whitelist","file,pipe","-ss",Double.toString(start),"-i",source.getPath(),"-t",Double.toString(seconds),"-vn","-ac","1","-ar","16000","-f","f32le",pcm.getPath()});decodeSession=session.getSessionId();
         ScheduledFuture<?> timer=clock.schedule(()->FFmpegKit.cancel(session.getSessionId()),120,TimeUnit.SECONDS);
-        try{FFmpegKitConfig.ffmpegExecute(session);check();if(!ReturnCode.isSuccess(session.getReturnCode())||!pcm.isFile()||pcm.length()<4||pcm.length()>600L*16000*4+64000)throw new IOException("音频解码失败或超时");return pcm;}
+        try{FFmpegKitConfig.ffmpegExecute(session);check();if(!ReturnCode.isSuccess(session.getReturnCode())||!pcm.isFile()||pcm.length()<4||pcm.length()>600L*16000*4+64000){if(pcm.isFile())pcm.delete();throw new IOException("音频解码失败或超时");}return pcm;}
+        catch(Throwable err){if(pcm.isFile())pcm.delete();throw err;}
         finally{timer.cancel(false);decodeSession=-1;}
     }
     private float[] readPcm(RandomAccessFile file,int count)throws Exception{
@@ -209,7 +211,10 @@ final class AsrManager {
     private void appendParakeet(JSONArray cues,JSONObject result,double start,double stop)throws Exception{
         JSONArray source=result.getJSONArray("words"),words=new JSONArray();StringBuilder text=new StringBuilder();double last=start;
         for(int i=0;i<source.length();i++){JSONObject word=source.getJSONObject(i);double from=word.getDouble("start"),end=word.getDouble("end");String value=word.getString("text").trim();
-            if(value.isEmpty()||!Double.isFinite(from)||!Double.isFinite(end)||from<last-.02||from<start-.02||from>=stop||end>stop+.08||end<=from)throw new IOException("Parakeet 返回的逐词时间无效，原稿保留");end=Math.min(stop,end);word.put("end",end);last=end;words.put(word);if(text.length()>0)text.append(' ');text.append(value);
+            if(value.isEmpty()||!Double.isFinite(from)||!Double.isFinite(end)||from<last-.02||from<start-.02||from>=stop||end>stop+.08||end<=from)throw new IOException("Parakeet 返回的逐词时间无效，原稿保留");
+            from=Math.max(start,Math.max(last,from));end=Math.min(stop,end);
+            if(end<=from)throw new IOException("Parakeet 返回的逐词时间无效，原稿保留");
+            word.put("start",from).put("end",end);last=end;words.put(word);if(text.length()>0)text.append(' ');text.append(value);
             if(value.matches(".*[.!?]$")||words.length()>=18||text.length()>100||i==source.length()-1){cues.put(new JSONObject().put("start",words.getJSONObject(0).getDouble("start")).put("end",last).put("text",text.toString()).put("words",words));words=new JSONArray();text.setLength(0);}
         }
         if(source.length()==0&&!result.optString("text").isEmpty())throw new IOException("Parakeet 没有返回逐词时间，原稿保留");

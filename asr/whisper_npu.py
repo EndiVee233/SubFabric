@@ -39,21 +39,33 @@ def read_audio(path, np):
 
 
 def timed_segments(chunks, duration):
-    segments = []
+    non_empty = []
     for chunk in chunks:
-        text = chunk.text.strip()
-        if not text:
-            continue
+        text = str(getattr(chunk, "text", "") or "").strip()
+        if text:
+            non_empty.append((chunk, text))
+    segments = []
+    prev_end = 0.0
+    last_idx = len(non_empty) - 1
+    for idx, (chunk, text) in enumerate(non_empty):
         start, end = float(chunk.start_ts), float(chunk.end_ts)
-        if not math.isfinite(start) or start < 0 or start >= duration:
+        if not math.isfinite(start) or start < 0:
+            raise ValueError("Whisper NPU 返回无效的字幕起始时间")
+        if start >= duration:
+            if start <= duration + 0.05:
+                continue
             raise ValueError("Whisper NPU 返回无效的字幕起始时间")
         if end == -1:
+            if idx != last_idx:
+                raise ValueError("Whisper NPU 非末尾分片缺少结束时间")
             end = duration  # The final phrase may have no closing timestamp.
         if not math.isfinite(end) or end <= start:
             raise ValueError("Whisper NPU 返回无效的字幕结束时间")
-        start, end = round(start, 3), round(min(end, duration), 3)
+        start = max(prev_end, round(start, 3))
+        end = round(min(end, duration), 3)
         if end > start:
-            segments.append({"start": start, "end": end, "text": text, "words": []})
+            segments.append({"id": len(segments), "start": start, "end": end, "text": text, "words": []})
+            prev_end = end
     return segments
 
 
@@ -103,8 +115,15 @@ def run(args):
                "inferenceSeconds": round(elapsed, 3)}
     out = Path(args.out)
     temporary = out.with_suffix(out.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    os.replace(temporary, out)
+    try:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        os.replace(temporary, out)
+    except Exception:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
     emit("progress", f"NPU 识别完成：{len(segments)} 段，推理 {elapsed:.2f} 秒", pct=100)
 
 

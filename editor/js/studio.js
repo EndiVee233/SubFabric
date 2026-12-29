@@ -1079,6 +1079,7 @@ for (const [id, key, unit] of [['sf-image-blur', 'imageBlur', 'px'], ['sf-image-
     prefs[key] = value;
     document.documentElement.style.setProperty(key === 'imageBlur' ? '--sf-image-blur' : '--sf-image-dim', key === 'imageBlur' ? value + 'px' : (value / 100).toFixed(2));
     if (output) output.textContent = value + unit;
+    if (key === 'imageDim') { glassFgRev++; scheduleGlassForeground(); }
   });
   input.addEventListener('change', () => { commit({ [key]: prefs[key] }); });
 }
@@ -1954,12 +1955,21 @@ async function tintYoutubeCard(card, video) {
     card.dataset.coverTinted = '1';
   } catch { /* 封面跨域/解码失败时保留默认主题底色 */ }
 }
+let muYtSignature = '';
 function renderMuYoutube() {
   const grid = $('sf-mu-yt-grid');
   if (!grid) return;
   const channels = ytSortedChannels();
   const empty = $('sf-mu-yt-empty');
   if (empty) empty.hidden = !ytState || channels.length > 0;
+  const statusNum = $('sf-mu-status-num');
+  if (statusNum) statusNum.textContent = String(ytRecentWeekCount());
+  const signature = channels.map(channel => {
+    const video = channel.video || null;
+    return [channel.id, channel.name, video ? [video.id, video.title, video.published, video.duration, video.url, video.thumbnail].join('~') : ''].join(':');
+  }).join('|');
+  if (signature === muYtSignature) return;
+  muYtSignature = signature;
   grid.replaceChildren();
   for (const channel of channels) {
     const video = channel.video || null;
@@ -1997,8 +2007,6 @@ function renderMuYoutube() {
     grid.appendChild(card);
     if (video) tintYoutubeCard(card, video);
   }
-  const statusNum = $('sf-mu-status-num');
-  if (statusNum) statusNum.textContent = String(ytRecentWeekCount());
 }
 /* Windows 10 主页的主播行：与 MY 共用 /api/youtube/updates 和本地缓存，
    按发布时间从新到旧排成一行四张磁贴；封面、标题、相对时间与「更新」小标。
@@ -2573,8 +2581,11 @@ $('sf-mu-widgets').addEventListener('click', (e) => {
   if (b.dataset.muAction === 'batch') { $('btn-batch-draft')?.click(); return; }
   if (b.dataset.muAction === 'settings') { location.hash = '#/settings'; }
 });
-window.addEventListener('sf-studio-theme', () => syncDashboardMode(true));
-const muClockTimer = setInterval(updateMuClock, 1000);
+window.addEventListener('sf-studio-theme', () => { syncDashboardMode(true); updateMuClock(); });
+const muClockTimer = setInterval(() => {
+  const dash = $('dashboard-view');
+  if (!document.hidden && dash && !dash.hidden && dash.dataset.homeMode === 'material') updateMuClock();
+}, 1000);
 if (muClockTimer && typeof muClockTimer.unref === 'function') muClockTimer.unref();
 const youtubeTimer = setInterval(() => { if (!document.hidden) loadYoutubeUpdates(); }, YT_REFRESH_MS);
 if (youtubeTimer && typeof youtubeTimer.unref === 'function') youtubeTimer.unref();
@@ -2957,7 +2968,10 @@ function refreshLibrary() {
     if (!card.querySelector('.sf-cover')) {
       const cover = document.createElement('div'); cover.className = 'sf-cover'; cover.innerHTML = ico('film') + '<span>SUBFABRIC</span>';
       card.prepend(cover);
-      card.addEventListener('dragstart', e => { if (e.target.closest('button,select,input')) { e.preventDefault(); return; } e.dataTransfer.setData('application/x-subfabric-project', p.id); });
+      card.ondragstart = e => {
+        if (e.target.closest('button,select,input')) { e.preventDefault(); return; }
+        e.dataTransfer.setData('application/x-subfabric-project', card.dataset.id || p.id);
+      };
       const archive = document.createElement('button');
       archive.type = 'button';
       archive.className = 'btn pc-archive';
@@ -3150,7 +3164,13 @@ function markMediaBusy(busy) {
 }
 for (const event of ['play', 'playing', 'seeking', 'waiting']) video.addEventListener(event, () => markMediaBusy(true));
 for (const event of ['pause', 'ended', 'seeked', 'emptied', 'error']) video.addEventListener(event, () => markMediaBusy(false));
+let playRetryCancel = null;
+function cancelPlayRetry() {
+  if (playRetryCancel) { playRetryCancel(); playRetryCancel = null; }
+}
+for (const event of ['pause', 'emptied', 'loadstart']) video.addEventListener(event, cancelPlayRetry);
 $('sf-play').addEventListener('click', () => {
+  cancelPlayRetry();
   if (!video.paused) { video.pause(); return; }
   /* seek 还没落地时点播放，Chromium 会用 AbortError 拒绝这个 play() —— 那不是
    * "放不了"，画面其实马上就绪。等这一次 seeked 再补一次，别把跳转中的正常
@@ -3159,9 +3179,18 @@ $('sf-play').addEventListener('click', () => {
     video.play().catch((err) => {
       if (attempt < 1 && err && err.name === 'AbortError') {
         let done = false;
-        const retry = () => { if (done) return; done = true; video.removeEventListener('seeked', retry); tryPlay(attempt + 1); };
+        let timer = 0;
+        const cleanup = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          video.removeEventListener('seeked', retry);
+          if (playRetryCancel === cleanup) playRetryCancel = null;
+        };
+        const retry = () => { cleanup(); tryPlay(attempt + 1); };
+        playRetryCancel = cleanup;
         video.addEventListener('seeked', retry);
-        setTimeout(retry, 400);
+        timer = setTimeout(retry, 400);
         return;
       }
       notice('视频暂时无法播放。');

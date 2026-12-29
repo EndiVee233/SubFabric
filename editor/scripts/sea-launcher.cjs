@@ -9,6 +9,7 @@
  * 注意: 打包后的 exe 启动时 Node 会尝试从 exe 自身读资源, require 内置模块正常;
  *      用户代码必须走 Module._compile 注入, 不能直接 require 相对路径(SEA 不支持)。 */
 const { spawn } = require('child_process');
+const http = require('http');
 const net = require('net');
 const fs = require('fs');
 const path = require('path');
@@ -22,19 +23,49 @@ for (const k of ['log', 'error', 'warn', 'info']) {
 }
 
 // Use the same explicit PORT override as server.js, including isolated package smoke runs.
-const configuredPort = parseInt(process.env.PORT || '', 10);
+const rawPort = String(process.env.PORT || '').trim();
+const configuredPort = /^\d+$/.test(rawPort) ? Number(rawPort) : 0;
 const PORT = configuredPort >= 1 && configuredPort <= 65535 ? configuredPort : 8321;
 const HOST = '127.0.0.1';
 const URL = `http://${HOST}:${PORT}/`;
 
-function probePort() {
+function probeSubFabric() {
   return new Promise((resolve) => {
-    const s = net.connect(PORT, HOST);
-    s.setTimeout(500);
-    s.on('connect', () => { s.destroy(); resolve(true); });
-    s.on('error', () => { try { s.destroy(); } catch {} resolve(false); });
-    s.on('timeout', () => { try { s.destroy(); } catch {} resolve(false); });
+    const req = http.get({ host: HOST, port: PORT, path: '/api/version', timeout: 800 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { if (body.length < 8192) body += chunk; });
+      res.on('end', () => {
+        try {
+          const data = JSON.parse(body);
+          if (res.statusCode === 200 && data && typeof data.version === 'string' && data.version) {
+            return resolve('subfabric');
+          }
+        } catch {}
+        resolve('other');
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve('other'); });
+    req.on('error', () => {
+      const s = net.connect(PORT, HOST);
+      s.setTimeout(400);
+      s.on('connect', () => { s.destroy(); resolve('other'); });
+      s.on('error', () => { try { s.destroy(); } catch {} resolve('free'); });
+      s.on('timeout', () => { try { s.destroy(); } catch {} resolve('free'); });
+    });
   });
+}
+
+function isDirWritable(dir) {
+  const probe = path.join(dir, `.sf-write-probe-${process.pid}-${Date.now()}`);
+  try {
+    fs.writeFileSync(probe, '');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    try { if (fs.existsSync(probe)) fs.unlinkSync(probe); } catch {}
+    return false;
+  }
 }
 
 function openBrowser(url) {
@@ -61,9 +92,7 @@ function openBrowser(url) {
        * 磁盘缓存限 1GB：媒体缓存曾把 D 盘写到 0 字节（7GB 的 AV1 稿件）。 */
       const exeDir = path.dirname(process.execPath);
       let profileDir = path.join(exeDir, 'browser-profile');
-      try {
-        fs.accessSync(exeDir, fs.constants.W_OK);
-      } catch {
+      if (!isDirWritable(exeDir)) {
         /* 装在 Program Files 之类不可写的目录时退回用户目录 */
         profileDir = path.join(process.env.LOCALAPPDATA || process.env.USERPROFILE || exeDir, 'SubFabric', 'browser-profile');
       }
@@ -86,9 +115,15 @@ function openBrowser(url) {
   const exeDir = path.dirname(process.execPath);
   try { process.chdir(exeDir); } catch {}
 
-  if (await probePort()) {                    // 已有实例: 只开页面, 不重复起服务
+  const initialState = await probeSubFabric();
+  if (initialState === 'subfabric') {                    // 已有 SubFabric 实例: 只开页面, 不重复起服务
     openBrowser(URL);
     setTimeout(() => process.exit(0), 300);
+    return;
+  }
+  if (initialState === 'other') {
+    console.error('[SubFabric] 端口 ' + PORT + ' 已被其他程序占用，拒绝接管未知服务。');
+    setTimeout(() => process.exit(1), 4000);
     return;
   }
 
@@ -110,10 +145,11 @@ function openBrowser(url) {
     return;
   }
 
-  // 服务就绪(端口可连)后开浏览器; 最多等 20s
+  // 服务就绪(/api/version 确认是 SubFabric)后开浏览器; 最多等 20s
   for (let i = 0; i < 80; i++) {
     await new Promise(r => setTimeout(r, 250));
-    if (await probePort()) { openBrowser(URL); return; }
+    if (await probeSubFabric() === 'subfabric') { openBrowser(URL); return; }
   }
   console.error('[SubFabric] 服务在 20 秒内未能就绪(端口 ' + PORT + ')。');
+  process.exit(1);
 })();

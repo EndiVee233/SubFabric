@@ -188,19 +188,36 @@ function logTime(d = new Date()) {
   return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' '
     + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
+const SSE_MAX_CLIENTS = 32;
+const SSE_MAX_BACKLOG = 512 * 1024;
+function sseWrite(set, res, chunk) {
+  if (!res || res.destroyed || res.writableEnded || !res.writable || res.writableLength > SSE_MAX_BACKLOG) {
+    set.delete(res);
+    try { res.destroy(); } catch {}
+    return false;
+  }
+  try {
+    res.write(chunk);
+    return true;
+  } catch {
+    set.delete(res);
+    try { res.destroy(); } catch {}
+    return false;
+  }
+}
 function pushLog(level, args) {
   const line = { t: logTime(), level,
                  msg: args.map(fmtLogArg).join(' ') };
   logBuf.push(line);
   if (logBuf.length > LOG_MAX) logBuf.splice(0, logBuf.length - LOG_MAX);
   const chunk = 'data: ' + JSON.stringify(line) + '\n\n';
-  for (const res of logClients) { try { res.write(chunk); } catch { logClients.delete(res); } }
+  for (const res of [...logClients]) sseWrite(logClients, res, chunk);
 }
 /* 生命周期事件(目前只有 shutdown): 服务要退出了, 让**已经开着的页面**先补存再关掉自己。
  * 少了这一步, 用户点了「完全退出」后浏览器窗口还杵在那, 看着就像没退干净。 */
 function broadcastLife(event, data) {
   const chunk = 'event: ' + event + '\ndata: ' + JSON.stringify(data || {}) + '\n\n';
-  for (const res of lifeClients) { try { res.write(chunk); } catch { lifeClients.delete(res); } }
+  for (const res of [...lifeClients]) sseWrite(lifeClients, res, chunk);
 }
 const _cLog = console.log.bind(console), _cErr = console.error.bind(console);
 const _cWarn = console.warn.bind(console);
@@ -703,11 +720,15 @@ function sendJson(res, code, obj) {
 }
 
 function fileByteRange(range, total) {
-  const m = /bytes=(\d*)-(\d*)/.exec(range);
-  if (!m) return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(range || '').trim());
+  if (!m || (m[1] === '' && m[2] === '')) return null;
   const end = m[2] === '' ? null : Number(m[2]);
-  if (m[1] === '' && end !== null) return { start: Math.max(0, total - end), end: total - 1 };
-  return { start: Number(m[1]), end: end === null ? total - 1 : Math.min(end, total - 1) };
+  if (m[1] === '' && end !== null) {
+    if (!(end > 0)) return null;
+    return { start: Math.max(0, total - end), end: total - 1 };
+  }
+  const start = Number(m[1]);
+  return { start, end: end === null ? total - 1 : Math.min(end, total - 1) };
 }
 
 /* opts.media: 视频/音频这类「大文件 + 反复 Range 请求」的资源。差别只在缓存语义与读块大小：
@@ -2103,7 +2124,7 @@ function translateCfgFor(id) {
   }
   if (ov) {
     if (ov.provider) cfg.provider = ov.provider;
-    if (ov.baseUrl) cfg.baseUrl = ov.baseUrl;
+    if (ov.baseUrl && ov.baseUrl !== cfg.baseUrl) { cfg.baseUrl = ov.baseUrl; cfg.apiKey = ''; }
     if (ov.model) cfg.model = ov.model;
     if (ov.prompt) cfg.prompt = ov.prompt;
     cfg.hasKey = !!cfg.apiKey;
@@ -2136,9 +2157,10 @@ function secondaryLlmConnection(section, raw, follow, base) {
   const preset = raw.provider ? LLM_PRESETS.find(p => p.id === provider) : null;
   const baseUrl = ownUrl || (preset ? preset.baseUrl : base.baseUrl);
   const model = String(raw.model || '').trim() || (preset ? preset.model : base.model);
-  // 不把 Anthropic 凭证带到另一套接口，也不拿 OpenAI 凭证请求 Anthropic。
-  const canShareKey = provider !== ANTHROPIC_PROVIDER && base.provider !== ANTHROPIC_PROVIDER
-    || (provider === base.provider && baseUrl === base.baseUrl);
+  // 只在指向同一接口地址且协议兼容时复用翻译 Key，避免把云端凭证发往不同主机（如本机 Ollama）。
+  const sameEndpoint = baseUrl === base.baseUrl;
+  const canShareKey = sameEndpoint && ((provider !== ANTHROPIC_PROVIDER && base.provider !== ANTHROPIC_PROVIDER)
+    || provider === base.provider);
   const apiKey = readLlmKey(section, raw) || (canShareKey ? base.apiKey : '');
   return { provider, baseUrl, model, apiKey };
 }
@@ -2381,7 +2403,7 @@ async function llmChat(cfg, messages, opts) {
       body: JSON.stringify(reqBody),
       signal: o.signal ? AbortSignal.any([o.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
     });
-    text = await resp.text();
+    text = await readResponseText(resp, 16 * 1024 * 1024);
   } catch (e) {
     o.signal?.throwIfAborted();
     const timeout = e && (e.name === 'TimeoutError' || e.name === 'AbortError');
@@ -2389,12 +2411,22 @@ async function llmChat(cfg, messages, opts) {
     console.error(`[llm] ${msg}  model=${cfg.model}`);
     throw new LlmError(msg, timeout ? 'timeout' : 'net');
   }
-  const retryAfter = Number(resp.headers.get('retry-after')) || 0;
+  const rawRetryAfter = resp.headers.get('retry-after');
+  let retryAfter = 0;
+  if (rawRetryAfter) {
+    const sec = Number(rawRetryAfter);
+    if (Number.isFinite(sec) && sec > 0) retryAfter = sec;
+    else {
+      const ts = Date.parse(rawRetryAfter);
+      if (Number.isFinite(ts) && ts > Date.now()) retryAfter = (ts - Date.now()) / 1000;
+    }
+  }
   try { body = JSON.parse(text); } catch { body = null; }
   if (!resp.ok) {
     const rawDetail = (body && body.error && (body.error.message || JSON.stringify(body.error))) || text || ('HTTP ' + resp.status);
     const detail = cfg.apiKey ? String(rawDetail).replaceAll(cfg.apiKey, '[redacted]') : String(rawDetail);
     if (resp.status === 400 && /inappropriate input\/output rejected for security reasons/i.test(detail)) {
+      noteLlmUsage(o.kind, llmUsageOf(body, anthropic), true);
       throw new LlmError(`HTTP ${resp.status}：${LLM_CONTENT_FILTER_MESSAGE}`, 'content_filter', { status: resp.status });
     }
     const kind = resp.status === 429 ? 'rate' : (resp.status >= 500 ? 'net' : 'http');
@@ -2408,6 +2440,7 @@ async function llmChat(cfg, messages, opts) {
   const stop = body?.stop_reason;
   const finishReason = anthropic ? (stop === 'max_tokens' ? 'length' : stop) : choice && choice.finish_reason;
   if (finishReason === 'content_filter') {
+    noteLlmUsage(o.kind, llmUsageOf(body, anthropic), true);
     throw new LlmError(LLM_CONTENT_FILTER_MESSAGE, 'content_filter', { finishReason });
   }
   const rawContent = anthropic ? blocks.filter(b => b?.type === 'text').map(b => b.text).join('')
@@ -2772,9 +2805,27 @@ function handleSchemeRoutes(req, res, pathname) {
       item = schemePatch(input, previous, id !== 'test', encrypted);
     } catch (e) { return sendJson(res, 400, { error: e.message }); }
     if (id === 'test') {
+      const cfgBase = schemeConfig(item);
+      if (cfgBase.provider === 'nllb-local') {
+        const probe = localMt().probe();
+        return sendJson(res, 200, probe.modelOk
+          ? { ok: true, reply: '本地 NLLB 模型已就绪' }
+          : { ok: false, error: '本地 NLLB 模型未就绪，请先下载模型' });
+      }
+      const hasNewKey = typeof input.apiKey === 'string' && !!input.apiKey.trim();
+      let sameTarget = true;
+      if (!hasNewKey && previous?.apiKeyEnc) {
+        try {
+          sameTarget = previous.provider === item.provider
+            && llmEndpoint(schemeConfig(previous)).href === llmEndpoint(cfgBase).href;
+        } catch { sameTarget = false; }
+      }
       let apiKey = '';
-      try { apiKey = item.apiKeyEnc ? secretStore.decrypt(item.apiKeyEnc) : ''; } catch { return sendJson(res, 400, { error: '已存 Key 无法解密，请重新填写' }); }
-      const cfg = { ...schemeConfig(item), apiKey };
+      if (hasNewKey || sameTarget) {
+        try { apiKey = item.apiKeyEnc ? secretStore.decrypt(item.apiKeyEnc) : ''; }
+        catch { return sendJson(res, 400, { error: '已存 Key 无法解密，请重新填写' }); }
+      }
+      const cfg = { ...cfgBase, apiKey };
       if (!llmReady(cfg)) return sendJson(res, 400, { error: '请填写 API Key 与模型配置' });
       return llmChat(cfg, [{ role: 'user', content: '只回复一个单词：ok' }], { maxTokens: 512 })
         .then(reply => sendJson(res, 200, { ok: true, reply: String(reply.content).slice(0, 200) }))
@@ -2799,6 +2850,32 @@ const llmReady = (cfg) => {
   if (cfg.provider === 'nllb-local') return !!localMt().probe().modelOk;
   return !!(cfg.baseUrl && cfg.apiKey && cfg.model);
 };
+
+async function readResponseText(resp, maxBytes) {
+  if (!resp || !resp.body || typeof resp.body.getReader !== 'function') {
+    const t = await resp.text();
+    if (Buffer.byteLength(t, 'utf8') > maxBytes) throw new Error('响应体超过上限');
+    return t;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('响应体超过上限');
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
 
 /* ═══════════ 识别提示词 / 热词(提升专有名词识别率) ═══════════
  * 两个引擎各有各的注入方式, 实测(2026-09-25, 本机):
@@ -6214,7 +6291,7 @@ function runFetchCli(id, args, onEvent, { playback = false, proxy = '' } = {}) {
           if (settled) return;
           if (wd) clearTimeout(wd);
           wd = setTimeout(() => {
-            try { proc.kill(); } catch {}
+            killProc(proc);
             settle({ error: '下载超时：10 分钟没有进度输出（网络卡死或下载源无响应），已中止', done: null });
           }, 10 * 60 * 1000);
         };
@@ -6249,16 +6326,24 @@ function runFetchCli(id, args, onEvent, { playback = false, proxy = '' } = {}) {
 }
 
 function startMediaDownload(id, opts) {
-  if (videoDownloadJobs.has(id)) return videoDownloadJobs.get(id);
+  const audioOnly = opts.audioOnly === true;
+  if (videoDownloadJobs.has(id)) {
+    const existing = videoDownloadJobs.get(id);
+    if (existing.audioOnly !== audioOnly) throw new Error('该项目已有另一类媒体下载正在进行，请稍后再试');
+    return existing;
+  }
+  if (!audioOnly && draftJobs.has(id)) {
+    const m0 = readMeta(id);
+    if (m0?.draft?.stage === STAGE.fetch) throw new Error('初稿正在下载媒体，请等待完成后再补下载视频');
+  }
   const initial = readMeta(id);
   if (!initial) throw new Error('项目不存在');
-  if (!opts.audioOnly && initial.video?.path && fs.existsSync(initial.video.path)) {
+  if (!audioOnly && initial.video?.path && fs.existsSync(initial.video.path)) {
     return { status: 'done', progress: 100, message: '本地视频已存在' };
   }
   const source = onlinePlaybackSource({ url: opts.url, part: opts.part });
   if (!source) throw new Error('请输入有效的 Bilibili 或 YouTube 视频链接');
   if (!fetchReady()) throw new Error('下载内核不可用：需要一个 Python 3.8 或更高版本。到设置里安装内置 Python');
-  const audioOnly = opts.audioOnly === true;
   const dir = path.join(projDir(id), audioOnly ? 'online-audio' : 'video');
   fs.mkdirSync(dir, { recursive: true });
   const f = fetchSettings();
@@ -6455,14 +6540,27 @@ function resolveOnlinePlayback(id, source) {
 }
 
 /** 只读取已验证 CDN 的字节范围。代理只接受全局下载设置里的 HTTP(S) CONNECT。 */
-function requestPlaybackTrack(url, options, proxy, onResponse) {
+function requestPlaybackTrack(url, options, proxy, onResponse, onError) {
   const transport = url.protocol === 'https:' ? https : http;
-  if (!proxy) return transport.request(url, options, onResponse).end();
+  const issue = (reqOpts) => {
+    const req = transport.request(url, reqOpts, upstream => {
+      req.setTimeout(0);
+      onResponse(upstream);
+    });
+    req.on('error', err => onError(err));
+    req.setTimeout(20000, () => req.destroy(new Error('在线媒体响应超时')));
+    req.end();
+    return req;
+  };
+  if (!proxy) return Promise.resolve(issue(options));
   const p = new URL(String(proxy).includes('://') ? proxy : 'http://' + proxy);
-  if (!['http:', 'https:'].includes(p.protocol)) throw new Error('在线播放需要 HTTP(S) 下载代理');
+  if (!['http:', 'https:'].includes(p.protocol)) return Promise.reject(new Error('在线播放需要 HTTP(S) 下载代理'));
   const headers = { Host: url.hostname + ':' + (url.port || (transport === https ? '443' : '80')) };
   if (p.username || p.password) {
-    headers['Proxy-Authorization'] = 'Basic ' + Buffer.from(decodeURIComponent(p.username) + ':' + decodeURIComponent(p.password)).toString('base64');
+    let user = p.username, pass = p.password;
+    try { user = decodeURIComponent(user); } catch {}
+    try { pass = decodeURIComponent(pass); } catch {}
+    headers['Proxy-Authorization'] = 'Basic ' + Buffer.from(user + ':' + pass).toString('base64');
   }
   return new Promise((resolve, reject) => {
     const connect = (p.protocol === 'https:' ? https : http).request(p, {
@@ -6471,6 +6569,8 @@ function requestPlaybackTrack(url, options, proxy, onResponse) {
     connect.once('error', reject);
     connect.setTimeout(15000, () => connect.destroy(new Error('下载代理连接超时')));
     connect.once('connect', (response, socket, head) => {
+      connect.setTimeout(0);
+      socket.setTimeout(0);
       if (options.signal?.aborted) {
         socket.destroy();
         reject(options.signal.reason);
@@ -6484,7 +6584,7 @@ function requestPlaybackTrack(url, options, proxy, onResponse) {
       if (head.length) socket.unshift(head);
       const agent = new transport.Agent({ keepAlive: false });
       agent.createConnection = () => transport === https ? tls.connect({ socket, servername: url.hostname }) : socket;
-      resolve(transport.request(url, { ...options, agent }, onResponse).end());
+      resolve(issue({ ...options, agent }));
     });
     connect.end();
   });
@@ -6496,11 +6596,14 @@ async function openPlaybackTrack(track, site, proxy, method, range, signal) {
   for (let redirects = 0; ; redirects++) {
     signal.throwIfAborted();
     const upstream = await new Promise((resolve, reject) => {
-      Promise.resolve(requestPlaybackTrack(url, { method, headers, signal }, proxy, resolve)).then(request => {
-        request.once('error', reject);
-        request.setTimeout(20000, () => request.destroy(new Error('在线媒体响应超时')));
-      }, reject);
+      let settled = false;
+      const done = (fn, val) => { if (!settled) { settled = true; fn(val); } };
+      requestPlaybackTrack(url, { method, headers, signal }, proxy,
+        res => done(resolve, res),
+        err => done(reject, err)
+      ).catch(err => done(reject, err));
     });
+    if (signal.aborted) { upstream.destroy(); signal.throwIfAborted(); }
     if (upstream.statusCode < 300 || upstream.statusCode >= 400 || !upstream.headers.location) return upstream;
     upstream.destroy();
     const next = playbackCdnUrl(new URL(upstream.headers.location, url).href, site);
@@ -6522,6 +6625,7 @@ async function relayOnlinePlayback(req, res, id, source, kind, signal) {
     const track = playback.tracks[kind];
     if (!track) return sendJson(res, 404, { error: '播放轨不存在' });
     const upstream = await openPlaybackTrack(track, source.site, playback.proxy, req.method, range, signal);
+    if (signal.aborted || res.destroyed) { upstream.destroy(); return; }
     const status = upstream.statusCode;
     if ([401, 403, 410].includes(status) && attempt++ === 0) {
       upstream.destroy();
@@ -7966,8 +8070,10 @@ async function realignAlignBatch(prep, tasks, onProgress, ctl) {
         const p = spawn(qwenPython(), [path.join(ASR_DIR, 'qwen_align.py'),
           '--model', prep.aligner, '--manifest', manifest, '--out', out],
           { windowsHide: true, cwd: ASR_DIR, env: Object.assign({}, pySpawnEnv(), { SUBFABRIC_PARENT_WATCH: '1' }) });
+        p.stdout?.resume();
         if (ctl) ctl.child = p;
         if (prep.meta && prep.meta.id) trackProjProc(prep.meta.id, p);
+        if (ctl && ctl.canceled) killProc(p);
         let err = '', buf = '', last = Date.now(), settled = false;
         const finish = (fn) => {
           if (settled) return;
@@ -8019,7 +8125,14 @@ async function realignAlignBatch(prep, tasks, onProgress, ctl) {
     } finally { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
   } else {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kass-align-vk-'));
-    const register = p => { if (prep.meta && prep.meta.id) trackProjProc(prep.meta.id, p); };
+    const register = p => {
+      if (prep.meta && prep.meta.id) trackProjProc(prep.meta.id, p);
+      if (ctl) {
+        ctl.child = p;
+        p.once('close', () => { if (ctl.child === p) ctl.child = null; });
+        if (ctl.canceled) killProc(p);
+      }
+    };
     try {
       for (let i = 0; i < batches.length; i++) {
         if (ctl && ctl.canceled) throw abort();
@@ -8422,6 +8535,7 @@ function startFullRealign(id, opt) {
       }
     } finally {
       if (ctl.child) ctl.child = null;
+      setTimeout(() => { if (realignJobs.get(id) === job) realignJobs.delete(id); }, 10 * 60 * 1000).unref?.();
     }
   })();
   return job;
@@ -8621,6 +8735,7 @@ function startProjectDiarize(id, opt) {
       }
     } finally {
       if (ctl.child) ctl.child = null;
+      setTimeout(() => { if (diarizeJobs.get(id) === job) diarizeJobs.delete(id); }, 10 * 60 * 1000).unref?.();
     }
   })();
   return job;
@@ -8724,11 +8839,18 @@ async function packProject(id) {
   let r = await runTool(SYS_TAR, ['-a', '-c', '-f', zipPath, '-C', dir, ...names], 10 * 60 * 1000, dir);
   if (r.code !== 0 || !fs.existsSync(zipPath) || !fs.statSync(zipPath).size) {
     if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
-    // 退回 PowerShell 的 Compress-Archive（bsdtar 不可用/被拦截时）
+    // 退回 PowerShell 的 Compress-Archive（bsdtar 不可用/被拦截时），路径经临时 UTF-8 JSON 清单传递避免引号/字符注入
     const list = names.map(n => path.join(dir, n));
-    const ps = "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath " + list.map(p => `'${String(p).replace(/'/g, "''")}'`).join(',')
-      + ` -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`;
-    const r2 = await runTool('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], 10 * 60 * 1000, dir);
+    const manifestPath = path.join(tmpDir, 'pack-manifest.json');
+    const psPath = path.join(tmpDir, 'pack.ps1');
+    fs.writeFileSync(manifestPath, JSON.stringify({ src: list, dst: zipPath }), 'utf8');
+    fs.writeFileSync(psPath,
+      "$ErrorActionPreference='Stop'\r\n"
+      + "$cfg = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'pack-manifest.json'), [System.Text.Encoding]::UTF8) | ConvertFrom-Json\r\n"
+      + "Compress-Archive -LiteralPath @($cfg.src) -DestinationPath $cfg.dst -Force\r\n",
+      'utf8');
+    const r2 = await runTool('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psPath],
+      10 * 60 * 1000, dir);
     if (r2.code !== 0 || !fs.existsSync(zipPath) || !fs.statSync(zipPath).size) {
       throw new Error('打包失败：bsdtar 与 Compress-Archive 都不可用（' + [r.out, r2.out].filter(Boolean).join('; ').slice(-320) + '）');
     }
@@ -8770,10 +8892,11 @@ async function unpackProject(zipPath, signal) {
           || header.readUInt16LE(6) !== e.flags || header.readUInt16LE(8) !== e.method) throw new Error('项目包本地文件头不一致');
       const nameBytes = header.readUInt16LE(26), extra = header.readUInt16LE(28);
       const name = Buffer.alloc(nameBytes);
-      fs.readSync(fd, name, 0, nameBytes, e.offset + 30);
+      if (fs.readSync(fd, name, 0, nameBytes, e.offset + 30) !== nameBytes) throw new Error('项目包文件名不完整');
       if (name.toString('utf8') !== e.name) throw new Error('项目包文件名不一致');
       const start = e.offset + 30 + nameBytes + extra, end = start + e.compressed;
       if (end > offset || ranges.some(r => start < r.end && end > r.start)) throw new Error('项目包数据范围无效');
+      if (!e.compressed && e.bytes) throw new Error('项目包压缩数据为空');
       ranges.push({ start, end });
       let bytes = 0, crc = 0xffffffff;
       const guard = new Transform({ transform(chunk, encoding, callback) {
@@ -8782,13 +8905,18 @@ async function unpackProject(zipPath, signal) {
         crc = packMod.crcChunk(crc, chunk); callback(null, chunk);
       } });
       const dest = fs.createWriteStream(path.join(tmpDir, e.file), { flags: 'wx' });
-      if (!e.compressed) {
-        if (e.bytes) throw new Error('项目包压缩数据为空');
-        dest.end(); await new Promise((resolve, reject) => { dest.on('finish', resolve); dest.on('error', reject); });
-      } else {
-        const input = fs.createReadStream(zipPath, { start, end: end - 1 });
-        const stages = e.method === 8 ? [input, zlib.createInflateRaw(), guard, dest] : [input, guard, dest];
-        await pipeline(...stages, { signal: abort });
+      try {
+        if (!e.compressed) {
+          dest.end(); await new Promise((resolve, reject) => { dest.on('finish', resolve); dest.on('error', reject); });
+        } else {
+          const input = fs.createReadStream(zipPath, { start, end: end - 1 });
+          const stages = e.method === 8 ? [input, zlib.createInflateRaw(), guard, dest] : [input, guard, dest];
+          await pipeline(...stages, { signal: abort });
+        }
+      } catch (pipeErr) {
+        if (!dest.destroyed) dest.destroy();
+        await new Promise(resolve => dest.closed ? resolve() : dest.once('close', resolve));
+        throw pipeErr;
       }
       if (bytes !== e.bytes || ((crc ^ 0xffffffff) >>> 0) !== e.crc) throw new Error('项目包文件大小或 CRC 不一致');
     }
@@ -9043,8 +9171,13 @@ async function translateLines(cfg, texts, depth = 0, debugFile = null, refs = nu
         if (kind === 'content_filter' || kind === 'http') throw e;
         if (kind === 'truncated') break;                       // 截断: 不原地重试
         if (kind === 'net' || kind === 'rate' || kind === 'timeout') {
-          const wait = Math.min(10000, (e.retryAfter ? e.retryAfter * 1000 : 900 * Math.pow(3, attempt)));
-          await new Promise(r => setTimeout(r, wait));
+          const wait = Math.max(0, Math.min(10000, (e.retryAfter > 0 ? e.retryAfter * 1000 : 900 * Math.pow(3, attempt))));
+          await new Promise((resolve, reject) => {
+            if (signal?.aborted) return reject(signal.reason);
+            const onAbort = () => { clearTimeout(tm); reject(signal.reason); };
+            const tm = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, wait);
+            signal?.addEventListener('abort', onAbort, { once: true });
+          });
           continue;
         }
         break;                                                 // 格式/空回复: 换严格提示词，不重复同一份
@@ -10293,6 +10426,9 @@ function startRerecognize(id, start, end, model, opt) {
       setRr({ status: 'error', error: msg, message: msg });
     } finally {
       releaseAsr?.();
+      if (!o.batch) {
+        setTimeout(() => { if (rerecogJobs.get(id) === job && job.status !== 'running') rerecogJobs.delete(id); }, 10 * 60 * 1000).unref?.();
+      }
     }
   })();
   return job;
@@ -11379,6 +11515,7 @@ function startBatchDraftJob(ids, options) {
     job.status = 'error';
     job.error = String((e && e.message) || e);
     job.finishedAt = new Date().toISOString();
+    setTimeout(() => { if (batchDraftJobs.get(job.id) === job) batchDraftJobs.delete(job.id); }, 10 * 60 * 1000).unref?.();
   });
   return job;
 }
@@ -12210,8 +12347,7 @@ function nativePick(kind, cb, purpose = '') {
     : kind === 'python' ? '选择 Python 解释器（python.exe）'
     : (kind === 'audio' ? '选择测试用音频/视频'
       : (kind === 'video' ? 'Select video file' : 'Select subtitle file'));
-  const tmp = path.join(os.tmpdir(), `kass-pick-${process.pid}-${Date.now().toString(36)}.txt`);
-  const tmpPs = tmp.replace(/'/g, "''");
+  const tmp = path.join(os.tmpdir(), `kass-pick-${process.pid}-${crypto.randomUUID()}.txt`);
   /* 对话框层级（2026-10-24 第二版）：
    *   ① 不能让对话框 **TopMost** —— 上一版把属主设成 TopMost，owned 对话框跟着置顶，
    *      结果压在所有应用之上、像全屏一样挡住别的工作（用户实测）。
@@ -12280,12 +12416,17 @@ function nativePick(kind, cb, purpose = '') {
     '$timer.Stop()',
     '$form.Close()',
     `$p = if ($r -eq [System.Windows.Forms.DialogResult]::OK) { ${isFolder ? '$d.SelectedPath' : '$d.FileName'} } else { '' }`,
-    // 显式 UTF-8 无 BOM 写盘, 与 Node 侧的读取编码对齐
-    `[System.IO.File]::WriteAllText('${tmpPs}', $p, (New-Object System.Text.UTF8Encoding($false)))`,
+    // 显式 UTF-8 无 BOM 写盘, 与 Node 侧的读取编码对齐（路径经环境变量传递避免引号注入/转义问题）
+    '[System.IO.File]::WriteAllText($env:SF_PICK_OUT, $p, (New-Object System.Text.UTF8Encoding($false)))',
   ].join('\n');
 
   const cleanup = () => { try { fs.unlinkSync(tmp); } catch {} };
-  const p = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', ps], { windowsHide: true });
+  const p = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', ps], {
+    windowsHide: true,
+    env: { ...process.env, SF_PICK_OUT: tmp },
+  });
+  CHILDREN.add(p);
+  p.once('close', () => CHILDREN.delete(p));
   let errText = '';
   let settled = false;
   const finish = (r) => { if (!settled) { settled = true; clearTimeout(timer); cb(r); } };
@@ -12293,7 +12434,7 @@ function nativePick(kind, cb, purpose = '') {
   p.stderr.on('data', d => { if (errText.length < 1500) errText += String(d); });
   // **不能无限等**: 某些环境(服务/计划任务/无交互桌面会话)里 WinForms ShowDialog 永远不可见也不返回,
   // 用户视角就是"点浏览没反应"。35s 还没结果就按 cancelled 返回, 前端会自动降级到浏览器选文件。
-  const timer = setTimeout(() => { try { p.kill(); } catch {} finish({ cancelled: true, fallback: true, error: '系统对话框未能打开（已超时）' }); }, 35 * 1000);
+  const timer = setTimeout(() => { killProc(p); finish({ cancelled: true, fallback: true, error: '系统对话框未能打开（已超时）' }); }, 35 * 1000);
   p.on('error', () => {
     cleanup();
     finish({ cancelled: true, fallback: true, error: '无法打开系统对话框' });
@@ -12399,12 +12540,15 @@ function handleWaveRoutes(req, res, u) {
    *  为什么存持久文件: 项目要"下次打开还在", 而浏览器 File 对象只在本次会话有效。
    *  目标目录: <项目根>/videos/ (文件名去重: 重名追加 -1/-2…) */
   if (pathname === '/api/upload-video' && req.method === 'POST') {
-    const name = decodeURIComponent(u.searchParams.get('name') || 'video.mp4').replace(/[\\/:*?"<>|]/g, '_').slice(0, 180) || 'video.mp4';
-    const ext = path.extname(name) || '.mp4';
-    const base = path.basename(name, ext);
+    const rawName = String(u.searchParams.get('name') || 'video.mp4').replace(/[\x00-\x1f\\/:*?"<>|]/g, '_').trim().slice(0, 180) || 'video.mp4';
+    const rawExt = path.extname(rawName);
+    const ext = (rawExt || '.mp4').toLowerCase();
+    if (!VIDEO_EXTS.includes(ext)) return sendJson(res, 400, { error: '不支持的格式: ' + ext });
+    let base = path.basename(rawName, rawExt).replace(/^\.+|\.+$/g, '').trim() || 'video';
+    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(base)) base = '_' + base;
     const dir = path.join(ROOT, 'videos');
     fs.mkdirSync(dir, { recursive: true });
-    let finalName = name, n = 0, fd;
+    let finalName = `${base}${ext}`, n = 0, fd;
     // 独占预留文件名；existsSync + 默认 w 打开会让并发上传覆盖同一文件。
     for (;;) {
       try { fd = fs.openSync(path.join(dir, finalName), 'wx'); break; }
@@ -12415,18 +12559,30 @@ function handleWaveRoutes(req, res, u) {
     }
     const dest = path.join(dir, finalName);
     const out = fs.createWriteStream(dest, { fd });
-    let size = 0, done = false;
-    const finish = (code, body) => { if (done) return; done = true; sendJson(res, code, body); };
-    // 注意: 用 pipe 就不要再手动 out.end() —— 双重 end 会触发 ERR_STREAM_ALREADY_FINISHED,
-    // 流被错误终结后 'finish' 永不触发, 请求挂死(前端兜底通道完全不可用)
-    req.on('data', c => { size += c.length; if (size > 32 * 1024 * 1024 * 1024) { req.destroy(); out.destroy(); try { fs.unlinkSync(dest); } catch {} finish(413, { error: '文件超过 32GB 上限' }); } });
-    req.on('error', () => { out.destroy(); try { fs.unlinkSync(dest); } catch {} finish(500, { error: '上传中断' }); });
-    out.on('error', () => { try { fs.unlinkSync(dest); } catch {} finish(500, { error: '写入失败(磁盘/权限?)' }); });
+    let size = 0, done = false, removeOnClose = false;
+    out.once('close', () => { if (removeOnClose) fs.unlink(dest, () => {}); });
+    const fail = (code, body) => {
+      if (done) return;
+      done = true;
+      removeOnClose = true;
+      req.unpipe(out);
+      out.destroy();
+      if (!res.destroyed && !res.writableEnded) sendJson(res, code, body);
+    };
+    const succeed = (body) => {
+      if (done) return;
+      done = true;
+      if (!res.destroyed && !res.writableEnded) sendJson(res, 200, body);
+    };
+    req.on('aborted', () => fail(400, { error: '上传中断' }));
+    res.on('close', () => { if (!res.writableEnded) fail(400, { error: '上传中断' }); });
+    req.on('data', c => { size += c.length; if (size > 32 * 1024 * 1024 * 1024) { fail(413, { error: '文件超过 32GB 上限' }); req.resume(); } });
+    req.on('error', () => fail(500, { error: '上传中断' }));
+    out.on('error', () => fail(500, { error: '写入失败(磁盘/权限?)' }));
     out.on('finish', () => {
-      let okExt = VIDEO_EXTS.includes(path.extname(dest).toLowerCase());
-      if (!okExt) { try { fs.unlinkSync(dest); } catch {} return finish(400, { error: '不支持的格式: ' + path.extname(dest) }); }
+      if (done) return;
       MEDIA_ALLOW.add(mediaKey(dest));   // 上传落盘的视频登记进 /api/media 白名单
-      return finish(200, { path: dest, name: finalName, size });
+      succeed({ path: dest, name: finalName, size });
     });
     req.pipe(out);
     return;
@@ -13793,6 +13949,12 @@ function handleLlmRoutes(req, res, u) {
 
   if (pathname === '/api/translate/test' && req.method === 'POST') {
     const c = translateCfg();
+    if (c.provider === 'nllb-local') {
+      const probe = localMt().probe();
+      return sendJson(res, 200, probe.modelOk
+        ? { ok: true, reply: '本地 NLLB 模型已就绪' }
+        : { ok: false, error: '本地 NLLB 模型未就绪，请先下载模型' });
+    }
     if (!llmReady(c)) return sendJson(res, 400, { error: '先填接口地址、API Key 和模型名' });
     llmChat(c, [{ role: 'user', content: '只回复一个单词：ok' }], { maxTokens: 512 })
       .then(r => sendJson(res, 200, { ok: true, reply: String(r.content).slice(0, 200) }))
@@ -13825,6 +13987,10 @@ function handleLogsRoutes(req, res, u) {
   const pathname = u.pathname;
   /* 运行日志 SSE: UI「日志」页实时显示(连接即回放历史缓冲, 之后实时推送) */
   if (pathname === '/api/logs/stream' && req.method === 'GET') {
+    if (logClients.size >= SSE_MAX_CLIENTS) {
+      const oldest = logClients.values().next().value;
+      if (oldest) { logClients.delete(oldest); try { oldest.destroy(); } catch {} }
+    }
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
@@ -13832,10 +13998,15 @@ function handleLogsRoutes(req, res, u) {
       'X-Accel-Buffering': 'no'
     });
     res.write('retry: 3000\n\n');
-    for (const line of logBuf) { try { res.write('data: ' + JSON.stringify(line) + '\n\n'); } catch {} }
+    for (const line of logBuf) { if (!sseWrite(logClients, res, 'data: ' + JSON.stringify(line) + '\n\n')) return; }
     logClients.add(res);
-    const hb = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 15000);
-    req.on('close', () => { clearInterval(hb); logClients.delete(res); });
+    let cleaned = false;
+    const cleanup = () => { if (cleaned) return; cleaned = true; clearInterval(hb); logClients.delete(res); };
+    const hb = setInterval(() => { if (!sseWrite(logClients, res, ': ping\n\n')) cleanup(); }, 15000);
+    hb.unref?.();
+    req.once('close', cleanup);
+    res.once('close', cleanup);
+    res.once('error', cleanup);
     return;
   }
 
@@ -13851,6 +14022,10 @@ function handleLogsRoutes(req, res, u) {
   /* 生命周期 SSE: 页面常驻订阅一条 —— 托盘点「完全退出」时服务在这里广播 shutdown,
    * 页面收到后补存一次(靠 beforeunload 的 sendBeacon)并尝试关掉自己的窗口。 */
   if (pathname === '/api/lifecycle' && req.method === 'GET') {
+    if (lifeClients.size >= SSE_MAX_CLIENTS) {
+      const oldest = lifeClients.values().next().value;
+      if (oldest) { lifeClients.delete(oldest); try { oldest.destroy(); } catch {} }
+    }
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
@@ -13859,8 +14034,13 @@ function handleLogsRoutes(req, res, u) {
     });
     res.write('retry: 5000\n\n');
     lifeClients.add(res);
-    const hb = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 15000);
-    req.on('close', () => { clearInterval(hb); lifeClients.delete(res); });
+    let cleaned = false;
+    const cleanup = () => { if (cleaned) return; cleaned = true; clearInterval(hb); lifeClients.delete(res); };
+    const hb = setInterval(() => { if (!sseWrite(lifeClients, res, ': ping\n\n')) cleanup(); }, 15000);
+    hb.unref?.();
+    req.once('close', cleanup);
+    res.once('close', cleanup);
+    res.once('error', cleanup);
     return;
   }
 
@@ -13888,27 +14068,46 @@ function handleLogsRoutes(req, res, u) {
  * 前端的禁用状态只是提示，不能作为安全边界。
  * 扫描会话留在内存里并在 30 分钟后失效：拿旧登记表删新文件是最危险的错配。 */
 let storageSession = null;
-function createStorageSession() {
+function activeStorageProtection() {
   const settings = readAsrSettings();
   /* diarize/ 是说话人分离共用的模型目录，不属于任何单个模型，删了会让分离直接失效。 */
   const protectedModels = new Set(['diarize', ...[settings.selectedModel, settings.rerecogModel].filter(id => typeof id === 'string' && id)]);
-  const engine = (ASR_MODELS.find(model => model.id === settings.selectedModel) || {}).engine || '';
-  const runtimeForEngine = {
+  const engineToRuntime = {
     'whisper.cpp': 'whisper.cpp', 'faster-whisper': 'faster-whisper-xxl',
     'crispasr': 'crispasr', 'crispasr-whisper': 'crispasr', 'crispasr-qwen': 'crispasr',
-    'vibevoice': 'runtime-vibevoice', 'whisperx': 'runtime-whisperx',
-  }[engine];
+    'vibevoice': 'runtime-vibevoice', 'whisperx': 'runtime-whisperx', 'whisper-npu': 'runtime-whisper-npu',
+  };
   const protectedRuntimes = new Set(['ytdlp']);   // 链接下载依赖它，删了会让"从链接新建"失败
-  if (runtimeForEngine) protectedRuntimes.add(runtimeForEngine);
-  if ([settings.selectedModel, settings.rerecogModel].some(id => modelById(id)?.engine === 'whisperx')) protectedRuntimes.add('runtime-whisperx');
-  if ([settings.selectedModel, settings.rerecogModel].some(id => modelById(id)?.engine === 'whisper-npu')) protectedRuntimes.add('runtime-whisper-npu');
-  const asrBusy = draftJobs.size > 0 || pendingAsr.size > 0;
+  for (const id of [settings.selectedModel, settings.rerecogModel]) {
+    const rt = engineToRuntime[modelById(id)?.engine || ''];
+    if (rt) protectedRuntimes.add(rt);
+  }
+  return { protectedModels, protectedRuntimes };
+}
+function isProjectBusyNow(id) {
+  return draftJobs.has(id) || pendingAsr.has(id) || prepareJobs.has(id) || videoDownloadJobs.has(id)
+    || realignJobs.get(id)?.status === 'running' || diarizeJobs.get(id)?.status === 'running'
+    || jobStillRunning(rerecogJobs.get(id)) || collabOwns(id);
+}
+function isModelBusyNow() {
+  if (draftJobs.size > 0 || pendingAsr.size > 0) return true;
+  for (const dl of downloads.values()) if (dl && dl.running) return true;
+  for (const j of realignJobs.values()) if (j && j.status === 'running') return true;
+  for (const j of diarizeJobs.values()) if (j && j.status === 'running') return true;
+  for (const j of rerecogJobs.values()) if (jobStillRunning(j)) return true;
+  return false;
+}
+function createStorageSession() {
+  const { protectedModels, protectedRuntimes } = activeStorageProtection();
   return new StorageService({
     root: ROOT,
+    modelsDir: modelsRoot(),
     protectedModels,
     protectedRuntimes,
-    isProjectBusy: id => draftJobs.has(id) || pendingAsr.has(id),
-    isModelBusy: () => asrBusy,   // 识别进行中不动任何模型，避免删掉正在加载的权重
+    getProtectedModels: () => activeStorageProtection().protectedModels,
+    getProtectedRuntimes: () => activeStorageProtection().protectedRuntimes,
+    isProjectBusy: isProjectBusyNow,
+    isModelBusy: isModelBusyNow,   // 实时判定：识别/下载/对齐/分离进行中不动模型与运行时
   });
 }
 
@@ -14406,20 +14605,24 @@ function handleProjectsRoutes(req, res, u) {
         let packed = null;
         try {
           packed = await packProject(pid);
+          if (res.destroyed || res.writableEnded) return;
           const meta = readMeta(pid) || {};
           const safe = String(meta.name || pid).replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) || pid;
-          const buf = fs.readFileSync(packed.zipPath);
-          console.log(`[pack] 导出 ${pid}：${packed.files.length} 个文件，${(buf.length / 1024).toFixed(0)} KB，${packed.tool}`);
-          // 文件名走 RFC 5987，中文项目名也能正确落地
-          return send(res, 200, {
+          console.log(`[pack] 导出 ${pid}：${packed.files.length} 个文件，${(packed.bytes / 1024).toFixed(0)} KB，${packed.tool}`);
+          // 文件名走 RFC 5987，中文项目名也能正确落地；流式输出避免整包进堆内存
+          res.writeHead(200, {
             'Content-Type': 'application/zip',
             'Content-Disposition':
               `attachment; filename="subfabric-${pid}.zip"; filename*=UTF-8''${encodeURIComponent(safe)}.zip`,
-            'Content-Length': String(buf.length),
+            'Content-Length': String(packed.bytes),
             'Cache-Control': 'no-cache',
-          }, buf);
+          });
+          await pipeline(fs.createReadStream(packed.zipPath), res);
         } catch (e) {
-          return sendJson(res, 500, { error: String((e && e.message) || e) });
+          if (!res.destroyed && !res.writableEnded) {
+            if (!res.headersSent) return sendJson(res, 500, { error: String((e && e.message) || e) });
+            res.destroy();
+          }
         } finally {
           if (packed) { try { fs.rmSync(packed.tmpDir, { recursive: true, force: true }); } catch { /* ignore */ } }
         }
@@ -14939,7 +15142,11 @@ function handleProjectsRoutes(req, res, u) {
     req.on('error', () => failUpload(400, '上传中断'));
     out.on('error', () => failUpload(500, '项目包上传写入失败'));
     out.on('finish', () => {
-      if (dead) { fs.unlink(tmpZip, () => {}); return sendJson(res, 400, { error: '上传中断或文件过大（上限 512MB）' }); }
+      if (dead) {
+        fs.unlink(tmpZip, () => {});
+        if (!res.destroyed && !res.writableEnded) sendJson(res, 400, { error: '上传中断或文件过大（上限 512MB）' });
+        return;
+      }
       (async () => {
         let unpacked = null, newId = null, completed = false;
         try {
@@ -15043,9 +15250,10 @@ function handleProjectsRoutes(req, res, u) {
      */
     if (action === 'glossary-review' && req.method === 'POST') {
       if (glossaryBusy.has(id)) return sendJson(res, 409, { error: '这个稿件的术语表校对还在跑，等它完成' });
-      glossaryBusy.add(id);
       return readBody(req, res, 64 * 1024, async (err) => {
-        if (err) { glossaryBusy.delete(id); return sendJson(res, 400, { error: String(err.message) }); }
+        if (err) return sendJson(res, 400, { error: String(err.message) });
+        if (glossaryBusy.has(id)) return sendJson(res, 409, { error: '这个稿件的术语表校对还在跑，等它完成' });
+        glossaryBusy.add(id);
         try {
           return sendJson(res, 200, await reviewGlossary(id));
         } catch (e) {
@@ -15794,20 +16002,26 @@ function handleProjectsRoutes(req, res, u) {
       const cfg = translateCfgFor(id);
       if (!llmReady(cfg)) return sendJson(res, 400, { error: '还没配置翻译：在主界面右上角「设置」里填接口地址、API Key 和模型名' });
       // 识别/提取还在跑时字幕文件还不存在 —— 此时允许**排队**，而不是报"没有字幕"
-      const inFlight = draftJobs.has(id) || pendingAsr.has(id);
-      if (!meta.subtitle && !inFlight) return sendJson(res, 400, { error: '该项目还没有初稿字幕' });
+      const initialInFlight = draftJobs.has(id) || pendingAsr.has(id);
+      if (!meta.subtitle && !initialInFlight) return sendJson(res, 400, { error: '该项目还没有初稿字幕' });
       return readBody(req, res, 64 * 1024, (err, body) => {
         let redo = false;
         try { redo = !!(JSON.parse(body.toString('utf8') || '{}') || {}).redo; } catch {}
+        // readBody 异步返回后重新判定，避免并发 POST /translate 同时放行重复扣费
+        const curMeta = readMeta(id) || meta;
+        const inFlight = draftJobs.has(id) || pendingAsr.has(id);
         if (inFlight) {
+          if (curMeta.draft?.stage === STAGE.translate) {
+            return sendJson(res, 409, { error: '该项目的翻译任务已在运行中' });
+          }
           setDraft(id, { translateQueued: true });
           return sendJson(res, 200, { queued: true, draft: (metaView(readMeta(id)) || {}).draft || null });
         }
+        if (!curMeta.subtitle) return sendJson(res, 400, { error: '该项目还没有初稿字幕' });
         if (redo) { try { fs.unlinkSync(path.join(projDir(id), 'translation.json')); } catch {} }
         agentStoppedIds.delete(id);
-        draftJobs.delete(id);   // 同上: 手动触发前先清防重入标记
         setDraft(id, {
-          retries: (((meta.draft || {}).retries) || 0) + 1,   // 手动续跑计数(见 SKIP_AFTER_RETRIES)
+          retries: (((curMeta.draft || {}).retries) || 0) + 1,   // 手动续跑计数(见 SKIP_AFTER_RETRIES)
           status: 'running', stage: STAGE.translate, progress: 86, message: '准备翻译…', error: null,
         });
         Promise.resolve(startTranslate(id, { redo })).catch(e => finishDraft(id, e));
@@ -16031,15 +16245,23 @@ function handleProjectsRoutes(req, res, u) {
     if (action === 'relink' && req.method === 'POST') {
       return readBody(req, res, 64 * 1024, (err2, body) => {
         if (err2) return sendJson(res, 400, { error: String(err2.message) });
-        let vp; try { vp = (JSON.parse(body.toString('utf8')) || {}).videoPath || ''; } catch { vp = ''; }
+        let vp; try { vp = String((JSON.parse(body.toString('utf8')) || {}).videoPath || '').trim(); } catch { vp = ''; }
         let ok = false;
-        try { ok = fs.statSync(vp).isFile() && VIDEO_EXTS.includes(path.extname(vp).toLowerCase()); } catch {}
-        if (!ok) return sendJson(res, 400, { error: '视频文件不存在或格式不支持: ' + vp });
-        meta.video = { path: vp, name: path.basename(vp) };
-        touchMeta(meta);
-        const v = metaView(meta);
-        if (!v.hasPeaks) startPrepare(id, vp, (meta.audio && meta.audio.mode) || 'raw');
-        return sendJson(res, 200, metaView(meta));
+        try {
+          if (vp && path.isAbsolute(vp) && !linkedPath(vp)
+              && fs.lstatSync(vp).isFile() && VIDEO_EXTS.includes(path.extname(vp).toLowerCase())) {
+            const realRoot = fs.realpathSync.native(ROOT);
+            const realVp = fs.realpathSync.native(vp);
+            const rel = path.relative(realRoot, realVp);
+            const underRoot = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+            ok = MEDIA_ALLOW.has(mediaKey(vp)) || MEDIA_ALLOW.has(mediaKey(realVp)) || underRoot;
+          }
+        } catch {}
+        if (!ok) return sendJson(res, 400, { error: '视频文件不存在、未授权或格式不支持: ' + vp });
+        const latest = updateMeta(id, m => { m.video = { path: vp, name: path.basename(vp) }; });
+        const v = metaView(latest);
+        if (!v.hasPeaks) startPrepare(id, vp, (latest.audio && latest.audio.mode) || 'raw');
+        return sendJson(res, 200, v);
       });
     }
     if (action === 'prepare' && req.method === 'POST') {
@@ -16176,7 +16398,7 @@ function xmlText(raw) {
     if (k === 'quot') return '"';
     if (k === 'apos') return "'";
     const n = k.startsWith('#x') ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10);
-    return Number.isFinite(n) ? String.fromCodePoint(n) : all;
+    return Number.isInteger(n) && n >= 0 && n <= 0x10FFFF ? String.fromCodePoint(n) : all;
   });
 }
 function youtubePowerShellFetch(url, signal) {
@@ -16186,7 +16408,7 @@ function youtubePowerShellFetch(url, signal) {
     + url + '" -UseBasicParsing -TimeoutSec 25).Content';
   return new Promise((resolve, reject) => {
     const worker = childProcess.execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      encoding: 'utf8', timeout: 32000, maxBuffer: 32 * 1024 * 1024, windowsHide: true, signal,
+      encoding: 'utf8', timeout: 32000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, signal,
     }, (err, output) => { if (err) reject(err); else resolve(output); });
     CHILDREN.add(worker);
     worker.once('close', () => CHILDREN.delete(worker));
@@ -16199,7 +16421,12 @@ async function youtubeFetch(url, signal) {
       signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
     });
     if (!response.ok) throw Error('HTTP ' + response.status);
-    return await response.text();
+    if (typeof readResponseText === 'function') return await readResponseText(response, 4 * 1024 * 1024);
+    const cl = Number(response.headers && response.headers.get && response.headers.get('content-length'));
+    if (Number.isFinite(cl) && cl > 4 * 1024 * 1024) throw Error('响应体过大');
+    const text = await response.text();
+    if (text.length > 4 * 1024 * 1024) throw Error('响应体过大');
+    return text;
   } catch (error) {
     if (!signal.aborted) {
       try { return await youtubePowerShellFetch(url, signal); } catch { /* 保留直连错误 */ }
@@ -16250,9 +16477,9 @@ async function youtubeChannelVideo(channel, previous, signal) {
     const page = channel.path || channel.handle;
     if (!page || page.startsWith('channel/')) throw lastError || Error('无法读取频道');
     const html = await youtubeFetch('https://www.youtube.com/' + page + '/videos', signal);
-    const m = /"externalId":"(UC[0-9A-Za-z_-]{20,})"/.exec(html)
+    const m = /<link\s+rel="canonical"\s+href="https:\/\/www\.youtube\.com\/channel\/(UC[0-9A-Za-z_-]{20,})"/i.exec(html)
+      || /"externalId":"(UC[0-9A-Za-z_-]{20,})"/.exec(html)
       || /"key":"browse_id","value":"(UC[0-9A-Za-z_-]{22})"/.exec(html)
-      || /"channelId":"(UC[0-9A-Za-z_-]{20,})"/.exec(html)
       || /channel_id=(UC[0-9A-Za-z_-]{20,})/.exec(html);
     if (!m) throw lastError || Error('无法解析频道 ID');
     hit = await tryId(m[1]);
@@ -16260,15 +16487,20 @@ async function youtubeChannelVideo(channel, previous, signal) {
   const entry = { channelId: hit.channelId, name: hit.name || channel.name, video: null, checkedAt: new Date().toISOString() };
   const id = hit.id;
   if (!id) return entry;
+  const sameVideo = previous && previous.video && previous.video.id === id;
   const video = {
     id,
     title: xmlText(hit.titleM[1]),
     published: hit.publishedM ? xmlText(hit.publishedM[1]) : '',
     thumbnail: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
-    duration: previous && previous.video && previous.video.id === id ? Number(previous.video.duration) || 0 : 0,
+    duration: sameVideo ? Number(previous.video.duration) || 0 : 0,
+    durationChecked: sameVideo ? !!previous.video.durationChecked : false,
     url: 'https://www.youtube.com/watch?v=' + encodeURIComponent(id),
   };
-  if (!video.duration) video.duration = await youtubeDuration(id, signal);
+  if (!video.duration && !video.durationChecked) {
+    video.duration = await youtubeDuration(id, signal);
+    video.durationChecked = true;
+  }
   return { ...entry, video };
 }
 async function youtubeUpdates(force) {
@@ -16282,7 +16514,8 @@ async function youtubeUpdates(force) {
   if (job) return job;
   const work = (async () => {
     const signal = AbortSignal.timeout(40000);
-    const channels = { ...cache.channels };
+    const keepIds = new Set(configured.map(c => c.id));
+    const channels = Object.fromEntries(Object.entries(cache.channels || {}).filter(([cid]) => keepIds.has(cid)));
     const errors = [];
     let anyFresh = false;
     // 限制单次刷新并发，失败的频道继续显示缓存。网络访问最多占用一个刷新周期的时限。
@@ -16331,7 +16564,7 @@ function handleYoutubeRoutes(req, res, u) {
       if (err) return sendJson(res, 400, { error: '主播名单无效' });
       let inputs;
       try { inputs = JSON.parse(body).inputs; } catch { /* 无效请求 */ }
-      if (!Array.isArray(inputs)) return sendJson(res, 400, { error: '主播名单无效' });
+      if (!Array.isArray(inputs) || inputs.length > 50) return sendJson(res, 400, { error: '主播名单无效' });
       const invalid = inputs.findIndex(input => !youtubeChannelInput(input));
       if (invalid >= 0) return sendJson(res, 400, { error: '请输入 YouTube 频道主页链接或 @账号', invalid });
       const configured = youtubeConfiguredChannels(inputs);
