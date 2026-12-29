@@ -442,6 +442,7 @@ export class EditorPanel {
       btn.classList.toggle('active', !columns && visible);
       btn.disabled = columns;
     }
+    this.onTabSync?.(this._tab, columns);
     if (entering) window.__onLogsTabShown?.();
   }
 

@@ -7325,19 +7325,23 @@ function initDesktopActions() {
   root.prepend(dual);
   const controls = [];
   function select(view) {
+    if (!view) view = 'prefs';
     if (list.dataset.view !== view) list.scrollTop = 0;
     list.dataset.view = view;
+    const inColumns = !!panel.dualColumns;
     for (const [key, button] of controls) {
       const active = key === view;
-      button.classList.toggle('active', active && (button.parentElement === dual || root.classList.contains('active')));
-      button.setAttribute('aria-pressed', String(button.classList.contains('active')));
+      const on = active && (button.parentElement === dual || (!inColumns && root.classList.contains('active')));
+      button.classList.toggle('active', on);
+      button.setAttribute('aria-pressed', String(on));
       if (active) title.textContent = button.textContent;
     }
   }
   for (const [key, label] of [['style','样式'], ['review','校对'], ['prefs','媒体']]) {
-    const open = () => { panel.showTab('settings'); select(key); };
+    const open = () => { list.dataset.view = key; panel.showTab('settings'); select(key); };
     const button = key === 'prefs' ? settings : makeButton(label, 'ptab', open);
-    if (key !== 'prefs') settings.before(button);
+    if (key === 'prefs') settings.addEventListener('click', () => select('prefs'));
+    else settings.before(button);
 
     const compact = makeButton(label, 'ptab', () => select(key));
     dual.append(compact);
@@ -7346,7 +7350,10 @@ function initDesktopActions() {
   const onTab = panel.onTabChange;
   panel.onTabChange = name => {
     onTab?.(name);
-    select(name === 'settings' ? 'prefs' : list.dataset.view);
+    select(list.dataset.view || 'prefs');
+  };
+  panel.onTabSync = () => {
+    select(list.dataset.view || 'prefs');
   };
 
   const advanced = byId('editor-advanced-actions');

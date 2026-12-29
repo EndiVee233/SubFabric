@@ -3986,11 +3986,11 @@ function initSettingsWorkspace() {
     view.dataset.category = key;
     search.value = '';
     filter();
-    tab('models').classList.toggle('sf-current-parent', key === 'enhance');
+    tab('models').classList.remove('sf-current-parent');
     if (key === 'enhance') {
-      tab('models').tabIndex = 0;
-      tab('models').setAttribute('aria-selected','true');
-      tab('enhance').tabIndex = -1;
+      tab('models').tabIndex = -1;
+      tab('models').setAttribute('aria-selected', 'false');
+      tab('enhance').tabIndex = 0;
     }
     if (key === 'models' && params.test(query)) tab('enhance').click();
     const visibleForm = section(key).querySelector('.st-scheme-inline.open');
