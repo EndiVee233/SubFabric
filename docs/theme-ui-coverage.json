@@ -20,7 +20,7 @@
     },
     {
       "file": "editor/css/studio.css",
-      "sha256": "62358fabd0d4dddd83ed222bb8aa7122fd6a51a19bf8a71984935f52a888d360",
+      "sha256": "10cfde3d7813bb4036f4725025d02c65ce92ad0aa9b97fd97035fdf51b3e71c0",
       "ids": [],
       "dynamicIds": [],
       "dynamic": [],
@@ -1343,7 +1343,7 @@
     },
     {
       "file": "editor/js/main.js",
-      "sha256": "1a6b30eaca027924b3322db5a372b829e9ef8380a2a61132700dd559406494bf",
+      "sha256": "4c58ea669b88a7082235d0b25371dc873993689e7042eb05cb2cf13de4df217d",
       "ids": [],
       "dynamicIds": [
         "${escapeHtml(n.id)}",
@@ -1490,135 +1490,127 @@
           "method": "createElement"
         },
         {
-          "line": 7316,
+          "line": 7314,
           "method": "createElement"
         },
         {
-          "line": 7323,
-          "method": "createElement"
-        },
-        {
-          "line": 7367,
-          "method": "createElement"
-        },
-        {
-          "line": 7379,
-          "method": "createElement"
-        },
-        {
-          "line": 7406,
-          "method": "createElement"
-        },
-        {
-          "line": 8034,
+          "line": 7326,
           "method": "innerHTML"
         },
         {
-          "line": 8112,
-          "method": "innerHTML"
-        },
-        {
-          "line": 8274,
-          "method": "innerHTML"
-        },
-        {
-          "line": 8600,
+          "line": 7331,
           "method": "createElement"
         },
         {
-          "line": 8652,
+          "line": 7984,
+          "method": "innerHTML"
+        },
+        {
+          "line": 8062,
+          "method": "innerHTML"
+        },
+        {
+          "line": 8224,
+          "method": "innerHTML"
+        },
+        {
+          "line": 8550,
           "method": "createElement"
         },
         {
-          "line": 8674,
-          "method": "innerHTML"
-        },
-        {
-          "line": 8676,
-          "method": "innerHTML"
-        },
-        {
-          "line": 8676,
-          "method": "innerHTML"
-        },
-        {
-          "line": 8839,
+          "line": 8602,
           "method": "createElement"
         },
         {
-          "line": 8869,
+          "line": 8624,
+          "method": "innerHTML"
+        },
+        {
+          "line": 8626,
+          "method": "innerHTML"
+        },
+        {
+          "line": 8626,
+          "method": "innerHTML"
+        },
+        {
+          "line": 8789,
           "method": "createElement"
         },
         {
-          "line": 8880,
+          "line": 8819,
+          "method": "createElement"
+        },
+        {
+          "line": 8830,
           "method": "innerHTML"
         },
         {
-          "line": 9018,
+          "line": 8968,
           "method": "innerHTML"
         },
         {
-          "line": 9047,
+          "line": 8997,
           "method": "insertAdjacentHTML"
         },
         {
-          "line": 9048,
+          "line": 8998,
           "method": "innerHTML"
         },
         {
-          "line": 9079,
+          "line": 9029,
           "method": "innerHTML"
         },
         {
-          "line": 9350,
+          "line": 9300,
           "method": "innerHTML"
         },
         {
-          "line": 9537,
+          "line": 9487,
           "method": "replaceChildren"
         },
         {
-          "line": 9543,
+          "line": 9493,
           "method": "innerHTML"
         },
         {
-          "line": 9588,
+          "line": 9538,
           "method": "innerHTML"
         },
         {
-          "line": 9589,
+          "line": 9539,
           "method": "innerHTML"
         },
         {
-          "line": 9610,
+          "line": 9560,
           "method": "innerHTML"
         },
         {
-          "line": 9623,
+          "line": 9573,
           "method": "innerHTML"
         },
         {
-          "line": 9981,
+          "line": 9931,
           "method": "createElement"
         },
         {
-          "line": 9986,
+          "line": 9936,
           "method": "innerHTML"
         },
         {
-          "line": 9995,
+          "line": 9945,
           "method": "createElement"
         },
         {
-          "line": 10001,
+          "line": 9951,
           "method": "createElement"
         },
         {
-          "line": 10003,
+          "line": 9953,
           "method": "createElement"
         },
         {
-          "line": 10038,
+          "line": 9988,
           "method": "createElement"
         }
       ],
@@ -1747,7 +1739,7 @@
     },
     {
       "file": "editor/js/project.js",
-      "sha256": "744d87fb9245f01277114b21c3c364dcff0f5628d5013efbbc3ecb98c7373113",
+      "sha256": "8e07979ba8b6b0432fbad5bfc5f025b97755d8d468f1e45f05fa17a9fe2d52df",
       "ids": [],
       "dynamicIds": [
         "${esc(a.id)}",
@@ -2116,23 +2108,27 @@
           "method": "createElement"
         },
         {
-          "line": 7116,
+          "line": 6771,
+          "method": "createElement"
+        },
+        {
+          "line": 7133,
           "method": "innerHTML"
         },
         {
-          "line": 7257,
+          "line": 7274,
           "method": "innerHTML"
         },
         {
-          "line": 7257,
+          "line": 7274,
           "method": "innerHTML"
         },
         {
-          "line": 7556,
+          "line": 7573,
           "method": "innerHTML"
         },
         {
-          "line": 7583,
+          "line": 7600,
           "method": "innerHTML"
         }
       ],
@@ -2266,7 +2262,7 @@
     },
     {
       "file": "editor/js/studio.js",
-      "sha256": "df05bcfd54f30cf7d2839ef1f5817c441c3a12f802871169ed122d7a2bed3e20",
+      "sha256": "605a43c10159818cf86fbbe0734c6eb8de2869625b1b8a4fdc9c841d02627eef",
       "ids": [],
       "dynamicIds": [
         "sf-archive",
@@ -2668,7 +2664,7 @@
           "method": "createElement"
         },
         {
-          "line": 4041,
+          "line": 4030,
           "method": "createElement"
         }
       ],
@@ -2878,7 +2874,7 @@
     },
     {
       "file": "tools/templates/studio.html",
-      "sha256": "73fde28cc58e4445c722b3e2633ade455b409444b689eaab5c2737cda036301e",
+      "sha256": "a8a4d17b77e2a7157b4e6c266dd20846592e0d05ea59c2354f6102658234fe14",
       "ids": [
         "adv-export-all",
         "adv-export-cancel",

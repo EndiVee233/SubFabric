@@ -9116,6 +9116,47 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
 .sf-studio[data-design=uwp] .sf-draft-options summary {
   border-radius:2px; padding-inline:4px;
 }
+
+/* ── 布局重整：主播开关紧凑置底、下载位置三列严格对齐、校对网格无空洞、置信度不裁切 ── */
+.sf-home-updates-card {
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px 14px;
+  padding:10px 16px;
+}
+.sf-studio[data-design=uwp] #st-view .st-card.sf-home-updates-card { padding:10px 14px; }
+.sf-home-updates-row {
+  display:inline-flex; align-items:center; gap:8px; margin:0; font-size:12.5px; color:var(--text); cursor:pointer;
+}
+.sf-home-updates-row input { width:15px; height:15px; accent-color:var(--accent); cursor:pointer; }
+.sf-home-updates-card .gl-hint { margin:0; font-size:11.5px; }
+
+.st-dl-grid {
+  display:grid; grid-template-columns:auto minmax(0, 1fr) auto;
+  align-items:center; gap:8px 10px; margin-top:6px;
+}
+.st-dl-grid > .st-lbl { min-width:44px; white-space:nowrap; }
+.st-dl-grid > :is(.st-input,.select,.sf-choice-shell) { width:100%; min-width:0; max-width:none; }
+.st-dl-grid > .sf-choice-shell > .sf-choice-toggle { width:100%; }
+.st-dl-grid > .btn { min-width:82px; justify-content:center; white-space:nowrap; }
+
+.st-conf-row { flex-wrap:wrap; align-items:flex-start; }
+.st-conf-note { flex:1 1 240px; min-width:0; overflow-wrap:anywhere; }
+
+#editor-advanced-actions .editor-advanced-actions-grid {
+  display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:6px;
+}
+#editor-advanced-actions .editor-advanced-actions-grid > .btn,
+#editor-advanced-actions .sf-scope-action > :first-child {
+  justify-content:flex-start; padding-inline:10px; text-align:left; min-width:0;
+}
+#editor-advanced-actions .sf-scope-action { display:flex; align-items:stretch; gap:0; min-width:0; }
+#editor-advanced-actions .sf-scope-action > :last-child {
+  flex:0 0 28px; width:28px; min-width:28px; padding:0; justify-content:center;
+  border-inline-start:0;
+}
+#editor-advanced-actions .editor-advanced-actions-grid > #btn-region-import {
+  grid-column:1 / -1; justify-content:center;
+}
+#tab-settings .settings-list { gap:10px; }
 .sf-studio[data-design=uwp] :is(
   #st-view .sf-config-tools #sf-config-search,
   #st-view .sf-config-strip .btn,

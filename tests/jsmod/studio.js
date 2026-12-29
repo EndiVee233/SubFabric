@@ -3924,7 +3924,7 @@ function initSettingsWorkspace() {
     update: ['本机 · 版本与更新', '软件 关于 更新 版本'],
   };
   const labels = [...view.querySelectorAll('.sf-settings-nav-label')];
-  const entries = Object.keys(registry);
+  const entries = Object.keys(registry).filter(key => key !== 'prefs');
   function filter() {
     const term = search.value.trim().toLowerCase();
     const matches = [];
@@ -3967,20 +3967,9 @@ function initSettingsWorkspace() {
     }
     section(key).querySelector('.sf-settings-heading').after(bar);
   }
-  function family(name) {
-    tab('models').click();
-    const target = view.querySelector('[data-asr-family="' + name + '"]');
-    target?.click();
-    $('sf-asr-detail').scrollIntoView({ block:'start' });
-  }
+  // 移除运行环境与默认参数页底部的重复快捷跳转条（左侧导航与页内标签已提供完整入口）。
   const accel = $('sf-accel-card');
-  const runtime = strip();
-  runtime.append(button('运行环境与依赖', () => family('前置')), button('管理识别模型', () => tab('models').click()));
-  accel.after(runtime);
-  const routes = strip();
-  routes.append(button('硬件加速', () => tab('perf').click()), button('对齐模型', () => family('对齐模型')),
-    button('说话人分离与依赖', () => family('前置')));
-  section('enhance').append(routes);
+  void accel;
   function current(key) {
     const query = search.value.trim();
     view.dataset.category = key;

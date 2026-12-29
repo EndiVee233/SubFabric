@@ -7310,8 +7310,6 @@ function initDesktopActions() {
   const byId = id => document.getElementById(id);
   const root = byId('tab-settings');
   const list = root.querySelector('.settings-list');
-  const settings = document.querySelector('#panel-tabs [data-tab="settings"]');
-  const title = root.querySelector('.tab-head-title');
   const makeButton = (label, cls, run) => {
     const b = document.createElement('button');
     b.type = 'button';
@@ -7320,46 +7318,12 @@ function initDesktopActions() {
     b.addEventListener('click', run);
     return b;
   };
-  const dual = document.createElement('div');
-  dual.className = 'sf-dual-tools';
-  root.prepend(dual);
-  const controls = [];
-  function select(view) {
-    if (!view) view = 'prefs';
-    if (list.dataset.view !== view) list.scrollTop = 0;
-    list.dataset.view = view;
-    const inColumns = !!panel.dualColumns;
-    for (const [key, button] of controls) {
-      const active = key === view;
-      const on = active && (button.parentElement === dual || (!inColumns && root.classList.contains('active')));
-      button.classList.toggle('active', on);
-      button.setAttribute('aria-pressed', String(on));
-      if (active) title.textContent = button.textContent;
-    }
-  }
-  for (const [key, label] of [['style','样式'], ['review','校对'], ['prefs','媒体']]) {
-    const open = () => { list.dataset.view = key; panel.showTab('settings'); select(key); };
-    const button = key === 'prefs' ? settings : makeButton(label, 'ptab', open);
-    if (key === 'prefs') settings.addEventListener('click', () => select('prefs'));
-    else settings.before(button);
-
-    const compact = makeButton(label, 'ptab', () => select(key));
-    dual.append(compact);
-    controls.push([key, button], [key, compact]);
-  }
-  const onTab = panel.onTabChange;
-  panel.onTabChange = name => {
-    onTab?.(name);
-    select(list.dataset.view || 'prefs');
-  };
-  panel.onTabSync = () => {
-    select(list.dataset.view || 'prefs');
-  };
-
+  // 保持紧凑的 4-Tab 结构（字幕 / 角色 / 设置 / 日志），避免过度拆解产生大面积留白。
   const advanced = byId('editor-advanced-actions');
   advanced.querySelector('.set-group-title').textContent = t('校对与处理');
   advanced.querySelector('.set-group-note').textContent = t('点击 ▾ 选择区域或筛选条件。单句修复和重新翻译可在字幕上右键操作。');
   const grid = advanced.querySelector('.editor-advanced-actions-grid');
+  grid.innerHTML = '';
   for (const [heading, ids] of [
     ['时间与分句', ['btn-realign-full','btn-reseg-llm','btn-word-continuity','btn-refresh-subs']],
     ['内容与角色', ['btn-glossary-review','btn-diarize','btn-reflect','btn-region-import']],
@@ -7370,77 +7334,64 @@ function initDesktopActions() {
     grid.append(label);
     for (const id of ids) {
       const button = byId(id);
+      if (!button) continue;
       grid.append(button.closest('.sf-scope-action') || button);
     }
   }
   const picker = byId('sf-effect-picker');
   const style = byId('ass-style-group');
   style.before(picker);
-  const note = document.createElement('div');
-  note.className = 'setting-note';
-  note.dataset.section = 'style';
-  note.textContent = t('ASS 样式随稿件自动保存。独立文件请导出保存，SRT 无内嵌样式。');
-  picker.before(note);
   style.before(byId('btn-k-style'));
-  for (const id of ['sf-effect-picker','ass-style-group','btn-k-style','ass-fx-group','sf-preset-group']) {
-    byId(id).dataset.section = 'style';
-  }
-  advanced.dataset.section = 'review';
-  byId('word-convert-group').dataset.section = 'review';
-  advanced.after(byId('word-convert-group'));
-  byId('sf-editor-export').hidden = true;
-  for (const el of list.children) if (!el.dataset.section) el.dataset.section = 'prefs';
-  settings.textContent = t('媒体');
-  settings.title = t('视频、字幕与音频源');
   const timelineGroup = byId('sf-editor-timeline');
-  const prefs = byId('sf-pref-timeline');
-  for (const id of ['set-pan','set-zoom']) prefs.append(byId(id).closest('.setting-row'));
-  prefs.append(timelineGroup.querySelector('.set-group-note'));
-  const follow = byId('sf-pref-follow');
-  follow.checked = cbFollowToolbar.checked;
-  cbFollowToolbar.addEventListener('change', () => { follow.checked = cbFollowToolbar.checked; });
-  follow.addEventListener('change', () => {
-    cbFollowToolbar.checked = follow.checked;
-    cbFollowToolbar.dispatchEvent(new Event('change', { bubbles:true }));
-  });
-  const display = document.createElement('div');
-  display.className = 'sf-editor-view-pop';
-  display.setAttribute('popover','auto');
-  document.body.append(display);
   const roleGroup = byId('sf-editor-roles');
-  display.append(timelineGroup, roleGroup);
-  const showView = makeButton('视图', 'btn', () => {
-    if (display.matches(':popover-open')) { display.hidePopover(); return; }
-    display.showPopover();
-    const r = showView.getBoundingClientRect();
-    display.style.left = Math.max(8, r.right - display.offsetWidth) + 'px';
-    display.style.top = Math.max(8, Math.min(r.bottom + 4, innerHeight - display.offsetHeight - 8)) + 'px';
-  });
-  showView.title = t('时间轴高度、多行轨道与角色标注');
-  btnExport.before(showView);
+  const follow = byId('sf-pref-follow');
+  if (follow) {
+    follow.checked = cbFollowToolbar.checked;
+    cbFollowToolbar.addEventListener('change', () => { follow.checked = cbFollowToolbar.checked; });
+    follow.addEventListener('change', () => {
+      cbFollowToolbar.checked = follow.checked;
+      cbFollowToolbar.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const followRow = follow.closest('.setting-row');
+    if (followRow) timelineGroup.append(followRow);
+  }
+  // 将导出区保留隐藏（顶部已有「导出字幕 ▾」），其余按工作流紧凑分组排入「设置」页：
+  // 样式 → 校对与处理 → 时间轴与角色（即时反馈） → 导入与音频 → 文本转换
+  byId('sf-editor-export').hidden = true;
+  const order = [
+    picker,
+    byId('btn-k-style'),
+    style,
+    byId('ass-fx-group'),
+    byId('sf-preset-group'),
+    advanced,
+    timelineGroup,
+    roleGroup,
+    byId('word-convert-group'),
+  ].filter(Boolean);
+  for (const el of order) {
+    delete el.dataset.section;
+    list.append(el);
+  }
+  const mediaGroup = list.querySelector(':scope > .set-group');
+  if (mediaGroup && !order.includes(mediaGroup)) {
+    timelineGroup?.after(mediaGroup);
+  }
+  const oldNote = list.querySelector(':scope > .setting-note');
+  if (oldNote) oldNote.hidden = true;
+
   const clear = byId('set-clear-roles');
   const roleMore = () => makeButton('角色操作 ▾', 'btn btn-mini', event => {
     const r = event.currentTarget.getBoundingClientRect();
     showOpMenu(r.left, r.bottom, [
-      { label:t('角色标注设置'), run:() => showView.click() },
-      { label:t('清空所有角色标注…'), disabled:clear.disabled, run:() => clear.click() },
-    ],event.currentTarget);
+      { label: t('角色标注设置'), run: () => { panel.showTab('settings'); roleGroup?.scrollIntoView({ block: 'nearest' }); } },
+      { label: t('清空所有角色标注…'), disabled: clear.disabled, run: () => clear.click() },
+    ], event.currentTarget);
   });
   byId('tab-roles').querySelector('.tab-head').append(roleMore());
   byId('split-pane-head').append(roleMore());
   clear.closest('.setting-row').hidden = true;
-  display.addEventListener('change', event => {
-    if (event.target === setRole) display.hidePopover();
-  }, true);
-  const oldNote = list.querySelector(':scope > .setting-note:not([data-section="style"])');
-  if (oldNote) oldNote.hidden = true;
-  const options = makeButton('编辑器偏好…', 'btn btn-mini', () => {
-    display.hidePopover();
-    byId('sf-settings-tab-prefs').click();
-    location.hash = '#/settings';
-  });
-  display.append(options);
-  window.addEventListener('hashchange', () => { display.hidePopover(); closeOpMenu(); });
+  window.addEventListener('hashchange', () => { closeOpMenu(); });
 
   // 两套编辑器共用放弃确认。切换设置分类仅隐藏面板，保留会话内表单。
   for (const [area, form, cancel] of [
@@ -7460,7 +7411,6 @@ function initDesktopActions() {
       });
     },true);
   }
-  select('prefs');
 
   // 复用原按钮的禁用状态和处理器，不复制导出逻辑。
   const more = makeButton('▾', 'btn btn-accent sf-export-more', () => {

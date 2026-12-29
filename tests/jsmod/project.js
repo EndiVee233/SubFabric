@@ -7000,7 +7000,11 @@ async function renderAsrModels(providedStatus = null) {
           : settingsReturnRoute === '#/dashboard' ? '返回主页'
           : settingsReturnRoute === '#/batch' ? '返回批量初稿'
           : settingsReturnRoute === '#/collaboration' ? '返回协作' : '返回稿件库';
-        $('#st-cancel').textContent = label;
+        const stCancel = $('#st-cancel');
+        if (stCancel) {
+          stCancel.textContent = label;
+          stCancel.hidden = settingsReturnRoute === '#/home' || settingsReturnRoute === '#/dashboard';
+        }
         loadSettings();
         focusPage(stView);
       }

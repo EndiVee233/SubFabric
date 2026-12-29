@@ -1964,7 +1964,7 @@
       <button type="button" id="sf-settings-tab-enhance" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-enhance" data-stp="enhance" data-ico="wrench">识别默认参数</button>
       <button type="button" id="sf-settings-tab-translate" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-translate" data-stp="translate" data-ico="languages">大模型与翻译</button>
       <button type="button" id="sf-settings-tab-effects" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-effects" data-stp="effects" data-ico="sparkles" hidden>字幕方案</button>
-      <button type="button" id="sf-settings-tab-prefs" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-prefs" data-stp="prefs" data-ico="sliders">编辑器偏好</button>
+      <button type="button" id="sf-settings-tab-prefs" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-prefs" data-stp="prefs" data-ico="sliders" hidden>编辑器偏好</button>
       <span class="sf-settings-nav-label">媒体与服务</span>
       <button type="button" id="sf-settings-tab-fetch" class="st-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="st-panel-fetch" data-stp="fetch" data-ico="download">下载与登录</button>
       <span class="sf-settings-nav-label">系统</span>
@@ -1989,7 +1989,6 @@
       </section>
       <div class="st-panel" id="st-panel-follows" role="tabpanel" data-stp="follows" hidden>
         <div class="sf-settings-heading"><h2>主页与主播</h2><p>管理主页展示的 YouTube / Bilibili 主播更新名单。</p></div>
-        <div class="st-card"><label class="setting-row"><input id="sf-home-updates" type="checkbox" checked>在支持主播卡片的主页显示最近更新</label><p class="gl-hint">关闭后保留关注名单，主页不再自动刷新主播动态。</p></div>
         <section class="st-card" id="sf-youtube-follows" aria-labelledby="sf-youtube-follows-title">
           <div class="st-card-title"><span id="sf-youtube-follows-title">关注的主播</span> <span class="st-card-note">一格一个频道</span></div>
           <div class="hotword-list" id="sf-youtube-follows-list"></div>
@@ -1997,6 +1996,10 @@
           <p class="gl-hint">填写 YouTube 主页链接/@账号 或 Bilibili UID/主页链接，按 Enter 或移出输入框后自动保存（自动精简为 @账号 或 UID）。</p>
           <p class="gl-hint" id="sf-youtube-follows-status" role="status" hidden></p>
         </section>
+        <div class="st-card sf-home-updates-card">
+          <label class="sf-home-updates-row"><input id="sf-home-updates" type="checkbox" checked><span>在支持主播卡片的主页显示最近更新</span></label>
+          <span class="gl-hint">关闭后保留关注名单，主页不再自动刷新主播动态。</span>
+        </div>
       </div>
       <div class="st-panel" id="st-panel-update" role="tabpanel" data-stp="update" hidden>
         <div class="sf-settings-heading"><h2>关于与更新</h2></div>
@@ -2092,13 +2095,11 @@
         </div>
         <div class="st-card">
           <div class="st-card-title">下载位置</div>
-          <div class="st-row">
+          <div class="st-dl-grid">
             <span class="st-lbl">目录</span>
             <input type="text" id="st-model-dir" class="st-input" spellcheck="false"
               placeholder="留空 = 程序目录\asr\models（改完点别处即保存）">
             <button type="button" class="btn btn-mini" id="st-model-dir-open" title="在资源管理器中打开模型目录">打开目录</button>
-          </div>
-          <div class="st-row" style="margin-top:8px">
             <span class="st-lbl">下载源</span>
             <select id="st-hf-mirror-mode" class="select">
               <option value="auto">自动（测速 HuggingFace，慢则切国内镜像）</option>
@@ -2553,13 +2554,13 @@
         </div>
         <div class="st-card">
           <div class="st-card-title">逐句置信度 <span class="st-card-note">标注每句的可信程度，供复核</span></div>
-          <div class="st-row">
+          <div class="st-row st-conf-row">
             <select id="st-conf-mode" class="st-input" style="max-width:230px">
               <option value="full">完整（含稳定性判定）</option>
               <option value="fast">快速（不重跑稳定性）</option>
               <option value="off">关闭（不生成）</option>
             </select>
-            <span class="gl-hint" style="flex:1" id="st-conf-note">置信度由三个信号融合：<b>词级概率</b>与<b>音频质量</b>在解码时白送、不花时间；<b>稳定性</b>要把音频加噪<b>重跑 2 遍</b> —— 实测 236 秒音频 10.7s → 20.8s，<b>约慢一倍</b>。默认「完整」。</span>
+            <span class="gl-hint st-conf-note" id="st-conf-note">置信度由三个信号融合：<b>词级概率</b>与<b>音频质量</b>在解码时白送、不花时间；<b>稳定性</b>要把音频加噪<b>重跑 2 遍</b> —— 实测 236 秒音频 10.7s → 20.8s，<b>约慢一倍</b>。默认「完整」。</span>
           </div>
         </div>
         <div class="st-card" id="st-word-realign-note" hidden>
