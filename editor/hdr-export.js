@@ -7,7 +7,12 @@ let spawnImpl = rawSpawn;
 function setSpawnImpl(fn) { spawnImpl = typeof fn === 'function' ? fn : rawSpawn; }
 
 // Served by /capabilities. [label, default, min, max, step] or [label, boolean].
+const ai = require('./hdr-ai.js');
 const groups = {
+  '上变换引擎': {
+    aiEngine: ['上变换引擎', 0, 0, 3, 1, ai.engines],
+    aiDevice: ['推理设备', 0, 0, 3, 1, ai.devices],
+  },
   '亮度与曲线': {
     peak: ['目标峰值 (nit)', 600, 300, 4000, 1], white: ['参考白 (nit)', 203, 80, 300, 1],
     exposure: ['曝光补偿 (EV)', 0, -2, 2, .05], black: ['黑位 (nit)', 0, 0, .1, .001],
@@ -61,6 +66,7 @@ function settings(input = {}) {
     const v = Object.hasOwn(input, key) ? input[key] : def;
     if (typeof v !== typeof def || (typeof def === 'number' && (!Number.isFinite(v) || v < min || v > max)))
       throw Error('HDR 参数超出范围 · ' + label);
+    if (key.startsWith('ai') && !Number.isInteger(v)) throw Error('无效的 AI 选项');
     result[key] = v;
   }
   return result;
@@ -150,6 +156,7 @@ async function prepare(ffmpeg, media, o, dir, signal, note, seek=[]) {
   if (['smpte2084','arib-std-b67'].includes(media.transfer) || media.primaries==='bt2020')
     throw Error('HDR 上变换仅支持 SDR 片源，请勿二次转换 HDR');
   if (media.width%2 || media.height%2) throw Error('HDR 4:2:0 编码需要偶数宽高');
+  if (o.aiEngine) return ai.prepare(ffmpeg,media,o,dir,signal,note,seek,spawnImpl);
   const lut=path.join(dir,'hdr.cube'), base=path.join(dir,'base.cube'), mask=path.join(dir,'gain.gray');
   const dynamic = o.strength>0 && (o.adaptive || o.ui || o.area);
   if (dynamic) await analyse(ffmpeg,media,o,mask,signal,note,seek);
@@ -166,7 +173,7 @@ function filters(h, m, sub, escape) {
   const matrix=rgb?'gbr':({smpte170m:'170m',bt470bg:'470bg'}[m.matrix] || '709');
   const range=rgb || m.range==='pc' || m.pixFmt.startsWith('yuvj') ? 'full':'limited';
   const parts=[];
-  if (o.local || o.detail) {
+  if (!o.aiEngine && (o.local || o.detail)) {
     if (rgb) parts.push('format=gbrp16le,zscale=min=gbr:rin=full:m=709:r=full');
     parts.push('format=yuv444p16le');
     if (o.local) parts.push('unsharp=7:7:'+o.local/100);
@@ -177,11 +184,13 @@ function filters(h, m, sub, escape) {
   parts.push('zscale=min='+sourceMatrix+':rin='+range+':m=gbr:r=full,format=gbrpf32le');
   const lookup=f=>'lut3d=file='+escape(f)+':interp=tetrahedral,format=gbrp16le';
   let graph='[0:'+m.vIndex+']'+(mask?'setpts=PTS-STARTPTS,':'')+parts.join(',')+',';
-  if (mask) {
+  if (h.stream) graph='[1:v]setsar=1,';
+  else if (mask) {
     graph+='split[full][soft];[full]'+lookup(lut)+'[a];[soft]'+lookup(base)+'[b];'+
       '[1:v]scale='+m.width+':'+m.height+':in_range=full:out_range=full:flags=bilinear,format=gbrp16le[weight];'+
       '[b][a][weight]maskedmerge,';
   } else graph+=lookup(lut)+',';
+  if (h.trim) graph+='lut1d=file='+escape(h.trim)+':interp=linear,format=gbrp16le,';
   graph+='zscale=min=gbr:rin=full:m=2020_ncl:r=limited:dither=error_diffusion,';
   if (sub) graph+='format=yuv444p10le,setparams=range=limited:colorspace=bt2020nc,'+sub+',';
   graph+='format=yuv420p10le,setparams=range=limited:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc';
@@ -282,7 +291,7 @@ async function preview(ffmpeg, ffprobe, source, subtitle, o, at, dir, signal, to
     const scale = Math.min(1, edge / Math.max(m.width, m.height));
     return [m.width,m.height].map(v => Math.max(2, 2*Math.round(v*scale/2)));
   };
-  const [w,h] = fit(1280), [sw,sh] = fit(576);
+  const [w,h] = fit(o.aiEngine>=2 ? 768 : 1280), [sw,sh] = fit(576);
   const media = {...m, width:w, height:h};
   const prepared = await prepare(ffmpeg, media, o, dir, signal, ()=>{}, seek);
   const fontsDir = extraOpts.fontsDir !== undefined
@@ -297,11 +306,17 @@ async function preview(ffmpeg, ffprobe, source, subtitle, o, at, dir, signal, to
   const input = '[0:'+m.vIndex+']';
   let graph = filters(prepared, media, subFilter, tools.escapeFilterPath);
   graph = graph.replace('[1:v]scale=', '[1:v]fps=15:round=up,scale=');
-  graph = input+'fps=15:round=up,scale='+w+':'+h+':flags=bicubic,setsar=1,split[in][original];'+
-    '[original]scale='+sw+':'+sh+',format=rgb24[ref];[in]'+graph.slice(input.length)+
-    ',fps=15:round=up,split[pq][scope];[scope]zscale=w='+sw+':h='+sh+':min=2020_ncl:rin=limited:m=gbr:r=full,format=gbrp10le[rgb]';
+  if (prepared.stream) {
+    graph=input+'fps=15:round=up,scale='+sw+':'+sh+',format=rgb24[ref];'+graph;
+  } else graph = input+'fps=15:round=up,scale='+w+':'+h+':flags=bicubic,setsar=1,split[in][original];'+
+    '[original]scale='+sw+':'+sh+',format=rgb24[ref];[in]'+graph.slice(input.length);
+  graph+=',fps=15:round=up,split[pq][scope];[scope]zscale=w='+sw+':h='+sh+':min=2020_ncl:rin=limited:m=gbr:r=full,format=gbrp10le[rgb]';
   const out = name => path.join(dir,name);
   const cmd = [ffmpeg,'-v','error','-nostdin',...seek,'-i',source];
+  if (prepared.stream) {
+    cmd.push(...prepared.stream.format);
+    cmd.aiStream=prepared.stream;
+  }
   if (prepared.mask) cmd.push('-f','rawvideo','-pixel_format','gray','-video_size','64x36','-framerate','6','-i',prepared.mask);
   cmd.push('-filter_complex_threads','4','-filter_complex',graph,
     '-map','[pq]','-an','-c:v','libvpx-vp9','-profile:v','2','-pix_fmt','yuv420p10le',
@@ -320,4 +335,4 @@ async function preview(ffmpeg, ffprobe, source, subtitle, o, at, dir, signal, to
   const info={sw,sh,count,start,duration:m.duration,width:m.width,height:m.height,video:video.length,rgb:count*6*sw*sh};
   return {info,body:Buffer.concat([video,rgb.subarray(0,info.rgb),ref.subarray(0,info.rgb/2)])};
 }
-module.exports={preview,groups,presets,settings,prepare,filters,mapAss,color,verify,pixel,frameMask,setSpawnImpl};
+module.exports={ai,preview,groups,presets,settings,prepare,filters,mapAss,color,verify,pixel,frameMask,setSpawnImpl};

@@ -12,6 +12,10 @@ export function validateHdrPreset(schema, item) {
     throw Error('请输入 1 至 40 个字符的预设名');
   const defs = Object.assign({}, ...Object.values(schema.groups));
   let values = item.values;
+  if (schema.groups['上变换引擎'] && values && typeof values === 'object' && !Array.isArray(values) &&
+      !Object.hasOwn(values, 'aiEngine') && !Object.hasOwn(values, 'aiDevice')) {
+    values = { ...values, aiEngine: 0, aiDevice: 0 };
+  }
   // A v1 file predating compensation must still contain every original field.
   const extra = schema.groups['B站 SDR 亮度补偿'];
   if (extra && values && typeof values === 'object' && !Array.isArray(values) &&
@@ -26,6 +30,7 @@ export function validateHdrPreset(schema, item) {
     if (!Object.hasOwn(values, key) || typeof v !== typeof def ||
         (typeof def === 'number' && (!Number.isFinite(v) || v < min || v > max)))
       throw Error('预设参数无效 · ' + label);
+    if (key.startsWith('ai') && !Number.isInteger(v)) throw Error('无效的 AI 选项');
     result[key] = v;
   }
   return { format: presetFormat, name, values: result };
@@ -1006,6 +1011,9 @@ const template = /* HTML */ `<style>
         background: var(--accent);
       }
     }
+    #aiControls label { display:flex; justify-content:space-between; align-items:center; margin:12px 0; gap:8px; font-size:13px; }
+    #aiControls select { min-width:0; max-width:74%; padding:7px 9px; }
+    #aiInfo:empty { display:none; }
   </style>
   <div class="workspace">
     <header>
@@ -1077,7 +1085,7 @@ const template = /* HTML */ `<style>
       </article>
       <aside>
         <div class="row">
-          <h2>逆色调映射</h2>
+          <h2>上变换</h2>
           <button class="push" id="preset" aria-haspopup="dialog" aria-expanded="false" aria-label="HDR 预设">
             <span id="presetName"></span><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
               <path d="m3 6 5 5 5-5" stroke="currentColor" stroke-width="1.6" fill="none"/>
@@ -1104,6 +1112,11 @@ const template = /* HTML */ `<style>
                 <button id="confirmPreset" type="submit">保存</button></div>
             </form>
           </dialog>
+        </div>
+        <div id="aiControls">
+          <label>上变换引擎<select data-k="aiEngine" id="aiEngine"></select></label>
+          <label id="deviceRow">推理设备<select data-k="aiDevice" id="aiDevice"></select></label>
+          <p id="aiInfo"></p>
         </div>
         <div id="tabs"></div>
         <div id="biliNote" hidden></div>
@@ -1184,7 +1197,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
   root.querySelectorAll('[data-i]').forEach((i) => (i.outerHTML = icon(i.dataset.i)));
 
   const library = hdrPresetLibrary(schema);
-  const keys = Object.keys(schema.groups),
+  const keys = Object.keys(schema.groups).filter(k => k !== '上变换引擎'),
     defs = Object.assign({}, ...Object.values(schema.groups));
   const defaults = Object.fromEntries(Object.entries(defs).map(([k, d]) => [k, d[1]]));
   const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
@@ -1382,7 +1395,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
       sendTime();
     }
   };
-  function schedule(delay = 380) {
+  function schedule(delay = o.aiEngine ? 750 : 380) {
     clearTimeout(timer);
     request?.abort();
     const id = ++revision;
@@ -1615,7 +1628,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
   }
   let dot, scale;
   function chart() {
-    if (tab) return;
+    if (tab || o.aiEngine) return;
     let el = $('plot'),
       w = el.clientWidth,
       h = el.clientHeight;
@@ -1713,6 +1726,30 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     labelPreset('自定义');
     sync();
   }
+  const aiHints = [
+    '',
+    '固定 AGCM · 65³ LUT，适合长视频。无逐帧场景适应。',
+    '逐帧全局色彩映射。预览长边 768 像素，正式压制使用原分辨率。',
+    '逐帧 AGCM + LE 局部增强，压制较慢。预览长边 768 像素。',
+  ];
+  for (const key of ['aiEngine', 'aiDevice']) {
+    const select = $(key);
+    for (const [i, name] of (defs[key]?.[5] || []).entries()) {
+      const option = new window.Option(name, String(i));
+      if (key === 'aiEngine' && schema.aiAvailable?.[i] === false) {
+        option.disabled = true;
+        option.textContent += '（未安装）';
+      }
+      select.add(option);
+    }
+    select.onchange = () => {
+      o[key] = Number(select.value);
+      labelPreset('自定义');
+      if (key === 'aiEngine') tab = 0;
+      panel();
+    };
+  }
+  $('aiControls').hidden = !defs.aiEngine;
   function sync(rerender = true) {
     for (const k of Object.keys(defs)) {
       for (let el of root.querySelectorAll('[data-k="' + k + '"]')) {
@@ -1725,7 +1762,10 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
       }
     }
     let n = +$('raw').checked + +$('burn').checked;
-    $('go').disabled = !n;
+    const missing = schema.aiAvailable?.[o.aiEngine] === false;
+    $('go').disabled = !n || missing;
+    $('deviceRow').hidden = !(o.aiEngine > 1);
+    $('aiInfo').textContent = missing ? '请安装 HDRTVNet++ 模型和 OpenVINO 运行时' : aiHints[o.aiEngine] || '';
     $('action').textContent = n ? '开始导出 · ' + n + ' 份' : '选择输出';
     $('summary').textContent = 'BT.2020  /  PQ  ·  ' + o.peak + ' nit  ·  10 bit';
     $('cc').disabled = !$('burn').checked;
@@ -1743,10 +1783,18 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     if (rerender) schedule();
   }
   function panel() {
-    [...$('tabs').children].forEach((b, i) => b.classList.toggle('selected', tab === i));
-    $('graph').hidden = !!tab;
+    if (o.aiEngine && tab > 0 && tab < 4) tab = 0;
+    [...$('tabs').children].forEach((b, i) => {
+      b.hidden = !!o.aiEngine && i > 0 && i < 4;
+      b.classList.toggle('selected', tab === i);
+    });
+    $('graph').hidden = !!tab || !!o.aiEngine;
     $('title').textContent = keys[tab];
     let list = Object.entries(schema.groups[keys[tab]]);
+    if (!tab && o.aiEngine) {
+      $('title').textContent = 'AI 输出亮度';
+      list = list.filter(([k]) => ['peak','exposure'].includes(k));
+    }
     $('counter').textContent = list.length + ' 项';
     $('fields').replaceChildren();
     let box = $('fields');

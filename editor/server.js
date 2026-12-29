@@ -14890,7 +14890,7 @@ function handleProjectsRoutes(req, res, u) {
         hdrPreviews.get(id)?.abort();
         const ctl=new AbortController();
         hdrPreviews.set(id,ctl);
-        const timer=setTimeout(()=>ctl.abort(),60000);
+        const timer=setTimeout(()=>ctl.abort(),options.aiEngine >= 2 ? 300000 : 60000);
         const abort=()=>ctl.abort();
         res.once('close',abort);
         let dir;
@@ -14951,7 +14951,7 @@ function handleProjectsRoutes(req, res, u) {
         const hasVideo = !!(meta.video && meta.video.path);
         const subFile = meta.subtitle && meta.subtitle.file;
         return sendJson(res, 200, {
-          hdr: { groups: hdrExport.groups, presets: hdrExport.presets, missing: p.missingHdr },
+          hdr: { aiAvailable: hdrExport.ai.available(path.join(ASR_DIR, 'hdrtvnet.py')), groups: hdrExport.groups, presets: hdrExport.presets, missing: p.missingHdr },
           ffmpeg: p.version,
           // 工具是否真的能跑：前端据此整块禁用导出，并给出"去装 ffmpeg"的指引，
           // 而不是显示"未检测到硬件编码，将用 CPU"（那会让人以为只是慢，其实必然失败）

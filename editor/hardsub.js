@@ -501,17 +501,18 @@ function videoArgs(plan, media, subTmp, fontsDir) {
   const sub = subTmp ? subFilterOpts(subTmp, fontsDir) : '';
   if (!plan.hdr) return ['-map', '0:'+media.vIndex, '-vf', buildFilters(sub, plan.accel)];
   const h = plan.hdr;
-  const extra = h.mask ? ['-f','rawvideo','-pixel_format','gray','-video_size','64x36','-framerate','6','-i',h.mask] : [];
+  const extra = h.stream ? h.stream.format : h.mask ? ['-f','rawvideo','-pixel_format','gray','-video_size','64x36','-framerate','6','-i',h.mask] : [];
   const style = sub && !/\.ass$/i.test(subTmp)
     ? ':force_style=PrimaryColour=&H00'+hdr.color('FFFFFF',h.o.independent?h.o.en:h.o.white,h.o) : '';
   const graph = hdr.filters(h, media, sub+style, escapeFilterPath);
-  const tail = plan.accel==='cpu' ? '' : ',format=p010le';
+  const tail = plan.accel==='cpu' ? '' : ',format=p010le,setparams=range=limited:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc';
   return [...extra, '-filter_complex', graph+tail+'[hdrout]', '-map','[hdrout]',
     '-color_primaries','bt2020','-color_trc','smpte2084','-colorspace','bt2020nc','-color_range','tv'];
 }
 
 function buildFfmpegCmd(ffmpeg, plan, media, subTmp, outPath, fontsDir, threads) {
   const cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-nostdin'];
+  if (plan.hdr?.stream) cmd.aiStream=plan.hdr.stream;
   cmd.push(...plan.inputOpts);
   cmd.push('-i', media.path, ...videoArgs(plan, media, subTmp, fontsDir));
   if (media.audio.length) cmd.push('-map', '0:a?');
@@ -542,6 +543,12 @@ function validateChain(ffmpeg, plan, media, subTmp, fontsDir) {
   const cmd = [ffmpeg, '-hide_banner', '-v', 'error', '-y', ...plan.inputOpts,
     '-i', media.path, ...videoArgs(plan, media, subTmp, fontsDir), '-t', '0.5', '-an',
     '-c:v', plan.encoder, ...plan.encParams, '-f', 'null', '-'];
+  if (plan.hdr?.stream) {
+    // Probe the downstream encoder and subtitle chain without starting a second model.
+    const args = plan.hdr.stream.format;
+    cmd.splice(cmd.indexOf('pipe:0') + 1 - args.length, args.length,
+      '-f', 'lavfi', '-i', 'color=s=' + media.width + 'x' + media.height + ',format=gbrp16le');
+  }
   const r = runCapture(cmd, 60000);
   if (r.code === 0) return { ok: true, error: '' };
   const tail = String(r.err || '').trim().split(/\r?\n/).filter(Boolean);
@@ -576,6 +583,7 @@ function probeMedia(ffprobe, videoPath) {
     vIndex,
     audio,
     fps,
+    frameRate: fps > 0 ? rate : '',
     duration,
     width: Number(v.width) || 0,
     height: Number(v.height) || 0,
@@ -606,8 +614,9 @@ function runEncode(cmd, duration, onProgress, signal) {
   }
   return new Promise((resolve) => {
     const proc = spawnImpl(cmd[0], cmd.slice(1), {
-      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true, stdio: [cmd.aiStream ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
+    const upstream = cmd.aiStream ? hdr.ai.feed(proc, cmd.aiStream) : null;
     let stderrBuf = '';
     let outBuf = '';
     let killed = false;
@@ -654,9 +663,11 @@ function runEncode(cmd, duration, onProgress, signal) {
       if (stderrBuf.length < 20000) stderrBuf += chunk.toString('utf8');
     });
     proc.on('error', (e) => finish({ code: 127, error: String((e && e.message) || e) }));
-    proc.on('close', (code) => {
+    proc.on('close', async (code) => {
+      const aiError = upstream && await upstream;
       // cancelled 单独标出来：调用方据此区分"用户主动停止"和"真失败"，不要混成一条错误
       if (killed) return finish({ code: -1, cancelled: true, error: '已取消' });
+      if (aiError) return finish({ code: 1, error: 'HDRTVNet++ · ' + aiError + ' ' + stderrBuf.trim() });
       finish({ code: code == null ? 1 : code, cancelled: false, error: stderrBuf.trim() });
     });
   });

@@ -261,6 +261,7 @@ function readHdr() {
   const values = {};
   for (const input of $('sf-hdr-fields').querySelectorAll('[data-param]')) {
     values[input.dataset.param] = input.type === 'checkbox' ? input.checked
+      : input.tagName === 'SELECT' ? Number(input.value)
       : Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : input._initial;
   }
   return values;
@@ -290,11 +291,19 @@ function renderHdr(schema, prefs) {
     section.open = !box.childElementCount;
     section.innerHTML = '<summary>'+esc(title)+'</summary><div class="sf-ev-grid"></div>';
     const grid = section.lastChild;
-    for (const [key,[label,initial,min,max,step]] of Object.entries(fields)) {
-      const row = document.createElement('label'), input = document.createElement('input');
+    for (const [key,[label,initial,min,max,step,options]] of Object.entries(fields)) {
+      const row = document.createElement('label'), input = document.createElement(options ? 'select' : 'input');
       input.dataset.param = key;
       input._initial = initial;
-      if (typeof initial === 'boolean') {
+      if (options) {
+        row.className = 'sf-ev-field';
+        options.forEach((name,i) => {
+          const option = new window.Option(name,String(i));
+          option.disabled = key === 'aiEngine' && schema.aiAvailable?.[i] === false;
+          input.add(option);
+        });
+        row.append(label,input);
+      } else if (typeof initial === 'boolean') {
         row.className = 'sf-ev-check';
         input.type = 'checkbox';
         row.append(input,label);
@@ -324,7 +333,16 @@ function refreshHdr() {
   if (field('independent')) {
     for (const key of ['en','zh','unsung']) field(key).disabled = !field('independent').checked;
     for (const key of ['adapt','percentile']) field(key).disabled = !field('adaptive').checked;
-    inputs.lastElementChild.hidden = !$('sf-ev-k-hdrBurn').checked;
+    const ai = Number(field('aiEngine')?.value || 0);
+    for (const el of inputs.querySelectorAll('[data-param]')) {
+      const key = el.dataset.param;
+      el.closest('label').hidden = key === 'aiDevice' ? ai < 2 :
+        !!ai && !key.startsWith('bili') && !['aiEngine','peak','exposure','independent','colors','zh','en','unsung','outline','glow'].includes(key);
+    }
+    for (const section of inputs.children) {
+      section.hidden = !section.querySelector('label:not([hidden])') ||
+        (!!section.querySelector('[data-param="zh"]') && !$('sf-ev-k-hdrBurn').checked);
+    }
   }
   const codec = $('sf-ev-codec').value === 'av1' ? 'AV1 10bit' : 'HEVC Main10';
   const peak = readHdr().peak;

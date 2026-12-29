@@ -37,8 +37,14 @@ assert.throws(() => hdrPresetLibrary(hdr).save('Safe', values));
 assert.equal(raw, 'broken');
 console.log('HDR presets passed');
 
-const legacy = Object.fromEntries(Object.entries(values).filter(([k]) => !k.startsWith('bili')));
+const legacy = Object.fromEntries(Object.entries(values).filter(([k]) => !k.startsWith('bili') && !k.startsWith('ai')));
 assert.equal(Object.keys(legacy).length, 38);
 assert.deepEqual(validateHdrPreset(hdr,{...file,values:legacy}).values,values);
 assert.throws(() => validateHdrPreset(hdr,{...file,values:{...legacy,biliEnabled:true}}));
 assert.throws(() => validateHdrPreset(hdr,{...file,values:{...legacy,extra:1}}));
+
+const previous = {...values};
+delete previous.aiEngine;
+delete previous.aiDevice;
+assert.deepEqual(validateHdrPreset(hdr,{...file,values:previous}).values,values);
+assert.throws(() => validateHdrPreset(hdr,{...file,values:{...values,aiEngine:1.5}}));
