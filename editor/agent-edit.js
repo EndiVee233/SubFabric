@@ -603,8 +603,15 @@ function applyEdits(text, format, ops, opts = {}) {
             needRefresh = true;
           }
         }
-        if (timeChanged && op.zh == null && op.en == null) {
-          retimeRowSafe(model, row, s, e);
+        if (timeChanged) {
+          if (op.zh == null && row.zh) {
+            row.zh.start = s; row.zh.end = e;
+            model.doc.setEventTime(row.zh.events[0], s, e);
+          }
+          if (op.en == null && row.en) {
+            editEnSentenceSafe(model, row.en, s, e, row.en.text);
+          }
+          row.start = s; row.end = e;
         }
         if (needRefresh) refresh();
         if (op.role !== undefined && model.rows[idx]) {
