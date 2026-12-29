@@ -976,10 +976,22 @@ export function initProjects(ctx) {
       const name = (m.subtitle && (m.subtitle.name || m.subtitle.file)) || 'subtitle.ass';
       openCardLabel(name);
       const text = await rSub.text();
-      // 读取与转场并行。把同步解析、列表和时间轴重建留到最后一帧之后。
+      if (gen !== _openGen) return;
+      const prepared = opening && /\.(ass|ssa)$/i.test(name) && location.hash === '#/project/' + pid
+        ? await ctx.prepareProjectAss?.(text) : null;
+      // 后台解析与转场并行。列表和时间轴在转场结束后再一次性提交。
       // 必须在换项目身份之前等待，并防止快速返回时旧请求抢先提交。
       if (opening && gen === _openGen) {
         await opening.finished.catch(() => {});
+        // 反序列化长稿件后让浏览器先处理已排队的返回点击。
+        if (prepared) {
+          // 鼠标按下和松开是两个任务。按住返回键期间不启动同步建表，松开移出也不会误触返回。
+          const home = $('#btn-home');
+          do {
+            await new Promise(resolve => setTimeout(resolve, 16));
+          } while (gen === _openGen && location.hash === '#/project/' + pid &&
+            !document.hidden && home?.matches(':active'));
+        }
         if (location.hash !== '#/project/' + pid) return;
       }
       if (gen !== _openGen) return;
@@ -1018,7 +1030,8 @@ export function initProjects(ctx) {
       const noAudio = /没有音轨/.test(String((m.prepare && m.prepare.error) || ''));
       timeline.setBlockEntranceWaveExpected?.(!noAudio && (!!m.hasPeaks || !!m.videoExists));
       // 4) 同步解析 + 首次构建（只此一次）
-      routeSub(text, name);
+      if (prepared) routeSub(text, name, prepared);
+      else routeSub(text, name);
       if (opening) delete $('#app').dataset.flightLoading;
       setSaveState('', '自动保存已开启');
     } catch (e) {

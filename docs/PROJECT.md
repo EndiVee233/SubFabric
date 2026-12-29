@@ -87,6 +87,7 @@
 | `editor/server.js` | 后端全部逻辑的单一文件：安全守卫、薄分发器 + 9 段路由（含 Agent 模式快捷接口）、项目系统、下载/prepare/ASR/翻译流水线、识别并发队列、退出；浏览器入口保留旧托盘，Electron 模式通过 IPC 报告就绪、转接 Windows 更新状态与指令 |
 | `editor/agent-cli.js` | 零依赖 Agent 模式 CLI：自动发现数据目录 `.agent-session.json`，支持暂停运行中任务、批量导出与校验回填分句/翻译及分句收尾（未启动服务时支持离线分句读写） |
 | `editor/net-proxy.js` | 零依赖本机代理探测（配置/环境变量/Windows 系统代理）、HTTP/HTTPS/SOCKS5 流式请求与 HuggingFace 测速切国内镜像站模块，供 `server.js` 与 `ffmpeg-tool.js` 共用 |
+| `editor/js/ass-work.js` | 长稿件的 ASS 解析与预览排版，使用可取消的同源模块 Worker |
 | `editor/js/subtitle-position.js` | 单句 ASS 坐标、双语联动、位置预览与应用 |
 | `editor/preview.html`、`editor/js/display-layout.js` | 桌面只读预览页、单屏纵向布局和双屏画面同步，显示器、编辑屏工作区和全屏恢复由 `desktop/main.cjs` 管理 |
 | `editor/studio.html` | 主编辑器入口，由 `tools/templates/studio.html` 经 `node tools/generate-studio.mjs` 逐字节生成 |
@@ -613,10 +614,12 @@
   与 Noto 字体增加 fastly/gcore jsDelivr 及 GitHub raw 代理。镜像只做透明前缀，不改变文件内容校验。
   `tests/download-mirrors-test.mjs` 覆盖候选源生成与各入口接线；真实弱网/被重置环境未复现验收。
 - **打开稿件的加载路径（2026-10-26 优化）**：`openProject` 先 `flushSave()`，再**并行**取
-  项目元信息与 `subtitle`。稿件库展开时并行读取字幕文本，等该次转场结束并复核路由与代次后，
-  再同步解析和重建时间轴，等待期间隐藏上一稿的列表与轨道。ASS 只做轻量的 `Dialogue:` 行校验（旧实现 `new AssDoc(text).events`
+  项目元信息与 `subtitle`。稿件库展开时并行读取字幕，超过或等于 524288 个 UTF-16 码元的 ASS/SSA
+  在 Worker 中清理、解析、修复并分析逐词事件。整批传回后恢复 AssDoc 原型，保留事件与句子的共享引用。
+  等转场结束并复核路由与代次后，
+  再同步装入文档和重建时间轴，等待期间隐藏上一稿的列表与轨道。ASS 只做轻量的 `Dialogue:` 行校验（旧实现 `new AssDoc(text).events`
   把 3~4MB 稿件完整解析两遍）。随后**先装项目身份/保存基线**，同步启动视频、peaks、音频源，
-  最后才 `routeSub()` 做唯一一次解析与 `rebuildItemsAndLanes` —— 旧实现先建一次列表、
+  最后才 `routeSub()` 复用后台结果或就地解析，并执行 `rebuildItemsAndLanes` —— 旧实现先建一次列表、
   `__realignRefresh()` 又整份重建一次；现在 `realignSkip` 在第一次构建时已可读。
   `loadPeaks()` 合并并发请求（video 与 prepare 两条路径同时要 peaks 时只下 1 次）。
   `setAss()` 末尾不再同步 `assPlayer.load(serialize())`，改由 `scheduleAssRender()` 在
@@ -1539,8 +1542,9 @@
   `applyTlHeight()`。刷新或退出编辑器再打开，左右比例与时间轴高度都保持上次拖动结果。
 - **稿件库与编辑器双向转场**：单屏 Studio 从稿件库打开可编辑稿件及原路返回时，
   `project.js` 的 `transitionProject` 用 View Transition 配对稿件卡与舞台、封面与视频区。
-  返回稿件库时在路由截图前取消字幕列表补测和待启动的 ASS 预览，暂停隐藏编辑器逐帧绘制；
-  已完成的行高缓存保留，每批最多补测 24 张。保存仍走原流程，列表刷新等收起完成再执行，避免替换目标封面。
+  长 ASS 预览使用独立 Worker，按原文、特效、样式和语言顺序复用最近一次排版；导出仍同步处理。
+  返回稿件库时在路由截图前取消后台解析、排版、字幕列表补测和待启动的 ASS 预览，暂停隐藏编辑器逐帧绘制；
+  已完成的行高缓存保留，超过千行时按首屏高度限制同步测量，后续每批最多补测 24 张。保存仍走原流程，列表刷新等收起完成再执行，避免替换目标封面。
   路由同步提交，媒体独立加载，展开时将已解码缩略图一次绘入静态画布（长边最多 1920px），
   原卡片快照保持在上层，落位后由静帧接续，待新视频可显示且定位完成后用 180ms 淡出。工具栏、字幕栏、时间轴错峰进出，
   `studio.js` 跳过重复入场。双屏、减少动效、无对应卡片或缺少 API 时沿用普通切页。

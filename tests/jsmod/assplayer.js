@@ -40,6 +40,7 @@ export class AssPlayer {
     this._pendingText = null;
     this._debounceTimer = null;
     this._generation = 0;
+    this._trackRevision = 0;
     this._workerReadyHandler = null;
     this._memoryFonts = new Map();
     this._fontObjectUrls = new Map();
@@ -136,9 +137,9 @@ export class AssPlayer {
           this._doUpdate();          // 推送轨道并立刻渲染当前帧(暂停时也能看到)
           this.onStatus('ASS 渲染就绪');
         };
-        const textToRender = (typeof this.postProcessor === 'function')
-          ? this.postProcessor(assText)
-          : assText;
+        const prepared = this.postProcessor ? this.postProcessor(assText) : assText;
+        const textToRender = prepared?.then ? await prepared : prepared;
+        if (generation !== this._generation || textToRender == null) return;
         this.instance = new SubtitlesOctopus({
           video: this.video,
           subContent: textToRender,
@@ -261,14 +262,17 @@ export class AssPlayer {
     this.updateNow(this._pendingText);
   }
 
-  _doUpdate() {
+  async _doUpdate() {
     // worker-init 是异步的；尚未 onReady 时发 setTrack 会与 libass 初始化竞争。
     // 保留最新文本，由 onReady 再发，避免“稿件已改、视频仍停留在旧轨”。
     if (!this.instance || !this.ready || this._pendingText == null) return;
     try {
-      const textToRender = (typeof this.postProcessor === 'function')
-        ? this.postProcessor(this._pendingText)
-        : this._pendingText;
+      const generation = this._generation;
+      const revision = ++this._trackRevision;
+      const text = this._pendingText;
+      const prepared = this.postProcessor ? this.postProcessor(text) : text;
+      const textToRender = prepared?.then ? await prepared : prepared;
+      if (textToRender == null || generation !== this._generation || revision !== this._trackRevision || text !== this._pendingText) return;
       this.instance.setTrack(textToRender);
       // setTrack 会重建 libass track。显式同步当前播放时刻，确保暂停画面也立即重绘。
       if (typeof this.instance.setCurrentTime === 'function') {
@@ -279,6 +283,7 @@ export class AssPlayer {
   }
 
   dispose() {
+    this.cancelPreparation?.();
     this._generation++;
     this.ready = false;
     this.error = null;

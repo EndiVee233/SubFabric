@@ -20,7 +20,7 @@ import { parseChangeLog, changedCues, modificationWindow, localProtection, planL
 import { parseRegionTime } from '../region.js';
 // 逐词字幕修复：把"被清空/错位"的逐词文本搬回来（有 tests/repair-words-test.mjs）。
 // 用户实测过这种损坏：逐词行变空、文本连高亮标签一起跑到了同时间戳的另一行上。
-import { analyzeDamage, planRepair as planWordRepair, repairSummary } from '../repair-words.js';
+import { prepareProjectAss, cancelProjectParse, preparePreview, cancelPreview, repairWordRows, normalizeAssColorTags } from './ass-work.js';
 // 分段导入的 ASS 解析：**必须把逐词行按"句"聚合**。
 // 逐词 ASS 里一句英文是"每词一条 Dialogue"，一条当一行会把它拆成上千行
 // （用户实测：226 句的稿件被读成「区间内 43 行」、逐词高亮全丢）。
@@ -181,7 +181,9 @@ function presentAss(text) {
    * 没选过才让 overlap 重排从稿件现有双语对反推。 */
   return prepareAssPresentation(text, state.postProcessConfig, state.assStyleTargets, state.zhEnOrder);
 }
-assPlayer.postProcessor = presentAss;
+assPlayer.postProcessor = text => location.hash === '#/home' ? null
+  : preparePreview(text, state.postProcessConfig, state.assStyleTargets, state.zhEnOrder);
+assPlayer.cancelPreparation = cancelPreview;
 const timeline = new Timeline(document.getElementById('timeline'), video);
 const panel = new EditorPanel();
 bindModalDrags();
@@ -2135,16 +2137,16 @@ async function openSubFile(file) {
   routeSub(text, file.name);
 }
 
-function routeSub(text, name) {
+function routeSub(text, name, prepared = null) {
   let note = '';
   if (isAssSubtitle(text, name)) {
     // 带特效的导出文件（微光/生长/淡入）直接进来会"字幕块破碎"：逐词 span 被特效标签污染,
     // 切片识别失败, 一句话的每个词都变成独立的块。先转成普通字幕再加载;
     // 转换异常/结果可疑 → stripEffectTagsSafe 会原样返回（硬塞, 宁可回到旧行为也不丢内容）。
-    const { text: t, cleaned } = stripEffectTagsSafe(text);
+    const { text: t, cleaned } = prepared || stripEffectTagsSafe(text);
     // 剥离提示并入打开卡片的结束文案（同一件事只在卡片里说一次，不再另弹 toast）
     if (cleaned) note = '已把带特效的字幕转成普通字幕（微光/生长/淡入标签已剥离）';
-    setAss(t, name);
+    setAss(t, name, { prepared });
   }
   else setSrt(text, name);
   // 打开走完（解析 + 首次构建都在上面同步做完）→ 卡片收尾
@@ -2230,45 +2232,6 @@ function updateWordConvertStyles() {
     ? `已检测到逐词颜色标签，英文样式为「${wordConvertStyle.value}」。仅转换尚未逐词化的英文句。`
     : '无法可靠判定英文样式：请先在上方明确选择，未选择时一律跳过，绝不猜测转换；中文和已转换行不改动。';
 }
-/** 规整 ASS 颜色标签, 加载时统一为**大写**十六进制。
- *
- *  为什么要大写: 上游工具(Subforges)解析 ASS 颜色标签时只认大写十六进制,
- *  小写(&H00ff00&)会被判为不认得 → 逐词高亮在那边整体失效, 工作流无法继承。
- *  libass 本身大小写通吃, 所以这纯粹是对上游的兼容, 不影响本工具的渲染。
- *
- *  处理两类历史问题:
- *  ① 旧版服务端写出过 {\c&H&bbggrr&&}(多一层 &H/&) —— libass 解析成黑/默认色, 且
- *     颜色解析/全局换色全都匹配不上, 规整为标准的 {\c&Hbbggrr&};
- *  ② 值里含小写十六进制 —— 一律转大写。
- *
- *  覆盖 \1c(PrimaryColour) / \2c / \3c(Outline) / \4c(Shadow) 与 \c, 逐词高亮
- *  {\c&H00ff00&}词{\c} 和行首角色色 {\c&H0b0be5&} 都会被规整。
- *
- *  @returns 改动的事件数 */
-function normalizeAssColorTags() {
-  if (!state.assDoc) return 0;
-  // ① 先修结构错误(多一层 &H/&), ② 再把所有颜色值转大写。
-  // 用同一遍扫描完成: 每次替换都重新构造标签, 避免连续 replace 的匹配漂移。
-  const bad = /\{\\(?:[1-4])?c&H&H?([0-9A-Fa-f]{6})&&\}/g;
-  // 尾部 & 可选: 缺尾& 的 {\c&H00ff00} 同样要接上 —— karaoke.js 的 HL_RE 要求尾&,
-  // 缺了就不被识别为逐词高亮。整段重建(而非局部 replace), 避免吃掉原有的尾&。
-  const anyColor = /\{\\(?:[1-4])?c&H([0-9A-Fa-f]{6})&?\}/g;
-  let n = 0;
-  for (const ev of state.assDoc.events) {
-    const t = ev.text || '';
-    if (!/\{\\[1-4]?c&H/.test(t)) continue;
-    bad.lastIndex = 0; anyColor.lastIndex = 0;
-    if (!bad.test(t) && !anyColor.test(t)) continue;
-    let next = t.replace(bad, (all, hex) => `{\\c&H${hex.toUpperCase()}&}`);
-    next = next.replace(anyColor, (all, hex) => {
-      const head = all.slice(0, all.indexOf('&H') + 2);   // 保留 {\c / {\1c 前缀
-      return `${head}${hex.toUpperCase()}&}`;              // 统一补尾&
-    });
-    if (next !== t) { state.assDoc.setEventText(ev, next); n++; }
-  }
-  return n;
-}
-
 let assRenderTimer = 0, assRenderGen = 0;
 /** 首屏后再把整份 ASS 交给 libass（见 setAss 末尾的调用说明）。
  *  doc/fonts 在调用时捕获，代次/文档不符就作废。 */
@@ -2302,22 +2265,23 @@ function setAss(text, name, options = {}) {
   state.zhEnOrder = null;
   state.srtCues = [];
   state.extraRoles = [];
-  state.assDoc = new AssDoc(text);
+  const prepared = options.prepared;
+  state.assDoc = prepared?.doc ?? new AssDoc(text);
   effectSchemes?.loadSelection(state.assDoc);
   /* ★ 载入即自愈：先修"逐词行被清空/文本错位"再往下分析。
    *   必须在下面 normalizeAssColorTags / analyzeKaraoke **之前** ——
    *   修好之后再分析，配对看到的才是干净数据；
    *   放在后面的话，行已经按坏数据配好对了，修了也白修。 */
-  healWordRows('载入字幕');
+  healWordRows('载入字幕', prepared?.repair);
   const savedWordColor = state.assDoc.getScriptInfoComment(ASS_WORD_COLOR_META);
   // 载入即确定本稿件的逐词高亮色(无元数据 → 回到默认绿, 不能沿用上一个文件的颜色)。
   // 注：这里不"从 span 反推"——`setAssStyleControls()` 随后会把颜色解析一遍
   // （元数据 → 稿件里第一条逐词 span → 默认，见 resolveWordHighlightColor），
   // 并把结果同步给 karaoke 与控件；在这里再推一次是重复代码。
   setWordHighlightColor(/^#[0-9a-f]{6}$/i.test(savedWordColor) ? savedWordColor : '#00ff00');
-  const fixedColors = normalizeAssColorTags();   // 必须在分析/渲染之前
-  // 双轨分析: 干净整句(编辑/列表/时间轴) + 词级映射; 原始逐词文档保留给视频渲染
-  state.kar = analyzeKaraoke(state.assDoc);
+  const fixedColors = prepared?.fixedColors ?? normalizeAssColorTags(state.assDoc);   // 必须在分析/渲染之前
+  // 同一批返回的句子直接引用当前文档事件。
+  state.kar = prepared?.kar ?? analyzeKaraoke(state.assDoc);
   // 旧版曾把角色色写进英文 \2c；有未唱色元数据时，载入即统一回真正未唱色。
   let savedKBase = state.assDoc.getScriptInfoComment(ASS_K_BASE_META);
   // 已经切换过方案的稿件可能把同色写入元数据和每句 \2c。只修带方案的逐词稿。
@@ -3370,24 +3334,9 @@ function rimRenderList(plan) {
  *
  *  @returns {number} 实际修复的行数
  */
-function healWordRows(where) {
+function healWordRows(where, prepared) {
   if (state.format !== 'ass' || !state.assDoc) return 0;
-  const evs = state.assDoc.events;
-  if (!evs || !evs.length) return 0;
-  const rows = evs.map(ev => ({ ev, start: ev.start, end: ev.end, text: ev.text || '' }));
-  const analysis = analyzeDamage(rows);
-  if (!analysis.damaged) return 0;
-  const plan = planWordRepair(analysis);
-  let n = 0;
-  for (const e of plan.edits) {
-    try { state.assDoc.setEventText(e.row.ev, e.text); n++; }
-    catch (err) { console.warn('[heal] 写入失败', err); }
-  }
-  if (plan.deletes.length) {
-    try { state.assDoc.deleteEvents(plan.deletes.map(d => d.row.ev)); }
-    catch (err) { console.warn('[heal] 删除副本失败', err); }
-  }
-  const msg = repairSummary(analysis, plan);
+  const { count: n, msg } = prepared ?? repairWordRows(state.assDoc);
   if (msg) {
     console.warn(`[heal] ${where || ''} ${msg}`);
     toast(`⚠ 检测到逐词字幕错位，已自动修好：${msg}`, 9000);
@@ -9767,6 +9716,8 @@ window.__dbg = { state, assPlayer, overlay, timeline, panel, video, selectItem, 
 // 已显示的字幕保留至截图，保存仍由项目路由负责。
 window.addEventListener('hashchange', () => {
   if (location.hash !== '#/home') return;
+  cancelProjectParse();
+  cancelPreview();
   panel.cancelPendingMeasurements();
   ++assRenderGen;
   clearTimeout(assRenderTimer);
@@ -9774,6 +9725,7 @@ window.addEventListener('hashchange', () => {
 });
 
 const Projects = initProjects({
+  prepareProjectAss,
   state, video, timeline, panel, toast, routeSub, loadVideoUrl, setPlaybackAudioMode, resumeRerecog,
   jobCardShow, jobCardDone,
   readWorkloadItems,

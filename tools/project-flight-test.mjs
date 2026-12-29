@@ -48,6 +48,17 @@ async function run() {
     window.EventSource = undefined;
     localStorage.setItem('subfabric-playback-v1:p-flight','1.25');
     window.events = [];
+    window.assJobs = [];
+    window.Worker = class extends Worker {
+      constructor(url, options) {
+        super(url, options);
+        if (options?.name === 'sf-ass-work') {
+          const job = { stopped: false };
+          assJobs.push(job);
+          this.terminate = () => { job.stopped = true; super.terminate(); };
+        }
+      }
+    };
     const start = document.startViewTransition.bind(document);
     document.startViewTransition = cb => {
       const vt = start(cb);
@@ -95,17 +106,29 @@ async function run() {
     for (const name of ['sf-card', 'sf-preview']) assert.ok(delays.has('::view-transition-group(' + name + ')'));
     return delays;
   };
+  if (stress) await b.eval(`{
+    const panel = window.__dbg.panel;
+    const measure = panel._queueMeasure;
+    panel._queueMeasure = function (...args) {
+      measure.apply(this, args);
+      window.hadPending = !!this._measureQueue;
+    };
+  }`);
   await click();
   const enter = await animations(0);
   assert.deepEqual(['tools', 'list', 'track'].map(n => enter.get('::view-transition-new(sf-' + n + ')')), [100,180,260]);
   if (stress) {
     await b.waitFor('window.stats && window.__dbg.state.project', { interval: 15 });
-    await b.eval(`{
-      window.returnRequested = true;
-      const panel = window.__dbg.panel;
-      window.hadPending = !!panel._measureQueue;
-      document.querySelector('#btn-home').click();
-    }`);
+    await b.waitFor('assJobs.length >= 2', { interval: 15 });
+    const { x, y } = await b.eval(`(() => {
+      const r = document.querySelector('#btn-home').getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    await b.eval('window.returnRequested = true');
+    const pressed = Date.now();
+    await b.click(x, y);
+    await b.waitFor('events.length > 1', { interval: 10 });
+    console.log('mouse press to reverse ready (ms)', Date.now() - pressed);
     await b.waitFor('window.returnStats && window.refreshedAfterReturn !== undefined');
     const result = await b.eval(`({
       ...returnStats, hadPending, refreshedAfterReturn,
@@ -114,10 +137,20 @@ async function run() {
     console.log('quick return', result);
     assert.ok(result.hadPending && !result.pending);
     assert.ok(result.refreshedAfterReturn);
+    assert.ok(await b.eval('assJobs.every(job => job.stopped)'), 'outgoing workers terminated');
     assert.ok(result.frames > 2, 'reverse animation was not skipped');
     const stats = await b.eval('window.stats');
     console.log('16,800 ASS events', stats);
     assert.equal(stats.loadedDuringMotion, false);
+    await click();
+    await b.waitFor('window.__dbg.assPlayer.ready && window.__dbg.state.project && !document.querySelector(".sf-preview-poster")',
+      { timeout: 30000 });
+    assert.ok(await b.eval(`(() => {
+      const { assDoc, kar } = window.__dbg.state;
+      const events = new Set(assDoc.events);
+      return events.size === 16800 && assDoc.serialize().includes('Dialogue:') &&
+        kar.sentences.every(sentence => sentence.events.every(event => events.has(event)));
+    })()`), 'reopened document keeps event identities');
     return;
   }
   // 直接采样合成后的屏幕，防止只有占位节点、实际画面却已消失。

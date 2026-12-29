@@ -1401,7 +1401,10 @@ export class EditorPanel {
       /* 大稿件首屏要量几千张唯一卡片。一次 innerHTML + 强制布局实测 2.2s 主线程卡死
        * （4,755 行项目打开时整个界面冻住），所以先同步量够首屏的一小批，其余分帧补测：
        * 补测期间用 EST_H 估值撑高度，量完再重建位置表并把滚动锚回同一条目。 */
-      const syncCount = Math.min(missItems.length, MEASURE_SYNC_MAX);
+      // 首次展开长稿件仅同步量一屏及少量缓冲，剩余卡片沿用可取消的补测队列。
+      const firstScreen = Math.ceil(listEl.clientHeight / EST_H) + 6;
+      const limit = n > 1000 ? Math.min(MEASURE_SYNC_MAX, Math.max(16, firstScreen)) : MEASURE_SYNC_MAX;
+      const syncCount = Math.min(missItems.length, limit);
       this._measure(missItems.slice(0, syncCount), missKeys.slice(0, syncCount));
       if (missItems.length > syncCount) {
         this._queueMeasure(missItems.slice(syncCount), missKeys.slice(syncCount));
