@@ -1,6 +1,6 @@
 受 [Subforges](https://www.subforges.com/) 启发制作的本地动态字幕编辑器 
 
-# 实机展示
+## 实机展示
 主页：
 <img width="1919" height="1037" alt="image" src="https://github.com/user-attachments/assets/cc506695-b597-4202-a89a-ac1e4e47d494" />
 稿件库：
@@ -10,10 +10,7 @@
 
 还有更多...
 
-# 帮助文档
-撰写中 在正式版发布后开放
-
-# 受支持的模型
+## 受支持的模型
 | 模型 | 硬件要求 |
 | --- | --- |
 | Parakeet TDT 0.6B v2（Vulkan） | 支持Vulkan加速的硬件 |
@@ -27,6 +24,9 @@
 | 必剪 ASR | - |
 | 剪映 ASR | - |
 
+## 帮助文档
+撰写中 在正式版发布后开放
+
 ## 开发与文档
 
 开始任务或恢复上下文时 先看 **[docs/PROJECT.md](docs/PROJECT.md)**（唯一技术文档：目录地图 后端/前端结构）
@@ -34,7 +34,7 @@
 
 代码结构发生变化时 **请同步更新 docs/PROJECT.md**
 
-# SubFabric开发过程中使用过的模型
+## SubFabric开发过程中使用过的模型
 - Claude Opus 5.5
 - Claude Sonnet 5.5
 - DeepSeek v4.1 Flash 1017
