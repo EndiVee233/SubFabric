@@ -2317,6 +2317,7 @@ function uwpOrderByGeometry(items) {
   ).map(({ el }) => el);
 }
 function animateUwpPage(root, itemsOnly = false) {
+  if (document.documentElement?.dataset?.projectFlight) return;
   if (document.body.dataset.design !== 'uwp' || !root || root.hidden || uwpMotionOff()) return;
   let items = uwpEnterCandidates(root).filter(hasBox);
   /* 页面刚显示时卡片可能还没渲染完；不要先占用节流时间片，否则后面补渲染不会动。 */
@@ -2362,6 +2363,7 @@ const MY_ENTER_ITEMS = {
   'sf-folders': '.sf-folder'
 };
 function animateMaterialPage(root, selector = '', force = false) {
+  if (document.documentElement?.dataset?.projectFlight) return;
   if (document.body.dataset.design !== 'material' || !root || root.hidden || uwpMotionOff()) return;
   const sel = selector || (root.classList?.contains('st-panel') ? MY_SETTINGS_ITEMS : MY_ENTER_ITEMS[root.id]);
   if (!sel) return;
@@ -2392,6 +2394,7 @@ let materialEditorPending = false;
 let materialEditorTimer = 0;
 let materialCueTimer = 0;
 function animateMaterialEditorShell() {
+  if (document.documentElement?.dataset?.projectFlight) return;
   if (document.body.dataset.design !== 'material' || uwpMotionOff()) return;
   const app = $('app');
   if (!app) return;
@@ -2455,6 +2458,7 @@ function animateMaterialCueList(added = null, retry = true) {
 }
 
 function animateUwpEditorShell() {
+  if (document.documentElement?.dataset?.projectFlight) return;
   if (document.body.dataset.design !== 'uwp' || uwpMotionOff()) return;
   const app = $('app');
   if (!app) return;
@@ -2470,6 +2474,7 @@ function animateUwpEditorShell() {
  * 只在**进入编辑器或切换稿件**时播一次；同一路由的重复 applyHash、项目数据刷新不重播。 */
 let editorPanelsTimer = 0;
 function animateEditorPanels() {
+  if (document.documentElement?.dataset?.projectFlight) return;
   const app = $('app');
   if (!app || uwpMotionOff()) return;
   app.classList.remove('is-editor-panels-entering');
@@ -2551,6 +2556,7 @@ function animateDashboardCards() {
   dashboardEnterTimer = setTimeout(() => view.classList.remove('is-entering'), 1500);
 }
 function animateLibraryCards() {
+  if (document.documentElement?.dataset?.projectFlight) return;
   const view = $('home-view');
   if (!view || view.hidden) return;
   if (document.body.dataset.design === 'uwp') {

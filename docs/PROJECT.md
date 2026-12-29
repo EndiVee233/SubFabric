@@ -1536,6 +1536,10 @@
 - **编辑器布局记忆**：竖向分割线 `#vsplit` 松手时把面板宽（`--panel-w`，280~720）写入
   `localStorage['ss-panel-w']`，启动时 `applyPanelWidth()` 恢复；时间轴高度走 `ss-tl-h` +
   `applyTlHeight()`。刷新或退出编辑器再打开，左右比例与时间轴高度都保持上次拖动结果。
+- **稿件库与编辑器双向转场**：单屏 Studio 从稿件库打开可编辑稿件及原路返回时，
+  `project.js` 的 `transitionProject` 用 View Transition 配对稿件卡与舞台、封面与视频区。
+  路由同步提交，媒体独立加载，封面副本等新源可显示且定位完成后淡出。工具栏、字幕栏、时间轴错峰进出，
+  `studio.js` 跳过重复入场。双屏、减少动效、无对应卡片或缺少 API 时沿用普通切页。
 - **编辑器三大板块入场（2026-10-26）**：进入编辑器或切换稿件时，视频区 `#stage-wrap` →
   右侧列表 `#editor-panel` → 时间轴 `#timeline-panel` 按 **0 / 90 / 180ms** 错峰播放
   `sf-editor-panel-in`（`opacity 0→1` + `translate 0 14px→0`），曲线与主页卡片相同

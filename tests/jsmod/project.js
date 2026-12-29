@@ -1019,6 +1019,7 @@ export function initProjects(ctx) {
         detachProject();    // 解析失败：完整清理定时器/音频态，不要留下半状态
         location.hash = '#/home';
       }
+      if (poster?.pid === pid) { clearPoster(); location.hash = '#/home'; }
       openCardFail('项目字幕读取失败：' + e.message);
       return;
     }
@@ -1034,6 +1035,7 @@ export function initProjects(ctx) {
     video.pause();
     setPlaybackAudioMode(null, false);
     const fallback = () => {
+      if (poster?.pid === project.id && !(m.videoExists && m.video?.path)) clearPoster(true);
       if (m.videoExists && m.video?.path) {
         loadVideoUrl('/api/media?path=' + encodeURIComponent(m.video.path), m.video.name);
       } else if (m.hasAudio) {
@@ -1282,7 +1284,7 @@ export function initProjects(ctx) {
       if (gen !== _openGen) return;
       detachProject();
     }
-    listAnim = true;                                // 只在"进入首页"这一帧播放卡片入场动画
+    listAnim = !flight;                                // 只在"进入首页"这一帧播放卡片入场动画
     renderList();
   }
   let listPoll = 0;
@@ -6732,7 +6734,93 @@ async function renderAsrModels(providedStatus = null) {
     const playbackSourceRow = $('#set-playback-source-row');
     if (playbackSourceRow) playbackSourceRow.hidden = !on;
   }
-  function applyHash() {
+  // 只把同步路由提交放进快照回调，网络和解码不阻塞浏览器绘制。
+  let flight = null, poster = null;
+  function clearPoster(fade = false) {
+    if (!poster) return;
+    const { node, abort } = poster;
+    poster = null;
+    abort.abort();
+    if (!fade) return node.remove();
+    node.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 200, fill: 'forwards' })
+      .finished.then(() => node.remove(), () => node.remove());
+  }
+  function holdCover(cover, pid) {
+    const node = cover.cloneNode(true);
+    const img = cover.querySelector('img');
+    if (img && (!img.naturalWidth || !img.getClientRects().length)) {
+      node.querySelector('img').remove();
+      node.classList.remove('has-cover');
+    }
+    node.classList.add('sf-preview-poster');
+    node.setAttribute('aria-hidden', 'true');
+    $('#video-stage').append(node);
+    const abort = new AbortController();
+    const signal = abort.signal;
+    poster = { node, pid, abort };
+    // 上一稿的 video 在 detach 后仍可能有帧，只接受本次换源后的事件。
+    const reveal = () => {
+      if (signal.aborted || video.seeking || video.readyState < 2) return;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (!signal.aborted && !video.seeking && video.readyState >= 2) clearPoster(true);
+      }));
+    };
+    video.addEventListener('loadstart', () => {
+      if (state.project?.id !== pid) return;
+      for (const event of ['loadeddata', 'seeked', 'canplay']) video.addEventListener(event, reveal, { signal });
+      video.addEventListener('error', () => clearPoster(true), { signal });
+    }, { signal });
+  }
+  function transitionProject(h) {
+    if (h !== '#/home' && elHome?.dataset) delete elHome.dataset.flightReturn;
+    if (flight) {
+      flight.skipTransition();
+      flight = null;
+      delete document.documentElement.dataset.projectFlight;
+      elList.querySelector('[data-flight-card]')?.removeAttribute('data-flight-card');
+    }
+    const opening = previousRoute === '#/home' && h.startsWith('#/project/');
+    const closing = h === '#/home' && previousRoute.startsWith('#/project/');
+    if ((!opening && !closing) || !document.startViewTransition ||
+        document.body.dataset.motion === 'off' || matchMedia('(prefers-reduced-motion: reduce)').matches ||
+        $('#app').dataset.layout === 'dual') return false;
+    const pid = (opening ? h : previousRoute).slice(10);
+    const card = [...elList.children].find(el => el.dataset.id === pid && !el.hidden);
+    const cover = card?.querySelector('.sf-cover');
+    if (!cover || (opening && !cover.getClientRects().length)) return false;
+    const root = document.documentElement;
+    root.dataset.projectFlight = opening ? 'open' : 'close';
+    card.dataset.flightCard = '';
+    const cleanup = () => {
+      delete root.dataset.projectFlight;
+      delete card.dataset.flightCard;
+      flight = null;
+    };
+    try {
+      const transition = document.startViewTransition(() => {
+        if (transition !== flight || location.hash !== h) return;
+        clearPoster();
+        if (opening && state.project?.id !== pid) holdCover(cover, pid);
+        if (closing) elHome.dataset.flightReturn = '';
+        applyHash(true);
+        if (closing) {
+          const rect = card.getBoundingClientRect();
+          if (!rect.width) transition.skipTransition();
+          else if (rect.bottom <= 0 || rect.top >= innerHeight)
+            card.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+        }
+      });
+      flight = transition;
+      transition.ready.catch(() => {}); // 快速切页或窗口尺寸变化可取消快照。
+      const finish = () => { if (flight === transition) cleanup(); };
+      transition.finished.then(finish, finish);
+      return true;
+    } catch {
+      cleanup();
+      return false;
+    }
+  }
+  function applyHash(commitFlight = false) {
     /* 首次启动 / 手动重开欢迎界面：不让底下的路由跑起来，也不让 App 可交互。
      * 保存后 hideWelcome() 会把 welcomeBlocking 置回 false 并重新调用 applyHash()。 */
     if (welcomeBlocking) {
@@ -6761,6 +6849,10 @@ async function renderAsrModels(providedStatus = null) {
     if (!location.hash || !['#/dashboard', '#/home', '#/new', '#/batch', '#/settings', '#/collaboration', '#/editor', ...androidPages].includes(h) && !h.startsWith('#/project/') && !detailsMatch) {
       h = '#/dashboard';
       history.replaceState(null, '', h);
+    }
+    if (studioUI && commitFlight !== true && (h !== previousRoute || flight)) {
+      if (transitionProject(h)) return;
+      clearPoster();
     }
     if (h !== previousRoute && (previousRoute === '#/editor' || previousRoute.startsWith('#/project/'))) {
       stopVideoDownloadPolling();

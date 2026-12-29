@@ -5705,6 +5705,41 @@ body[data-theme="light"] :is(#editor-panel #cue-list, .cue-measure) {
 .sf-studio[data-motion=off] #app.is-material-editor-entering,
 .sf-studio[data-motion=off] #cue-list.is-my-cue-entering .cue-card[data-my-cue] { animation:none; }
 
+/* 稿件卡和封面分别配对，编辑器只在可见时命名，避免隐藏的 #app 重名。 */
+:root[data-project-flight] {
+  & [data-flight-card], & [data-workspace=editor] #stage-wrap { view-transition-name: sf-card; }
+  & [data-flight-card] .sf-cover, & [data-workspace=editor] #video-stage { view-transition-name: sf-preview; }
+  & [data-workspace=editor] #toolbar { view-transition-name: sf-tools; }
+  & [data-workspace=editor] #editor-panel { view-transition-name: sf-list; }
+  & [data-workspace=editor] #timeline-panel { view-transition-name: sf-track; }
+  &::view-transition-group(*) { animation-duration:540ms; animation-timing-function:cubic-bezier(.22,.75,.18,1); }
+  &::view-transition-old(root) { animation:sf-flight-in 300ms reverse both; }
+  &::view-transition-new(root) { animation:sf-flight-in 300ms both; clip-path:none; }
+  &::view-transition-old(sf-card), &::view-transition-new(sf-card) { height:100%; width:100%; }
+  &::view-transition-group(sf-card) { z-index:2; }
+  &::view-transition-group(sf-preview) { z-index:3; overflow:clip; }
+  &::view-transition-old(sf-preview), &::view-transition-new(sf-preview) {
+    height:100%; width:100%; object-fit:cover; mix-blend-mode:normal;
+  }
+  &::view-transition-old(sf-preview) { animation:sf-flight-in 100ms 440ms reverse both; }
+  &::view-transition-new(sf-preview) { animation:sf-flight-in 220ms 220ms both; }
+  &::view-transition-new(sf-tools) { animation:sf-flight-in 240ms 100ms both; }
+  &::view-transition-new(sf-list) { animation:sf-flight-in 260ms 180ms both; }
+  &::view-transition-new(sf-track) { animation:sf-flight-in 280ms 260ms both; }
+  &::view-transition-old(sf-track) { animation:sf-flight-in 180ms reverse both; }
+  &::view-transition-old(sf-list) { animation:sf-flight-in 180ms 60ms reverse both; }
+  &::view-transition-old(sf-tools) { animation:sf-flight-in 180ms 120ms reverse both; }
+}
+@keyframes sf-flight-in { from { opacity:0; } to { opacity:1; } }
+.sf-studio #video-stage > .sf-preview-poster {
+  position:absolute; inset:0; width:100%; height:100%; aspect-ratio:auto;
+  border-radius:0; pointer-events:none; z-index:20; background-color:var(--surface);
+}
+
+/* 保留到下一次离开，避免移除转场标记时重新触发原有的错峰入场。 */
+body.sf-studio #home-view[data-flight-return],
+body.sf-studio #home-view[data-flight-return] .home-list > .proj-card { animation:none!important; }
+
 /* 编辑器三大板块入场（2026-10-26）：视频区 → 右侧列表 → 时间轴，逐个淡入并轻微上浮。
    与主页卡片同一条 `cubic-bezier(.2,.8,.2,1)` 曲线；UWP 沿用 180ms 的 `--sf-card-duration`，
    classic/material 为 420ms。只动 opacity/translate，不改布局，所以时间轴 canvas 尺寸不受影响。
