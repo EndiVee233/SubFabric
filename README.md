@@ -41,6 +41,7 @@
 - DeepSeek v4.1 Flash 1214
 - DeepSeek v4 Pro 0813
 - Gemini 3.8 Flash
+- Gemini 4 Carbon
 - Gemini 4 Helium
 - Gemini 4 Hydrogen
 - Gemini 4 Neon
