@@ -52,9 +52,18 @@ async function readReleases(fetcher, signal, current) {
   const releases = [];
   for (let page = 1; page <= 5; page++) {
     const response = await fetcher(RELEASES + '&page=' + page, {
-      signal, redirect: 'error', headers: { Accept: 'application/vnd.github+json' }
+      signal, redirect: 'error', headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'SubFabric-Updater/' + current,
+      }
     });
-    if (!response.ok || !response.body) throw Error('GitHub releases: HTTP ' + response.status);
+    if (!response.ok || !response.body) {
+      const remaining = response.headers?.get?.('x-ratelimit-remaining');
+      if ((response.status === 403 || response.status === 429) && remaining === '0') {
+        throw Error('GitHub API 请求频率受限（HTTP ' + response.status + '）');
+      }
+      throw Error('GitHub releases: HTTP ' + response.status);
+    }
     const chunks = [];
     let size = 0;
     for await (const chunk of response.body) {
@@ -134,9 +143,17 @@ function createUpdater({ profileRoot, cacheRoot, version, beta, publish, install
   const partial = () => safePath(cacheRoot, 'setup.part');
   let enabled = true;
   try { enabled = JSON.parse(fs.readFileSync(prefs(), 'utf8')).enabled !== false; } catch {}
-  let state = { version, enabled, phase: 'idle', available: '', percent: 0, error: '' };
+  let state = { version, enabled, phase: 'idle', available: '', percent: 0, error: '', errorDetail: '' };
   let candidate, operation, automatic, initial, interval, closed = false;
   const update = fields => { state = { ...state, ...fields }; if (!closed) publish(state); };
+  const briefError = err => {
+    const msg = String(err?.message || err || '').replace(/\s+/g, ' ').trim();
+    if (/TimeoutError|timed out|AbortError/i.test(msg)) return '连接超时';
+    if (/ERR_PROXY|PROXY/i.test(msg)) return '代理连接失败';
+    if (/ERR_NAME_NOT_RESOLVED|ENOTFOUND/i.test(msg)) return '无法解析 api.github.com';
+    if (/ERR_CONNECTION|ECONN|UND_ERR_CONNECT/i.test(msg)) return '无法连接 GitHub';
+    return msg.slice(0, 80);
+  };
 
   async function verifyCached(asset, signal) {
     await pipeline(fs.createReadStream(setup()), verifier(asset, () => {}), new Writable({
@@ -168,27 +185,27 @@ function createUpdater({ profileRoot, cacheRoot, version, beta, publish, install
     automatic = isAutomatic;
     let phase = 'check';
     try {
-      update({ phase: 'checking', error: '' });
+      update({ phase: 'checking', error: '', errorDetail: '' });
       const releases = await readReleases(fetcher, AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]), version);
       const next = selectUpdate(releases, version, beta);
       if (!next) {
         await fsp.unlink(setup()).catch(() => {}); // A just-restarted installer may still hold its image open.
         candidate = null;
-        update({ phase: 'current', available: '', percent: 0 });
+        update({ phase: 'current', available: '', percent: 0, errorDetail: '' });
         return;
       }
       phase = 'download';
       candidate = null;
-      update({ phase: 'downloading', available: next.version, percent: 0 });
+      update({ phase: 'downloading', available: next.version, percent: 0, errorDetail: '' });
       await cacheInstaller(next, AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60 * 1000)]));
       controller.signal.throwIfAborted();
       candidate = next;
-      update({ phase: 'ready', percent: 100 });
+      update({ phase: 'ready', percent: 100, errorDetail: '' });
     } catch (error) {
-      if (controller.signal.aborted) update({ phase: 'idle', available: '', percent: 0 });
+      if (controller.signal.aborted) update({ phase: 'idle', available: '', percent: 0, errorDetail: '' });
       else {
         console.warn('[update]', error.message);
-        update({ phase: candidate ? 'ready' : 'error', error: phase });
+        update({ phase: candidate ? 'ready' : 'error', error: phase, errorDetail: briefError(error) });
       }
     } finally {
       operation = null;

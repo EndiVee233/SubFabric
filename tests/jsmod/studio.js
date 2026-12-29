@@ -1194,7 +1194,9 @@ function setupWindowsUpdateSettings() {
       settings: '无法保存自动更新设置。'
     };
     $('st-update-version').textContent = state.version;
-    const message = commandFailed ? t('更新操作失败，请重试。') : errors[error] ? t(errors[error]) : messages[phase] || '';
+    const baseMsg = commandFailed ? t('更新操作失败，请重试。') : errors[error] ? t(errors[error]) : messages[phase] || '';
+    const detail = !commandFailed && error && state.errorDetail ? `（${state.errorDetail}）` : '';
+    const message = baseMsg + detail;
     if (status.textContent !== message) status.textContent = message;
     auto.checked = state.enabled;
     auto.disabled = pending || phase === 'installing';
