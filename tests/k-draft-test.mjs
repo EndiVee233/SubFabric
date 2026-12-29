@@ -25,7 +25,7 @@ assert.equal(draftKaraokeOptions({ karaokeStyle: 'invalid', karaokeBase: 'bad' }
   const a = source.indexOf('      const audioOnly = data.onlineOnly === true;'), b = source.indexOf('      const vpRaw =', a);
   assert.ok(a > 0 && b > a);
   const ctx = { data: { draft: true, onlineOnly: true, fetch: { url: 'https://www.youtube.com/watch?v=fixture' }, ...options },
-    normalizeFetchUrl: x => x, onlinePlaybackSource: x => ({ url: x.url, site: 'youtube', part: 1 }),
+    normalizeFetchUrl: x => x, normalizeIncomingSource: s => s || null, probeProjectSource: async () => {}, onlinePlaybackSource: x => ({ url: x.url, site: 'youtube', part: 1 }),
     fetchSiteOf: () => 'youtube', fetchReady: () => true,
     modelById: () => ({ id: 'fixture', engine: 'test' }), resolveAsrModel: () => ({ id: 'fixture' }), draftAllowedOf: () => true,
     projDir: id => '/isolated/' + id, fs: { mkdirSync() {} }, draftOutputPlan: async () => ({ wordLevel: true, align: false }),

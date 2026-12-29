@@ -16784,13 +16784,16 @@ function handleDesktopOpenExternalRoute(req, res, u) {
   if (u.pathname !== '/api/desktop-open-external' || req.method !== 'POST' || !nativeAuthorized(req) || !process.connected) {
     return sendJson(res, 404, { error: 'not found' });
   }
-  readBody(req, res, 4096, raw => {
+  return readBody(req, res, 4096, (err, raw) => {
+    if (err || !raw) return sendJson(res, 400, { error: 'bad request' });
     let body;
     try { body = JSON.parse(raw.toString('utf8')); } catch { return sendJson(res, 400, { error: 'bad request' }); }
     const url = typeof body?.url === 'string' ? body.url.trim() : '';
     let parsed;
     try { parsed = new URL(url); } catch { return sendJson(res, 400, { error: 'invalid url' }); }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return sendJson(res, 400, { error: 'invalid protocol' });
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+      return sendJson(res, 400, { error: 'invalid url' });
+    }
     process.send({ type: 'subfabric-open-external', url: parsed.toString() }, error => {
       if (!res.destroyed) sendJson(res, error ? 503 : 202, { ok: !error });
     });
