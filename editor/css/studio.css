@@ -7096,10 +7096,14 @@ body.sf-studio #home-view[data-flight-return] .home-list > .proj-card { animatio
 .sf-studio[data-design=uwp] #sf-notice.is-uwp-out { animation:uwp-notice-out .16s ease both!important; }
 .sf-studio[data-design=uwp] #sf-notice { max-width:360px; }
 /* 设置分类选中竖条改成 8px 短线（与主导航一致），不是整块 tab 通高。 */
-.sf-studio[data-design=uwp] #st-view .st-tabs .st-tab.active {
+.sf-studio[data-design=uwp] #st-view .st-tabs .st-tab:is(.active,.sf-current-parent) {
   border-left-color:transparent!important; position:relative;
+  background:var(--surface-2); color:var(--text);
 }
-.sf-studio[data-design=uwp] #st-view .st-tabs .st-tab.active::before {
+.sf-studio[data-design=uwp] #st-view .st-tabs .st-tab:is(.active,.sf-current-parent) .ico {
+  color:var(--accent-text, var(--accent));
+}
+.sf-studio[data-design=uwp] #st-view .st-tabs .st-tab:is(.active,.sf-current-parent)::before {
   content:""; position:absolute; left:0; top:8px; bottom:8px; width:3px;
   background:var(--accent); border-radius:1px;
 }
@@ -9074,7 +9078,32 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
 .sf-studio[data-design=uwp] #st-view .st-tabs { overflow-x:hidden; overflow-y:auto; }
 .sf-studio[data-design=uwp] #st-view .st-tabs .st-tab { border-radius:2px; transform:none; }
 .sf-studio[data-design=uwp] #st-view .st-tabs .st-tab.sf-current-parent {
-  background:var(--surface-2); color:var(--text); box-shadow:inset 3px 0 0 var(--accent);
+  background:var(--surface-2); color:var(--text);
+  border-color:transparent; border-left-color:transparent!important;
+  box-shadow:none;
+}
+.sf-studio[data-design=uwp] #st-view .st-tabs .st-tab.sf-current-parent .ico {
+  color:var(--accent-text, var(--accent));
+}
+.sf-studio[data-design=uwp] #st-view .sf-config-strip .btn[aria-pressed=true] {
+  background:var(--surface-2); color:var(--accent-text, var(--accent));
+  border-color:var(--accent); box-shadow:inset 0 -2px 0 var(--accent);
+}
+.sf-studio[data-design=uwp] #st-view .st-scheme-inline .sf-config-strip {
+  border-bottom:1px solid var(--line); border-radius:0;
+}
+.sf-studio[data-design=uwp] #sf-pref-keylist {
+  margin:10px 0 0; border-top:1px solid var(--line);
+}
+.sf-studio[data-design=uwp] #sf-pref-keylist > div {
+  margin:0; padding:7px 4px; border-bottom:1px solid var(--line); font-size:12px;
+}
+.sf-studio[data-design=uwp] #sf-pref-keylist dt {
+  min-width:140px; font-family:var(--mono); color:var(--accent-text, var(--accent));
+}
+.sf-studio[data-design=uwp] #sf-pref-keylist dd { color:var(--text); }
+.sf-studio[data-design=uwp] .sf-draft-options summary {
+  border-radius:2px; padding-inline:4px;
 }
 .sf-studio[data-design=uwp] :is(
   #st-view .sf-config-tools #sf-config-search,
