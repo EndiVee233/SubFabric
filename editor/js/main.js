@@ -7323,7 +7323,7 @@ function initDesktopActions() {
   advanced.querySelector('.set-group-title').textContent = t('校对与处理');
   advanced.querySelector('.set-group-note').textContent = t('点击 ▾ 选择区域或筛选条件。单句修复和重新翻译可在字幕上右键操作。');
   const grid = advanced.querySelector('.editor-advanced-actions-grid');
-  grid.innerHTML = '';
+  grid.querySelectorAll('.sf-action-heading').forEach(n => n.remove());
   for (const [heading, ids] of [
     ['时间与分句', ['btn-realign-full','btn-reseg-llm','btn-word-continuity','btn-refresh-subs']],
     ['内容与角色', ['btn-glossary-review','btn-diarize','btn-reflect','btn-region-import']],
@@ -7338,10 +7338,13 @@ function initDesktopActions() {
       grid.append(button.closest('.sf-scope-action') || button);
     }
   }
+  // 保留 #ass-fx-group / #ass-style-group / #sf-preset-group 在管理方案与原有显隐状态中，
+  // 避免 initDesktopActions 把 #ass-fx-group 从「管理方案 → 特效参数」里抽走。
   const picker = byId('sf-effect-picker');
+  const kStyleBtn = byId('btn-k-style');
   const style = byId('ass-style-group');
-  style.before(picker);
-  style.before(byId('btn-k-style'));
+  if (style && picker) style.before(picker);
+  if (style && kStyleBtn) style.before(kStyleBtn);
   const timelineGroup = byId('sf-editor-timeline');
   const roleGroup = byId('sf-editor-roles');
   const follow = byId('sf-pref-follow');
@@ -7391,7 +7394,7 @@ function initDesktopActions() {
   // 复用日志页签同款 .log-subtabs 分段条，将编辑器「设置」分为均衡的三段：
   // 外观与特效 / 校对与处理 / 工作区与媒体（既不堆在一页里，也不拆成空荡荡的独立顶栏 Tab）
   const SET_PANES = [
-    ['look', '外观与特效', [picker, byId('btn-k-style'), style, byId('ass-fx-group'), byId('sf-preset-group')]],
+    ['look', '外观与特效', [picker, kStyleBtn, style, byId('sf-preset-group')]],
     ['proc', '校对与处理', [advanced, byId('word-convert-group'), roleGroup]],
     ['ws', '工作区与媒体', [timelineGroup, mediaGroup]],
   ];

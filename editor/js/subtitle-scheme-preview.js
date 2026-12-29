@@ -81,9 +81,118 @@ export function initSubtitleSchemePreview({ ensureFont, enhanceFontInput, rememb
   const wordRole = el('st-subtitle-word-role'), compactOverlap = el('st-subtitle-compact-overlap');
   const video = el('st-subtitle-video'), status = el('st-subtitle-preview-status');
   const play = el('st-subtitle-play');
+  const projectSel = el('st-subtitle-preview-project');
+  const seekBar = el('st-subtitle-seek'), curTimeEl = el('st-subtitle-cur'), durTimeEl = el('st-subtitle-dur');
   const sample = video.closest('.sf-subtitle-sample');
+  video.muted = true;
   let shouldPlay = false;
   let missingFonts = [];
+  let projectsCache = [];
+  let selectedProject = null; // { id, name, videoPath, rawSub, targets }
+  let seeking = false;
+  const fmtTime = sec => {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    const p = v => String(v).padStart(2, '0');
+    return h ? `${h}:${p(m)}:${p(r)}` : `${p(m)}:${p(r)}`;
+  };
+  const syncSeekBar = () => {
+    if (!seekBar || seeking) return;
+    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    seekBar.max = String(dur || 100);
+    seekBar.value = String(dur ? Math.min(cur, dur) : 0);
+    if (curTimeEl) curTimeEl.textContent = fmtTime(cur);
+    if (durTimeEl) durTimeEl.textContent = fmtTime(dur);
+  };
+  async function loadProjectOptions() {
+    if (!projectSel) return;
+    try {
+      const r = await fetch('/api/projects', { cache: 'no-store' });
+      if (!r.ok) return;
+      const d = await r.json().catch(() => ({}));
+      const list = Array.isArray(d.projects) ? d.projects : (Array.isArray(d) ? d : []);
+      projectsCache = list.filter(p => p && p.id && p.videoExists && p.format === 'ass');
+      const prev = selectedProject?.id || '';
+      projectSel.innerHTML = '';
+      const defOpt = document.createElement('option');
+      defOpt.value = '';
+      defOpt.textContent = t('内置示例视频');
+      projectSel.append(defOpt);
+      for (const p of projectsCache) {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = p.name || p.id;
+        projectSel.append(opt);
+      }
+      projectSel.value = projectsCache.some(p => p.id === prev) ? prev : '';
+    } catch {}
+  }
+  function detectTargets(doc) {
+    const names = Array.isArray(doc.styleNames) ? doc.styleNames.map(s => String(s || '')) : [];
+    const pick = (re, fb) => names.find(n => re.test(n)) || fb;
+    return {
+      zh: pick(/chinese|zh|cn|中文|中字|default/i, names[0] || TARGETS.zh),
+      en: pick(/english|en|英文|英字|word/i, names[1] || names[0] || TARGETS.en),
+    };
+  }
+  async function selectProject(pid) {
+    if (!pid) {
+      selectedProject = null;
+      video.pause();
+      shouldPlay = false;
+      video.src = MEDIA_URL;
+      fontKey = '';
+      queue();
+      return;
+    }
+    const metaRes = await fetch(`/api/projects/${encodeURIComponent(pid)}`, { cache: 'no-store' }).catch(() => null);
+    const subRes = await fetch(`/api/projects/${encodeURIComponent(pid)}/subtitle`, { cache: 'no-store' }).catch(() => null);
+    if (!metaRes?.ok || !subRes?.ok) {
+      toast(t('读取预览稿件失败'));
+      return;
+    }
+    const metaData = await metaRes.json().catch(() => ({}));
+    const meta = metaData.project || metaData;
+    const rawSub = await subRes.text();
+    const videoPath = meta?.video?.path;
+    if (!videoPath || !rawSub) {
+      toast(t('该稿件缺少视频或字幕文件'));
+      return;
+    }
+    const doc = new AssDoc(rawSub);
+    selectedProject = {
+      id: pid,
+      name: meta.name || pid,
+      videoPath,
+      rawSub,
+      targets: detectTargets(doc),
+      format: (meta?.subtitle?.format || meta?.format || 'ass').toLowerCase(),
+    };
+    video.pause();
+    shouldPlay = false;
+    video.muted = true;
+    video.src = '/api/media?path=' + encodeURIComponent(videoPath);
+    fontKey = '';
+    queue();
+  }
+  if (projectSel) {
+    projectSel.addEventListener('change', () => { void selectProject(projectSel.value); });
+  }
+  if (seekBar) {
+    seekBar.addEventListener('pointerdown', () => { seeking = true; });
+    window.addEventListener('pointerup', () => { seeking = false; });
+    seekBar.addEventListener('input', () => {
+      const target = Number(seekBar.value) || 0;
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        video.currentTime = Math.min(target, video.duration);
+        player.seek(video.currentTime);
+        if (curTimeEl) curTimeEl.textContent = fmtTime(video.currentTime);
+      }
+    });
+  }
+  video.addEventListener('timeupdate', syncSeekBar);
+  video.addEventListener('durationchange', syncSeekBar);
   const player = new AssPlayer(video, msg => {
     status.textContent = msg === 'ASS 渲染就绪'
       ? (missingFonts.length ? t('预览使用内置字体') + ' · ' + missingFonts.join('、') : '') : t(msg);
@@ -144,9 +253,16 @@ export function initSubtitleSchemePreview({ ensureFont, enhanceFontInput, rememb
     if (!visible() || !fx) return;
     timer = setTimeout(async () => {
       const style = readStyle();
-      const ass = sampleAss(style, order.value, fx);
+      let ass;
+      if (selectedProject && selectedProject.rawSub && selectedProject.format === 'ass') {
+        const doc = new AssDoc(selectedProject.rawSub);
+        if (apply.checked) applyAssStylePreset(doc, style, selectedProject.targets);
+        ass = prepareAssPresentation(doc.serialize(), fx, selectedProject.targets, order.value || undefined);
+      } else {
+        ass = sampleAss(style, order.value, fx);
+      }
       const fonts = LANGS.map(lang => controls[lang][0].value.trim());
-      const key = JSON.stringify(fonts);
+      const key = (selectedProject?.id || 'sample') + ':' + JSON.stringify(fonts);
       if (!player.loaded || fontKey !== key) {
         const loaded = await Promise.allSettled(fonts.map(font => ensureFont(font, player)));
         if (current !== generation || !visible()) return;
@@ -156,7 +272,8 @@ export function initSubtitleSchemePreview({ ensureFont, enhanceFontInput, rememb
       } else {
         player.updateNow(ass);
       }
-      if (!video.getAttribute('src')) video.src = MEDIA_URL;
+      video.muted = true;
+      if (!video.getAttribute('src')) video.src = selectedProject ? '/api/media?path=' + encodeURIComponent(selectedProject.videoPath) : MEDIA_URL;
       if (video.paused && shouldPlay) void video.play().catch(() => {});
     }, 120);
   }
@@ -207,26 +324,34 @@ export function initSubtitleSchemePreview({ ensureFont, enhanceFontInput, rememb
   video.addEventListener('play', () => { play.textContent = t('暂停预览'); });
   video.addEventListener('pause', () => { play.textContent = t('播放预览'); });
   video.addEventListener('loadedmetadata', () => {
-    if (!shouldPlay) video.currentTime = STILL_FRAME;
+    syncSeekBar();
+    if (!shouldPlay && !selectedProject) video.currentTime = STILL_FRAME;
+    else if (!shouldPlay && selectedProject) {
+      const jump = video.duration > 3 ? Math.min(2, video.duration * 0.05) : 0;
+      if (jump > 0) video.currentTime = jump;
+    }
   });
-  video.addEventListener('seeked', () => player.seek(video.currentTime));
+  video.addEventListener('seeked', () => { player.seek(video.currentTime); syncSeekBar(); });
   el('st-subtitle-replay').addEventListener('click', () => {
     shouldPlay = true;
     video.currentTime = 0;
     void video.play().catch(() => {});
   });
-  video.addEventListener('error', () => { status.textContent = t('示例视频加载失败'); });
+  video.addEventListener('error', () => { status.textContent = t(selectedProject ? '稿件视频加载失败' : '示例视频加载失败'); });
   const observers = new MutationObserver(() => {
-    if (visible()) queue();
+    if (visible()) { void loadProjectOptions(); queue(); }
     else {
       clearTimeout(timer);
       generation++;
       shouldPlay = false;
       fontKey = '';
+      selectedProject = null;
+      if (projectSel) projectSel.value = '';
       video.pause();
       if (video.getAttribute('src')) { video.removeAttribute('src'); video.load(); }
       player.dispose();
       sample.dataset.previewReady = 'false';
+      syncSeekBar();
     }
   });
   for (const item of [form, panel, settings]) observers.observe(item, { attributes: true, attributeFilter: ['hidden'] });

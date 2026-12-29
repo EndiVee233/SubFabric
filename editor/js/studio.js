@@ -4067,10 +4067,15 @@ function initSettingsWorkspace() {
   const fields = effects.querySelector('.sf-subtitle-scheme-fields');
   const field = id => $(id).closest('label');
   pages(effects, fields, [
-    ['基础样式', [fields.querySelector('.sf-subtitle-style-tracks')]],
-    ['逐词颜色', [field('st-subtitle-highlight'),field('st-subtitle-k-base'),field('st-subtitle-word-role')]],
-    ['排版', [field('st-subtitle-order'),field('st-subtitle-compact-overlap')]],
-    ['高级特效', [$('st-effect-controls')]],
+    ['样式与排版', [
+      fields.querySelector('.sf-subtitle-style-tracks'),
+      field('st-subtitle-highlight'),
+      field('st-subtitle-k-base'),
+      field('st-subtitle-word-role'),
+      field('st-subtitle-order'),
+      field('st-subtitle-compact-overlap'),
+    ]],
+    ['特效参数', [$('st-effect-controls')]],
   ]);
 }
 

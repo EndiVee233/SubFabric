@@ -2456,11 +2456,19 @@
                 <div class="sf-subtitle-sample-head">
                   <span id="st-subtitle-preview-title" class="st-card-title">字幕预览</span>
                   <div class="sf-subtitle-sample-actions">
+                    <select id="st-subtitle-preview-project" class="select sf-subtitle-preview-select" aria-label="预览稿件">
+                      <option value="">内置示例视频</option>
+                    </select>
                     <button type="button" class="btn btn-mini" id="st-subtitle-play">播放预览</button>
                     <button type="button" class="btn btn-mini" id="st-subtitle-replay">重播预览</button>
                   </div>
                 </div>
                 <div class="sf-subtitle-sample-video"><video id="st-subtitle-video" loop muted playsinline preload="auto" aria-label="字幕预览示例视频"></video></div>
+                <div class="sf-subtitle-preview-bar" id="st-subtitle-preview-bar">
+                  <span class="sf-sp-time" id="st-subtitle-cur">00:00</span>
+                  <input type="range" id="st-subtitle-seek" class="range" min="0" max="100" step="0.01" value="0" aria-label="预览进度">
+                  <span class="sf-sp-time" id="st-subtitle-dur">00:00</span>
+                </div>
                 <span class="gl-hint" id="st-subtitle-preview-status" role="status"></span>
               </div>
             </section>
