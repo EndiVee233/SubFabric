@@ -8954,15 +8954,20 @@ body.sf-studio #stage-wrap {
 .is-dual-columns .sf-dual-tools { display:flex; flex:none; }
 .sf-studio #editor-panel #panel-tabs .ptab,
 .sf-studio #editor-panel .sf-dual-tools .ptab { min-width: 3em; padding-inline: 4px; white-space:nowrap; }
-#editor-panel #panel-tabs { overflow-x:auto; }
+#editor-panel #panel-tabs { overflow-x:auto; overflow-y:hidden; scrollbar-width:none; }
+#editor-panel #panel-tabs::-webkit-scrollbar { display:none; }
 .sf-scope-action { display:flex; min-width:0; gap:2px; }
 .sf-scope-action > :first-child { flex:1; white-space:normal; }
 .sf-scope-action > :last-child, .sf-export-more { min-width:30px; padding-inline:6px; }
-.sf-export-more { margin-inline-start:-4px; }
+.sf-export-more { margin-inline-start:0; }
 .sf-draft-options { margin-block:10px; }
 .sf-draft-options summary { cursor:pointer; color:var(--text-1); padding-block:6px; }
 .sf-draft-options summary:hover { color:var(--accent); }
-.op-menu { max-height:calc(100vh - 16px); overflow:auto; }
+.op-menu {
+  max-height:calc(100vh - 16px); overflow:auto;
+  transform-origin:top right;
+  animation:pop-in .14s ease-out both;
+}
 .op-menu .tl-menu-item:disabled { opacity:.48; cursor:default; }
 #range-bar { max-width:calc(100vw - 16px); flex-wrap:wrap; }
 .sf-action-heading { grid-column:1 / -1; margin-top:8px; font-size:12px; color:var(--text-1); }
@@ -9008,7 +9013,97 @@ body.sf-studio #stage-wrap {
 
 body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none!important; }
 #sf-accel-card .sf-accel-actions { margin-top:12px; }
+.sf-editor-view-pop:popover-open {
+  transform-origin:top right;
+  animation:pop-in .14s ease-out both;
+}
 #st-view .st-scheme-inline .st-drawer-body { padding-bottom:24px; }
 #st-view .st-drawer-foot .sf-draft-state { flex-shrink:0; }
 #st-view .sf-config-strip > .btn { min-height:30px; }
 #st-view .sf-settings-details > summary { cursor:pointer; }
+
+/* ── UWP 规范收口：修复协作者大改后的 Tab 滚动条、菜单动画与 MY/Studio 串用 ──
+ * 1) 编辑器 Tab 栏禁止纵向滚动条，并消除 -1px 底边叠加导致的像素溢出；
+ * 2) 导出/高级操作/角色操作下拉（.op-menu）与「视图」弹层补齐 UWP 120ms 飞入动画与 2px 直角；
+ * 3) 设置页与编辑器偏好内 .setting-row 去掉写死的 Studio #1a1a21 底色与 8px 圆角，
+ *    恢复水平内边距避免右侧数值（120 px / 1.25 ×）贴边被裁切；
+ * 4) 统一新增控件（搜索框、快捷条、批次项、导出菜单、弹窗壳）为 UWP 2px 直角与中性底色。 */
+.sf-studio[data-design=uwp] #editor-panel #panel-tabs {
+  padding:4px 4px 0; gap:2px; overflow-x:auto; overflow-y:hidden; scrollbar-width:none;
+}
+.sf-studio[data-design=uwp] #editor-panel #panel-tabs::-webkit-scrollbar { display:none; }
+.sf-studio[data-design=uwp] #editor-panel #panel-tabs .ptab {
+  flex:1 0 auto; min-width:3em; padding:6px 6px; margin-bottom:0;
+  border-radius:2px; border:1px solid transparent; border-bottom:2px solid transparent;
+  transform:none;
+}
+.sf-studio[data-design=uwp] #editor-panel #panel-tabs .ptab:active { transform:none; }
+.sf-studio[data-design=uwp] #editor-panel #panel-tabs .ptab.active { border-bottom-color:var(--accent); }
+.sf-studio[data-design=uwp] #editor-panel .log-subtabs {
+  overflow:hidden; gap:2px; border-radius:2px;
+}
+.sf-studio[data-design=uwp] #editor-panel .log-subtab { border-radius:2px; transform:none; }
+.sf-studio[data-design=uwp] .op-menu,
+.sf-studio[data-design=uwp] .sf-editor-view-pop:popover-open {
+  border:1px solid var(--line); border-radius:2px; background:var(--surface-2); color:var(--text);
+  box-shadow:var(--sh-2);
+  animation:uwp-fly-in .12s cubic-bezier(.2,.8,.2,1) both;
+}
+.sf-studio[data-design=uwp] .op-menu .tl-menu-item { min-height:30px; border-radius:2px; }
+.sf-studio[data-design=uwp] .sf-editor-view-pop { background:var(--surface); }
+.sf-studio[data-design=uwp] .sf-editor-view-pop .set-group {
+  background:var(--surface-2); border:1px solid var(--line); border-radius:2px; box-shadow:none;
+}
+.sf-studio[data-design=uwp] .setting-row {
+  background:transparent; border:0; border-radius:0; padding:10px 4px; min-height:40px;
+}
+.sf-studio[data-design=uwp] .setting-row .setting-val {
+  flex:0 0 auto; min-width:58px; padding-inline-end:2px; white-space:nowrap;
+}
+.sf-studio[data-design=uwp] #st-view .st-card > .setting-row + .setting-row,
+.sf-studio[data-design=uwp] #sf-pref-timeline .setting-row + .setting-row {
+  border-top:1px solid var(--line);
+}
+.sf-studio[data-design=uwp] #st-panel-theme .setting-row {
+  background:var(--surface-2); border:1px solid var(--line); border-radius:2px; padding:10px 14px;
+}
+.sf-studio[data-design=uwp] #tab-settings .settings-list .setting-row,
+.sf-studio[data-design=uwp] .sf-editor-view-pop .setting-row {
+  background:transparent; border:0; border-radius:0; padding:6px 0;
+}
+.sf-studio[data-design=uwp] #st-view .st-tabs { overflow-x:hidden; overflow-y:auto; }
+.sf-studio[data-design=uwp] #st-view .st-tabs .st-tab { border-radius:2px; transform:none; }
+.sf-studio[data-design=uwp] #st-view .st-tabs .st-tab.sf-current-parent {
+  background:var(--surface-2); color:var(--text); box-shadow:inset 3px 0 0 var(--accent);
+}
+.sf-studio[data-design=uwp] :is(
+  #st-view .sf-config-tools #sf-config-search,
+  #st-view .sf-config-strip .btn,
+  .sf-scope-action > .btn,
+  .sf-export-more,
+  .fr-menu,
+  .fr-box,
+  .np-box,
+  .batch-item,
+  .batch-empty,
+  .sf-draft-options,
+  .sf-ap-panel,
+  .sf-ev-panel,
+  .sf-folder-box,
+  .stg-dialog,
+  .sf-follow-preview,
+  .sf-follow-thumb
+) {
+  border-radius:2px;
+}
+.sf-studio[data-design=uwp] :is(.fr-menu,.sf-ap-panel,.sf-ev-panel,.sf-folder-box,.stg-dialog) {
+  background:var(--surface); border-color:var(--line);
+}
+.sf-studio[data-design=uwp] #fr-overlay .fr-box {
+  background:var(--surface) !important; border-color:var(--line); border-radius:2px;
+}
+.sf-studio[data-design=uwp] :is(.sf-export-more,.sf-scope-action > .btn) { min-height:30px; }
+@media (prefers-reduced-motion:reduce) {
+  .op-menu, .sf-editor-view-pop:popover-open { animation:none !important; }
+}
+.sf-studio[data-motion=off] :is(.op-menu,.sf-editor-view-pop:popover-open) { animation:none !important; }

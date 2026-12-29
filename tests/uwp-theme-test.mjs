@@ -102,7 +102,7 @@ assert.match(css, /\.st-scheme-inline \{[\s\S]*?grid-template-rows \.22s/, 'UWP 
 assert.match(css, /#sf-seek \{\s*height:4px!important;[\s\S]*?border-radius:1px!important/, 'UWP seek uses a 4px track');
 assert.match(css, /#sf-seek \.sf-progress-thumb \{[\s\S]*?width:12px; height:24px;[\s\S]*?pointer-events:none/, 'UWP seek thumb is 12x24 and does not block the range');
 assert.match(css, /#toast \{[\s\S]*?bottom:84px;[\s\S]*?border-left:3px solid var\(--accent\)/, 'UWP toast uses the lower-right 3px accent bar');
-assert.match(css, /#rim-overlay \{ background:transparent; \}/, 'UWP keeps the rim overlay transparent');
+assert.match(css, /#sf-position::backdrop\s*\{[\s\S]*?rgba\(5, 5, 8/, 'unified dark glass backdrop covers position dialog');
 assert.match(css, /#panel-tabs \{ padding:4px 4px 0; \}/, 'UWP editor tab bar removes the bottom gap');
 assert.match(css, /\.sf-widget-label \{/, 'UWP dashboard tiles expose the title layer');
 assert.match(css, /#home-view\[data-list=list\] \.proj-card \{[\s\S]*?grid-template-columns:34px/, 'UWP list view uses the row layout');
