@@ -2667,6 +2667,7 @@ export function initProjects(ctx) {
       if ($('#st-batch')) $('#st-batch').value = c.batchSize || 75;
       if ($('#st-temp')) $('#st-temp').value = c.temperature ?? 0.3;
       if ($('#st-ctx')) $('#st-ctx').value = c.contextRows ?? 0;
+      if ($('#st-censor-profanity')) $('#st-censor-profanity').checked = !!c.censorProfanity;
       $('#st-prompt').value = c.prompt || data.defaultPrompt || '';
       if ($('#st-reseg-prompt')) $('#st-reseg-prompt').value = c.resegPrompt || data.defaultResegPrompt || '';
       if ($('#st-effort-translate')) $('#st-effort-translate').value = c.translateEffort || '';
@@ -4985,6 +4986,7 @@ async function renderAsrModels(providedStatus = null) {
       batchSize: Number($('#st-batch').value) || 75, temperature: Number($('#st-temp').value),
       contextRows: Number($('#st-ctx').value), activate: $('#st-scheme-activate').checked,
       resegPrompt: $('#st-reseg-prompt').value,
+      censorProfanity: !!$('#st-censor-profanity')?.checked,
       translateEffort: $('#st-effort-translate').value, resegEffort: $('#st-effort-reseg').value,
     };
     const glossary = glSerialize();
@@ -5061,6 +5063,7 @@ async function renderAsrModels(providedStatus = null) {
     $('#st-temp').value = item?.temperature ?? 0.3; $('#st-ctx').value = item?.contextRows ?? 0;
     $('#st-batch').value = item?.batchSize ?? 75; $('#st-prompt').value = item?.prompt || defaultSchemePrompt;
     $('#st-reseg-prompt').value = item?.resegPrompt || defaultResegPrompt;
+    if ($('#st-censor-profanity')) $('#st-censor-profanity').checked = !!item?.censorProfanity;
     $('#st-effort-translate').value = item?.translateEffort || ''; $('#st-effort-reseg').value = item?.resegEffort || '';
     $('#st-scheme-activate').checked = !item || item.id === activeSchemeId;
     $('#st-drawer-msg').textContent = ''; $('#st-msg').textContent = '';
@@ -5225,7 +5228,7 @@ async function renderAsrModels(providedStatus = null) {
   const SCHEME_FILE_FORMAT = 'subfabric.translate-schemes';
   const schemeFileFields = ['name', 'provider', 'baseUrl', 'model', 'prompt',
     'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows', 'hasKey',
-    'resegPrompt', 'translateEffort', 'resegEffort'];
+    'resegPrompt', 'censorProfanity', 'translateEffort', 'resegEffort'];
   function schemeExportJson(item) {
     const exported = Object.fromEntries(schemeFileFields.map(field => [field, item[field]]));
     return JSON.stringify({
@@ -5628,6 +5631,7 @@ async function renderAsrModels(providedStatus = null) {
       contextRows: Number($('#st-ctx').value) || 0,
       prompt: $('#st-prompt').value,
       resegPrompt: $('#st-reseg-prompt').value,
+      censorProfanity: !!$('#st-censor-profanity')?.checked,
       translateEffort: $('#st-effort-translate').value, resegEffort: $('#st-effort-reseg').value,
     };
     const glossary = glSerialize();

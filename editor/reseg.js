@@ -820,16 +820,30 @@ async function resegRange(chat, words, lo, hi, state, budget, label, extreme) {
 async function resegWithLLM(chat, segs, onProgress, opts) {
   const repairedSegs = repairFusedEnglishNumbers(segs);
   const o = opts || {};
-  const words = flattenWords(repairedSegs, o.extreme);
+  const baseWords = flattenWords(repairedSegs, o.extreme);
+  let words = baseWords;
+  let prompt = o.prompt;
+  const onLog = o.onLog || (() => {});
+  const stats = o.stats || {};
+  stats.salvaged = stats.salvaged || [];
+  stats.fromCheckpoint = stats.fromCheckpoint || 0;
+  if (o.censorProfanity) {
+    const { maskProfanityWords, formatMaskedSummary, STAR_MASK_RESEG_NOTE } = require('./llm-text.js');
+    const masked = maskProfanityWords(baseWords);
+    words = masked.words;
+    if (masked.count > 0) {
+      stats.maskedCount = masked.count;
+      const summary = formatMaskedSummary(masked.maskedWords);
+      onLog(`[屏蔽] 语义分句已将 ${masked.count} 处词语替换为星号（${summary}；保留星号输出）`);
+    }
+    const basePrompt = prompt || SYS_PROMPT;
+    if (!basePrompt.includes(STAR_MASK_RESEG_NOTE)) prompt = basePrompt + ' ' + STAR_MASK_RESEG_NOTE;
+  }
   if (words.length < 8) {
     if (o.onCarry) return shortInput(repairedSegs, o.onCarry);
     return o.extreme && words.length
       ? groupsToSegments(groupResegWords(applyPunct(words, [], true), o)) : repairedSegs;
   }
-  const onLog = o.onLog || (() => {});
-  const stats = o.stats || {};
-  stats.salvaged = stats.salvaged || [];
-  stats.fromCheckpoint = stats.fromCheckpoint || 0;
 
   const batches = planBatches(words);
   if (typeof o.onPlan === 'function') o.onPlan({ words: words.length, batches: batches.length });
@@ -863,7 +877,7 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
     if (usable[b]) {
       pairs = done[b];
     } else {
-      const r = await resegRange(chat, words, lo, hi, { retries: 0, onLog, signal: o.signal, prompt: o.prompt }, budget, label, o.extreme);
+      const r = await resegRange(chat, words, lo, hi, { retries: 0, onLog, signal: o.signal, prompt }, budget, label, o.extreme);
       o.signal?.throwIfAborted();
       if (r.failed) {
         if (r.kind === 'content_filter') {

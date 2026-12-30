@@ -404,6 +404,57 @@ function normalizeZhPunctuation(text) {
     .trim();
 }
 
+/* ── 粗口星号打码（可选，输入输出均保留星号表达） ────────────────────── */
+const STAR_MASK_RE = /\b(fuck(?:ing|ed|er|ers|s)?|shit(?:ty|ting|s)?|bitch(?:es|ing)?|asshole(?:s)?|bastard(?:s)?|damn(?:ed|it)?|motherfuck(?:er|ing)?|cock(?:s)?|dick(?:s)?|pussy|cunt(?:s)?|slut(?:s)?|whore(?:s)?|nigger(?:s)?|faggot(?:s)?|retard(?:ed|s)?|kill\s+yourself|suicide|rape(?:d|s)?)\b/gi;
+const STAR_MASK_TRANSLATE_NOTE = '【星号打码】输入中的星号词（如 ****）已做文明屏蔽，请在对应译文位置保留星号表达（如 ***），不要还原或补全原词。';
+const STAR_MASK_RESEG_NOTE = '输入中若出现星号打码词（如 ****），请原样保留星号词并按正常句法补标点。';
+
+function maskStars(word) {
+  return String(word || '').replace(/[^\s]/g, '*');
+}
+
+function maskProfanityText(text) {
+  const maskedWords = [];
+  const masked = String(text == null ? '' : text).replace(STAR_MASK_RE, (m) => {
+    const out = maskStars(m);
+    maskedWords.push({ original: m, masked: out });
+    return out;
+  });
+  return { text: masked, count: maskedWords.length, maskedWords };
+}
+
+function maskProfanityWords(words) {
+  const list = Array.isArray(words) ? words : [];
+  let count = 0;
+  const maskedWords = [];
+  const masked = list.map((item) => {
+    const w = item && typeof item === 'object' ? String(item.word || '') : String(item || '');
+    const res = maskProfanityText(w);
+    if (!res.count) return item;
+    count += res.count;
+    maskedWords.push(...res.maskedWords);
+    return item && typeof item === 'object' ? { ...item, word: res.text } : res.text;
+  });
+  return { words: masked, count, maskedWords };
+}
+
+function formatMaskedSummary(maskedWords, limit = 8) {
+  const counts = new Map();
+  for (const item of Array.isArray(maskedWords) ? maskedWords : []) {
+    const orig = String(item?.original || '').trim();
+    const mask = String(item?.masked || '').trim();
+    if (!orig) continue;
+    const key = orig.toLowerCase();
+    const prev = counts.get(key);
+    if (prev) prev.count++;
+    else counts.set(key, { orig, mask, count: 1 });
+  }
+  const entries = [...counts.values()].sort((a, b) => b.count - a.count || a.orig.localeCompare(b.orig));
+  const shown = entries.slice(0, limit).map(e => `${e.orig}→${e.mask}${e.count > 1 ? `×${e.count}` : ''}`);
+  const rest = entries.length - shown.length;
+  return rest > 0 ? `${shown.join('、')} 等 ${entries.length} 词` : shown.join('、');
+}
+
 module.exports = {
   stripReasoning, looksLikeReasoning, extractJsonArray, parseJsonArray,
   parseTranslationReply, parseLineArrayReply, unwrapJsonArrayString, punctPairsSane, chattyLine, LlmError,
@@ -411,4 +462,5 @@ module.exports = {
   clampTemperature, clampContextRows, buildTranslateUserMessage, planJobs, translationRefs,
   TEMP_MIN, TEMP_MAX, TEMP_DEFAULT, CTX_MIN, CTX_MAX, CTX_DEFAULT,
   numberLines, nextBatchSize, parseNumberedReply, BATCH_LADDER,
+  maskProfanityText, maskProfanityWords, formatMaskedSummary, STAR_MASK_TRANSLATE_NOTE, STAR_MASK_RESEG_NOTE,
 };

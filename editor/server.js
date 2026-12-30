@@ -2075,6 +2075,7 @@ function translateCfg() {
     temperature: llmText.clampTemperature(t.temperature),
     contextRows: llmText.clampContextRows(t.contextRows),
     resegPrompt: t.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT,
+    censorProfanity: !!t.censorProfanity,
     translateEffort: clampEffort(t.translateEffort), resegEffort: clampEffort(t.resegEffort),
     hasKey: !!apiKey,
   };
@@ -2611,6 +2612,7 @@ function systemPromptWithGlossary(cfg, strict, bindSources = false) {
       + '每个 id 恰好出现一次，非空原文的 translation 必须非空，不要解释或 Markdown 围栏。'
     : '【输出格式】每行输出「序号. 译文」，序号与输入行号一致且连续；不要 JSON、不要 markdown 代码块、不要解释。';
   const sys = (cfg.prompt || DEFAULT_TRANSLATE_PROMPT) + '\n\n'
+    + (cfg.censorProfanity ? llmText.STAR_MASK_TRANSLATE_NOTE + '\n\n' : '')
     + (strict ? '【重试】上一回复未通过逐行校验，请严格检查每条原文与译文的对应关系。\n' : '') + format;
   const g = parseGlossary(cfg.glossary, cfg.glossaryLang);
   if (!g.length) return sys;
@@ -2663,7 +2665,7 @@ async function saveTranslateCfg(patch) {
 }
 // 命名翻译方案只在服务端保存；凭证不回传、不写入浏览器存储。
 const TRANSLATE_FIELDS = ['provider', 'baseUrl', 'model', 'autoTranslate', 'prompt', 'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows',
-  'resegPrompt', 'translateEffort', 'resegEffort'];
+  'resegPrompt', 'censorProfanity', 'translateEffort', 'resegEffort'];
 const LLM_EFFORTS = ['', 'low', 'high', 'max'];
 const clampEffort = v => LLM_EFFORTS.includes(String(v || '')) ? String(v || '') : '';
 function schemeConfig(raw = {}) {
@@ -2675,6 +2677,7 @@ function schemeConfig(raw = {}) {
     glossaryLang: raw.glossaryLang || '简体', batchSize: desktopBatchSize(raw.batchSize),
     temperature: llmText.clampTemperature(raw.temperature), contextRows: llmText.clampContextRows(raw.contextRows),
     resegPrompt: raw.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT,
+    censorProfanity: !!raw.censorProfanity,
     translateEffort: clampEffort(raw.translateEffort), resegEffort: clampEffort(raw.resegEffort),
   };
 }
@@ -9132,12 +9135,15 @@ async function translateOnce(cfg, texts, strict, opts) {
     }
     return arr;
   }
-  const sys = systemPromptWithGlossary(cfg, strict, texts.length > 1);
+  const maskedTexts = cfg && cfg.censorProfanity
+    ? texts.map(t => llmText.maskProfanityText(t).text)
+    : texts;
+  const sys = systemPromptWithGlossary(cfg, strict, maskedTexts.length > 1);
   const r = await llmChat(cfg, [
     { role: 'system', content: sys },
-    { role: 'user', content: llmText.buildTranslateUserMessage(texts, o.refs, texts.length > 1) },
+    { role: 'user', content: llmText.buildTranslateUserMessage(maskedTexts, o.refs, maskedTexts.length > 1) },
   ], { maxTokens: o.maxTokens, debugFile: o.debugFile, kind: 'translate', signal: o.signal });
-  const arr = parseTranslationReply(r.content, texts);
+  const arr = parseTranslationReply(r.content, maskedTexts);
   if (!arr) {
     const head = String(r.content).slice(0, 300);
     noteLlmRejected('translate', r.usage);
@@ -10881,6 +10887,17 @@ async function startTranslate(id, opts = {}) {
         return finishDraft(id, new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译'));
       }
       const t0 = Date.now();
+      if (cfg.censorProfanity && cfg.provider !== 'nllb-local') {
+        const maskedWords = [];
+        let batchMasked = 0;
+        for (const gi of idxs) {
+          const res = llmText.maskProfanityText(segs[gi].text);
+          if (res.count) { batchMasked += res.count; maskedWords.push(...res.maskedWords); }
+        }
+        if (batchMasked > 0) {
+          pushDraftLog(id, `[屏蔽] 第 ${bi + 1}/${jobs.length} 批翻译已将 ${batchMasked} 处词语替换为星号（${llmText.formatMaskedSummary(maskedWords)}）`);
+        }
+      }
       const r = await translateBatch(cfg, segs, idxs, 0, path.join(projDir(id), 'llm-debug.jsonl'), null, lines, ctl.signal);
       if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
       if (source.file && subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
@@ -11129,6 +11146,7 @@ async function runDraftReseg(id) {
       {
         extreme, splitOnComma: resegSplitOnComma(),
         prompt: cfg.resegPrompt,
+        censorProfanity: !!cfg.censorProfanity,
         model: cfg.model,
         signal: ctl.signal,
         stats, loadCheckpoint, saveCheckpoint,
