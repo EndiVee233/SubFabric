@@ -16,6 +16,8 @@ export function validateHdrPreset(schema, item) {
       !Object.hasOwn(values, 'aiEngine') && !Object.hasOwn(values, 'aiDevice')) {
     values = { ...values, aiEngine: 0, aiDevice: 0 };
   }
+  if (defs.aiStrategy && values && typeof values === 'object' && !Array.isArray(values) &&
+      !Object.hasOwn(values, 'aiStrategy')) values = { ...values, aiStrategy: 0 };
   // A v1 file predating compensation must still contain every original field.
   const extra = schema.groups['B站 SDR 亮度补偿'];
   if (extra && values && typeof values === 'object' && !Array.isArray(values) &&
@@ -1116,6 +1118,7 @@ const template = /* HTML */ `<style>
         <div id="aiControls">
           <label>上变换引擎<select data-k="aiEngine" id="aiEngine"></select></label>
           <label id="deviceRow">推理设备<select data-k="aiDevice" id="aiDevice"></select></label>
+          <label id="strategyRow">CUDA 加速策略<select data-k="aiStrategy" id="aiStrategy"></select></label>
           <p id="aiInfo"></p>
         </div>
         <div id="tabs"></div>
@@ -1341,7 +1344,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
       }
       const target = external;
       target.pending = true;
-(mode === 3 || simulating() ? sdr : mapped)
+      createImageBitmap(mode === 3 || simulating() ? sdr : mapped)
         .then((bitmap) => {
           try {
             if (target === external && !target.pq) target.bus.postMessage(bitmap);
@@ -1732,11 +1735,18 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     '逐帧全局色彩映射。预览长边 768 像素，正式压制使用原分辨率。',
     '逐帧 AGCM + LE 局部增强，压制较慢。预览长边 768 像素。',
   ];
-  for (const key of ['aiEngine', 'aiDevice']) {
+  const strategyHints = [
+    '',
+    '整帧分析，FP16 分块映射。',
+    '每帧生成 65³ 色表，按原分辨率查表。',
+    '用宽高各 1/4 的缩略图分析每帧，细小高光可能有偏差。',
+  ];
+  for (const key of ['aiEngine', 'aiDevice', 'aiStrategy']) {
     const select = $(key);
     for (const [i, name] of (defs[key]?.[5] || []).entries()) {
       const option = new window.Option(name, String(i));
-      if (key === 'aiEngine' && schema.aiAvailable?.[i] === false) {
+      if ((key === 'aiEngine' && schema.aiAvailable?.[i] === false) ||
+          (key === 'aiStrategy' && i && schema.aiAccelerated === false)) {
         option.disabled = true;
         option.textContent += '（未安装）';
       }
@@ -1763,9 +1773,18 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     }
     let n = +$('raw').checked + +$('burn').checked;
     const missing = schema.aiAvailable?.[o.aiEngine] === false;
-    $('go').disabled = !n || missing;
+    const cuda = o.aiEngine > 1 && o.aiDevice === 4 && !!defs.aiStrategy;
+    const unavailable = cuda && o.aiStrategy && schema.aiAccelerated === false;
+    $('strategyRow').hidden = !cuda;
+    $('go').disabled = !n || missing || !!unavailable;
     $('deviceRow').hidden = !(o.aiEngine > 1);
     $('aiInfo').textContent = missing ? '请安装 HDRTVNet++ 模型和 OpenVINO 运行时' : aiHints[o.aiEngine] || '';
+    if (o.aiEngine > 1 && o.aiDevice === 0 && schema.aiAccelerated && !missing) $('aiInfo').textContent += '选择 NVIDIA CUDA 可设置分块或动态 LUT。';
+    if (cuda && !missing) {
+      $('aiInfo').textContent += schema.aiAccelerated === false
+        ? ' CUDA 加速策略需要安装 CUDA 版 PyTorch 和 ONNX'
+        : ' ' + strategyHints[o.aiStrategy] + (o.aiStrategy && o.aiEngine === 3 ? '局部增强采用重叠分块。' : '');
+    }
     $('action').textContent = n ? '开始导出 · ' + n + ' 份' : '选择输出';
     $('summary').textContent = 'BT.2020  /  PQ  ·  ' + o.peak + ' nit  ·  10 bit';
     $('cc').disabled = !$('burn').checked;
@@ -1782,7 +1801,7 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
     chart();
     if (rerender) schedule();
   }
-  function panel() {
+  function panel(render = true) {
     if (o.aiEngine && tab > 0 && tab < 4) tab = 0;
     [...$('tabs').children].forEach((b, i) => {
       b.hidden = !!o.aiEngine && i > 0 && i < 4;
@@ -1826,14 +1845,14 @@ export function openHdrStudio({ pid, schema, initial, editorVideo, subtitle, bro
       box.append(row);
     });
     $('fields').closest('aside').scrollTop = 0;
-    sync(false);
+    sync(render);
   }
   for (let [i, label] of ['亮度', '对比度', '色彩', '场景', '字幕', 'B站'].entries()) {
     let b = document.createElement('button');
     b.textContent = label;
     b.onclick = () => {
       tab = i;
-      panel();
+      panel(false);
     };
     $('tabs').append(b);
   }

@@ -299,7 +299,9 @@ function renderHdr(schema, prefs) {
         row.className = 'sf-ev-field';
         options.forEach((name,i) => {
           const option = new window.Option(name,String(i));
-          option.disabled = key === 'aiEngine' && schema.aiAvailable?.[i] === false;
+          option.disabled = (key === 'aiEngine' && schema.aiAvailable?.[i] === false) ||
+            (key === 'aiStrategy' && i > 0 && schema.aiAccelerated === false);
+          if (key === 'aiStrategy' && option.disabled) option.textContent += '（未安装）';
           input.add(option);
         });
         row.append(label,input);
@@ -337,6 +339,7 @@ function refreshHdr() {
     for (const el of inputs.querySelectorAll('[data-param]')) {
       const key = el.dataset.param;
       el.closest('label').hidden = key === 'aiDevice' ? ai < 2 :
+        key === 'aiStrategy' ? ai < 2 || field('aiDevice')?.value !== '4' :
         !!ai && !key.startsWith('bili') && !['aiEngine','peak','exposure','independent','colors','zh','en','unsung','outline','glow'].includes(key);
     }
     for (const section of inputs.children) {

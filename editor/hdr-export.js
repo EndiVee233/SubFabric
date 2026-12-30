@@ -11,6 +11,7 @@ const ai = require('./hdr-ai.js');
 const groups = {
   '上变换引擎': {
     aiEngine: ['上变换引擎', 0, 0, 3, 1, ai.engines],
+    aiStrategy: ['CUDA 加速策略', 0, 0, ai.strategies.length - 1, 1, ai.strategies],
     aiDevice: ['推理设备', 0, 0, ai.devices.length - 1, 1, ai.devices],
   },
   '亮度与曲线': {

@@ -44,6 +44,11 @@ assert.throws(() => validateHdrPreset(hdr,{...file,values:{...legacy,biliEnabled
 assert.throws(() => validateHdrPreset(hdr,{...file,values:{...legacy,extra:1}}));
 
 const previous = {...values};
+delete previous.aiStrategy;
+assert.deepEqual(validateHdrPreset(hdr,{...file,values:previous}).values,values);
+const accelerated = {...values,aiEngine:3,aiDevice:4,aiStrategy:2};
+assert.deepEqual(validateHdrPreset(hdr,{...file,values:accelerated}).values,accelerated);
+assert.throws(() => validateHdrPreset(hdr,{...file,values:{...accelerated,aiStrategy:1.5}}));
 delete previous.aiEngine;
 delete previous.aiDevice;
 assert.deepEqual(validateHdrPreset(hdr,{...file,values:previous}).values,values);

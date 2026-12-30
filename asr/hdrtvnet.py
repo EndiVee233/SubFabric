@@ -18,7 +18,13 @@ def cuda_session(model_path):
 
     options = ort.SessionOptions()
     options.log_severity_level = 4
-    providers = [('CUDAExecutionProvider', {'cudnn_conv_algo_search': 'HEURISTIC'})]
+    cuda = {'cudnn_conv_algo_search': 'HEURISTIC',
+            'arena_extend_strategy': 'kSameAsRequested',
+            'cudnn_conv_use_max_workspace': '0'}
+    limit = int(os.environ.get('SUBFABRIC_HDR_CUDA_ARENA_MIB', '0'))
+    if limit > 0:
+        cuda['gpu_mem_limit'] = limit * 1024 * 1024
+    providers = [('CUDAExecutionProvider', cuda)]
     session = ort.InferenceSession(model_path, sess_options=options, providers=providers)
     session.disable_fallback()
     if session.get_providers()[0] != 'CUDAExecutionProvider':
@@ -26,8 +32,42 @@ def cuda_session(model_path):
     return session
 
 
+def frames(buffer):
+    view = memoryview(buffer)
+    while True:
+        pos = 0
+        while pos < len(view):
+            count = sys.stdin.buffer.readinto(view[pos:])
+            if not count:
+                if pos:
+                    raise ValueError('Incomplete SDR frame')
+                return
+            pos += count
+        yield
+        sys.stdout.buffer.write(view)
+        sys.stdout.buffer.flush()
+
+
 def main():
-    model_path, device, width, height, cube = sys.argv[1:]
+    model_path, device, width, height, cube, *args = sys.argv[1:]
+    w, h = int(width), int(height)
+    if args:
+        if device != 'CUDA' or cube != '-' or args not in (['stripe'], ['lut'], ['lut-fast']):
+            raise ValueError('Invalid CUDA mode')
+        root = Path(__file__).resolve().parent
+        sys.path[:0] = [str(root / 'runtime-hdr-cuda'), str(root)]
+        with redirect_stdout(sys.stderr):
+            try:
+                from hdrtvnet_cuda import CudaMapper
+            except ImportError as exc:
+                raise RuntimeError(f'HDRTVNet++ needs CUDA PyTorch and onnx: {exc}') from exc
+            mapper = CudaMapper(model_path, args[0], h, w)
+        buffer = bytearray(w * h * 6)
+        planes = np.frombuffer(buffer, '<u2').reshape(3, h, w)
+        for _ in frames(buffer):
+            with redirect_stdout(sys.stderr):
+                mapper.process(planes)
+        return
     session = None
     if device in ('AUTO_CUDA', 'CUDA'):
         try:
@@ -49,7 +89,6 @@ def main():
         model = core.read_model(model_path)
     if device == 'AUTO':
         device = 'GPU' if any(d.split('.')[0] == 'GPU' for d in core.available_devices) else 'CPU'
-    w, h = int(width), int(height)
     if cube != '-':
         edge = 65
         model.reshape([1, 3, edge, edge * edge])
@@ -65,27 +104,31 @@ def main():
     if session is None:
         model.reshape([1, 3, h + ph, w + pw])
         req = core.compile_model(model, device, {'PERFORMANCE_HINT': 'LATENCY'}).create_infer_request()
-    size = w * h * 6
-    while True:
-        frame = sys.stdin.buffer.read(size)
-        if not frame:
-            break
-        if len(frame) != size:
-            raise ValueError('Incomplete SDR frame')
-        gbr = np.frombuffer(frame, '<u2').reshape(3, h, w)
-        rgb = gbr[[2, 0, 1]].astype(np.float32) / 65535
-        if pw or ph:
-            rgb = np.pad(rgb, ((0, 0), (0, ph), (0, pw)), mode='edge')
+    buffer = bytearray(w * h * 6)
+    gbr = np.frombuffer(buffer, '<u2').reshape(3, h, w)
+    rgb = np.empty((1, 3, h + ph, w + pw), dtype=np.float32)
+    scratch = np.empty((h, w), dtype=np.float32)
+    finite = np.empty((h, w), dtype=bool)
+    for _ in frames(buffer):
+        for dst, src in enumerate((2, 0, 1)):
+            np.divide(gbr[src], 65535, out=rgb[0, dst, :h, :w], dtype=np.float32)
+        if pw:
+            rgb[:, :, :h, w:] = rgb[:, :, :h, w-1:w]
+        if ph:
+            rgb[:, :, h:] = rgb[:, :, h-1:h]
         if session is not None:
-            result = session.run(None, {input_name: rgb[None]})[0]
+            result = session.run(None, {input_name: rgb})[0]
         else:
-            result = req.infer([rgb[None]], share_inputs=True, share_outputs=True)[0]
-        if not np.isfinite(result).all():
-            raise ValueError('Invalid model output')
-        for channel in (1, 2, 0):
-            plane = result[0, channel, :h, :w]
-            sys.stdout.buffer.write((np.clip(plane, 0, 1) * 65535 + 0.5).astype('<u2').tobytes())
-        sys.stdout.buffer.flush()
+            result = req.infer([rgb], share_inputs=True, share_outputs=True)[0]
+        for dst, src in enumerate((1, 2, 0)):
+            plane = result[0, src, :h, :w]
+            if not np.isfinite(plane, out=finite).all():
+                raise ValueError('Invalid model output')
+            np.clip(plane, 0, 1, out=scratch)
+            scratch *= 65535
+            scratch += 0.5
+            np.copyto(gbr[dst], scratch, casting='unsafe')
+        del plane, result
 
 
 if __name__ == '__main__':

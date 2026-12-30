@@ -14986,7 +14986,7 @@ function handleProjectsRoutes(req, res, u) {
         const hasVideo = !!(meta.video && meta.video.path);
         const subFile = meta.subtitle && meta.subtitle.file;
         return sendJson(res, 200, {
-          hdr: { groups: hdrExport.groups, presets: hdrExport.presets, missing: p.missingHdr },
+          hdr: { aiAccelerated: hdrExport.ai.accelerated(path.join(ASR_DIR, 'hdrtvnet_cuda.py')), aiAvailable: hdrExport.ai.available(path.join(ASR_DIR, 'hdrtvnet.py')), groups: hdrExport.groups, presets: hdrExport.presets, missing: p.missingHdr },
           ffmpeg: p.version,
           // 工具是否真的能跑：前端据此整块禁用导出，并给出"去装 ffmpeg"的指引，
           // 而不是显示"未检测到硬件编码，将用 CPU"（那会让人以为只是慢，其实必然失败）

@@ -51,6 +51,7 @@
 
 ## 2. 目录地图
 
+- `editor/hdr-ai.js` 管理 HDRTVNet++ 模型、查找表与子进程，`asr/hdrtvnet.py` 通过 OpenVINO 或 ONNX Runtime CUDA 推理。可选模块 `asr/hdrtvnet_cuda.py` 复用校验后的动态模型，通过 PyTorch CUDA 分块或逐帧构建 LUT。
 - `editor/js/hdr-studio.js` 为 HDR 全窗口工作区，`hdr-monitor.js` 解码监看采样，`hdr-curve.js` 供桌面 Node 和渲染器共用亮度曲线。
 - `editor/hdr-export.js` 负责桌面 HDR 参数、场景分析、PQ 查找表、临时 ASS 颜色和成片色彩校验。
 
@@ -114,6 +115,7 @@
 
 ## 3. 后端与数据流
 
+- HDR 能力返回 `aiAvailable` 文件检测结果。动态模型自动选择时优先尝试 CUDA，初始化失败时改用 OpenVINO。显式选择 CUDA 时检查实际执行提供程序，失败即报错。动态模式由 FFmpeg 解码为 GBR 16 位平面，经 Python 逐帧推理，再交给 FFmpeg 限峰、烧字幕并复用原音轨。取消或编码器退出时结束上游进程。`aiAccelerated` 是可选 CUDA 策略的文件检测结果，自定义解释器由运行时确认依赖。解码和推理均成功后才向编码器发送 EOF。工作进程复用 GBR16 帧缓冲，标准推理额外复用 RGB 输入及单平面量化缓冲。
 - **CrispASR（Parakeet）词粘连修复（2026-12-27，已完成且已验证：单测 + 真实 Parakeet Vulkan 音频）**：Parakeet TDT 0.6B v2 的 1024-token SentencePiece 词表对数字（0–9）与部分词头（`es` / `vers` / `Z` 等）无带前导空格版本，识别时会吐出独立纯空格 token `" "` 再接后续子词；CrispASR 0.8.42 在构造 `-ojf` 的 `seg.words[]` 时忽略该独立空格 token，导致前后词粘连（如 `toescape`、`inescaping`、`A1v1`、`bro?100%`、`by800%.`、`switchingversions`、`Mapek,Zam,`），长音频流式模式下 `seg.text` 也由 `seg.words[]` 拼出且 `seg.tokens[]` 在分块交界含重复与溢出残片。新增零依赖 CJS 模块 `editor/crispasr.js` 接入 `runCrispAsr`：以已完成流式去重的 `seg.words[]` 为词序基线，在各词时间窗内匹配去重后的 `seg.tokens[]` 连续子序列，仅当拼接文本与词面逐字全等且内部含空白边界时，按原生 token 毫秒时间戳拆回多词；缺 `seg.tokens[]` 时用 `seg.text` 对齐兜底，缺 `seg.words[]` 时退回纯 token 聚词，并防护控制 token、残缺 UTF-8 与无空格 CJK。验证：`tests/crispasr-words-test.mjs` 9/9 及 6 组定向 JS 回归、ESLint（0 error）通过；真实 Parakeet Vulkan 两条完整音频（约 23 分钟）实测全部粘连拆清、总字符 100% 守恒且零重复/零残片，Whisper CrispASR 实测词序逐词一致；未运行全量回归、Python 测试或安装包构建。
 
 - 字幕位置面板使用现有播放器和同源静态模块。拖动仅替换临时预览轨，批量预览只处理当前画面附近的字幕，应用时校验原文快照和事件并修改相关切片的 Text，沿用原稿保存与导出链路。
@@ -902,6 +904,7 @@
 
 ## 4. 前端与主题
 
+- 视频导出与全屏 HDR 工作区共用上变换引擎选项。AI 模式保留目标峰值、曝光、字幕和 B 站补偿。设备选择仅用于逐帧推理，NVIDIA CUDA 推理与 NVENC 编码可分别选择。动态引擎显式选择 NVIDIA CUDA 后显示 `aiStrategy`，预览和导出共用。旧预设缺少此字段时补 0。只切换参数页签不触发预览。
 - 「导出视频 → HDR 全窗口调色与双屏预览」在当前编辑器上打开独立模态工作区，调参后重新生成当前位置的静音短片。上方片段条定位帧，下方项目滑杆切换片段。内屏可查看原片、分屏、SDR 映射、亮度伪色及波形。CC 仅控制预览，正式烧录由 HDR 熟肉勾选决定。
 - 导出视频可同时勾选 HDR 生肉和 HDR 熟肉。前端从 capabilities.hdr 获取分组、范围、预设与缺失滤镜，偏好随导出参数保存，英文高亮亮度固定跟随目标峰值。
 
@@ -3415,6 +3418,13 @@ ASS Name 栏；一句有多个说话人时必须全部勾选才保留。`main.js
 - 验证入口包括 `tests/hdr-monitor-test.mjs`、`tests/export-video-test.mjs` 和 `tests/display-layout-test.mjs`。真机另核对外屏全屏归属、PQ 解码标记、回落与关闭恢复。
 
 ### SDR 逆色调映射
+
+- `aiEngine` 默认 0 沿用传统曲线。1 在 CPU 上用固定 AGCM 生成 65³ LUT，2 逐帧运行 AGCM，3 逐帧运行 AGCM + LE。两种动态模式预览长边最多 768 像素，正式输出按源平均帧率转恒帧率，生肉与熟肉分别推理。AI 输出为 BT.2020 PQ，避免重复上变换。未接入独立高光重建阶段。
+- `aiDevice` 依次为自动、Intel GPU、CPU、Intel NPU（实验）、NVIDIA CUDA（4）。OpenVINO 自动选择 Intel GPU 或 CPU。默认解释器为 `asr/runtime-whisper-npu/python.exe`，需 OpenVINO 与 NumPy，可用 `SUBFABRIC_HDR_PYTHON` 指定解释器。
+- CUDA 使用 `asr/runtime-python/python.exe` 的 NumPy、OpenVINO 和 torch/lib 中的 CUDA 12、cuDNN 9。用该解释器执行 `-m pip install --target asr/runtime-hdr-cuda --no-deps onnxruntime-gpu==1.22.0`（项目根目录）。自带 GPU 版 ONNX Runtime 的解释器可由 `SUBFABRIC_HDR_CUDA_PYTHON` 指定，自动回退还需 OpenVINO。模型仍按 FP32 输入，视频帧经过系统内存。快速 LUT 仍只在 CPU 上生成一次。标准 CUDA 按需扩展显存池，可用 `SUBFABRIC_HDR_CUDA_ARENA_MIB` 限制 ORT 显存池大小（正整数 MiB，不包含其他 GPU 分配）。
+- `aiStrategy` 仅在引擎 2/3、设备 4 生效。0 保留标准推理。1 整帧分析后分条执行 FP16 映射。2 逐帧分析并生成 65³ LUT，3 尺寸允许时先将分析图宽高各缩小至 1/4，可能影响高光和帧间稳定性。两种 LUT 均在原分辨率做四面体插值，Windows 优先使用 PyTorch 随附 NVRTC，编译不可用时回退 Torch 插值。联合增强使用自身权重，FP16 局部增强每侧多算 120 行再裁边。所有策略保留 FFmpeg 管道、限峰、补偿和字幕流程。
+- 策略 1–3 使用 CUDA 版 PyTorch、NumPy 与 ONNX。可用同一 CUDA 解释器执行 `-m pip install --target asr/runtime-hdr-cuda --no-deps onnx==1.18.0 protobuf==5.29.5 ml_dtypes==0.5.1`，解释器需有 typing_extensions。可选包不随安装器分发。上述策略已实现但未验证，独立实验吞吐不代表导出速度。
+- 从 [HWEnc-onnx-models 20261031](https://github.com/rigaya/HWEnc-onnx-models/releases/tag/20261031) 的主包将 hdrtvnetpp 目录及许可放到 `asr/models/hdrtvnetpp`，也可通过 `SUBFABRIC_HDR_MODELS` 指定目录。加载前按文件校验 SHA-256。权重与运行时不随源码分发。旧 38 项和 45 项预设自动补默认值。测试见 `tests/hdrtvnet-test.mjs`。
 
 - 新增 `_HDR生肉` 和 `_HDR熟肉` 两种独立成片，原片复制和原稿导出保留原有行为。POST 的 `hdr` 参数按服务端定义检查类型和范围，缺项使用自然预设。H.264 选择仅对 HDR 输出自动改用 HEVC Main10，AV1 走 10bit。
 - 面向偶数宽高的 SDR 视频，缺少色彩信息时按 BT.709 有限范围处理。按显示端 gamma 2.4 线性化、转换到 BT.2020，使用自定义高光曲线和 33³ LUT 输出 PQ。拒绝 PQ、HLG 和 BT.2020 源。未生成母版显示或 MaxCLL/MaxFALL 静态元数据。

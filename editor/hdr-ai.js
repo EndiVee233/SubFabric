@@ -8,6 +8,8 @@ const { compensateBili, pq } = require('./js/hdr-curve.js');
 
 const engines = ['逆色调映射', 'HDRTVNet++ · 快速 LUT', 'HDRTVNet++ · 动态 AGCM', 'HDRTVNet++ · 联合增强'];
 const devices = ['自动', 'Intel GPU', 'CPU', 'Intel NPU（实验）', 'NVIDIA CUDA'];
+const strategies = ['标准推理', 'FP16 分块', '动态 LUT · 65³', '动态 LUT · 65³ 快速'];
+const modes = ['', 'stripe', 'lut', 'lut-fast'];
 const models = [null,
   ['agcm_stable', 'ca3c243ec17f16d566d544de5039ba4dd1504e608dc449ccb8a6dd506ce71957'],
   ['agcm_dynamic', '4835af1d39f58467ae4734d5009253e93d6eff1d8033e86ca4733f7f2812e2bc'],
@@ -23,8 +25,15 @@ function cudaInstalled() {
 const modelDir = process.env.SUBFABRIC_HDR_MODELS || path.join(asr, 'models', 'hdrtvnetpp');
 const worker = path.join(asr, 'hdrtvnet.py');
 const modelFile = i => path.join(modelDir, 'hdrtvnetpp_' + models[i][0] + '.onnx');
+function accelerated(workerPath) {
+  if (!fs.existsSync(workerPath) || !fs.existsSync(cudaPython)) return false;
+  if (process.env.SUBFABRIC_HDR_CUDA_PYTHON) return true;
+  const packages = path.join(path.dirname(cudaPython), 'Lib', 'site-packages');
+  return fs.existsSync(path.join(packages, 'torch', 'lib', 'torch_cuda.dll')) &&
+    [packages, path.join(asr, 'runtime-hdr-cuda')].some(p => fs.existsSync(path.join(p, 'onnx', '__init__.py')));
+}
 function available(workerPath = worker) {
-  return models.map((m,i) => !i || (fs.existsSync(python) || (i > 1 && cudaInstalled())) && [workerPath,modelFile(i)].every(p => fs.existsSync(p)));
+  return models.map((m,i) => !i || (fs.existsSync(python) || (i > 1 && (cudaInstalled() || accelerated(path.join(asr,'hdrtvnet_cuda.py'))))) && [workerPath,modelFile(i)].every(p => fs.existsSync(p)));
 }
 
 function launch(command, stdio, start = spawn) {
@@ -46,14 +55,18 @@ async function prepare(ffmpeg, media, o, dir, signal, note, seek, start) {
   if (crypto.createHash('sha256').update(fs.readFileSync(model)).digest('hex') !== models[id][1])
     throw Error('HDRTVNet++ 模型校验失败');
   const device = id === 1 ? 'CPU' : ['AUTO','GPU','CPU','NPU','CUDA'][o.aiDevice];
-  const useCuda = (device === 'AUTO' || device === 'CUDA') && cudaInstalled();
+  const mode = id > 1 && device === 'CUDA' && modes[o.aiStrategy];
+  if (mode && !accelerated(path.join(asr, 'hdrtvnet_cuda.py')))
+    throw Error('CUDA 加速策略需要安装 CUDA 版 PyTorch 和 ONNX');
+  const useCuda = !!mode || (device === 'AUTO' || device === 'CUDA') && cudaInstalled();
   if (device === 'CUDA' && !useCuda) throw Error('缺少 HDRTVNet++ CUDA 运行时');
   const runtime = useCuda ? cudaPython : python;
   if (!fs.existsSync(runtime)) throw Error('缺少 OpenVINO 运行时');
   const {width:w,height:h} = media;
   const lut = path.join(dir, 'ai.cube');
   const command = [runtime,'-I','-B',worker,model,useCuda && device === 'AUTO' ? 'AUTO_CUDA' : device,String(w),String(h),id===1 ? lut : '-'];
-  note(engines[id] + (id===1 ? '' : ' · ' + devices[o.aiDevice]));
+  if (mode) command.push(mode);
+  note(engines[id] + (id===1 ? '' : ' · ' + devices[o.aiDevice]) + (mode ? ' · ' + strategies[o.aiStrategy] : ''));
   // The network already returns BT.2020 PQ. Only apply output trim and peak limiting.
   const trim = path.join(dir,'trim.cube');
   const rows = ['LUT_1D_SIZE 4096'];
@@ -67,11 +80,13 @@ async function prepare(ffmpeg, media, o, dir, signal, note, seek, start) {
   if (id===1) {
     const task=launch(command,['ignore','ignore','pipe'],start);
     const stop=()=>task.child.kill();
-    const timer=setTimeout(stop,90000);
+    let expired = false;
+    const timer=setTimeout(() => { expired = true; stop(); },90000);
     signal.addEventListener('abort',stop,{once:true});
     try {
       const error=await task.done;
       signal.throwIfAborted();
+      if (expired) throw Error('HDRTVNet++ LUT 生成超时');
       if (error) throw Error('HDRTVNet++ LUT · '+error);
     } finally { clearTimeout(timer); signal.removeEventListener('abort',stop); }
     return {lut,trim,o};
@@ -90,17 +105,58 @@ async function prepare(ffmpeg, media, o, dir, signal, note, seek, start) {
 }
 
 // Each stage is a direct child so cancel/timeout can stop all three without a shell.
-function feed(proc, stream) {
-  const ai=launch(stream.command,['pipe','pipe','pipe'],stream.start);
-  const decoder=launch(stream.decoder,['ignore','pipe','pipe'],stream.start);
-  const stop=()=>{ decoder.child.kill(); ai.child.kill(); };
-  const fail=()=>{ stop(); proc.kill(); };
-  let error='';
-  for (const task of [ai,decoder]) task.done.then(e=>{ if(e){ error ||= e; fail(); } });
-  for (const pipe of [ai.child.stdin,proc.stdin]) pipe.on('error',()=>{});
-  decoder.child.stdout.pipe(ai.child.stdin);
-  ai.child.stdout.pipe(proc.stdin);
-  proc.once('close',stop);
-  return Promise.all([ai.done,decoder.done]).then(()=>error);
+async function feed(proc, stream, signal) {
+  const tasks = [];
+  let stopping = false, error = '', pipeTimer;
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    clearTimeout(pipeTimer);
+    for (const {child} of tasks) {
+      child.stdout.destroy();
+      child.stdin?.destroy();
+      if (child.exitCode === null && !child.killed) child.kill();
+    }
+    proc.stdin.destroy();
+  }
+  function fail(message) {
+    if (stopping) return;
+    error = message;
+    stop();
+    if (!proc.killed) proc.kill();
+  }
+  function pipeError(e) {
+    // Give the receiver a chance to explain EPIPE before forcing shutdown.
+    if (!stopping && !pipeTimer) pipeTimer = setTimeout(() => fail(e.message), 1500);
+  }
+  function stage(command, input) {
+    const task = launch(command, [input, 'pipe', 'pipe'], stream.start);
+    tasks.push(task);
+    task.child.stdout.on('error', pipeError);
+    task.child.stdin?.on('error', pipeError);
+    task.done.then(message => { if (message) fail(message); });
+    return task.child;
+  }
+  proc.once('error', stop);
+  proc.once('exit', stop);
+  proc.once('close', stop);
+  proc.stdin.on('error', pipeError);
+  signal?.addEventListener('abort', stop, {once:true});
+  try {
+    if (signal?.aborted) stop();
+    else {
+      const ai = stage(stream.command, 'pipe');
+      const decoder = stage(stream.decoder, 'ignore');
+      decoder.stdout.pipe(ai.stdin);
+      // Only signal encoder EOF after both upstream exit codes are known.
+      ai.stdout.pipe(proc.stdin, {end:false});
+    }
+  } catch (e) {
+    fail(e.message);
+  }
+  await Promise.all(tasks.map(t => t.done));
+  if (!stopping && !proc.stdin.destroyed) proc.stdin.end();
+  signal?.removeEventListener('abort', stop);
+  return error;
 }
-module.exports={engines,devices,available,prepare,feed};
+module.exports={engines,devices,strategies,accelerated,available,prepare,feed};

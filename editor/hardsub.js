@@ -616,11 +616,11 @@ function runEncode(cmd, duration, onProgress, signal) {
     const proc = spawnImpl(cmd[0], cmd.slice(1), {
       windowsHide: true, stdio: [cmd.aiStream ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
-    const upstream = cmd.aiStream ? hdr.ai.feed(proc, cmd.aiStream) : null;
+    const upstream = cmd.aiStream ? hdr.ai.feed(proc, cmd.aiStream, signal) : null;
     let stderrBuf = '';
     let outBuf = '';
     let killed = false;
-    let watchdog;
+    let watchdog, spawnError, timedOut = false;
     let settled = false;
     const onAbort = () => {
       killed = true;
@@ -628,7 +628,7 @@ function runEncode(cmd, duration, onProgress, signal) {
     };
     const watch = () => {
       clearTimeout(watchdog);
-      watchdog = setTimeout(() => { stderrBuf = '压制进度超时'; killTree(proc); }, 180000);
+      watchdog = setTimeout(() => { timedOut = true; killTree(proc); }, 180000);
       watchdog.unref?.();
     };
     watch();
@@ -643,6 +643,7 @@ function runEncode(cmd, duration, onProgress, signal) {
 
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
     }
 
     proc.stdout.on('data', (chunk) => {
@@ -662,11 +663,14 @@ function runEncode(cmd, duration, onProgress, signal) {
     proc.stderr.on('data', (chunk) => {
       if (stderrBuf.length < 20000) stderrBuf += chunk.toString('utf8');
     });
-    proc.on('error', (e) => finish({ code: 127, error: String((e && e.message) || e) }));
+    proc.on('error', e => { spawnError = e.message; });
     proc.on('close', async (code) => {
+      clearTimeout(watchdog);
       const aiError = upstream && await upstream;
       // cancelled 单独标出来：调用方据此区分"用户主动停止"和"真失败"，不要混成一条错误
       if (killed) return finish({ code: -1, cancelled: true, error: '已取消' });
+      if (timedOut) return finish({ code: 1, error: '压制进度超时' });
+      if (spawnError) return finish({ code: 127, error: spawnError });
       if (aiError) return finish({ code: 1, error: 'HDRTVNet++ · ' + aiError + ' ' + stderrBuf.trim() });
       finish({ code: code == null ? 1 : code, cancelled: false, error: stderrBuf.trim() });
     });

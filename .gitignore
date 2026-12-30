@@ -19,6 +19,7 @@ docs/ui-preview-session.json
 asr/models/
 asr/logs/
 asr/runtime-python/
+asr/runtime-hdr-cuda/
 asr/runtime-vibevoice/
 asr/runtime-whisperx/
 asr/runtime-whisper-npu/
