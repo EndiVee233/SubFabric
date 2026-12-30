@@ -7253,20 +7253,80 @@ function bindOpMenu(btn, build) {
     if (items && items.length) showOpMenu(e.clientX, e.clientY, items);
   });
 }
+function makeButton(label, cls, run) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = cls;
+  b.textContent = t(label);
+  b.addEventListener('click', run);
+  return b;
+}
+
+function openOverlayDialog(id, titleText, descText, boxClass, buildBody) {
+  let dlg = document.getElementById(id);
+  if (!dlg) {
+    dlg = document.createElement('div');
+    dlg.id = id;
+    dlg.className = 'sf-folder-dialog';
+    dlg.hidden = true;
+    dlg.setAttribute('role', 'dialog');
+    dlg.setAttribute('aria-modal', 'true');
+    dlg.setAttribute('aria-labelledby', id + '-title');
+    const box = document.createElement('div');
+    box.className = 'sf-folder-box ' + boxClass;
+    const head = document.createElement('div');
+    head.className = 'sf-dialog-head';
+    const title = document.createElement('h3');
+    title.id = id + '-title';
+    title.textContent = t(titleText);
+    const closeBtn = makeButton('×', 'btn btn-mini sf-dialog-x', () => closeOverlayDialog(dlg));
+    closeBtn.setAttribute('aria-label', t('关闭'));
+    head.append(title, closeBtn);
+    const body = document.createElement('div');
+    body.className = 'sf-dialog-body';
+    if (descText) {
+      const desc = document.createElement('p');
+      desc.className = 'sf-folder-desc';
+      desc.textContent = t(descText);
+      box.append(head, desc, body);
+    } else {
+      box.append(head, body);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'sf-folder-actions';
+    const doneBtn = makeButton('关闭', 'btn', () => closeOverlayDialog(dlg));
+    actions.append(doneBtn);
+    box.append(actions);
+    dlg.append(box);
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) closeOverlayDialog(dlg); });
+    document.body.append(dlg);
+    dlg._body = body;
+    dlg._onKey = (e) => { if (e.key === 'Escape' && !dlg.hidden) { e.stopPropagation(); closeOverlayDialog(dlg); } };
+  }
+  buildBody(dlg._body, () => closeOverlayDialog(dlg));
+  dlg.classList.remove('is-closing');
+  dlg.hidden = false;
+  document.addEventListener('keydown', dlg._onKey, true);
+  dlg.querySelector('button:not(:disabled)')?.focus?.();
+}
+
+function closeOverlayDialog(dlg) {
+  if (!dlg || dlg.hidden || dlg.classList.contains('is-closing')) return;
+  document.removeEventListener('keydown', dlg._onKey, true);
+  dlg.classList.add('is-closing');
+  const finish = () => {
+    dlg.classList.remove('is-closing');
+    dlg.hidden = true;
+  };
+  setTimeout(finish, 130);
+}
+
 /** 桌面工作区共用原设置面板，让分栏、双屏及表单绑定继续使用原节点。 */
 function initDesktopActions() {
   if (window.androidRpc) return;
   const byId = id => document.getElementById(id);
   const root = byId('tab-settings');
   const list = root.querySelector('.settings-list');
-  const makeButton = (label, cls, run) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = cls;
-    b.textContent = t(label);
-    b.addEventListener('click', run);
-    return b;
-  };
   // 保持紧凑的 4-Tab 结构（字幕 / 角色 / 设置 / 日志），避免过度拆解产生大面积留白。
   const advanced = byId('editor-advanced-actions');
   advanced.querySelector('.set-group-title').textContent = t('校对与处理');
@@ -7329,63 +7389,6 @@ function initDesktopActions() {
     if (noteEl) timelineGroup.insertBefore(followRow, noteEl);
     else timelineGroup.append(followRow);
   }
-  const openOverlayDialog = (id, titleText, descText, boxClass, buildBody) => {
-    let dlg = byId(id);
-    if (!dlg) {
-      dlg = document.createElement('div');
-      dlg.id = id;
-      dlg.className = 'sf-folder-dialog';
-      dlg.hidden = true;
-      dlg.setAttribute('role', 'dialog');
-      dlg.setAttribute('aria-modal', 'true');
-      dlg.setAttribute('aria-labelledby', id + '-title');
-      const box = document.createElement('div');
-      box.className = 'sf-folder-box ' + boxClass;
-      const head = document.createElement('div');
-      head.className = 'sf-dialog-head';
-      const title = document.createElement('h3');
-      title.id = id + '-title';
-      title.textContent = t(titleText);
-      const closeBtn = makeButton('×', 'btn btn-mini sf-dialog-x', () => closeOverlayDialog(dlg));
-      closeBtn.setAttribute('aria-label', t('关闭'));
-      head.append(title, closeBtn);
-      const body = document.createElement('div');
-      body.className = 'sf-dialog-body';
-      if (descText) {
-        const desc = document.createElement('p');
-        desc.className = 'sf-folder-desc';
-        desc.textContent = t(descText);
-        box.append(head, desc, body);
-      } else {
-        box.append(head, body);
-      }
-      const actions = document.createElement('div');
-      actions.className = 'sf-folder-actions';
-      const doneBtn = makeButton('关闭', 'btn', () => closeOverlayDialog(dlg));
-      actions.append(doneBtn);
-      box.append(actions);
-      dlg.append(box);
-      dlg.addEventListener('click', (e) => { if (e.target === dlg) closeOverlayDialog(dlg); });
-      document.body.append(dlg);
-      dlg._body = body;
-      dlg._onKey = (e) => { if (e.key === 'Escape' && !dlg.hidden) { e.stopPropagation(); closeOverlayDialog(dlg); } };
-    }
-    buildBody(dlg._body, () => closeOverlayDialog(dlg));
-    dlg.classList.remove('is-closing');
-    dlg.hidden = false;
-    document.addEventListener('keydown', dlg._onKey, true);
-    dlg.querySelector('button:not(:disabled)')?.focus?.();
-  };
-  const closeOverlayDialog = (dlg) => {
-    if (!dlg || dlg.hidden || dlg.classList.contains('is-closing')) return;
-    document.removeEventListener('keydown', dlg._onKey, true);
-    dlg.classList.add('is-closing');
-    const finish = () => {
-      dlg.classList.remove('is-closing');
-      dlg.hidden = true;
-    };
-    setTimeout(finish, 130);
-  };
   const shortcutRow = document.createElement('div');
   shortcutRow.className = 'setting-row';
   const shortcutBtn = makeButton('查看快捷键', 'btn btn-mini', () => {

@@ -7253,20 +7253,80 @@ function bindOpMenu(btn, build) {
     if (items && items.length) showOpMenu(e.clientX, e.clientY, items);
   });
 }
+function makeButton(label, cls, run) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = cls;
+  b.textContent = t(label);
+  b.addEventListener('click', run);
+  return b;
+}
+
+function openOverlayDialog(id, titleText, descText, boxClass, buildBody) {
+  let dlg = document.getElementById(id);
+  if (!dlg) {
+    dlg = document.createElement('div');
+    dlg.id = id;
+    dlg.className = 'sf-folder-dialog';
+    dlg.hidden = true;
+    dlg.setAttribute('role', 'dialog');
+    dlg.setAttribute('aria-modal', 'true');
+    dlg.setAttribute('aria-labelledby', id + '-title');
+    const box = document.createElement('div');
+    box.className = 'sf-folder-box ' + boxClass;
+    const head = document.createElement('div');
+    head.className = 'sf-dialog-head';
+    const title = document.createElement('h3');
+    title.id = id + '-title';
+    title.textContent = t(titleText);
+    const closeBtn = makeButton('×', 'btn btn-mini sf-dialog-x', () => closeOverlayDialog(dlg));
+    closeBtn.setAttribute('aria-label', t('关闭'));
+    head.append(title, closeBtn);
+    const body = document.createElement('div');
+    body.className = 'sf-dialog-body';
+    if (descText) {
+      const desc = document.createElement('p');
+      desc.className = 'sf-folder-desc';
+      desc.textContent = t(descText);
+      box.append(head, desc, body);
+    } else {
+      box.append(head, body);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'sf-folder-actions';
+    const doneBtn = makeButton('关闭', 'btn', () => closeOverlayDialog(dlg));
+    actions.append(doneBtn);
+    box.append(actions);
+    dlg.append(box);
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) closeOverlayDialog(dlg); });
+    document.body.append(dlg);
+    dlg._body = body;
+    dlg._onKey = (e) => { if (e.key === 'Escape' && !dlg.hidden) { e.stopPropagation(); closeOverlayDialog(dlg); } };
+  }
+  buildBody(dlg._body, () => closeOverlayDialog(dlg));
+  dlg.classList.remove('is-closing');
+  dlg.hidden = false;
+  document.addEventListener('keydown', dlg._onKey, true);
+  dlg.querySelector('button:not(:disabled)')?.focus?.();
+}
+
+function closeOverlayDialog(dlg) {
+  if (!dlg || dlg.hidden || dlg.classList.contains('is-closing')) return;
+  document.removeEventListener('keydown', dlg._onKey, true);
+  dlg.classList.add('is-closing');
+  const finish = () => {
+    dlg.classList.remove('is-closing');
+    dlg.hidden = true;
+  };
+  setTimeout(finish, 130);
+}
+
 /** 桌面工作区共用原设置面板，让分栏、双屏及表单绑定继续使用原节点。 */
 function initDesktopActions() {
   if (window.androidRpc) return;
   const byId = id => document.getElementById(id);
   const root = byId('tab-settings');
   const list = root.querySelector('.settings-list');
-  const makeButton = (label, cls, run) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = cls;
-    b.textContent = t(label);
-    b.addEventListener('click', run);
-    return b;
-  };
   // 保持紧凑的 4-Tab 结构（字幕 / 角色 / 设置 / 日志），避免过度拆解产生大面积留白。
   const advanced = byId('editor-advanced-actions');
   advanced.querySelector('.set-group-title').textContent = t('校对与处理');
@@ -7329,63 +7389,6 @@ function initDesktopActions() {
     if (noteEl) timelineGroup.insertBefore(followRow, noteEl);
     else timelineGroup.append(followRow);
   }
-  const openOverlayDialog = (id, titleText, descText, boxClass, buildBody) => {
-    let dlg = byId(id);
-    if (!dlg) {
-      dlg = document.createElement('div');
-      dlg.id = id;
-      dlg.className = 'sf-folder-dialog';
-      dlg.hidden = true;
-      dlg.setAttribute('role', 'dialog');
-      dlg.setAttribute('aria-modal', 'true');
-      dlg.setAttribute('aria-labelledby', id + '-title');
-      const box = document.createElement('div');
-      box.className = 'sf-folder-box ' + boxClass;
-      const head = document.createElement('div');
-      head.className = 'sf-dialog-head';
-      const title = document.createElement('h3');
-      title.id = id + '-title';
-      title.textContent = t(titleText);
-      const closeBtn = makeButton('×', 'btn btn-mini sf-dialog-x', () => closeOverlayDialog(dlg));
-      closeBtn.setAttribute('aria-label', t('关闭'));
-      head.append(title, closeBtn);
-      const body = document.createElement('div');
-      body.className = 'sf-dialog-body';
-      if (descText) {
-        const desc = document.createElement('p');
-        desc.className = 'sf-folder-desc';
-        desc.textContent = t(descText);
-        box.append(head, desc, body);
-      } else {
-        box.append(head, body);
-      }
-      const actions = document.createElement('div');
-      actions.className = 'sf-folder-actions';
-      const doneBtn = makeButton('关闭', 'btn', () => closeOverlayDialog(dlg));
-      actions.append(doneBtn);
-      box.append(actions);
-      dlg.append(box);
-      dlg.addEventListener('click', (e) => { if (e.target === dlg) closeOverlayDialog(dlg); });
-      document.body.append(dlg);
-      dlg._body = body;
-      dlg._onKey = (e) => { if (e.key === 'Escape' && !dlg.hidden) { e.stopPropagation(); closeOverlayDialog(dlg); } };
-    }
-    buildBody(dlg._body, () => closeOverlayDialog(dlg));
-    dlg.classList.remove('is-closing');
-    dlg.hidden = false;
-    document.addEventListener('keydown', dlg._onKey, true);
-    dlg.querySelector('button:not(:disabled)')?.focus?.();
-  };
-  const closeOverlayDialog = (dlg) => {
-    if (!dlg || dlg.hidden || dlg.classList.contains('is-closing')) return;
-    document.removeEventListener('keydown', dlg._onKey, true);
-    dlg.classList.add('is-closing');
-    const finish = () => {
-      dlg.classList.remove('is-closing');
-      dlg.hidden = true;
-    };
-    setTimeout(finish, 130);
-  };
   const shortcutRow = document.createElement('div');
   shortcutRow.className = 'setting-row';
   const shortcutBtn = makeButton('查看快捷键', 'btn btn-mini', () => {
@@ -7477,6 +7480,8 @@ function initDesktopActions() {
     closeOpMenu();
     closeOverlayDialog(byId('sf-shortcuts-dialog'));
     closeOverlayDialog(byId('sf-export-dialog'));
+    closeOverlayDialog(byId('sf-realign-dialog'));
+    closeOverlayDialog(byId('sf-reseg-dialog'));
   });
 
   // 两套编辑器共用放弃确认。切换设置分类仅隐藏面板，保留会话内表单。
@@ -7589,11 +7594,41 @@ function initDesktopActions() {
   }
 }
 
-function initAdvancedOpMenus() {
-  bindOpMenu(document.getElementById('btn-realign-full'), () => ([
-    { label: '全片逐词重校对', run: () => beginRealignFull() },
+function openScopeChoiceDialog(id, title, desc, items) {
+  openOverlayDialog(id, title, desc, 'sf-export-box', (body, close) => {
+    body.replaceChildren();
+    const grid = document.createElement('div');
+    grid.className = 'sf-export-grid';
+    for (const item of items) {
+      const opt = document.createElement('button');
+      opt.type = 'button';
+      opt.className = 'sf-export-option';
+      opt.disabled = !!item.disabled;
+      const top = document.createElement('span');
+      top.className = 'sf-export-option-head';
+      const name = document.createElement('strong');
+      name.textContent = t(item.label);
+      top.append(name);
+      opt.append(top);
+      if (item.desc) {
+        const note = document.createElement('span');
+        note.className = 'sf-export-option-desc';
+        note.textContent = t(item.desc);
+        opt.append(note);
+      }
+      opt.addEventListener('click', () => { close(); item.run(); });
+      grid.append(opt);
+    }
+    body.append(grid);
+  });
+}
+
+function realignChoiceItems() {
+  return [
+    { label: '全片逐词重校对', desc: '重算整篇字幕的逐词时间戳，只改时间不改文本', run: () => beginRealignFull() },
     {
       label: '仅逐词异常的字幕…',
+      desc: '只重排缺词 / 多词 / 词重叠的异常行',
       run: () => {
         const keys = wordAnomalyKeys();
         if (!keys.length) { toast('没有检测到逐词异常的字幕（缺词 / 多词 / 词重叠）', 4600); return; }
@@ -7604,6 +7639,7 @@ function initAdvancedOpMenus() {
     },
     {
       label: '区域逐词重校对…',
+      desc: '手动指定时间范围，只重校区间内的逐词时间',
       run: () => openOpRangeDialog({
         title: '区域逐词重校对',
         okText: '开始校对',
@@ -7611,14 +7647,16 @@ function initAdvancedOpMenus() {
         onOk: (r) => beginRealignFull(r),
       }),
     },
-  ]));
-  bindOpMenu(document.getElementById('btn-reseg-llm'), () => ([
-    { label: '全片重分句', run: () => resegOpen() },
-    /* 一口气十几秒、中英各上百字的行（普通档只会拆成 2~3 段，每段还是太长）：
-     * 只挑这类行，要求模型拆成 3~8 段。 */
-    { label: '超长句重分句', run: () => resegOpen(null, { xlong: true }) },
+  ];
+}
+
+function resegChoiceItems() {
+  return [
+    { label: '全片重分句', desc: '按语义拆分全片过长句子，先出预览再应用', run: () => resegOpen() },
+    { label: '超长句重分句', desc: '只处理超长复合句，拆成 3~8 段更易阅读的短句', run: () => resegOpen(null, { xlong: true }) },
     {
       label: '区域重分句…',
+      desc: '手动指定时间范围，只拆分区间内过长的行',
       run: () => openOpRangeDialog({
         title: '区域重分句',
         okText: '开始',
@@ -7626,7 +7664,24 @@ function initAdvancedOpMenus() {
         onOk: (r) => resegOpen(r),
       }),
     },
-  ]));
+  ];
+}
+
+function initAdvancedOpMenus() {
+  const realignBtn = document.getElementById('btn-realign-full');
+  const resegBtn = document.getElementById('btn-reseg-llm');
+  if (realignBtn) {
+    realignBtn.addEventListener('click', () => {
+      if (realignBtn.disabled) return;
+      openScopeChoiceDialog('sf-realign-dialog', '全片逐词重校对', '选择要重校对的字幕范围。', realignChoiceItems());
+    });
+  }
+  if (resegBtn) {
+    resegBtn.addEventListener('click', () => {
+      if (resegBtn.disabled) return;
+      openScopeChoiceDialog('sf-reseg-dialog', '全片重分句', '选择要重新分句的字幕范围。', resegChoiceItems());
+    });
+  }
 }
 
 function initResegLLM() {
@@ -7637,7 +7692,6 @@ function initResegLLM() {
     resegEls.overlay.hidden = true;
     resegSync();
   };
-  resegEls.btn.addEventListener('click', () => resegOpen());
   if (resegEls.cancel) resegEls.cancel.addEventListener('click', closeReseg);
   if (resegEls.apply) resegEls.apply.addEventListener('click', resegApplyNow);
   if (resegEls.all) resegEls.all.addEventListener('change', () => {
@@ -8488,7 +8542,6 @@ async function applySrtRealignToAss(pid, picks) {
   }
 }
 
-if (realignEls.btn) realignEls.btn.addEventListener('click', () => beginRealignFull());
 if (realignEls.cancel) realignEls.cancel.addEventListener('click', () => {
   /* 运行中这个按钮是「停止」：关闭浮层的同时把后台 worker 也停掉，别让它继续占 GPU。 */
   if (realignRunning) {
