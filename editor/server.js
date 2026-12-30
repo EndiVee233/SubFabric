@@ -142,8 +142,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.6.0.4'; // 产品显示版本
-const APP_FILE_VERSION = '1.6.0.4'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.6.0.5'; // 产品显示版本
+const APP_FILE_VERSION = '1.6.0.5'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -8948,7 +8948,7 @@ function buildDraftSubtitle(id, wordLevel, opts = {}) {
       const source = subtitleSource(id);
       if (source.segs.length === segs.length) saveTranslations(id, translateCfgFor(id).model, segs.map(s => s.zh), source.sourceKey);
     } catch (error) { return finishDraft(id, error); }
-    return finishDraft(id, null, { translated: true, needTranslate: false, pendingTranslate: 0,
+    return finishDraft(id, null, { translated: true, needTranslate: false, skippedTranslate: false, pendingTranslate: 0,
       lines: segs.length, words: info.totalWords,
       message: `初稿已生成：${segs.length} 行（含中文译文）` });
   }
@@ -9237,7 +9237,7 @@ function finishTranslate(id, segs, lines, source) {
   const pendingN = lines.length - doneN;
   if (pendingN === 0) {
     return finishDraft(id, null, {
-      translated: true, needTranslate: false, pendingTranslate: 0,
+      translated: true, needTranslate: false, skippedTranslate: false, pendingTranslate: 0,
       lines: segs.length, words: info.totalWords,
       message: `初稿已生成：${segs.length} 行（含中文译文）`,
     });
@@ -9665,6 +9665,7 @@ function agentStopProject(id) {
         progress: 86, error: null,
         translated: pendingTranslate === 0 && totalLines > 0,
         needTranslate: pendingTranslate > 0,
+        ...(pendingTranslate === 0 && totalLines > 0 ? { skippedTranslate: false } : {}),
         pendingTranslate, retryable: pendingTranslate > 0, lines: totalLines,
         message: pendingTranslate > 0 ? '已由 Agent 模式暂停，等待翻译回填' : '初稿已完成',
         finishedAt: now,

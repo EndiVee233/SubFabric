@@ -1460,7 +1460,7 @@ export function initProjects(ctx) {
           label = dr.pendingTranslate
             ? `翻译 ${Math.max(0, (dr.lines || 0) - (dr.pendingTranslate || 0))}/${dr.lines || 0} 行`
             : '待翻译';
-        } else if (dr.skippedTranslate) label = '已跳过翻译';
+        } else if (dr.skippedTranslate && !dr.translated) label = '已跳过翻译';
         else label = stageTxt;
         const cls = dr.status === 'done' ? 'done' : failed ? 'error' : paused ? 'paused' : 'running';
         stChip = ` <span class="pc-st st-${cls}">${esc(running ? label + '...' : label)}</span>`;
@@ -1479,7 +1479,7 @@ export function initProjects(ctx) {
           // 穷人模式只覆盖语义分句/翻译；还没走到这两步（ASR/对齐等）不显示，避免误导
           if (/分句|翻译/.test(dr.failedStage || dr.stage || '')) progBtn += `<button type="button" class="btn pc-poor" title="付费接口不可用时：复制提示词到任意外部工作流，再把结果粘贴回来">手动回填</button>`;
         }
-        else if (dr.skippedTranslate) progBtn += '<button type="button" class="btn pc-trans">翻译</button>';
+        else if (dr.skippedTranslate && !dr.translated) progBtn += '<button type="button" class="btn pc-trans">翻译</button>';
       } else if (st) {
         stChip = ` <span class="pc-st st-${p.prepare.status}">${st}</span>`;
       }
