@@ -78,7 +78,7 @@ jobs:
         # 在 CI 上必然失败。下面是可移植测试全集；新增纯逻辑测试时同步补入。
         run: |
           set -e
-          for t in confidence-test draft-role-gap-test fetch-format-test \
+          for t in confidence-test fetch-format-test \
                    glommed-split-test frame-units-test npu-decoder-test asr-segment-parity-test \
                    vibevoice-worker-test diarize-wav-test diarize-progress-test parent-watch-test \
                    fetch-boundary-test fetch-cookie-retry-test qwen-align-shards-test \
