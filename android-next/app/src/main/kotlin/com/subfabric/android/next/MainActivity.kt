@@ -40,7 +40,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
+import com.subfabric.android.next.data.ModelRepository
+import com.subfabric.android.next.data.ModelSpec
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -63,7 +67,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val repo = ProjectRepository(applicationContext)
         val llmRepo = com.subfabric.android.next.data.LlmRepository(applicationContext)
-        val appState = AppState(repo, llmRepo)
+        val modelRepo = ModelRepository(applicationContext)
+        val appState = AppState(repo, llmRepo, modelRepo)
 
         setContent {
             val sizeClass = calculateWindowSizeClass(this)
@@ -110,6 +115,7 @@ private fun SubFabricNextRoot(
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     LaunchedEffect(state.pendingMessage) {
         val msg = state.pendingMessage ?: return@LaunchedEffect
         state.consumeMessage()
@@ -120,6 +126,15 @@ private fun SubFabricNextRoot(
     var pendingExportFormat by remember { mutableStateOf<ExportFormat?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var newProjectTitle by remember { mutableStateOf("") }
+    var pendingImportModel by remember { mutableStateOf<ModelSpec?>(null) }
+
+    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val spec = pendingImportModel
+        if (uri != null && spec != null) {
+            scope.launch { state.importLocalModel(spec, uri) }
+        }
+        pendingImportModel = null
+    }
 
     val subtitlePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) state.importSubtitlesIntoNewOrActive(uri, intoActive = importIntoActive)
@@ -218,7 +233,14 @@ private fun SubFabricNextRoot(
                         onImportSubtitleIntoActive = { launchSubtitleImport(true) },
                         onExport = launchExport,
                     )
-                    AppTab.MODELS -> ModelsScreen(isWide = isWide)
+                    AppTab.MODELS -> ModelsScreen(
+                        state = state,
+                        isWide = isWide,
+                        onImportLocalModel = { spec ->
+                            pendingImportModel = spec
+                            modelPicker.launch(arrayOf("application/octet-stream", "*/*"))
+                        },
+                    )
                     AppTab.SETTINGS -> SettingsScreen(state = state, isWide = isWide, windowSizeLabel = sizeLabel)
                 }
             }

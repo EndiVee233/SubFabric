@@ -10,6 +10,9 @@ import androidx.compose.runtime.setValue
 import com.subfabric.android.next.data.GalleryExporter
 import com.subfabric.android.next.data.LlmConfig
 import com.subfabric.android.next.data.LlmRepository
+import com.subfabric.android.next.data.ModelRepository
+import com.subfabric.android.next.data.ModelSpec
+import com.subfabric.android.next.data.ModelStatus
 import com.subfabric.android.next.data.ProjectMeta
 import com.subfabric.android.next.data.ProjectPrefs
 import com.subfabric.android.next.data.ProjectRepository
@@ -49,6 +52,7 @@ enum class ExportFormat(val label: String, val extension: String, val mimeType: 
 class AppState(
     private val repo: ProjectRepository,
     val llmRepo: LlmRepository? = null,
+    val modelRepo: ModelRepository? = null,
 ) {
     var activeTab by mutableStateOf(AppTab.HOME)
     var projects by mutableStateOf<List<ProjectMeta>>(emptyList())
@@ -74,6 +78,11 @@ class AppState(
     var videoExportStatus by mutableStateOf("")
     private var activeVideoExporter: VideoBurnExporter? = null
 
+    var modelStatuses by mutableStateOf<List<ModelStatus>>(emptyList())
+    var activeModelId by mutableStateOf<String?>(null)
+    var modelProgress by mutableStateOf(0f)
+    var modelStatusText by mutableStateOf("")
+
     // 搜索 / 替换状态（保留当前命中位置，修复桌面版历史跳回第一处的问题）
     var searchQuery by mutableStateOf("")
     var replaceQuery by mutableStateOf("")
@@ -89,6 +98,7 @@ class AppState(
         overlayFontSp = prefs.overlayFontSp
         showSourceInOverlay = prefs.showSourceInOverlay
         llmRepo?.let { llmConfig = it.loadPublicConfig() }
+        refreshModels()
 
         repo.ensureDemoProject()
         refreshProjects()
@@ -208,6 +218,85 @@ class AppState(
 
     fun cancelVideoExport() {
         activeVideoExporter?.cancel()
+    }
+
+    fun refreshModels() {
+        modelRepo?.let { modelStatuses = it.statusList() }
+    }
+
+    fun cancelModelTask() {
+        modelRepo?.cancelActive()
+    }
+
+    suspend fun downloadModel(spec: ModelSpec) {
+        val mr = modelRepo ?: return
+        if (activeModelId != null) return
+        activeModelId = spec.id
+        modelProgress = 0f
+        modelStatusText = "正在连接…"
+        try {
+            withContext(Dispatchers.IO) {
+                mr.download(spec) { pct, msg ->
+                    modelProgress = pct
+                    modelStatusText = msg
+                }
+            }
+            notify("模型已下载并通过校验：${spec.name}")
+        } catch (e: Exception) {
+            notify("${spec.name}：${e.message}")
+        } finally {
+            activeModelId = null
+            modelProgress = 0f
+            modelStatusText = ""
+            refreshModels()
+        }
+    }
+
+    suspend fun importLocalModel(spec: ModelSpec, uri: Uri) {
+        val mr = modelRepo ?: return
+        if (activeModelId != null) return
+        activeModelId = spec.id
+        modelProgress = 0f
+        modelStatusText = "准备导入…"
+        try {
+            withContext(Dispatchers.IO) {
+                mr.importLocal(spec, uri) { pct, msg ->
+                    modelProgress = pct
+                    modelStatusText = msg
+                }
+            }
+            notify("模型导入成功：${spec.name}")
+        } catch (e: Exception) {
+            notify("导入失败：${e.message}")
+        } finally {
+            activeModelId = null
+            modelProgress = 0f
+            modelStatusText = ""
+            refreshModels()
+        }
+    }
+
+    suspend fun verifyModel(spec: ModelSpec) {
+        val mr = modelRepo ?: return
+        if (activeModelId != null) return
+        activeModelId = spec.id
+        modelProgress = 0.5f
+        modelStatusText = "正在校验 SHA-256…"
+        try {
+            val ok = withContext(Dispatchers.IO) { mr.verifyInstalled(spec) }
+            notify(if (ok) "${spec.name} 校验通过 ✓" else "${spec.name} 文件损坏，请重新下载")
+        } finally {
+            activeModelId = null
+            modelProgress = 0f
+            modelStatusText = ""
+            refreshModels()
+        }
+    }
+
+    fun deleteModel(spec: ModelSpec) {
+        modelRepo?.delete(spec)
+        refreshModels()
+        notify("已删除模型：${spec.name}")
     }
 
     suspend fun exportBurnedVideo(context: Context) {
