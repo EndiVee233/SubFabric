@@ -270,6 +270,9 @@ fun SettingsScreen(state: AppState, isWide: Boolean, windowSizeLabel: String) {
             }
         }
         item {
+            DownloadPrefsCard(state)
+        }
+        item {
             Card(
                 shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(containerColor = c.cardFill),
@@ -278,9 +281,90 @@ fun SettingsScreen(state: AppState, isWide: Boolean, windowSizeLabel: String) {
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("关于 SubFabric Next", style = MaterialTheme.typography.titleMedium, color = c.text, fontWeight = FontWeight.SemiBold)
-                    Text("版本：0.5.0-alpha（阶段 3-C：GGUF 模型管理 + FFmpegKit 压制 + 加密 LLM 翻译）", color = c.textDim, style = MaterialTheme.typography.bodySmall)
+                    Text("版本：0.6.0-alpha（阶段 3-D：Vulkan ASR 桥接 + 下载加密配置）", color = c.textDim, style = MaterialTheme.typography.bodySmall)
                     Text("包名：com.subfabric.android.next（可与旧版并存）", color = c.textDim, style = MaterialTheme.typography.bodySmall)
                     Text("当前窗口档位：$windowSizeLabel", color = c.primary, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadPrefsCard(state: AppState) {
+    val c = LocalSfColors
+    var quality by remember(state.downloadPrefs) { mutableStateOf(state.downloadPrefs.quality) }
+    var proxy by remember(state.downloadPrefs) { mutableStateOf(state.downloadPrefs.proxy) }
+    var biliInput by remember { mutableStateOf("") }
+    var ytInput by remember { mutableStateOf("") }
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = c.cardFill),
+        border = sfBorder(c),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("视频下载配置（Bilibili / YouTube）", style = MaterialTheme.typography.titleMedium, color = c.text, fontWeight = FontWeight.SemiBold)
+            Text(
+                "画质、代理与 Cookie（Android Keystore AES-256-GCM 加密）已就绪；Chaquopy/yt-dlp 下载内核待后续接入。",
+                color = c.textFaint,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("best", "1080", "720", "audio").forEach { q ->
+                    FilterChip(
+                        selected = quality == q,
+                        onClick = { quality = q },
+                        label = { Text(if (q == "best") "最高画质" else if (q == "audio") "仅音频" else "${q}p") },
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = proxy,
+                onValueChange = { proxy = it },
+                label = { Text("代理地址（可选，不含账号密码）") },
+                placeholder = { Text("http://127.0.0.1:7890") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = biliInput,
+                onValueChange = { biliInput = it },
+                label = { Text(if (state.downloadPrefs.hasBiliCookie) "B站 Cookie（已加密保存，留空不改）" else "B站 Cookie（可选）") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = ytInput,
+                onValueChange = { ytInput = it },
+                label = { Text(if (state.downloadPrefs.hasYoutubeCookies) "YouTube cookies.txt（已加密保存）" else "YouTube Netscape cookies.txt（可选）") },
+                maxLines = 3,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        state.saveDownloadPrefs(
+                            quality = quality,
+                            proxy = proxy,
+                            biliCookie = biliInput.takeIf { it.isNotBlank() },
+                            youtubeCookies = ytInput.takeIf { it.isNotBlank() },
+                        )
+                        biliInput = ""
+                        ytInput = ""
+                    },
+                ) { Text("保存下载配置") }
+                if (state.downloadPrefs.hasBiliCookie || state.downloadPrefs.hasYoutubeCookies) {
+                    TextButton(
+                        onClick = {
+                            state.saveDownloadPrefs(quality = quality, proxy = proxy, clearBili = true, clearYoutube = true)
+                            biliInput = ""
+                            ytInput = ""
+                        },
+                    ) { Text("清除 Cookie", color = c.danger) }
                 }
             }
         }

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FindReplace
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Translate
@@ -181,6 +182,12 @@ fun EditorScreen(
                 Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "撤销", tint = if (state.canUndo) c.text else c.textFaint)
             }
             IconButton(
+                onClick = { scope.launch { state.recognizeActiveProject(context) } },
+                enabled = !state.isRecognizing,
+            ) {
+                Icon(Icons.Rounded.Mic, contentDescription = "本地语音识别", tint = if (state.isRecognizing) c.textFaint else c.tertiary)
+            }
+            IconButton(
                 onClick = { scope.launch { state.translateMissingCues() } },
                 enabled = !state.isTranslating,
             ) {
@@ -202,6 +209,28 @@ fun EditorScreen(
             }
         }
         HorizontalDivider(color = c.glassEdge)
+
+        if (state.isRecognizing) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.tertiaryGlass)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "${state.asrStatus.ifEmpty { "正在识别…" }} ${(state.asrPct * 100).toInt()}%",
+                        color = c.text,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    TextButton(onClick = { state.cancelAsr() }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                        Text("停止", color = c.danger)
+                    }
+                }
+                LinearProgressIndicator(progress = { state.asrPct.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+            }
+        }
 
         if (state.isTranslating) {
             Column(

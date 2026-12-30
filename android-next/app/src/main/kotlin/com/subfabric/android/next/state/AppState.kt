@@ -7,6 +7,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.subfabric.android.next.data.AsrRunner
+import com.subfabric.android.next.data.DownloadPrefs
+import com.subfabric.android.next.data.DownloadSettingsRepository
 import com.subfabric.android.next.data.GalleryExporter
 import com.subfabric.android.next.data.LlmConfig
 import com.subfabric.android.next.data.LlmRepository
@@ -53,6 +56,7 @@ class AppState(
     private val repo: ProjectRepository,
     val llmRepo: LlmRepository? = null,
     val modelRepo: ModelRepository? = null,
+    val downloadSettingsRepo: DownloadSettingsRepository? = null,
 ) {
     var activeTab by mutableStateOf(AppTab.HOME)
     var projects by mutableStateOf<List<ProjectMeta>>(emptyList())
@@ -83,6 +87,14 @@ class AppState(
     var modelProgress by mutableStateOf(0f)
     var modelStatusText by mutableStateOf("")
 
+    var isRecognizing by mutableStateOf(false)
+    var asrPct by mutableStateOf(0f)
+    var asrStatus by mutableStateOf("")
+    var gpuStatusText by mutableStateOf("点击探测本机 Vulkan 状态")
+    private var activeAsrRunner: AsrRunner? = null
+
+    var downloadPrefs by mutableStateOf(DownloadPrefs())
+
     // 搜索 / 替换状态（保留当前命中位置，修复桌面版历史跳回第一处的问题）
     var searchQuery by mutableStateOf("")
     var replaceQuery by mutableStateOf("")
@@ -98,6 +110,7 @@ class AppState(
         overlayFontSp = prefs.overlayFontSp
         showSourceInOverlay = prefs.showSourceInOverlay
         llmRepo?.let { llmConfig = it.loadPublicConfig() }
+        downloadSettingsRepo?.let { downloadPrefs = it.load() }
         refreshModels()
 
         repo.ensureDemoProject()
@@ -297,6 +310,74 @@ class AppState(
         modelRepo?.delete(spec)
         refreshModels()
         notify("已删除模型：${spec.name}")
+    }
+
+    fun probeGpu(context: Context) {
+        gpuStatusText = runCatching { AsrRunner(context.applicationContext).probeGpu() }
+            .getOrElse { "探测失败：${it.message}" }
+    }
+
+    fun cancelAsr() {
+        activeAsrRunner?.cancel()
+    }
+
+    suspend fun recognizeActiveProject(context: Context) {
+        val proj = activeProject ?: return
+        if (proj.videoUri.isBlank()) {
+            notify("请先在编辑器关联本地视频")
+            return
+        }
+        val readyModel = modelStatuses.firstOrNull {
+            it.installed && it.spec.id != "qwen3-forced-aligner-android"
+        }?.spec
+        if (readyModel == null) {
+            notify("请先在「模型」页下载或导入 Parakeet / Qwen3-ASR 模型")
+            activeTab = AppTab.MODELS
+            return
+        }
+        if (isRecognizing) return
+        val runner = AsrRunner(context.applicationContext)
+        activeAsrRunner = runner
+        isRecognizing = true
+        asrPct = 0f
+        asrStatus = "正在准备语音识别…"
+        try {
+            val recognized = withContext(Dispatchers.IO) {
+                runner.transcribeVideo(Uri.parse(proj.videoUri), readyModel) { pct, msg ->
+                    asrPct = pct
+                    asrStatus = msg
+                }
+            }
+            pushUndo()
+            cues = recognized.mapIndexed { i, c -> c.copy(index = i + 1) }
+            selectedCueIndex = if (cues.isNotEmpty()) 0 else -1
+            persistActive()
+            notify("语音识别完成：共 ${cues.size} 条字幕（${readyModel.name}）")
+        } catch (e: Exception) {
+            notify("语音识别失败：${e.message}")
+        } finally {
+            activeAsrRunner = null
+            isRecognizing = false
+            asrPct = 0f
+            asrStatus = ""
+        }
+    }
+
+    fun saveDownloadPrefs(
+        quality: String,
+        proxy: String,
+        biliCookie: String? = null,
+        youtubeCookies: String? = null,
+        clearBili: Boolean = false,
+        clearYoutube: Boolean = false,
+    ) {
+        val dr = downloadSettingsRepo ?: return
+        runCatching {
+            downloadPrefs = dr.save(quality, proxy, biliCookie, youtubeCookies, clearBili, clearYoutube)
+            notify("已保存下载设置（Cookie 已加密存储）")
+        }.onFailure { e ->
+            notify("保存失败：${e.message}")
+        }
     }
 
     suspend fun exportBurnedVideo(context: Context) {

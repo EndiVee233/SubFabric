@@ -176,8 +176,30 @@ fun ModelsScreen(
         item { StatusRow("大模型翻译与术语表", "Android Keystore 加密 · OpenAI / Anthropic · 重复词条检测", "已接入 ✓") }
         item { StatusRow("视频硬字幕压制与相册导出", "FFmpegKit full 8.1.9 · Movies/SubFabric/", "已接入 ✓") }
         item { StatusRow("GGUF 模型下载与校验", "断点续传 · 本地 SAF 导入 · SHA-256 校验", "已接入 ✓") }
-        item { StatusRow("Vulkan 推理引擎（libsubfabric_asr.so）", "需 Android NDK 编译接入", "阶段 3-D") }
-        item { StatusRow("Bilibili / YouTube 视频下载", "Chaquopy / yt-dlp 运行时迁移", "阶段 3-D") }
+        item {
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = c.cardFill),
+                border = sfBorder(c),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp).fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Vulkan 推理引擎（libsubfabric_asr.so）", style = MaterialTheme.typography.titleSmall, color = c.text, fontWeight = FontWeight.SemiBold)
+                        Text(state.gpuStatusText, style = MaterialTheme.typography.bodySmall, color = c.textDim)
+                    }
+                    OutlinedButton(onClick = { state.probeGpu(ctx) }) {
+                        Text("探测")
+                    }
+                }
+            }
+        }
+        item { StatusRow("Bilibili / YouTube 下载配置", "画质 / 代理 / Keystore 加密 Cookie 已接入；下载内核待 Chaquopy 迁移", "部分接入") }
     }
 }
 

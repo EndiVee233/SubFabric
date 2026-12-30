@@ -43,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.launch
+import com.subfabric.android.next.data.DownloadSettingsRepository
 import com.subfabric.android.next.data.ModelRepository
 import com.subfabric.android.next.data.ModelSpec
 import androidx.compose.ui.Modifier
@@ -68,7 +69,8 @@ class MainActivity : ComponentActivity() {
         val repo = ProjectRepository(applicationContext)
         val llmRepo = com.subfabric.android.next.data.LlmRepository(applicationContext)
         val modelRepo = ModelRepository(applicationContext)
-        val appState = AppState(repo, llmRepo, modelRepo)
+        val dlRepo = DownloadSettingsRepository(applicationContext)
+        val appState = AppState(repo, llmRepo, modelRepo, dlRepo)
 
         setContent {
             val sizeClass = calculateWindowSizeClass(this)
