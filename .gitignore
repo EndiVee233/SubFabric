@@ -82,6 +82,9 @@ SubFabric-*/
 # Android 原型：下载的 SDK 库、模型权重、本地签名密钥与 APK 产物
 /android/.tools/
 /android/out/
+/android-next/local.properties
+/android-next/.gradle/
+/android-next/**/build/
 
 # 系统与编辑器/AI 辅助本地目录
 .DS_Store
