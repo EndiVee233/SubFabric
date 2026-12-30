@@ -89,11 +89,28 @@ class DownloadSettingsRepository(context: Context) {
         return load()
     }
 
+    fun loadSecrets(): Pair<String, String> {
+        if (!file.exists()) return "" to ""
+        return runCatching {
+            val o = JSONObject(file.readText(Charsets.UTF_8))
+            val bili = o.optString("biliEnc", "").let { if (it.isNotEmpty()) decrypt(it) else "" }
+            val yt = o.optString("youtubeEnc", "").let { if (it.isNotEmpty()) decrypt(it) else "" }
+            bili to yt
+        }.getOrDefault("" to "")
+    }
+
     private fun encrypt(plain: String): String {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, secretKey())
         return Base64.encodeToString(c.iv, Base64.NO_WRAP) + ":" +
             Base64.encodeToString(c.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+    }
+
+    private fun decrypt(encoded: String): String {
+        val parts = encoded.split(':')
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)))
+        return String(c.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
     }
 
     companion object {

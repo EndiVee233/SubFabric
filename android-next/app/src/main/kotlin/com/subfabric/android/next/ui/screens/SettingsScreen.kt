@@ -281,7 +281,7 @@ fun SettingsScreen(state: AppState, isWide: Boolean, windowSizeLabel: String) {
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("关于 SubFabric Next", style = MaterialTheme.typography.titleMedium, color = c.text, fontWeight = FontWeight.SemiBold)
-                    Text("版本：0.6.0-alpha（阶段 3-D：Vulkan ASR 桥接 + 下载加密配置）", color = c.textDim, style = MaterialTheme.typography.bodySmall)
+                    Text("版本：0.7.0-alpha（全功能齐备：核心 + Compose UI + LLM + FFmpegKit + Vulkan ASR + yt-dlp 下载）", color = c.textDim, style = MaterialTheme.typography.bodySmall)
                     Text("包名：com.subfabric.android.next（可与旧版并存）", color = c.textDim, style = MaterialTheme.typography.bodySmall)
                     Text("当前窗口档位：$windowSizeLabel", color = c.primary, style = MaterialTheme.typography.bodySmall)
                 }

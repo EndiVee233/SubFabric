@@ -20,6 +20,7 @@ import com.subfabric.android.next.data.ProjectMeta
 import com.subfabric.android.next.data.ProjectPrefs
 import com.subfabric.android.next.data.ProjectRepository
 import com.subfabric.android.next.data.VideoBurnExporter
+import com.subfabric.android.next.data.VideoDownloadRunner
 import com.subfabric.android.next.ui.theme.ThemeMode
 import com.subfabric.core.model.Cue
 import com.subfabric.core.subtitle.AssExportOptions
@@ -94,6 +95,10 @@ class AppState(
     private var activeAsrRunner: AsrRunner? = null
 
     var downloadPrefs by mutableStateOf(DownloadPrefs())
+    var isDownloadingVideo by mutableStateOf(false)
+    var downloadPct by mutableStateOf(0f)
+    var downloadStage by mutableStateOf("")
+    private var activeDownloader: VideoDownloadRunner? = null
 
     // 搜索 / 替换状态（保留当前命中位置，修复桌面版历史跳回第一处的问题）
     var searchQuery by mutableStateOf("")
@@ -377,6 +382,40 @@ class AppState(
             notify("已保存下载设置（Cookie 已加密存储）")
         }.onFailure { e ->
             notify("保存失败：${e.message}")
+        }
+    }
+
+    fun cancelVideoDownload() {
+        activeDownloader?.cancel()
+    }
+
+    suspend fun downloadVideoAsProject(context: Context, url: String, quality: String) {
+        val dr = downloadSettingsRepo ?: return
+        if (isDownloadingVideo) return
+        val runner = VideoDownloadRunner(context.applicationContext, dr)
+        activeDownloader = runner
+        isDownloadingVideo = true
+        downloadPct = 0f
+        downloadStage = "正在准备下载…"
+        try {
+            val res = withContext(Dispatchers.IO) {
+                runner.download(url, quality) { pct, stage ->
+                    downloadPct = pct
+                    downloadStage = stage
+                }
+            }
+            createNewProject(
+                title = res.title,
+                videoUri = VideoDownloadRunner.fileUri(res.videoFile).toString(),
+                videoName = res.videoFile.name,
+            )
+        } catch (e: Exception) {
+            notify("视频下载失败：${e.message}")
+        } finally {
+            activeDownloader = null
+            isDownloadingVideo = false
+            downloadPct = 0f
+            downloadStage = ""
         }
     }
 

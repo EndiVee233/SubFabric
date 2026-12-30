@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.Search
@@ -31,8 +32,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -42,7 +45,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,6 +75,11 @@ fun ProjectsScreen(
     var renameTarget by remember { mutableStateOf<ProjectMeta?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<ProjectMeta?>(null) }
+    var showDownloadDialog by remember { mutableStateOf(false) }
+    var downloadUrl by remember { mutableStateOf("") }
+    var downloadQuality by remember { mutableStateOf(state.downloadPrefs.quality) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     val visible = remember(state.projects, filter) {
         val q = filter.trim()
@@ -96,10 +107,15 @@ fun ProjectsScreen(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
+            OutlinedButton(onClick = { showDownloadDialog = true }, enabled = !state.isDownloadingVideo) {
+                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("下载")
+            }
             OutlinedButton(onClick = onImportSubtitleNew) {
                 Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("导入字幕")
+                Text("导入")
             }
             Button(onClick = onCreateProject) {
                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -117,6 +133,23 @@ fun ProjectsScreen(
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth(),
         )
+
+        if (state.isDownloadingVideo) {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = c.accentGlass),
+                border = sfBorder(c, selected = true),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("${state.downloadStage.ifEmpty { "正在下载…" }} ${(state.downloadPct * 100).toInt()}%", color = c.text, style = MaterialTheme.typography.labelMedium)
+                        TextButton(onClick = { state.cancelVideoDownload() }) { Text("取消", color = c.danger) }
+                    }
+                    LinearProgressIndicator(progress = { state.downloadPct.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                }
+            }
+        }
 
         if (visible.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -254,6 +287,51 @@ fun ProjectsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showDownloadDialog) {
+        AlertDialog(
+            onDismissRequest = { showDownloadDialog = false },
+            containerColor = c.panelFill,
+            title = { Text("从链接下载视频", color = c.text) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("支持 Bilibili / YouTube 单个视频链接（可在「设置」配置代理与加密 Cookie）。", color = c.textDim, style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = downloadUrl,
+                        onValueChange = { downloadUrl = it },
+                        label = { Text("视频链接") },
+                        placeholder = { Text("https://www.bilibili.com/video/BV…") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("best", "1080", "720", "audio").forEach { q ->
+                            FilterChip(
+                                selected = downloadQuality == q,
+                                onClick = { downloadQuality = q },
+                                label = { Text(if (q == "best") "最高" else if (q == "audio") "纯音频" else "${q}p") },
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = downloadUrl.isNotBlank(),
+                    onClick = {
+                        val u = downloadUrl.trim()
+                        val q = downloadQuality
+                        showDownloadDialog = false
+                        downloadUrl = ""
+                        scope.launch { state.downloadVideoAsProject(context, u, q) }
+                    },
+                ) { Text("开始下载") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDownloadDialog = false }) { Text("取消") }
             },
         )
     }

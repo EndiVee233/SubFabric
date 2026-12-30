@@ -86,6 +86,7 @@ SubFabric-*/
 /android-next/.gradle/
 /android-next/**/build/
 /android-next/app/libs/*.aar
+/android-next/app/libs/*.jar
 /android-next/app/src/main/jniLibs/
 
 # 系统与编辑器/AI 辅助本地目录

@@ -199,7 +199,7 @@ fun ModelsScreen(
                 }
             }
         }
-        item { StatusRow("Bilibili / YouTube 下载配置", "画质 / 代理 / Keystore 加密 Cookie 已接入；下载内核待 Chaquopy 迁移", "部分接入") }
+        item { StatusRow("Bilibili / YouTube 视频下载", "内置 Chaquopy + yt-dlp 2026.10.26 + QuickJS + FFmpeg 混流", "已接入 ✓") }
     }
 }
 
