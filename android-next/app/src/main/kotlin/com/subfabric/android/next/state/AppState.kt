@@ -1,22 +1,31 @@
 package com.subfabric.android.next.state
 
+import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.subfabric.android.next.data.GalleryExporter
+import com.subfabric.android.next.data.LlmConfig
+import com.subfabric.android.next.data.LlmRepository
 import com.subfabric.android.next.data.ProjectMeta
 import com.subfabric.android.next.data.ProjectPrefs
 import com.subfabric.android.next.data.ProjectRepository
 import com.subfabric.android.next.ui.theme.ThemeMode
 import com.subfabric.core.model.Cue
 import com.subfabric.core.subtitle.AssExportOptions
+import com.subfabric.core.subtitle.buildBatchTranslatePrompt
+import com.subfabric.core.subtitle.parseBatchTranslateReply
+import com.subfabric.core.subtitle.parseGlossaryWithDuplicates
 import com.subfabric.core.subtitle.writeAss
 import com.subfabric.core.subtitle.writeJson
 import com.subfabric.core.subtitle.writeKaraokeAss
 import com.subfabric.core.subtitle.writeSrt
 import com.subfabric.core.subtitle.writeVtt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.max
 
 enum class AppTab(val label: String) {
@@ -36,7 +45,10 @@ enum class ExportFormat(val label: String, val extension: String, val mimeType: 
     JSON("逐词 JSON", "json", "application/json", "保留完整元数据与逐词时间戳"),
 }
 
-class AppState(private val repo: ProjectRepository) {
+class AppState(
+    private val repo: ProjectRepository,
+    val llmRepo: LlmRepository? = null,
+) {
     var activeTab by mutableStateOf(AppTab.HOME)
     var projects by mutableStateOf<List<ProjectMeta>>(emptyList())
     var activeProject by mutableStateOf<ProjectMeta?>(null)
@@ -49,6 +61,12 @@ class AppState(private val repo: ProjectRepository) {
     var themeMode by mutableStateOf(ThemeMode.SYSTEM)
     var overlayFontSp by mutableIntStateOf(16)
     var showSourceInOverlay by mutableStateOf(true)
+
+    var llmConfig by mutableStateOf(LlmConfig())
+    var isTranslating by mutableStateOf(false)
+    var translateStatus by mutableStateOf("")
+    @Volatile
+    private var translateCancelled = false
 
     // 搜索 / 替换状态（保留当前命中位置，修复桌面版历史跳回第一处的问题）
     var searchQuery by mutableStateOf("")
@@ -64,6 +82,7 @@ class AppState(private val repo: ProjectRepository) {
         themeMode = runCatching { ThemeMode.valueOf(prefs.themeMode) }.getOrDefault(ThemeMode.SYSTEM)
         overlayFontSp = prefs.overlayFontSp
         showSourceInOverlay = prefs.showSourceInOverlay
+        llmRepo?.let { llmConfig = it.loadPublicConfig() }
 
         repo.ensureDemoProject()
         refreshProjects()
@@ -168,6 +187,99 @@ class AppState(private val repo: ProjectRepository) {
             notify("已导出 ${format.label}")
         }.onFailure { e ->
             notify("导出失败：${e.message}")
+        }
+    }
+
+    fun exportToDownloads(context: Context, format: ExportFormat) {
+        val base = (activeProject?.title ?: "subtitle").replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        runCatching {
+            val saved = GalleryExporter.saveSubtitleToDownloads(context, "$base.${format.extension}", buildExportContent(format), format.mimeType)
+            notify("已保存到 $saved")
+        }.onFailure { e ->
+            notify("保存失败：${e.message}")
+        }
+    }
+
+    fun saveLlmConfig(cfg: LlmConfig, newApiKey: String? = null, clearApiKey: Boolean = false) {
+        val lr = llmRepo ?: return
+        runCatching {
+            llmConfig = lr.saveConfig(cfg, newApiKey, clearApiKey)
+            notify("已保存翻译配置（API Key 已加密存储）")
+        }.onFailure { e ->
+            notify("保存失败：${e.message}")
+        }
+    }
+
+    suspend fun testLlmConnection(): String {
+        val lr = llmRepo ?: return "LLM 服务未初始化"
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val reply = lr.chat("你是测试助手", "只回复 ok", maxTokens = 256)
+                "连接成功，模型回复：${reply.take(40)}"
+            }.getOrElse { e -> "连接失败：${e.message}" }
+        }
+    }
+
+    fun cancelTranslation() {
+        translateCancelled = true
+        llmRepo?.cancelActive()
+    }
+
+    suspend fun translateMissingCues(onlyIndex: Int? = null) {
+        val lr = llmRepo ?: return notify("LLM 服务未初始化")
+        if (isTranslating) return
+        val targets = if (onlyIndex != null && onlyIndex in cues.indices) {
+            listOf(onlyIndex)
+        } else {
+            cues.indices.filter { i -> cues[i].sourceText.isNotBlank() && cues[i].targetText.isBlank() }
+        }
+        if (targets.isEmpty()) {
+            notify("没有需要翻译的空译文行")
+            return
+        }
+        isTranslating = true
+        translateCancelled = false
+        translateStatus = "准备翻译 ${targets.size} 行…"
+        val glossary = parseGlossaryWithDuplicates(llmConfig.glossary).terms
+        val batchSize = llmConfig.batchSize.coerceIn(5, 60)
+        var doneCount = 0
+        try {
+            pushUndo()
+            for (chunk in targets.chunked(batchSize)) {
+                if (translateCancelled) break
+                translateStatus = "正在翻译 $doneCount / ${targets.size}…"
+                val firstIdx = chunk.first()
+                val ctxLines = if (firstIdx > 0) {
+                    cues.subList(max(0, firstIdx - 2), firstIdx).map { it.sourceText }
+                } else {
+                    emptyList()
+                }
+                val (sys, user) = buildBatchTranslatePrompt(
+                    lines = chunk.map { cues[it].sourceText },
+                    glossary = glossary,
+                    context = ctxLines,
+                    customPrompt = llmConfig.prompt,
+                )
+                val reply = withContext(Dispatchers.IO) { lr.chat(sys, user) }
+                if (translateCancelled) break
+                val parsed = parseBatchTranslateReply(reply, chunk.size)
+                val updated = cues.toMutableList()
+                chunk.forEachIndexed { localIdx, cueIdx ->
+                    val zh = parsed[localIdx]
+                    if (!zh.isNullOrBlank()) {
+                        updated[cueIdx] = updated[cueIdx].copy(targetText = zh)
+                        doneCount++
+                    }
+                }
+                cues = updated
+                persistActive()
+            }
+            notify(if (translateCancelled) "已停止翻译（已完成 $doneCount 行）" else "翻译完成：共写入 $doneCount 行")
+        } catch (e: Exception) {
+            notify("翻译出错：${e.message}")
+        } finally {
+            isTranslating = false
+            translateStatus = ""
         }
     }
 

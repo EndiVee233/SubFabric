@@ -24,17 +24,18 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallSplit
+import androidx.compose.material.icons.automirrored.rounded.MergeType
+import androidx.compose.material.icons.automirrored.rounded.NavigateNext
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FindReplace
-import androidx.compose.material.icons.rounded.MergeType
-import androidx.compose.material.icons.rounded.NavigateNext
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Undo
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.AlertDialog
@@ -57,7 +58,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.material3.LinearProgressIndicator
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,6 +106,7 @@ fun EditorScreen(
     }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val player = remember {
         ExoPlayer.Builder(context).build().apply {
             playWhenReady = false
@@ -173,7 +178,13 @@ fun EditorScreen(
                 )
             }
             IconButton(onClick = { state.undo() }, enabled = state.canUndo) {
-                Icon(Icons.Rounded.Undo, contentDescription = "撤销", tint = if (state.canUndo) c.text else c.textFaint)
+                Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "撤销", tint = if (state.canUndo) c.text else c.textFaint)
+            }
+            IconButton(
+                onClick = { scope.launch { state.translateMissingCues() } },
+                enabled = !state.isTranslating,
+            ) {
+                Icon(Icons.Rounded.Translate, contentDescription = "AI 补翻空行", tint = if (state.isTranslating) c.textFaint else c.primary)
             }
             IconButton(onClick = { showSearch = !showSearch }) {
                 Icon(Icons.Rounded.FindReplace, contentDescription = "查找替换", tint = if (showSearch) c.primary else c.textDim)
@@ -191,6 +202,24 @@ fun EditorScreen(
             }
         }
         HorizontalDivider(color = c.glassEdge)
+
+        if (state.isTranslating) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.accentGlass)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Text(state.translateStatus.ifEmpty { "正在翻译…" }, color = c.text, style = MaterialTheme.typography.labelMedium)
+                    TextButton(onClick = { state.cancelTranslation() }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                        Text("停止", color = c.danger)
+                    }
+                }
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        }
 
         if (showSearch) {
             SearchReplaceBar(state = state, onClose = { showSearch = false })
@@ -235,6 +264,7 @@ fun EditorScreen(
                 )
                 CueListPane(
                     state = state,
+                    onTranslateCue = { idx -> scope.launch { state.translateMissingCues(onlyIndex = idx) } },
                     modifier = Modifier
                         .weight(0.54f)
                         .fillMaxHeight(),
@@ -269,6 +299,7 @@ fun EditorScreen(
                 Spacer(Modifier.height(6.dp))
                 CueListPane(
                     state = state,
+                    onTranslateCue = { idx -> scope.launch { state.translateMissingCues(onlyIndex = idx) } },
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
@@ -296,8 +327,19 @@ fun EditorScreen(
                                     onExport(fmt)
                                 },
                         ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(fmt.label, color = c.text, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(fmt.label, color = c.text, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
+                                    TextButton(
+                                        onClick = {
+                                            showExportDialog = false
+                                            state.exportToDownloads(context, fmt)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    ) {
+                                        Text("存至下载", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
                                 Text(fmt.desc, color = c.textDim, style = MaterialTheme.typography.bodySmall)
                             }
                         }
@@ -475,7 +517,7 @@ private fun SearchReplaceBar(state: AppState, onClose: () -> Unit) {
                 modifier = Modifier.weight(1f),
             )
             TextButton(onClick = { state.jumpToNextMatch() }) {
-                Icon(Icons.Rounded.NavigateNext, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(Icons.AutoMirrored.Rounded.NavigateNext, contentDescription = null, modifier = Modifier.size(16.dp))
                 Text("下一个")
             }
             TextButton(onClick = { state.replaceCurrentMatch() }) { Text("替换") }
@@ -486,7 +528,11 @@ private fun SearchReplaceBar(state: AppState, onClose: () -> Unit) {
 }
 
 @Composable
-private fun CueListPane(state: AppState, modifier: Modifier = Modifier) {
+private fun CueListPane(
+    state: AppState,
+    onTranslateCue: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val c = LocalSfColors
     val listState = rememberLazyListState()
 
@@ -514,6 +560,7 @@ private fun CueListPane(state: AppState, modifier: Modifier = Modifier) {
                 onNudgeEnd = { d -> state.nudgeCueTime(index, 0.0, d) },
                 onSplit = { state.splitCue(index) },
                 onMergeNext = { state.mergeWithNext(index) },
+                onTranslate = { onTranslateCue(index) },
                 onAddAfter = { state.addCueAfter(index) },
                 onDelete = { state.deleteCue(index) },
             )
@@ -543,6 +590,7 @@ private fun CueCard(
     onNudgeEnd: (Double) -> Unit,
     onSplit: () -> Unit,
     onMergeNext: () -> Unit,
+    onTranslate: () -> Unit,
     onAddAfter: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -615,11 +663,14 @@ private fun CueCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row {
+                        IconButton(onClick = onTranslate) {
+                            Icon(Icons.Rounded.Translate, contentDescription = "AI 翻译此句", tint = c.primary, modifier = Modifier.size(20.dp))
+                        }
                         IconButton(onClick = onSplit) {
-                            Icon(Icons.Rounded.CallSplit, contentDescription = "拆分", tint = c.textDim, modifier = Modifier.size(20.dp))
+                            Icon(Icons.AutoMirrored.Rounded.CallSplit, contentDescription = "拆分", tint = c.textDim, modifier = Modifier.size(20.dp))
                         }
                         IconButton(onClick = onMergeNext, enabled = canMergeNext) {
-                            Icon(Icons.Rounded.MergeType, contentDescription = "与下一条合并", tint = if (canMergeNext) c.textDim else c.textFaint, modifier = Modifier.size(20.dp))
+                            Icon(Icons.AutoMirrored.Rounded.MergeType, contentDescription = "与下一条合并", tint = if (canMergeNext) c.textDim else c.textFaint, modifier = Modifier.size(20.dp))
                         }
                         IconButton(onClick = onAddAfter) {
                             Icon(Icons.Rounded.Add, contentDescription = "下方插入", tint = c.textDim, modifier = Modifier.size(20.dp))

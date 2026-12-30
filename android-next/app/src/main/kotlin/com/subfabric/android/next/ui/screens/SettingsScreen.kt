@@ -10,27 +10,53 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.subfabric.android.next.state.AppState
 import com.subfabric.android.next.ui.theme.LocalSfColors
 import com.subfabric.android.next.ui.theme.ThemeMode
 import com.subfabric.android.next.ui.theme.sfBorder
+import com.subfabric.core.subtitle.parseGlossaryWithDuplicates
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(state: AppState, isWide: Boolean, windowSizeLabel: String) {
     val c = LocalSfColors
+    val scope = rememberCoroutineScope()
+
+    var provider by remember(state.llmConfig) { mutableStateOf(state.llmConfig.provider) }
+    var baseUrl by remember(state.llmConfig) { mutableStateOf(state.llmConfig.baseUrl) }
+    var model by remember(state.llmConfig) { mutableStateOf(state.llmConfig.model) }
+    var apiKeyInput by remember { mutableStateOf("") }
+    var glossary by remember(state.llmConfig) { mutableStateOf(state.llmConfig.glossary) }
+    var customPrompt by remember(state.llmConfig) { mutableStateOf(state.llmConfig.prompt) }
+    var batchSize by remember(state.llmConfig) { mutableStateOf(state.llmConfig.batchSize) }
+    var testStatus by remember { mutableStateOf("") }
+    var testing by remember { mutableStateOf(false) }
+
+    val glossaryStats = remember(glossary) { parseGlossaryWithDuplicates(glossary) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(c.base),
         contentPadding = PaddingValues(horizontal = if (isWide) 24.dp else 16.dp, vertical = 18.dp),
@@ -56,6 +82,154 @@ fun SettingsScreen(state: AppState, isWide: Boolean, windowSizeLabel: String) {
                                 label = { Text(mode.label) },
                             )
                         }
+                    }
+                }
+            }
+        }
+        item {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = c.cardFill),
+                border = sfBorder(c),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("大模型翻译与术语表", style = MaterialTheme.typography.titleMedium, color = c.text, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "API Key 经 Android Keystore AES-256-GCM 加密存放在本机，不会回显明文；公网地址强制 HTTPS。",
+                        color = c.textFaint,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = provider != "anthropic",
+                            onClick = { provider = "openai" },
+                            label = { Text("OpenAI 兼容") },
+                        )
+                        FilterChip(
+                            selected = provider == "anthropic",
+                            onClick = { provider = "anthropic" },
+                            label = { Text("Anthropic") },
+                        )
+                    }
+                    OutlinedTextField(
+                        value = baseUrl,
+                        onValueChange = { baseUrl = it },
+                        label = { Text("接口地址（Base URL）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = model,
+                        onValueChange = { model = it },
+                        label = { Text("模型名称（例如 gpt-4o-mini / deepseek-chat）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = apiKeyInput,
+                        onValueChange = { apiKeyInput = it },
+                        label = { Text(if (state.llmConfig.hasKey) "API Key（已保存，留空不修改）" else "API Key") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("每批翻译行数", color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+                        Text("$batchSize 行", color = c.primary, fontWeight = FontWeight.SemiBold)
+                    }
+                    Slider(
+                        value = batchSize.toFloat(),
+                        onValueChange = { batchSize = it.roundToInt() },
+                        valueRange = 5f..60f,
+                    )
+                    OutlinedTextField(
+                        value = glossary,
+                        onValueChange = { glossary = it },
+                        label = { Text("术语表（每行：原文 = 译文）") },
+                        placeholder = { Text("Enderman = 末影人\nJumperWho => Jumper") },
+                        minLines = 3,
+                        maxLines = 8,
+                        isError = glossaryStats.duplicateLines.isNotEmpty(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (glossaryStats.duplicateLines.isNotEmpty()) {
+                        Text(
+                            "检测到重复词条：第 ${glossaryStats.duplicateLines.sorted().joinToString("、")} 行" +
+                                "（完全重复 ${glossaryStats.exactDuplicateCount}，同原文 ${glossaryStats.sourceDuplicateCount}）",
+                            color = c.danger,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    } else if (glossaryStats.terms.isNotEmpty()) {
+                        Text(
+                            "已识别 ${glossaryStats.terms.size} 条有效术语",
+                            color = c.success,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    OutlinedTextField(
+                        value = customPrompt,
+                        onValueChange = { customPrompt = it },
+                        label = { Text("补充翻译要求（可选）") },
+                        minLines = 2,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            onClick = {
+                                state.saveLlmConfig(
+                                    state.llmConfig.copy(
+                                        provider = provider,
+                                        baseUrl = baseUrl,
+                                        model = model,
+                                        prompt = customPrompt,
+                                        glossary = glossary,
+                                        batchSize = batchSize,
+                                    ),
+                                    newApiKey = apiKeyInput.takeIf { it.isNotBlank() },
+                                )
+                                apiKeyInput = ""
+                            },
+                        ) { Text("保存配置") }
+                        OutlinedButton(
+                            enabled = !testing,
+                            onClick = {
+                                state.saveLlmConfig(
+                                    state.llmConfig.copy(
+                                        provider = provider,
+                                        baseUrl = baseUrl,
+                                        model = model,
+                                        prompt = customPrompt,
+                                        glossary = glossary,
+                                        batchSize = batchSize,
+                                    ),
+                                    newApiKey = apiKeyInput.takeIf { it.isNotBlank() },
+                                )
+                                apiKeyInput = ""
+                                testing = true
+                                testStatus = "正在测试连接…"
+                                scope.launch {
+                                    testStatus = state.testLlmConnection()
+                                    testing = false
+                                }
+                            },
+                        ) { Text(if (testing) "测试中…" else "测试连接") }
+                        if (state.llmConfig.hasKey) {
+                            TextButton(
+                                onClick = {
+                                    state.saveLlmConfig(state.llmConfig, clearApiKey = true)
+                                    apiKeyInput = ""
+                                },
+                            ) { Text("清除 Key", color = c.danger) }
+                        }
+                    }
+                    if (testStatus.isNotEmpty()) {
+                        Text(
+                            testStatus,
+                            color = if (testStatus.startsWith("连接成功")) c.success else c.textDim,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                 }
             }
@@ -104,7 +278,7 @@ fun SettingsScreen(state: AppState, isWide: Boolean, windowSizeLabel: String) {
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("关于 SubFabric Next", style = MaterialTheme.typography.titleMedium, color = c.text, fontWeight = FontWeight.SemiBold)
-                    Text("版本：0.2.0-alpha（阶段 2 原生 UI 与编辑器）", color = c.textDim, style = MaterialTheme.typography.bodySmall)
+                    Text("版本：0.3.0-alpha（阶段 3-A：加密 LLM 翻译 + 术语表查重 + 下载目录导出）", color = c.textDim, style = MaterialTheme.typography.bodySmall)
                     Text("包名：com.subfabric.android.next（可与旧版并存）", color = c.textDim, style = MaterialTheme.typography.bodySmall)
                     Text("当前窗口档位：$windowSizeLabel", color = c.primary, style = MaterialTheme.typography.bodySmall)
                 }

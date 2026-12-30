@@ -62,7 +62,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val repo = ProjectRepository(applicationContext)
-        val appState = AppState(repo)
+        val llmRepo = com.subfabric.android.next.data.LlmRepository(applicationContext)
+        val appState = AppState(repo, llmRepo)
 
         setContent {
             val sizeClass = calculateWindowSizeClass(this)
