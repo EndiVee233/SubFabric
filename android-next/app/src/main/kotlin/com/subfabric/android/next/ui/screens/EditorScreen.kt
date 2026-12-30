@@ -221,6 +221,28 @@ fun EditorScreen(
             }
         }
 
+        if (state.isExportingVideo) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.tertiaryGlass)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "${state.videoExportStatus.ifEmpty { "正在压制视频…" }} ${(state.videoExportPct * 100).toInt()}%",
+                        color = c.text,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    TextButton(onClick = { state.cancelVideoExport() }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                        Text("取消", color = c.danger)
+                    }
+                }
+                LinearProgressIndicator(progress = { state.videoExportPct.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+            }
+        }
+
         if (showSearch) {
             SearchReplaceBar(state = state, onClose = { showSearch = false })
         }
@@ -315,6 +337,26 @@ fun EditorScreen(
             title = { Text("导出字幕", color = c.text, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = c.accentGlass),
+                        border = sfBorder(c, selected = project.videoUri.isNotEmpty()),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !state.isExportingVideo) {
+                                showExportDialog = false
+                                scope.launch { state.exportBurnedVideo(context) }
+                            },
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("烧录导出视频（存至相册）", color = c.primary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                if (project.videoUri.isNotEmpty()) "使用 FFmpegKit 压制双语 ASS 到 Movies/SubFabric/" else "请先关联本地视频",
+                                color = c.textDim,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
                     ExportFormat.entries.forEach { fmt ->
                         Card(
                             shape = RoundedCornerShape(12.dp),

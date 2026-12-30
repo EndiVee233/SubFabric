@@ -39,7 +39,7 @@ fun ModelsScreen(isWide: Boolean) {
             )
         }
         item {
-            ServiceRoadmapCard("字幕导出与相册写入", "一键存至 Download/SubFabric/ · GalleryExporter 已就绪，FFmpegKit 烧录待接入", "部分接入")
+            ServiceRoadmapCard("视频导出与相册写入", "FFmpegKit full 8.1.9（硬件 H.264 试跑 + libopenh264 回退）· Movies/SubFabric/", "已接入 ✓")
         }
         item {
             ServiceRoadmapCard("大模型翻译与术语表", "Android Keystore AES-256-GCM 加密 · OpenAI / Anthropic 协议 · 术语表重复检测", "已接入 ✓")

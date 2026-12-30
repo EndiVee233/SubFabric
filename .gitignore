@@ -85,6 +85,7 @@ SubFabric-*/
 /android-next/local.properties
 /android-next/.gradle/
 /android-next/**/build/
+/android-next/app/libs/*.aar
 
 # 系统与编辑器/AI 辅助本地目录
 .DS_Store

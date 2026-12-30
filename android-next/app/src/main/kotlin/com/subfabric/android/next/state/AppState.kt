@@ -13,6 +13,7 @@ import com.subfabric.android.next.data.LlmRepository
 import com.subfabric.android.next.data.ProjectMeta
 import com.subfabric.android.next.data.ProjectPrefs
 import com.subfabric.android.next.data.ProjectRepository
+import com.subfabric.android.next.data.VideoBurnExporter
 import com.subfabric.android.next.ui.theme.ThemeMode
 import com.subfabric.core.model.Cue
 import com.subfabric.core.subtitle.AssExportOptions
@@ -67,6 +68,11 @@ class AppState(
     var translateStatus by mutableStateOf("")
     @Volatile
     private var translateCancelled = false
+
+    var isExportingVideo by mutableStateOf(false)
+    var videoExportPct by mutableStateOf(0f)
+    var videoExportStatus by mutableStateOf("")
+    private var activeVideoExporter: VideoBurnExporter? = null
 
     // 搜索 / 替换状态（保留当前命中位置，修复桌面版历史跳回第一处的问题）
     var searchQuery by mutableStateOf("")
@@ -197,6 +203,50 @@ class AppState(
             notify("已保存到 $saved")
         }.onFailure { e ->
             notify("保存失败：${e.message}")
+        }
+    }
+
+    fun cancelVideoExport() {
+        activeVideoExporter?.cancel()
+    }
+
+    suspend fun exportBurnedVideo(context: Context) {
+        val proj = activeProject ?: return
+        if (proj.videoUri.isBlank()) {
+            notify("请先在编辑器中关联本地视频")
+            return
+        }
+        if (cues.isEmpty()) {
+            notify("当前稿件还没有字幕")
+            return
+        }
+        if (isExportingVideo) return
+        val ass = writeAss(cues, AssExportOptions(useTranslation = true, secondLine = showSourceInOverlay))
+        val exporter = VideoBurnExporter(context.applicationContext)
+        activeVideoExporter = exporter
+        isExportingVideo = true
+        videoExportPct = 0f
+        videoExportStatus = "正在启动压制…"
+        try {
+            val saved = withContext(Dispatchers.IO) {
+                exporter.exportToGallery(
+                    videoUri = Uri.parse(proj.videoUri),
+                    title = proj.title,
+                    assContent = ass,
+                    onProgress = { pct, msg ->
+                        videoExportPct = pct
+                        videoExportStatus = msg
+                    },
+                )
+            }
+            notify("视频已导出至相册：$saved")
+        } catch (e: Exception) {
+            notify("视频导出失败：${e.message}")
+        } finally {
+            activeVideoExporter = null
+            isExportingVideo = false
+            videoExportPct = 0f
+            videoExportStatus = ""
         }
     }
 
