@@ -75,7 +75,7 @@ else {
 }
 
 function trayIconPath() {
-  return app.isPackaged ? path.join(process.resourcesPath, 'tray.ico') : path.join(__dirname, '../build/installer/logo.ico');
+  return app.isPackaged ? path.join(process.resourcesPath, 'tray.ico') : path.join(__dirname, 'assets/logo.ico');
 }
 
 function hasStartMenuShortcut() {

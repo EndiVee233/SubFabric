@@ -11,6 +11,6 @@ module.exports = {
       filter: ['manifest.json', 'node.exe', ...manifest.files.map(entry => 'payload/' + sourcePath(entry.path))]
     },
     // 托盘图标：与安装包/窗口图标同源，运行时可从 resources\tray.ico 读取。
-    { from: '../build/installer/logo.ico', to: 'tray.ico' }
+    { from: 'assets/logo.ico', to: 'tray.ico' }
   ]
 };

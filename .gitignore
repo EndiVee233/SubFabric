@@ -73,21 +73,11 @@ tests/_*.mjs
 node_modules/
 .npm-cache/
 desktop/dist/
-/build/*
-/build/installer/*
+/build/
 K-ASS-Editor-*.zip
 K-ASS-Editor-*/
 SubFabric-*.zip
 SubFabric-*/
-
-# 安装包脚本与图标例外：必须放在 /build/* 与 /build/installer/* 之后
-# （gitignore "最后匹配生效"，父目录先恢复才能包含其中入库文件）
-!/build/installer/
-!/build/installer/SubFabric.iss
-!/build/installer/start-editor.bat
-!/build/installer/start-editor.command
-!/build/installer/logo.png
-!/build/installer/logo.ico
 
 # Android 原型：下载的 SDK 库、模型权重、本地签名密钥与 APK 产物
 /android/.tools/

@@ -13,7 +13,7 @@
 
 - **当前源码**为 `beta 1.6.0.2`，Windows 文件版本为 `1.6.0.2`，npm 版本为 `1.6.0-beta.2`。
   Windows x64 使用 Electron + NSIS，安装包名为 `SubFabric-1.6.0.2-setup.exe`。打包方法见 §6。
-  SEA/Inno 旧链路冻结于 `1.5.12.1`。根目录 `PROJECT_MAP.md` 仅供历史对照。
+  旧 SEA/Inno 链路（`build_exe.py` / `build/installer/SubFabric.iss`）、`main.py` 与 `启动SubFabric(无窗口).vbs` 已于仓库大扫除中移除；历史 `PROJECT_MAP.md` 归档于 `docs/archive/PROJECT_MAP.md`。
 - **数据位置**在程序目录。覆盖安装前保留 `asr/`、`projects/`、`videos/` 和 `.profile/`。
   静默卸载默认保留数据，交互式卸载可分别选择模型与运行时、项目与视频、配置。
 - **源码构建**（在仓库根目录执行）：`npm --prefix desktop ci` →
@@ -36,7 +36,7 @@
   重定向到同目录的 `.profile/`，不再写入用户文件夹的 `workspace/`。安装目录必须可写，
   不可写或旧数据校验迁移失败时启动即报错退出，不改放到 AppData，也不以空状态继续。
   `desktop/migration.cjs` 负责首个 Electron AppData 数据回迁与旧 SEA/Edge 浏览器偏好继承，详见 §3–§4。
-- **托盘与退出**：Electron 自己创建右下角托盘图标（打包后 `resources/tray.ico`，开发用 `build/installer/logo.ico`），
+- **托盘与退出**：Electron 自己创建右下角托盘图标（打包后 `resources/tray.ico`，开发用 `desktop/assets/logo.ico`），
   Windows 启动时注册与 `desktop/package.json` 一致的 `AppUserModelId`（`com.endivee233.subfabric`），
   菜单为「打开界面 / 打开数据目录 / 完全退出」。点窗口关闭只隐藏到托盘并暂停播放，首次通过
   `Notification`（有开始菜单快捷方式时）或带图标的 `tray.displayBalloon` 弹出「SubFabric 仍在运行」通知；
@@ -108,11 +108,10 @@
 | `tests/` | Node/Python 测试与统一入口 `tests/run-all.mjs`；`tests/jsmod/` 是前端自动同步镜像（入库）；`electron-desktop-test.mjs` 检查 payload、旧版数据/路径/浏览器偏好迁移、路径与窗口安全边界，`electron-backend-smoke.mjs` 检查随包 Node、接口、重启保留数据与断线退出 |
 | `tools/` | 探针与验收脚本：`build-install.mjs`（旧链路事务构建入口）、`generate-studio.mjs`、`studio-install.mjs`、`repair15-regression.mjs`；Electron 安装构建改走 `desktop/` |
 | `tools/templates/studio.html` | Studio 入口的唯一上游模板，改界面先改模板再生成 |
-| `prototypes/` | 与生产隔离的无构建原型：`adaptive-selection/`、`cue-card-redesign/`、`material-you-shapes/`、`subtitle-editor/`、`uwp-controls/`、`uwp-page-motion/`、`uwp-tiles/`、`welcome-flow/`、`wide-desktop/` |
-| `build/` | 打包产物目录：`electron-stage/` 为 payload、真实 Node 与 manifest，`electron/` 为 NSIS 输出；旧 `installer/` 的 `.iss`、图标与启动脚本保留入库 |
+| `docs/prototypes/` | 与生产隔离的无构建原型：`adaptive-selection/`、`cue-card-redesign/`、`material-you-shapes/`、`subtitle-editor/`、`uwp-controls/`、`uwp-page-motion/`、`uwp-tiles/`、`welcome-flow/`、`wide-desktop/` |
+| `desktop/assets/` | Electron 窗口/托盘/安装包图标（`logo.ico`、`logo.png`）；打包输出目录 `build/` 已完全移出仓库 |
 | `docs/` | 本文件 + `ui-integration-baseline.json`、`repair15-baseline.json` 等被测试读取的数据文件 |
-| `main.py` | 历史遗留的 Python 字幕处理工具（`ass`/`srt`/`config`/`fonts` 子命令与 GUI），与编辑器主线关系弱 |
-| `build_exe.py` | 旧 SEA 打包脚本，保留产出 `build/SubFabric.exe` 与读取后端版本号的逻辑；不是当前 Electron/NSIS 主链路 |
+| `android/tests/` | 29 个 Android WSA/真机验证脚本（从 `android/` 顶层归拢） |
 | `eslint.config.js` | ESLint 9 flat config，仅开发/CI 期使用，不是运行时依赖 |
 
 ## 3. 后端与数据流
