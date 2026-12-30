@@ -15,7 +15,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-/** 与 HarmonyOS HomeTokens.ets 同源的双主题视觉令牌（seed #4C8DFF）。 */
+/** 与 HarmonyOS HomeTokens.ets 1:1 同源的双主题玻璃态令牌（seed #4C8DFF）。 */
 @Immutable
 data class SubFabricPalette(
     val isLight: Boolean,
@@ -28,7 +28,9 @@ data class SubFabricPalette(
     val panelFill: Color,
     val glassEdge: Color,
     val accentGlass: Color,
+    val accentEdge: Color,
     val primary: Color,
+    val primaryGlow: Color,
     val onPrimary: Color,
     val tertiary: Color,
     val tertiaryGlass: Color,
@@ -36,22 +38,30 @@ data class SubFabricPalette(
     val textDim: Color,
     val textFaint: Color,
     val success: Color,
+    val successGlass: Color,
     val danger: Color,
     val dangerGlass: Color,
+    val dangerEdge: Color,
+    val shadow: Color,
+    val shadowSoft: Color,
+    val buttonShadow: Color,
+    val scrim: Color,
 )
 
 private val LightPalette = SubFabricPalette(
     isLight = true,
     base = Color(0xFFF2F5FA),
-    glassFill = Color(0xCCFFFFFF),
-    glassFillStrong = Color(0xF0FFFFFF),
-    cardFill = Color(0xE6FFFFFF),
-    cueCardFill = Color(0xFFFFFFFF),
-    innerFill = Color(0x100A0E15),
-    panelFill = Color(0xFFFFFFFF),
-    glassEdge = Color(0x1F0A0E15),
-    accentGlass = Color(0x1F2F6FE0),
+    glassFill = Color(0xB8FFFFFF),
+    glassFillStrong = Color(0xE0FFFFFF),
+    cardFill = Color(0xCCFFFFFF),
+    cueCardFill = Color(0xCCFFFFFF),
+    innerFill = Color(0x0D0A0E15),
+    panelFill = Color(0xF2FFFFFF),
+    glassEdge = Color(0x26000000),
+    accentGlass = Color(0x262F6FE0),
+    accentEdge = Color(0x4D2F6FE0),
     primary = Color(0xFF2F6FE0),
+    primaryGlow = Color(0x332F6FE0),
     onPrimary = Color(0xFFFFFFFF),
     tertiary = Color(0xFF6B5BD2),
     tertiaryGlass = Color(0x1F6B5BD2),
@@ -59,31 +69,45 @@ private val LightPalette = SubFabricPalette(
     textDim = Color(0xFF4E5C70),
     textFaint = Color(0xFF7C8797),
     success = Color(0xFF12805C),
+    successGlass = Color(0x1F12805C),
     danger = Color(0xFFD14343),
-    dangerGlass = Color(0x1FD14343),
+    dangerGlass = Color(0x26D14343),
+    dangerEdge = Color(0x4DD14343),
+    shadow = Color(0x26000000),
+    shadowSoft = Color(0x1A000000),
+    buttonShadow = Color(0x1F2F6FE0),
+    scrim = Color(0x66000000),
 )
 
 private val DarkPalette = SubFabricPalette(
     isLight = false,
     base = Color(0xFF0A0E15),
-    glassFill = Color(0x1FFFFFFF),
-    glassFillStrong = Color(0x2EFFFFFF),
-    cardFill = Color(0xFF131A24),
-    cueCardFill = Color(0xFF101620),
+    glassFill = Color(0x14FFFFFF),
+    glassFillStrong = Color(0x26FFFFFF),
+    cardFill = Color(0x14FFFFFF),
+    cueCardFill = Color(0x520A0E15),
     innerFill = Color(0x14FFFFFF),
-    panelFill = Color(0xFF161D26),
-    glassEdge = Color(0x2EFFFFFF),
-    accentGlass = Color(0x2B7FAEFF),
+    panelFill = Color(0xF0161D26),
+    glassEdge = Color(0x30FFFFFF),
+    accentGlass = Color(0x385F9BFF),
+    accentEdge = Color(0x668FBAFF),
     primary = Color(0xFF8FBAFF),
+    primaryGlow = Color(0x667FAEFF),
     onPrimary = Color(0xFF0A0E15),
     tertiary = Color(0xFFC9BDFF),
-    tertiaryGlass = Color(0x2BC9BDFF),
+    tertiaryGlass = Color(0x37C9BDFF),
     text = Color(0xFFF2F5FA),
-    textDim = Color(0xFFA7B2C4),
-    textFaint = Color(0xFF6F7A8C),
+    textDim = Color(0xFFB4BFD1),
+    textFaint = Color(0xFF8E9AAF),
     success = Color(0xFF5FE0AE),
+    successGlass = Color(0x225FE0AE),
     danger = Color(0xFFFF8080),
-    dangerGlass = Color(0x2BFF6B6B),
+    dangerGlass = Color(0x33FF6B6B),
+    dangerEdge = Color(0x4DFF8080),
+    shadow = Color(0x66000000),
+    shadowSoft = Color(0x3D000000),
+    buttonShadow = Color(0x33FFFFFF),
+    scrim = Color(0xCC000000),
 )
 
 private val LocalSubFabricPalette = staticCompositionLocalOf { DarkPalette }
@@ -107,7 +131,7 @@ private fun toColorScheme(p: SubFabricPalette): ColorScheme = if (p.isLight) {
         secondaryContainer = p.tertiaryGlass,
         background = p.base,
         onBackground = p.text,
-        surface = p.cardFill,
+        surface = p.panelFill,
         onSurface = p.text,
         surfaceVariant = p.innerFill,
         onSurfaceVariant = p.textDim,
@@ -125,7 +149,7 @@ private fun toColorScheme(p: SubFabricPalette): ColorScheme = if (p.isLight) {
         secondaryContainer = p.tertiaryGlass,
         background = p.base,
         onBackground = p.text,
-        surface = p.cardFill,
+        surface = p.panelFill,
         onSurface = p.text,
         surfaceVariant = p.innerFill,
         onSurfaceVariant = p.textDim,
@@ -136,9 +160,9 @@ private fun toColorScheme(p: SubFabricPalette): ColorScheme = if (p.isLight) {
 }
 
 private val SubFabricShapes = Shapes(
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(20.dp),
+    large = RoundedCornerShape(28.dp),
 )
 
 @Composable
@@ -161,8 +185,12 @@ fun SubFabricTheme(
     }
 }
 
-fun sfBorder(palette: SubFabricPalette, selected: Boolean = false): BorderStroke =
+fun sfBorder(palette: SubFabricPalette, selected: Boolean = false, danger: Boolean = false): BorderStroke =
     BorderStroke(
-        width = if (selected) 1.5.dp else 1.dp,
-        color = if (selected) palette.primary else palette.glassEdge,
+        width = if (selected) 1.25.dp else 1.dp,
+        color = when {
+            danger -> palette.dangerEdge
+            selected -> palette.accentEdge
+            else -> palette.glassEdge
+        },
     )

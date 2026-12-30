@@ -38,8 +38,7 @@ import kotlin.math.max
 
 enum class AppTab(val label: String) {
     HOME("主页"),
-    PROJECTS("稿件"),
-    EDITOR("编辑"),
+    PROJECTS("项目"),
     MODELS("模型"),
     SETTINGS("设置"),
 }
@@ -60,6 +59,8 @@ class AppState(
     val downloadSettingsRepo: DownloadSettingsRepository? = null,
 ) {
     var activeTab by mutableStateOf(AppTab.HOME)
+    var editorOpen by mutableStateOf(false)
+    var openDownloadDialogRequest by mutableStateOf(false)
     var projects by mutableStateOf<List<ProjectMeta>>(emptyList())
     var activeProject by mutableStateOf<ProjectMeta?>(null)
     var cues by mutableStateOf<List<Cue>>(emptyList())
@@ -143,7 +144,7 @@ class AppState(
         undoStack.clear()
         canUndo = false
         activeMatchCursor = -1
-        if (switchToEditor) activeTab = AppTab.EDITOR
+        if (switchToEditor) editorOpen = true
     }
 
     fun createNewProject(title: String, videoUri: String = "", videoName: String = "", initialCues: List<Cue> = emptyList()) {
@@ -171,6 +172,7 @@ class AppState(
                 activeProject = null
                 cues = emptyList()
                 selectedCueIndex = -1
+                editorOpen = false
             }
         }
         notify("已删除稿件：${meta.title}")

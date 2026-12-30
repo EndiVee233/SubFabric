@@ -2,10 +2,10 @@
 
 面向字幕组团队（手机 + 平板自适应排版）的原生 Android 重写工程。在验收替代旧版之前，独立存放于 `android-next/`，使用测试包名 `com.subfabric.android.next`，可与旧版 `android/` 并存安装。
 
-## 当前进度（`0.7.0-alpha`）
+## 当前进度（`0.8.0-alpha`）
 
 - ✅ **核心纯逻辑层**（`:core`）：1:1 移植 `HarmonyOS/common/` 全部 6 个模块（`TimeUtil`、`Cue`、`SubtitleIo`、`MelFrontend`、`TdtDecoder`、`Pipeline`）及 `GlossaryHelper`，15/15 JUnit 单测通过（直接复用 `HarmonyOS/common/src/test/golden/`）。
-- ✅ **原生自适应 UI**：参考 HarmonyOS `HomeTokens.ets` 双主题，支持手机底部导航 / 平板侧边导航与编辑器左右双栏、Media3 视频播放与双语叠加预览、行内编辑、时间微调、拆分/合并、20 步撤销、查找替换、统一导出弹窗。
+- ✅ **HarmonyOS 同源沉浸玻璃 UI 与交互**：三层呼吸流光背景（复用 `home_glow.png`）、`GlassCard` / `GlowButton` 弹簧按压反馈、13 瓣花形实时时钟、4 页签（主页 / 项目 / 模型 / 设置）悬浮胶囊底栏（滚动自动收起）、全屏模态编辑页（支持系统返回收起、平板 8:4 双栏）、设置页宽屏双栏 / 手机钻取二级架构、应用图标（`app_logo.png`）。
 - ✅ **大模型翻译与术语表**：Android Keystore AES-256-GCM 加密 Key，OpenAI 兼容 / Anthropic 双协议，术语表重复词条实时标红，批量补翻与单句翻译。
 - ✅ **FFmpegKit 视频硬字幕压制**：自动 SHA-256 校验拉取 `ffmpeg-kit-full-8.1.9`，硬件 `h264_mediacodec` 试跑后回退 `libopenh264`，原子写入系统相册 `Movies/SubFabric/`；字幕可一键存至 `Download/SubFabric/`。
 - ✅ **GGUF 模型管理**：对齐旧版 `VulkanModels.java` 固定版本与 SHA-256，支持断点续传下载、本地 SAF 导入、校验与删除。
