@@ -45,9 +45,11 @@ assert.match(group, /id="btn-diarize"[^>]*title="[^"]*先确认再跑/, '说话�
 assert.doesNotMatch(group, /id="btn-fix-subs"/, '高级字幕操作不再重复提供单行修复');
 assert.equal([...template.matchAll(/data-act="fix"/g)].length, 2, '字幕卡和时间轴右键菜单仍可修复');
 
-/* ── 全片逐词重校对：先确认，再启动 ── */
-assert.match(main, /realignEls\.btn\.addEventListener\('click', \(\) => beginRealignFull\(\)\)/,
-  '主按钮必须走确认入口（左键 = 全片），不能直接 startRealignFull');
+/* ── 全片逐词重校对：先弹选项弹窗，全片选项仍走二次确认再启动 ── */
+assert.match(main, /openScopeChoiceDialog\('sf-realign-dialog'/,
+  '主按钮必须打开统一选项弹窗');
+assert.match(main, /function realignChoiceItems\(\)[\s\S]{0,300}beginRealignFull\(\)/,
+  '选项弹窗中的全片重校对必须走确认入口，不能直接 startRealignFull');
 const beginRealign = bodyOf(main, 'beginRealignFull');
 assert.match(beginRealign, /panel\.showConfirm\(/, '全片逐词重校对必须先二次确认');
 assert.match(beginRealign, /state\.format === 'srt'/, 'SRT 与 ASS 的确认文案要分开');

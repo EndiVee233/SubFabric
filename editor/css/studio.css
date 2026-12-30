@@ -3348,7 +3348,10 @@ body::before {
  * 遮罩**不要模糊**：它盖住的正是字幕列表/时间轴这类"要边看边改"的内容，糊掉就没法对照了。
  * 玻璃感靠更深的半透明黑 + 对话框自身的高光与投影（用户明确要求：黑玻璃、不要模糊）。 */
 #fr-overlay, #confirm-overlay, #role-new, #pick-overlay, #fix-overlay, #cue-text-overlay, dialog.sf-ap-panel::backdrop, #sf-position::backdrop {
-  background: linear-gradient(180deg, rgba(5, 5, 8, .78), rgba(2, 2, 4, .86));
+  background: rgba(5, 5, 8, .45);
+}
+.sf-studio[data-design=material] :is(#fr-overlay, #confirm-overlay, #role-new, #pick-overlay, #fix-overlay, #cue-text-overlay) {
+  background: rgb(0 0 0 / .32);
 }
 .np-box, .st-box, .fr-box, .rn-box, .pick-box, .fix-box, .ctd-box {
   border-radius: var(--r-4);
@@ -9196,7 +9199,7 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
 }
 #editor-advanced-actions .editor-advanced-actions-grid > .btn,
 #editor-advanced-actions .sf-scope-action > :first-child {
-  justify-content:flex-start; padding-inline:10px; text-align:left; min-width:0;
+  justify-content:center; padding-inline:10px; text-align:center; min-width:0;
 }
 #editor-advanced-actions .sf-scope-action { display:flex; align-items:stretch; gap:0; min-width:0; }
 #editor-advanced-actions .sf-scope-action > :last-child {
@@ -9261,6 +9264,7 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
 .sf-studio[data-motion=off] :is(.op-menu,.sf-editor-view-pop:popover-open) { animation:none !important; }
 
 /* 编辑器「查看快捷键」与统一「导出」弹窗：沿用 .sf-folder-dialog 遮罩与主题变量。 */
+.log-subtab[hidden] { display:none !important; }
 .sf-dialog-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .sf-dialog-head h3 { margin:0; }
 .sf-dialog-x { min-width:28px; min-height:28px; padding:0; justify-content:center; font-size:16px; line-height:1; }

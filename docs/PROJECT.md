@@ -11,8 +11,8 @@
 
 ## 1. 快速开始
 
-- **当前源码**为 `beta 1.6.0.2`，Windows 文件版本为 `1.6.0.2`，npm 版本为 `1.6.0-beta.2`。
-  Windows x64 使用 Electron + NSIS，安装包名为 `SubFabric-1.6.0.2-setup.exe`。打包方法见 §6。
+- **当前源码**为 `beta 1.6.0.3`，Windows 文件版本为 `1.6.0.3`，npm 版本为 `1.6.0-beta.3`。
+  Windows x64 使用 Electron + NSIS，安装包名为 `SubFabric-1.6.0.3-setup.exe`。打包方法见 §6。
   旧 SEA/Inno 链路（`build_exe.py` / `build/installer/SubFabric.iss`）、`main.py` 与 `启动SubFabric(无窗口).vbs` 已于仓库大扫除中移除；历史 `PROJECT_MAP.md` 归档于 `docs/archive/PROJECT_MAP.md`。
 - **数据位置**在程序目录。覆盖安装前保留 `asr/`、`projects/`、`videos/` 和 `.profile/`。
   静默卸载默认保留数据，交互式卸载可分别选择模型与运行时、项目与视频、配置。
@@ -51,8 +51,6 @@
 
 ## 2. 目录地图
 
-- `editor/hdr-ai.js` 管理 HDRTVNet++ 模型、查找表与子进程，`asr/hdrtvnet.py` 通过 OpenVINO 或 ONNX Runtime CUDA 推理。
-
 - `editor/js/hdr-studio.js` 为 HDR 全窗口工作区，`hdr-monitor.js` 解码监看采样，`hdr-curve.js` 供桌面 Node 和渲染器共用亮度曲线。
 - `editor/hdr-export.js` 负责桌面 HDR 参数、场景分析、PQ 查找表、临时 ASS 颜色和成片色彩校验。
 
@@ -89,7 +87,7 @@
 | `editor/server.js` | 后端全部逻辑的单一文件：安全守卫、薄分发器 + 9 段路由（含 Agent 模式快捷接口）、项目系统、下载/prepare/ASR/翻译流水线、识别并发队列、退出；浏览器入口保留旧托盘，Electron 模式通过 IPC 报告就绪、转接 Windows 更新状态与指令 |
 | `editor/agent-cli.js` | 零依赖 Agent 模式 CLI（protocol 2）：自动发现数据目录 `.agent-session.json`，除暂停/导出/回填初稿外，支持字幕读取搜索、质量体检、原子编辑（含 dryRun/乐观锁/自动备份/`--audit`）、快照恢复、备注读写、术语表读取与多模态音视频片段抽取（离线可直接校对修改字幕与备注） |
 | `editor/agent-edit.js` | Agent 模式字幕校对/修改/精翻纯逻辑模块（无 DOM/网络，复用 `AssDoc`/`karaoke.js`/`srt.js`/`repair-words.js`/`glued-words.js`，供 `server.js`、`agent-cli.js` 与 `agent-mcp.js` 共用） |
-| `editor/agent-mcp.js` | 零依赖 stdio MCP Server（JSON-RPC 2.0，15 个工具）：供支持 MCP 的 AI Agent 直接接入 SubFabric（支持在线自动重连、离线 UTF-8 BOM 项目读写、`subfabric_media` 返回原生 `image`/`audio` 多模态内容块） |
+| `editor/agent-mcp.js` | 零依赖 stdio MCP Server（JSON-RPC 2.0，v2.1.0，26 个工具）：支持在线自动重连、离线项目读写、`subfabric_continue`/`batch_status`/`preflight`/`redact`/`unredact`/`resume_plan`/`wait`/`terms`/`diff`/`op_log`/`export_final`、`subfabric_media` 多帧抽帧 |
 | `editor/net-proxy.js` | 零依赖本机代理探测（配置/环境变量/Windows 系统代理）、HTTP/HTTPS/SOCKS5 流式请求与 HuggingFace 测速切国内镜像站模块，供 `server.js` 与 `ffmpeg-tool.js` 共用 |
 | `editor/js/ass-work.js` | 长稿件的 ASS 解析与预览排版，使用可取消的同源模块 Worker |
 | `editor/js/subtitle-position.js` | 单句 ASS 坐标、双语联动、位置预览与应用 |
@@ -115,8 +113,6 @@
 | `eslint.config.js` | ESLint 9 flat config，仅开发/CI 期使用，不是运行时依赖 |
 
 ## 3. 后端与数据流
-
-- HDR 能力返回 `aiAvailable` 文件检测结果。动态模型自动选择时优先尝试 CUDA，初始化失败时改用 OpenVINO。显式选择 CUDA 时检查实际执行提供程序，失败即报错。动态模式由 FFmpeg 解码为 GBR 16 位平面，经 Python 逐帧推理，再交给 FFmpeg 限峰、烧字幕并复用原音轨。取消或编码器退出时结束上游进程。
 
 - **CrispASR（Parakeet）词粘连修复（2026-12-27，已完成且已验证：单测 + 真实 Parakeet Vulkan 音频）**：Parakeet TDT 0.6B v2 的 1024-token SentencePiece 词表对数字（0–9）与部分词头（`es` / `vers` / `Z` 等）无带前导空格版本，识别时会吐出独立纯空格 token `" "` 再接后续子词；CrispASR 0.8.42 在构造 `-ojf` 的 `seg.words[]` 时忽略该独立空格 token，导致前后词粘连（如 `toescape`、`inescaping`、`A1v1`、`bro?100%`、`by800%.`、`switchingversions`、`Mapek,Zam,`），长音频流式模式下 `seg.text` 也由 `seg.words[]` 拼出且 `seg.tokens[]` 在分块交界含重复与溢出残片。新增零依赖 CJS 模块 `editor/crispasr.js` 接入 `runCrispAsr`：以已完成流式去重的 `seg.words[]` 为词序基线，在各词时间窗内匹配去重后的 `seg.tokens[]` 连续子序列，仅当拼接文本与词面逐字全等且内部含空白边界时，按原生 token 毫秒时间戳拆回多词；缺 `seg.tokens[]` 时用 `seg.text` 对齐兜底，缺 `seg.words[]` 时退回纯 token 聚词，并防护控制 token、残缺 UTF-8 与无空格 CJK。验证：`tests/crispasr-words-test.mjs` 9/9 及 6 组定向 JS 回归、ESLint（0 error）通过；真实 Parakeet Vulkan 两条完整音频（约 23 分钟）实测全部粘连拆清、总字符 100% 守恒且零重复/零残片，Whisper CrispASR 实测词序逐词一致；未运行全量回归、Python 测试或安装包构建。
 
@@ -905,8 +901,6 @@
   选区重识别使用同一规则，让字幕渲染器在这些空格处断行。网址、域名和带点的英文缩写保留原文。
 
 ## 4. 前端与主题
-
-- 视频导出与全屏 HDR 工作区共用上变换引擎选项。AI 模式保留目标峰值、曝光、字幕和 B 站补偿。设备选择仅用于逐帧推理，NVIDIA CUDA 推理与 NVENC 编码可分别选择。
 
 - 「导出视频 → HDR 全窗口调色与双屏预览」在当前编辑器上打开独立模态工作区，调参后重新生成当前位置的静音短片。上方片段条定位帧，下方项目滑杆切换片段。内屏可查看原片、分屏、SDR 映射、亮度伪色及波形。CC 仅控制预览，正式烧录由 HDR 熟肉勾选决定。
 - 导出视频可同时勾选 HDR 生肉和 HDR 熟肉。前端从 capabilities.hdr 获取分组、范围、预设与缺失滤镜，偏好随导出参数保存，英文高亮亮度固定跟随目标峰值。
@@ -3407,7 +3401,7 @@ ASS Name 栏；一句有多个说话人时必须全部勾选才保留。`main.js
 - Windows 10 和 Material You 主题下，HDR 工作区从页面继承深浅色和强调色，覆盖调色曲线、输出选择、预设与编码弹窗。监听根元素和 body 的设计、明暗和色板变化并重绘曲线，退出时解除监听。视频画布与波形图保持深色监看底，主题不参与像素计算。
 
 - 内屏「B站 SDR 模拟」参考一条 1000 nit 游戏投稿的近中性灰样本。PQ 解码后将线性 RGB 转到 BT.709 原色，逐通道按灰阶插值，646 nit 以上外推。可再选左右对比，点 SDR 映射恢复通用曲线。模拟不改外屏、波形、伪色或导出。该近似不能预测其他投稿的转码策略。
-- 「B站」调试页的亮度补偿默认关闭。开启后预览和正式 HDR 导出共用 hdr-curve.js 的两套 LUT，在黑位以上按 2、38、203 nit 分区，在对数亮度域插值，按 0.76 灰阶比例和 2.4 伽马估算补偿。峰值保护开启时柔和过渡，关闭时硬限幅。字幕保护默认开启，关闭后调整普通 ASS 字幕参考亮度，英文逐词高亮仍锁定峰值。旧版 38 项预设缺少整个补偿组时补默认值，新版保存 47 项。
+- 「B站」调试页的亮度补偿默认关闭。开启后预览和正式 HDR 导出共用 hdr-curve.js 的两套 LUT，在黑位以上按 2、38、203 nit 分区，在对数亮度域插值，按 0.76 灰阶比例和 2.4 伽马估算补偿。峰值保护开启时柔和过渡，关闭时硬限幅。字幕保护默认开启，关闭后调整普通 ASS 字幕参考亮度，英文逐词高亮仍锁定峰值。旧版 38 项预设缺少整个补偿组时补默认值，新版保存 45 项。
 
 - HDR 预设菜单在工作区 Shadow DOM 中继承主题包色板及 Material / UWP 轮廓。内置项只读，个人项以 `sf.hdr.presets.v1` 保存于当前本地存储，普通导出面板共享。编辑将当前参数写回选中的个人项；删除保留当前参数为自定义。单项交换格式 `subfabric-hdr-preset-v1` 仅含格式、名称及完整 HDR 参数，导入限制 64 KiB，按服务端参数定义校验后另存。
 
@@ -3421,11 +3415,6 @@ ASS Name 栏；一句有多个说话人时必须全部勾选才保留。`main.js
 - 验证入口包括 `tests/hdr-monitor-test.mjs`、`tests/export-video-test.mjs` 和 `tests/display-layout-test.mjs`。真机另核对外屏全屏归属、PQ 解码标记、回落与关闭恢复。
 
 ### SDR 逆色调映射
-
-- `aiEngine` 默认 0 沿用传统曲线。1 在 CPU 上用固定 AGCM 生成 65³ LUT，2 逐帧运行 AGCM，3 逐帧运行 AGCM + LE。两种动态模式预览长边最多 768 像素，正式输出按源平均帧率转恒帧率，生肉与熟肉分别推理。AI 输出为 BT.2020 PQ，避免重复上变换。未接入独立高光重建阶段。
-- `aiDevice` 依次为自动、Intel GPU、CPU、Intel NPU（实验）、NVIDIA CUDA（4）。OpenVINO 自动选择 Intel GPU 或 CPU。默认解释器为 `asr/runtime-whisper-npu/python.exe`，需 OpenVINO 与 NumPy，可用 `SUBFABRIC_HDR_PYTHON` 指定解释器。
-- CUDA 使用 `asr/runtime-python/python.exe` 的 NumPy、OpenVINO 和 torch/lib 中的 CUDA 12、cuDNN 9。用该解释器执行 `-m pip install --target asr/runtime-hdr-cuda --no-deps onnxruntime-gpu==1.22.0`（项目根目录）。自带 GPU 版 ONNX Runtime 的解释器可由 `SUBFABRIC_HDR_CUDA_PYTHON` 指定，自动回退还需 OpenVINO。模型仍按 FP32 输入，视频帧经过系统内存。快速 LUT 仍只在 CPU 上生成一次。
-- 从 [HWEnc-onnx-models 20261031](https://github.com/rigaya/HWEnc-onnx-models/releases/tag/20261031) 的主包将 hdrtvnetpp 目录及许可放到 `asr/models/hdrtvnetpp`，也可通过 `SUBFABRIC_HDR_MODELS` 指定目录。加载前按文件校验 SHA-256。权重与运行时不随源码分发。旧 38 项和 45 项预设自动补默认值。测试见 `tests/hdrtvnet-test.mjs`。
 
 - 新增 `_HDR生肉` 和 `_HDR熟肉` 两种独立成片，原片复制和原稿导出保留原有行为。POST 的 `hdr` 参数按服务端定义检查类型和范围，缺项使用自然预设。H.264 选择仅对 HDR 输出自动改用 HEVC Main10，AV1 走 10bit。
 - 面向偶数宽高的 SDR 视频，缺少色彩信息时按 BT.709 有限范围处理。按显示端 gamma 2.4 线性化、转换到 BT.2020，使用自定义高光曲线和 33³ LUT 输出 PQ。拒绝 PQ、HLG 和 BT.2020 源。未生成母版显示或 MaxCLL/MaxFALL 静态元数据。
