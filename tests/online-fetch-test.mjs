@@ -109,6 +109,8 @@ try {
   const mainJs = fs.readFileSync(path.join(editor, 'js/main.js'), 'utf8');
   assert.match(mainJs, /if \(!streaming\) setPlaybackAudioMode\(null, false\)/);
   assert.match(mainJs, /Projects\.bindVideoFile\(file\)/);
+  assert.match(mainJs, /const mediaGroup = byId\('sf-editor-media'\);/);
+  assert.doesNotMatch(mainJs, /set-open-video/);
   const exportJs = fs.readFileSync(path.join(editor, 'js/export-video.js'), 'utf8');
   assert.match(exportJs, /querySelectorAll\('\.sf-ev-step'\)[\s\S]*?hidden = true/);
   const css = fs.readFileSync(path.join(editor, 'css/studio.css'), 'utf8');

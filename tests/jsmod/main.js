@@ -7414,7 +7414,7 @@ function initDesktopActions() {
   // 将导出区保留隐藏（顶部已有「导出字幕 ▾」），其余按工作流紧凑分组排入「设置」页：
   // 样式 → 校对与处理 → 时间轴与播放（即时反馈） → 角色 → 导入与音频 → 文本转换
   byId('sf-editor-export').hidden = true;
-  const mediaGroup = byId('set-open-video')?.closest('.set-group');
+  const mediaGroup = byId('sf-editor-media');
   // 复用日志页签同款 .log-subtabs 分段条，将编辑器「设置」分为均衡的三段：
   // 外观与特效 / 校对与处理 / 工作区与媒体（既不堆在一页里，也不拆成空荡荡的独立顶栏 Tab）
   const SET_PANES = [
