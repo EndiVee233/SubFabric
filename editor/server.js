@@ -10103,19 +10103,20 @@ function agentWriteSubtitleAtomic(id, subPath, format, prevText, nextText, reaso
   updateMeta(id, m => { m.modifiedAt = new Date().toISOString(); });
   subtitleCommits.set(id, { client: 'agent-mode', seq: Date.now(), base: agentEdit.revisionOf(prevText), revision });
   try {
+    const backupTag = backup && backup.name ? '备份：' + backup.name : '';
     const entry = opLogEntry
       ? {
           ...opLogEntry,
           source: 'agent',
-          detail: backup && backup.name && !String(opLogEntry.detail || '').includes(backup.name)
-            ? `${opLogEntry.detail ? `${opLogEntry.detail} · ` : ''}备份：${backup.name}`.slice(0, 400)
+          detail: backupTag && !String(opLogEntry.detail || '').includes(backup.name)
+            ? (opLogEntry.detail ? `${opLogEntry.detail} · ${backupTag}` : backupTag).slice(0, 400)
             : String(opLogEntry.detail || '').slice(0, 400),
         }
       : {
           source: 'agent',
           action: reason === 'agent-restore' ? 'agent-restore' : 'agent-edit',
           target: format ? `subtitle.${format}` : '',
-          detail: `${summary || 'Agent 修改'}${backup && backup.name ? ` · 备份：${backup.name}` : ''}`,
+          detail: backupTag ? `${summary || 'Agent 修改'} · ${backupTag}` : (summary || 'Agent 修改'),
           text: '',
           why: reason || 'agent-edit',
         };
