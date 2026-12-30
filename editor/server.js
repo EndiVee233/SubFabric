@@ -11151,6 +11151,10 @@ async function runDraftReseg(id) {
   // 成功的分句批次才会写回识别结果。
   const stamp1 = '[' + logTime() + '] ';
   if (stats.salvaged && stats.salvaged.length) pushDraftLog(id, stamp1 + `[分句] ${stats.salvaged.length} 批标点密度异常，已只保留句末标点`);
+  if (stats.contentFiltered && stats.contentFiltered.length) {
+    const labels = stats.contentFiltered.map(x => x.label).join('、');
+    pushDraftLog(id, stamp1 + `[分句] ${stats.contentFiltered.length} 批因服务商内容审核跳过，已保留原始停顿/标点（批次：${labels}）`);
+  }
   const meta = readMeta(id);
   if (meta && meta.draft) { meta.draft.resegDone = true; writeMeta(meta); }
   pushDraftLog(id, stamp1 + `语义分句完成：${before} 行 → ${segs2.length} 行`);

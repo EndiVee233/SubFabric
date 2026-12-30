@@ -859,21 +859,31 @@ async function resegWithLLM(chat, segs, onProgress, opts) {
     const [lo, hi] = batches[b];
     const label = `${b + 1}/${batches.length}`;
     let pairs = null;
+    let filteredOut = false;
     if (usable[b]) {
       pairs = done[b];
     } else {
       const r = await resegRange(chat, words, lo, hi, { retries: 0, onLog, signal: o.signal, prompt: o.prompt }, budget, label, o.extreme);
       o.signal?.throwIfAborted();
       if (r.failed) {
-        const error = `语义分句失败（批次 ${label}）：${r.err || '未知原因'}`;
-        onLog(error);
-        throw new LlmError(error, r.kind || 'format');
+        if (r.kind === 'content_filter') {
+          stats.contentFiltered = stats.contentFiltered || [];
+          stats.contentFiltered.push({ batch: b, label, lo, hi, err: r.err || '服务商内容审核拒绝' });
+          onLog(`批次 ${label} 被服务商内容审核拒绝，已跳过该批并保留原始停顿/标点，继续处理后续批次`);
+          pairs = [];
+          filteredOut = true;
+        } else {
+          const error = `语义分句失败（批次 ${label}）：${r.err || '未知原因'}`;
+          onLog(error);
+          throw new LlmError(error, r.kind || 'format');
+        }
+      } else {
+        pairs = r.pairs.filter(p => p[0] >= lo && p[0] < hi);
+        if (r.salvaged) stats.salvaged.push(label);
       }
-      pairs = r.pairs.filter(p => p[0] >= lo && p[0] < hi);
-      if (r.salvaged) stats.salvaged.push(label);
     }
     allPairs.push(...pairs);
-    if (!usable[b]) {
+    if (!usable[b] && !filteredOut) {
       if (typeof o.saveCheckpoint === 'function') {
         try { o.saveCheckpoint(b, pairs, { words: words.length, sig, total: batches.length, model: o.model || '' }); } catch {}
       }
