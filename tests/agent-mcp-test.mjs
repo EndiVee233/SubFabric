@@ -155,6 +155,39 @@ try {
     assert.equal(plan.ok, true);
     assert.ok(plan.nextAction);
 
+    // Regression: done + translated project with stale resegDone=false must NOT recommend finalize-reseg/export-reseg
+    const trapId = 'p-mcp-trappers';
+    const trapDir = path.join(srv.root, 'projects', trapId);
+    fs.mkdirSync(trapDir, { recursive: true });
+    fs.writeFileSync(path.join(trapDir, 'project.json'), JSON.stringify({
+      id: trapId,
+      name: 'Trappers Regression',
+      format: 'ass',
+      subtitle: { file: 'subtitle.ass', format: 'ass' },
+      draft: { status: 'done', translated: true, resegDone: false },
+    }));
+    fs.writeFileSync(path.join(trapDir, 'asr.json'), JSON.stringify({
+      segments: [{ start: 0, end: 2, text: 'hello world', words: [{ word: 'hello', start: 0, end: 1 }, { word: 'world', start: 1, end: 2 }] }],
+    }));
+    fs.writeFileSync(path.join(trapDir, 'subtitle.ass'), [
+      '[Script Info]', 'ScriptType: v4.00+', '',
+      '[V4+ Styles]',
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: zh,Microsoft YaHei,40,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,20,1',
+      'Style: en,Arial,28,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,20,1',
+      '', '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 0,0:00:00.00,0:00:02.00,zh,,0,0,0,,你好 世界',
+      'Dialogue: 0,0:00:00.00,0:00:02.00,en,,0,0,0,,hello world',
+    ].join('\n'), 'utf8');
+    const trapPlan = JSON.parse((await mcp.call('tools/call', { name: 'subfabric_resume_plan', arguments: { projectId: trapId } })).result.content[0].text);
+    assert.equal(trapPlan.ok, true);
+    assert.notEqual(trapPlan.nextAction, 'finalize-reseg');
+    assert.notEqual(trapPlan.nextAction, 'export-reseg');
+    const trapBatch = JSON.parse((await mcp.call('tools/call', { name: 'subfabric_batch_status', arguments: { projectId: trapId } })).result.content[0].text);
+    assert.notEqual(trapBatch.stage, 'finalize-reseg');
+    assert.notEqual(trapBatch.stage, 'reseg');
+
     const waitRes = JSON.parse((await mcp.call('tools/call', { name: 'subfabric_wait', arguments: { projectId: pid, timeoutSec: 5 } })).result.content[0].text);
     assert.equal(waitRes.ok, true);
     assert.equal(waitRes.timedOut, false);

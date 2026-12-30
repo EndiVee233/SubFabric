@@ -146,14 +146,24 @@ function writeAtomic(filePath, content) {
   }
 }
 
+function isResegEffectivelyDone(statusData) {
+  const draft = statusData?.draft || {};
+  const translate = statusData?.translate;
+  const hasSubtitle = !!(statusData?.files?.subtitle);
+  const alreadyTranslated = !!draft.translated || (translate && !translate.error && translate.doneLines > 0);
+  const draftFinished = draft.status === 'done' || !!draft.skippedTranslate;
+  return !!draft.resegDone || alreadyTranslated || (draftFinished && hasSubtitle);
+}
+
 function summarizeBatchStatus(statusData, exportedData) {
   const active = statusData?.active || {};
   const isRunning = Object.values(active).some(Boolean);
   const reseg = statusData?.reseg || null;
   const translate = statusData?.translate || null;
+  const resegDone = isResegEffectivelyDone(statusData);
   let stage = 'done';
-  if (reseg && !reseg.error && reseg.remainingBatches > 0 && !(statusData?.draft?.resegDone)) stage = 'reseg';
-  else if (reseg && !reseg.error && reseg.remainingBatches === 0 && !(statusData?.draft?.resegDone)) stage = 'finalize-reseg';
+  if (reseg && !reseg.error && reseg.remainingBatches > 0 && !resegDone) stage = 'reseg';
+  else if (reseg && !reseg.error && reseg.remainingBatches === 0 && !resegDone) stage = 'finalize-reseg';
   else if (translate && !translate.error && translate.remainingLines > 0) stage = 'translate';
   const batches = Array.isArray(exportedData?.batches)
     ? exportedData.batches.map(b => ({
@@ -195,7 +205,7 @@ function recommendNextAction(statusData, auditSummary) {
     return { nextAction: 'wait-or-stop', reason: '项目仍有运行中的任务，可调用 subfabric_wait 等待或 subfabric_stop 暂停' };
   }
   const reseg = statusData?.reseg;
-  const resegDone = !!(statusData?.draft?.resegDone);
+  const resegDone = isResegEffectivelyDone(statusData);
   if (reseg && !reseg.error && !resegDone) {
     if (reseg.remainingBatches > 0) {
       return { nextAction: 'export-reseg', reason: `语义分句还剩 ${reseg.remainingBatches} 批，请调用 subfabric_export(stage="reseg")` };
@@ -832,7 +842,7 @@ async function handleMessage(msg) {
         result: {
           protocolVersion,
           capabilities: { tools: {} },
-          serverInfo: { name: 'subfabric-agent-mcp', version: '2.1.0' },
+          serverInfo: { name: 'subfabric-agent-mcp', version: '2.1.1' },
         },
       });
       return;
