@@ -1,0 +1,387 @@
+package com.subfabric.android.next.state
+
+import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.subfabric.android.next.data.ProjectMeta
+import com.subfabric.android.next.data.ProjectPrefs
+import com.subfabric.android.next.data.ProjectRepository
+import com.subfabric.android.next.ui.theme.ThemeMode
+import com.subfabric.core.model.Cue
+import com.subfabric.core.subtitle.AssExportOptions
+import com.subfabric.core.subtitle.writeAss
+import com.subfabric.core.subtitle.writeJson
+import com.subfabric.core.subtitle.writeKaraokeAss
+import com.subfabric.core.subtitle.writeSrt
+import com.subfabric.core.subtitle.writeVtt
+import kotlin.math.max
+
+enum class AppTab(val label: String) {
+    HOME("主页"),
+    PROJECTS("稿件"),
+    EDITOR("编辑"),
+    MODELS("模型"),
+    SETTINGS("设置"),
+}
+
+enum class ExportFormat(val label: String, val extension: String, val mimeType: String, val desc: String) {
+    SRT_BILINGUAL("双语 SRT", "srt", "application/x-subrip", "译文在上、原文在下，通用播放器兼容"),
+    SRT_ZH("单语 SRT（译文优先）", "srt", "application/x-subrip", "优先输出译文，空行自动回退原文"),
+    VTT("WebVTT", "vtt", "text/vtt", "适合网页与移动端播放器"),
+    ASS("ASS 字幕", "ass", "text/x-ssa", "双样式轨（Main / Sub），保留描边与字号"),
+    ASS_KARAOKE("ASS 逐词卡拉 OK", "ass", "text/x-ssa", "按逐词时间戳生成高亮跟随事件"),
+    JSON("逐词 JSON", "json", "application/json", "保留完整元数据与逐词时间戳"),
+}
+
+class AppState(private val repo: ProjectRepository) {
+    var activeTab by mutableStateOf(AppTab.HOME)
+    var projects by mutableStateOf<List<ProjectMeta>>(emptyList())
+    var activeProject by mutableStateOf<ProjectMeta?>(null)
+    var cues by mutableStateOf<List<Cue>>(emptyList())
+    var selectedCueIndex by mutableIntStateOf(-1)
+    var playbackMs by mutableLongStateOf(0L)
+    var seekRequestMs by mutableStateOf<Long?>(null)
+    var pendingMessage by mutableStateOf<String?>(null)
+
+    var themeMode by mutableStateOf(ThemeMode.SYSTEM)
+    var overlayFontSp by mutableIntStateOf(16)
+    var showSourceInOverlay by mutableStateOf(true)
+
+    // 搜索 / 替换状态（保留当前命中位置，修复桌面版历史跳回第一处的问题）
+    var searchQuery by mutableStateOf("")
+    var replaceQuery by mutableStateOf("")
+    var activeMatchCursor by mutableIntStateOf(-1)
+
+    private val undoStack = ArrayDeque<List<Cue>>()
+    var canUndo by mutableStateOf(false)
+        private set
+
+    init {
+        val prefs = repo.loadPrefs()
+        themeMode = runCatching { ThemeMode.valueOf(prefs.themeMode) }.getOrDefault(ThemeMode.SYSTEM)
+        overlayFontSp = prefs.overlayFontSp
+        showSourceInOverlay = prefs.showSourceInOverlay
+
+        repo.ensureDemoProject()
+        refreshProjects()
+        projects.firstOrNull()?.let { openProject(it, switchToEditor = false) }
+    }
+
+    fun refreshProjects() {
+        projects = repo.listProjects()
+    }
+
+    fun notify(msg: String) {
+        pendingMessage = msg
+    }
+
+    fun consumeMessage() {
+        pendingMessage = null
+    }
+
+    fun openProject(meta: ProjectMeta, switchToEditor: Boolean = true) {
+        activeProject = meta
+        cues = repo.loadCues(meta.id)
+        selectedCueIndex = if (cues.isNotEmpty()) 0 else -1
+        playbackMs = 0L
+        undoStack.clear()
+        canUndo = false
+        activeMatchCursor = -1
+        if (switchToEditor) activeTab = AppTab.EDITOR
+    }
+
+    fun createNewProject(title: String, videoUri: String = "", videoName: String = "", initialCues: List<Cue> = emptyList()) {
+        val meta = repo.createProject(title, videoUri, videoName, initialCues)
+        refreshProjects()
+        openProject(meta, switchToEditor = true)
+        notify("已创建稿件：${meta.title}")
+    }
+
+    fun renameProject(meta: ProjectMeta, newTitle: String) {
+        val updated = repo.renameProject(meta, newTitle)
+        if (activeProject?.id == updated.id) activeProject = updated
+        refreshProjects()
+        notify("已重命名为「${updated.title}」")
+    }
+
+    fun deleteProject(meta: ProjectMeta) {
+        repo.deleteProject(meta.id)
+        refreshProjects()
+        if (activeProject?.id == meta.id) {
+            val next = projects.firstOrNull()
+            if (next != null) {
+                openProject(next, switchToEditor = false)
+            } else {
+                activeProject = null
+                cues = emptyList()
+                selectedCueIndex = -1
+            }
+        }
+        notify("已删除稿件：${meta.title}")
+    }
+
+    fun attachVideoToActive(uri: Uri) {
+        val proj = activeProject ?: return
+        val name = repo.queryDisplayName(uri) ?: "video.mp4"
+        val updated = repo.saveProject(proj.copy(videoUri = uri.toString(), videoName = name), cues)
+        activeProject = updated
+        refreshProjects()
+        notify("已关联视频：$name")
+    }
+
+    fun importSubtitlesIntoNewOrActive(uri: Uri, intoActive: Boolean) {
+        runCatching {
+            val (name, imported) = repo.importSubtitlesFromUri(uri)
+            if (intoActive && activeProject != null) {
+                pushUndo()
+                cues = imported.mapIndexed { i, c -> c.copy(index = i + 1) }
+                selectedCueIndex = if (cues.isNotEmpty()) 0 else -1
+                persistActive()
+                notify("已导入 ${cues.size} 条字幕：$name")
+            } else {
+                val baseTitle = name.substringBeforeLast('.')
+                createNewProject(baseTitle, initialCues = imported)
+            }
+        }.onFailure { e ->
+            notify("导入失败：${e.message}")
+        }
+    }
+
+    fun buildExportContent(format: ExportFormat): String {
+        val proj = activeProject
+        return when (format) {
+            ExportFormat.SRT_BILINGUAL -> writeSrt(cues, bilingual = true)
+            ExportFormat.SRT_ZH -> writeSrt(cues, bilingual = false, preferSource = false)
+            ExportFormat.VTT -> writeVtt(cues)
+            ExportFormat.ASS -> writeAss(cues, AssExportOptions(useTranslation = true, secondLine = true))
+            ExportFormat.ASS_KARAOKE -> writeKaraokeAss(cues, AssExportOptions(useTranslation = false, secondLine = true))
+            ExportFormat.JSON -> writeJson(cues, mapOf("title" to (proj?.title ?: "SubFabric")))
+        }
+    }
+
+    fun exportToUri(uri: Uri, format: ExportFormat) {
+        runCatching {
+            repo.writeTextToUri(uri, buildExportContent(format))
+            notify("已导出 ${format.label}")
+        }.onFailure { e ->
+            notify("导出失败：${e.message}")
+        }
+    }
+
+    // ── 字幕编辑操作（均带自动持久化 + 撤销栈） ──
+
+    private fun pushUndo() {
+        undoStack.addLast(cues.map { it.clone() })
+        if (undoStack.size > 20) undoStack.removeFirst()
+        canUndo = undoStack.isNotEmpty()
+    }
+
+    private fun persistActive() {
+        val proj = activeProject ?: return
+        val normalized = cues.mapIndexed { i, c -> c.copy(index = i + 1) }
+        cues = normalized
+        val saved = repo.saveProject(proj, normalized)
+        activeProject = saved
+        refreshProjects()
+    }
+
+    fun undo() {
+        val prev = undoStack.removeLastOrNull() ?: return
+        canUndo = undoStack.isNotEmpty()
+        cues = prev
+        if (selectedCueIndex >= cues.size) selectedCueIndex = cues.lastIndex
+        persistActive()
+        notify("已撤销上一步")
+    }
+
+    fun updateCueText(index: Int, sourceText: String, targetText: String) {
+        if (index !in cues.indices) return
+        val old = cues[index]
+        if (old.sourceText == sourceText && old.targetText == targetText) return
+        pushUndo()
+        cues = cues.toMutableList().also {
+            it[index] = old.copy(sourceText = sourceText, targetText = targetText, edited = true)
+        }
+        persistActive()
+    }
+
+    fun nudgeCueTime(index: Int, startDelta: Double, endDelta: Double) {
+        if (index !in cues.indices) return
+        val old = cues[index]
+        val ns = max(0.0, old.start + startDelta)
+        val ne = max(ns + 0.1, old.end + endDelta)
+        pushUndo()
+        cues = cues.toMutableList().also {
+            it[index] = old.copy(start = ns, end = ne, edited = true)
+        }
+        persistActive()
+    }
+
+    fun addCueAfter(index: Int) {
+        pushUndo()
+        val insertAt = if (index in cues.indices) index + 1 else cues.size
+        val start = if (index in cues.indices) cues[index].end + 0.1 else (playbackMs / 1000.0)
+        val newCue = Cue(insertAt + 1, start, start + 2.0, "", "", edited = true)
+        cues = cues.toMutableList().also { it.add(insertAt, newCue) }
+        selectedCueIndex = insertAt
+        persistActive()
+        notify("已新增第 ${insertAt + 1} 条字幕")
+    }
+
+    fun splitCue(index: Int) {
+        if (index !in cues.indices) return
+        val c = cues[index]
+        val mid = (c.start + c.end) / 2.0
+        val (s1, s2) = splitStringMid(c.sourceText)
+        val (t1, t2) = splitStringMid(c.targetText)
+        pushUndo()
+        val first = c.copy(end = max(c.start + 0.1, mid), sourceText = s1, targetText = t1, edited = true, words = mutableListOf())
+        val second = c.copy(start = first.end, sourceText = s2, targetText = t2, edited = true, words = mutableListOf())
+        cues = cues.toMutableList().also {
+            it[index] = first
+            it.add(index + 1, second)
+        }
+        selectedCueIndex = index
+        persistActive()
+        notify("已拆分为两条")
+    }
+
+    fun mergeWithNext(index: Int) {
+        if (index !in 0 until cues.lastIndex) return
+        val a = cues[index]
+        val b = cues[index + 1]
+        pushUndo()
+        val mergedSrc = listOf(a.sourceText.trim(), b.sourceText.trim()).filter { it.isNotEmpty() }.joinToString(" ")
+        val mergedTgt = listOf(a.targetText.trim(), b.targetText.trim()).filter { it.isNotEmpty() }.joinToString(" ")
+        val merged = a.copy(
+            end = max(a.end, b.end),
+            sourceText = mergedSrc,
+            targetText = mergedTgt,
+            edited = true,
+            words = (a.words + b.words).toMutableList(),
+        )
+        cues = cues.toMutableList().also {
+            it[index] = merged
+            it.removeAt(index + 1)
+        }
+        selectedCueIndex = index
+        persistActive()
+        notify("已合并第 ${index + 1}、${index + 2} 条")
+    }
+
+    fun deleteCue(index: Int) {
+        if (index !in cues.indices) return
+        pushUndo()
+        cues = cues.toMutableList().also { it.removeAt(index) }
+        selectedCueIndex = if (cues.isEmpty()) -1 else index.coerceAtMost(cues.lastIndex)
+        persistActive()
+        notify("已删除字幕行")
+    }
+
+    fun matchingCueIndices(): List<Int> {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) return emptyList()
+        return cues.indices.filter { i ->
+            cues[i].sourceText.contains(q, ignoreCase = true) ||
+                cues[i].targetText.contains(q, ignoreCase = true)
+        }
+    }
+
+    fun jumpToNextMatch() {
+        val matches = matchingCueIndices()
+        if (matches.isEmpty()) {
+            notify("未找到匹配项")
+            return
+        }
+        val next = matches.firstOrNull { it > activeMatchCursor } ?: matches.first()
+        activeMatchCursor = next
+        selectedCueIndex = next
+        seekRequestMs = (cues[next].start * 1000.0).toLong()
+    }
+
+    fun replaceCurrentMatch() {
+        val q = searchQuery
+        if (q.isEmpty()) return
+        val target = if (selectedCueIndex in cues.indices) selectedCueIndex else return
+        val c = cues[target]
+        val ns = c.sourceText.replace(q, replaceQuery, ignoreCase = true)
+        val nt = c.targetText.replace(q, replaceQuery, ignoreCase = true)
+        if (ns == c.sourceText && nt == c.targetText) {
+            jumpToNextMatch()
+            return
+        }
+        updateCueText(target, ns, nt)
+        activeMatchCursor = target
+        notify("已替换第 ${target + 1} 条")
+    }
+
+    fun replaceAllMatches() {
+        val q = searchQuery
+        if (q.isEmpty()) return
+        var count = 0
+        val next = cues.map { c ->
+            val ns = c.sourceText.replace(q, replaceQuery, ignoreCase = true)
+            val nt = c.targetText.replace(q, replaceQuery, ignoreCase = true)
+            if (ns != c.sourceText || nt != c.targetText) {
+                count++
+                c.copy(sourceText = ns, targetText = nt, edited = true)
+            } else {
+                c
+            }
+        }
+        if (count == 0) {
+            notify("没有可替换的匹配项")
+            return
+        }
+        pushUndo()
+        cues = next
+        persistActive()
+        notify("已批量替换 $count 条字幕")
+    }
+
+    fun activeCueAtPlayback(): Cue? {
+        val sec = playbackMs / 1000.0
+        return cues.firstOrNull { sec >= it.start && sec <= it.end }
+    }
+
+    fun seekToCue(index: Int) {
+        if (index !in cues.indices) return
+        selectedCueIndex = index
+        val ms = (cues[index].start * 1000.0).toLong()
+        playbackMs = ms
+        seekRequestMs = ms
+    }
+
+    fun updatePrefs(mode: ThemeMode = themeMode, fontSp: Int = overlayFontSp, showSource: Boolean = showSourceInOverlay) {
+        themeMode = mode
+        overlayFontSp = fontSp.coerceIn(12, 28)
+        showSourceInOverlay = showSource
+        repo.savePrefs(ProjectPrefs(mode.name, overlayFontSp, showSourceInOverlay))
+    }
+
+    private fun splitStringMid(text: String): Pair<String, String> {
+        val clean = text.trim()
+        if (clean.length < 2) return clean to ""
+        val mid = clean.length / 2
+        val delims = charArrayOf(' ', ',', '，', '。', '！', '？', '；', '、', ';', '.', '!', '?')
+        var best = -1
+        var bestDist = Int.MAX_VALUE
+        for (i in 1 until clean.lastIndex) {
+            if (clean[i] in delims) {
+                val dist = kotlin.math.abs(i - mid)
+                if (dist < bestDist) {
+                    bestDist = dist
+                    best = i
+                }
+            }
+        }
+        return if (best > 0) {
+            clean.substring(0, best + 1).trim() to clean.substring(best + 1).trim()
+        } else {
+            clean.substring(0, mid).trim() to clean.substring(mid).trim()
+        }
+    }
+}
