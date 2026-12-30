@@ -9713,7 +9713,9 @@ function agentExport(id, opts = {}) {
             .map(w => String((w && w.word) || '') + ((w && w.asrPunct) || '')).join(' ').trim()
         : '';
       batches.push({
-        batchIndex: b, lo, hi, count: hi - lo,
+        batchIndex: b,
+        batchKey: agentEdit.batchKeyForReseg(st.words.slice(lo, hi), lo, hi),
+        lo, hi, count: hi - lo,
         text: st.words.slice(lo, hi).map(w => w.word).join(' '),
         ...(includeWords ? { words: st.words.slice(lo, hi).map((w, k) => ({ idx: lo + k, word: w.word })) } : {}),
         context: ctx, user,
@@ -9744,7 +9746,9 @@ function agentExport(id, opts = {}) {
     const refs = llmText.translationRefs(st.segs, idxs[0], st.cfg.contextRows, st.lines);
     const multi = texts.length > 1;
     batches.push({
-      batchIndex: bi, idxs, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1, count: texts.length,
+      batchIndex: bi,
+      batchKey: agentEdit.batchKeyForTranslate(st.source.sourceKey, idxs),
+      idxs, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1, count: texts.length,
       lines: idxs.map(i => ({ id: i + 1, index: i, text: st.segs[i].text })),
       refs: refs || [],
       user: llmText.buildTranslateUserMessage(texts, refs, multi),
@@ -9776,9 +9780,26 @@ function agentFinalizeReseg(id, opts = {}) {
     st.usable.forEach((u, i) => { if (!u) todoIndices.push(i); });
     throw Object.assign(new Error(`语义分句尚未全部完成，还剩 ${remainingBatches} 批`), { statusCode: 400, remainingBatches, todoIndices });
   }
-  agentStoppedIds.delete(id);
   const data = JSON.parse(fs.readFileSync(p, 'utf8'));
   const before = (data.segments || []).length;
+  // 安全护栏：统计现有字幕已翻译行数，支持 dryRun 与 guard: 'refuseIfTranslated'
+  let existingTranslatedRows = 0;
+  let existingSubFile = '';
+  try {
+    const subFile = meta.subtitle && meta.subtitle.file;
+    const subPath = subFile ? safeProjectFile(id, subFile) : null;
+    if (subPath && fs.existsSync(subPath)) {
+      existingSubFile = subFile;
+      const summary = agentEdit.exportFinalSummary(subPath, fs.readFileSync(subPath, 'utf8'), agentEdit.detectFormat('', subFile));
+      existingTranslatedRows = summary.translatedRows || 0;
+    }
+  } catch {}
+  if (opts.guard === 'refuseIfTranslated' && existingTranslatedRows > 0) {
+    throw Object.assign(
+      new Error(`检测到已有 ${existingTranslatedRows} 行中文译文，guard="refuseIfTranslated" 已拒绝覆盖`),
+      { statusCode: 409, translatedCount: existingTranslatedRows },
+    );
+  }
   let segs2;
   if (st.words.length < 8) {
     segs2 = st.extreme && st.words.length
@@ -9791,6 +9812,18 @@ function agentFinalizeReseg(id, opts = {}) {
     const groups = resegMod.groupResegWords(st.words, { extreme: st.extreme, splitOnComma: resegSplitOnComma() });
     segs2 = resegMod.groupsToSegments(st.extreme ? groups : resegMod.mergeTinyFrags(groups));
   }
+  if (opts.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      beforeLines: before,
+      afterLines: segs2.length,
+      existingSubtitle: existingSubFile || null,
+      translatedCount: existingTranslatedRows,
+      willOverwriteTranslated: existingTranslatedRows > 0,
+    };
+  }
+  agentStoppedIds.delete(id);
   const carried = carryConfidence(data.segments, segs2);
   data.segments = segs2;
   fs.writeFileSync(p + '.tmp', JSON.stringify(data));
@@ -14891,7 +14924,7 @@ function handleProjectsRoutes(req, res, u) {
         hdrPreviews.get(id)?.abort();
         const ctl=new AbortController();
         hdrPreviews.set(id,ctl);
-        const timer=setTimeout(()=>ctl.abort(),options.aiEngine >= 2 ? 300000 : 60000);
+        const timer=setTimeout(()=>ctl.abort(),60000);
         const abort=()=>ctl.abort();
         res.once('close',abort);
         let dir;
@@ -14952,7 +14985,7 @@ function handleProjectsRoutes(req, res, u) {
         const hasVideo = !!(meta.video && meta.video.path);
         const subFile = meta.subtitle && meta.subtitle.file;
         return sendJson(res, 200, {
-          hdr: { aiAvailable: hdrExport.ai.available(path.join(ASR_DIR, 'hdrtvnet.py')), groups: hdrExport.groups, presets: hdrExport.presets, missing: p.missingHdr },
+          hdr: { groups: hdrExport.groups, presets: hdrExport.presets, missing: p.missingHdr },
           ffmpeg: p.version,
           // 工具是否真的能跑：前端据此整块禁用导出，并给出"去装 ffmpeg"的指引，
           // 而不是显示"未检测到硬件编码，将用 CPU"（那会让人以为只是慢，其实必然失败）
@@ -16083,7 +16116,13 @@ function handleProjectsRoutes(req, res, u) {
         if (err) return sendJson(res, 400, { error: String(err.message) });
         let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
         try { return sendJson(res, 200, agentFinalizeReseg(id, data)); }
-        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+        catch (e) {
+          const out = { error: String((e && e.message) || e) };
+          if (e.translatedCount != null) out.translatedCount = e.translatedCount;
+          if (e.remainingBatches != null) out.remainingBatches = e.remainingBatches;
+          if (e.todoIndices != null) out.todoIndices = e.todoIndices;
+          return sendJson(res, e.statusCode || 400, out);
+        }
       });
     }
     if (action === 'agent-continue' && req.method === 'POST') {

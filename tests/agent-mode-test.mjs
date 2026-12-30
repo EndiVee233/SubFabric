@@ -119,6 +119,7 @@ try {
   assert.equal(expReseg.ok, true);
   assert.equal(expReseg.stage, 'reseg');
   assert.equal(expReseg.batches.length, 1);
+  assert.match(expReseg.batches[0].batchKey, /^reseg:0-\d+:[a-f0-9]{8}$/);
 
   // 错误回填应报出具体失配批
   const badImport = await (await fetch(srv.origin + `/api/projects/${pid}/agent-import`, {
@@ -179,6 +180,7 @@ try {
   assert.equal(expTrans.ok, true);
   assert.equal(expTrans.stage, 'translate');
   assert.equal(expTrans.remainingLines, 2);
+  assert.match(expTrans.batches[0].batchKey, /^tr:[a-zA-Z0-9_-]{1,8}:[a-f0-9]{8}$/);
 
   const impTrans = await (await fetch(srv.origin + `/api/projects/${pid}/agent-import`, {
     method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
@@ -196,6 +198,24 @@ try {
   const subText = fs.readFileSync(path.join(pDir, 'subtitle.ass'), 'utf8');
   assert.ok(subText.includes('大家好 欢迎回到服务器'));
   assert.ok(subText.includes('今天我们要挑战全进度成就'));
+
+  // 4b. finalize-reseg dryRun 与 guard="refuseIfTranslated" 安全护栏
+  const dryFin = await (await fetch(srv.origin + `/api/projects/${pid}/agent-finalize-reseg`, {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dryRun: true }),
+  })).json();
+  assert.equal(dryFin.ok, true);
+  assert.equal(dryFin.dryRun, true);
+  assert.equal(dryFin.willOverwriteTranslated, true);
+  assert.equal(dryFin.translatedCount, 2);
+
+  const guardedFin = await fetch(srv.origin + `/api/projects/${pid}/agent-finalize-reseg`, {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ guard: 'refuseIfTranslated' }),
+  });
+  assert.equal(guardedFin.status, 409);
+  const guardedData = await guardedFin.json();
+  assert.equal(guardedData.translatedCount, 2);
 
   // 5. CLI 在线探测与列表
   const cliInfo = runCli(srv.root, ['info']);

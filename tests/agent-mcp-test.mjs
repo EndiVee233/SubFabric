@@ -70,7 +70,18 @@ try {
     assert.ok(toolNames.includes('subfabric_audit'));
     assert.ok(toolNames.includes('subfabric_edit'));
     assert.ok(toolNames.includes('subfabric_media'));
-    assert.equal(toolNames.length, 15);
+    assert.ok(toolNames.includes('subfabric_continue'));
+    assert.ok(toolNames.includes('subfabric_wait'));
+    assert.ok(toolNames.includes('subfabric_batch_status'));
+    assert.ok(toolNames.includes('subfabric_resume_plan'));
+    assert.ok(toolNames.includes('subfabric_preflight'));
+    assert.ok(toolNames.includes('subfabric_redact'));
+    assert.ok(toolNames.includes('subfabric_unredact'));
+    assert.ok(toolNames.includes('subfabric_terms'));
+    assert.ok(toolNames.includes('subfabric_diff'));
+    assert.ok(toolNames.includes('subfabric_op_log'));
+    assert.ok(toolNames.includes('subfabric_export_final'));
+    assert.equal(toolNames.length, 26);
 
     const info = await mcp.call('tools/call', { name: 'subfabric_info', arguments: {} });
     const infoData = JSON.parse(info.result.content[0].text);
@@ -104,6 +115,64 @@ try {
     const bad = await mcp.call('tools/call', { name: 'subfabric_edit', arguments: { projectId: pid, expectedRevision: 'bad', ops: [{ op: 'delete', id: 1 }] } });
     assert.equal(bad.result.isError, true);
     assert.ok(JSON.parse(bad.result.content[0].text).currentRevision);
+
+    // P0: redact / unredact roundtrip
+    const red = JSON.parse((await mcp.call('tools/call', {
+      name: 'subfabric_redact',
+      arguments: { words: [{ idx: 10, word: 'Hello' }, { idx: 11, word: 'fuck' }, { idx: 12, word: 'world' }] },
+    })).result.content[0].text);
+    assert.equal(red.count, 1);
+    assert.equal(red.redacted[1].word, 'ZZ11ZZ');
+    const unred = JSON.parse((await mcp.call('tools/call', {
+      name: 'subfabric_unredact',
+      arguments: { text: 'Hello ZZ11ZZ world', map: red.map },
+    })).result.content[0].text);
+    assert.equal(unred.ok, true);
+    assert.equal(unred.text, 'Hello fuck world');
+
+    // P0: preflight (reseg punct density + translate checks)
+    const pfBad = JSON.parse((await mcp.call('tools/call', {
+      name: 'subfabric_preflight',
+      arguments: {
+        stage: 'reseg',
+        batches: [{ lo: 0, hi: 6, words: ['a', 'b', 'c', 'd', 'e', 'f'], pairs: [[0, ','], [1, ','], [2, ','], [3, ',']] }],
+      },
+    })).result.content[0].text);
+    assert.equal(pfBad.ok, false);
+    assert.ok(pfBad.errorCount >= 1);
+
+    const pfTrBad = JSON.parse((await mcp.call('tools/call', {
+      name: 'subfabric_preflight',
+      arguments: {
+        stage: 'translate',
+        batches: [{ sources: ['Hi', 'Bye'], translations: ['["你好","再见"]'] }],
+      },
+    })).result.content[0].text);
+    assert.equal(pfTrBad.ok, false);
+
+    // P1/P2: resume_plan, terms, op_log, diff, export_final, wait
+    const plan = JSON.parse((await mcp.call('tools/call', { name: 'subfabric_resume_plan', arguments: { projectId: pid } })).result.content[0].text);
+    assert.equal(plan.ok, true);
+    assert.ok(plan.nextAction);
+
+    const waitRes = JSON.parse((await mcp.call('tools/call', { name: 'subfabric_wait', arguments: { projectId: pid, timeoutSec: 5 } })).result.content[0].text);
+    assert.equal(waitRes.ok, true);
+    assert.equal(waitRes.timedOut, false);
+
+    const oplog = JSON.parse((await mcp.call('tools/call', { name: 'subfabric_op_log', arguments: { projectId: pid, source: 'agent' } })).result.content[0].text);
+    assert.equal(oplog.ok, true);
+    assert.ok(oplog.filtered >= 1);
+
+    const backups = JSON.parse((await mcp.call('tools/call', { name: 'subfabric_backups', arguments: { projectId: pid } })).result.content[0].text);
+    assert.ok(backups.backups.length >= 1);
+    const diff = JSON.parse((await mcp.call('tools/call', { name: 'subfabric_diff', arguments: { projectId: pid, backupA: backups.backups[0].name } })).result.content[0].text);
+    assert.equal(diff.ok, true);
+    assert.ok(diff.changed >= 1);
+
+    const expFinal = JSON.parse((await mcp.call('tools/call', { name: 'subfabric_export_final', arguments: { projectId: pid } })).result.content[0].text);
+    assert.equal(expFinal.ok, true);
+    assert.equal(expFinal.encoding, 'UTF-8');
+    assert.match(expFinal.sha256, /^[a-f0-9]{64}$/);
   } finally {
     await mcp.close();
   }

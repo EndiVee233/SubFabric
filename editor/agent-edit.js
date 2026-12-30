@@ -11,6 +11,7 @@ const karaokeMod = require('./js/karaoke.js');
 const srtMod = require('./js/srt.js');
 const repairWordsMod = require('./repair-words.js');
 const gluedWordsMod = require('./glued-words.js');
+const llmText = require('./llm-text.js');
 
 const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
 const BACKUP_DIR_NAME = '.agent-backups';
@@ -1194,6 +1195,337 @@ const TOOL_SCHEMA = {
   ],
 };
 
+// ── Agent 批处理校验 / 脱敏还原 / 专名一致性 / 快照对比 / 操作日志 ──
+const RISK_WORD_RE = /\b(fuck(?:ing|ed|er|ers|s)?|shit(?:ty|ting|s)?|bitch(?:es|ing)?|asshole(?:s)?|bastard(?:s)?|damn(?:ed|it)?|motherfuck(?:er|ing)?|cock(?:s)?|dick(?:s)?|pussy|cunt(?:s)?|slut(?:s)?|whore(?:s)?|nigger(?:s)?|faggot(?:s)?|retard(?:ed|s)?|kill\s+yourself|suicide|rape(?:d|s)?)\b/i;
+
+function batchKeyForReseg(words, lo, hi) {
+  const txt = (Array.isArray(words) ? words : []).map(w => (typeof w === 'string' ? w : String(w?.word || ''))).join(' ');
+  const hash = crypto.createHash('sha256').update(Buffer.from(txt, 'utf8')).digest('hex').slice(0, 8);
+  return `reseg:${lo}-${hi}:${hash}`;
+}
+
+function batchKeyForTranslate(sourceKey, idxs) {
+  const idStr = (Array.isArray(idxs) ? idxs : []).join(',');
+  const hash = crypto.createHash('sha256').update(Buffer.from(idStr, 'utf8')).digest('hex').slice(0, 8);
+  return `tr:${String(sourceKey || 'none').slice(0, 8)}:${hash}`;
+}
+
+function redactWords(words, extraTerms = []) {
+  const extraSet = new Set((Array.isArray(extraTerms) ? extraTerms : []).map(s => String(s || '').trim().toLowerCase()).filter(Boolean));
+  const list = Array.isArray(words) ? words : [];
+  const map = {};
+  const redacted = [];
+  let count = 0;
+  for (let i = 0; i < list.length; i++) {
+    const raw = list[i];
+    const isObj = raw && typeof raw === 'object';
+    const w = isObj ? String(raw.word || '') : String(raw || '');
+    const idx = isObj && Number.isInteger(raw.idx) ? raw.idx : i;
+    const lower = w.toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, '');
+    if ((w && RISK_WORD_RE.test(w)) || (lower && extraSet.has(lower))) {
+      const token = `ZZ${idx}ZZ`;
+      map[token] = w;
+      redacted.push(isObj ? { ...raw, word: token } : token);
+      count++;
+    } else {
+      redacted.push(raw);
+    }
+  }
+  return { ok: true, count, total: list.length, map, redacted };
+}
+
+function unredactText(text, map = {}) {
+  const src = String(text == null ? '' : text);
+  const entries = map && typeof map === 'object' ? Object.entries(map) : [];
+  let out = src;
+  let restored = 0;
+  const missing = [];
+  for (const [token, orig] of entries) {
+    if (!token) continue;
+    const re = new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g');
+    const hits = out.match(re);
+    if (hits && hits.length) {
+      restored += hits.length;
+      out = out.replace(re, String(orig == null ? '' : orig));
+    } else {
+      missing.push(token);
+    }
+  }
+  const leftover = out.match(/ZZ\d+ZZ/g) || [];
+  return { ok: leftover.length === 0, text: out, restored, missing, leftover };
+}
+
+function preflightResegBatch(batch = {}) {
+  const issues = [];
+  const lo = Number.isInteger(batch.lo) ? batch.lo : 0;
+  const words = Array.isArray(batch.words) ? batch.words : [];
+  const wordCount = Number.isInteger(batch.wordCount) ? batch.wordCount : (Number.isInteger(batch.count) ? batch.count : words.length);
+  const hi = Number.isInteger(batch.hi) ? batch.hi : (lo + wordCount);
+  const pairs = Array.isArray(batch.pairs) ? batch.pairs : [];
+  const allowedPunct = new Set([',', '.', '?', '!', ';', ':', '—', '–', '-', '…']);
+  const seen = new Set();
+  const normalizedPairs = [];
+  for (let i = 0; i < pairs.length; i++) {
+    const p = pairs[i];
+    if (!Array.isArray(p) || p.length < 2) {
+      issues.push({ severity: 'error', code: 'BAD_PAIR', message: `pairs[${i}] 必须为 [idx, punct] 二元组` });
+      continue;
+    }
+    const idx = Number(p[0]);
+    const punct = String(p[1] || '');
+    if (!Number.isInteger(idx)) {
+      issues.push({ severity: 'error', code: 'BAD_INDEX', message: `pairs[${i}] 索引不是整数` });
+      continue;
+    }
+    if (wordCount > 0 && (idx < lo || idx >= hi)) {
+      issues.push({ severity: 'error', code: 'OUT_OF_RANGE', idx, message: `索引 ${idx} 超出批次范围 [${lo}, ${hi})` });
+    }
+    if (seen.has(idx)) {
+      issues.push({ severity: 'error', code: 'DUPLICATE_INDEX', idx, message: `索引 ${idx} 重复出现标点` });
+    }
+    seen.add(idx);
+    if (!allowedPunct.has(punct)) {
+      issues.push({ severity: 'warn', code: 'UNUSUAL_PUNCT', idx, punct, message: `非常规标点: ${punct}` });
+    }
+    normalizedPairs.push([idx - lo, punct]);
+  }
+  const sane = normalizedPairs.length === 0 ? true : llmText.punctPairsSane(normalizedPairs, wordCount || Math.max(1, normalizedPairs.length));
+  if (!sane) {
+    issues.push({
+      severity: 'error',
+      code: 'PUNCT_DENSITY',
+      message: `标点过密或连续逗号过多（${normalizedPairs.length} 处 / ${wordCount} 词，阈值 ≤ 34% 且连续逗号 < 4）`,
+    });
+  }
+  const riskyWords = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = typeof words[i] === 'string' ? words[i] : String(words[i]?.word || '');
+    const idx = typeof words[i] === 'object' && Number.isInteger(words[i]?.idx) ? words[i].idx : lo + i;
+    if (RISK_WORD_RE.test(w)) riskyWords.push({ idx, word: w });
+  }
+  if (riskyWords.length) {
+    issues.push({
+      severity: 'warn',
+      code: 'MODERATION_RISK',
+      count: riskyWords.length,
+      samples: riskyWords.slice(0, 8),
+      message: `检测到 ${riskyWords.length} 个可能触发内容审核的词，建议先调用 subfabric_redact 脱敏`,
+    });
+  }
+  const hasError = issues.some(x => x.severity === 'error');
+  return {
+    ok: !hasError,
+    batchKey: batch.batchKey || null,
+    wordCount,
+    pairCount: pairs.length,
+    punctSane: sane,
+    issues,
+  };
+}
+
+function preflightTranslateBatch(batch = {}) {
+  const issues = [];
+  const sources = Array.isArray(batch.sources) ? batch.sources : (Array.isArray(batch.lines) ? batch.lines.map(x => String(x?.text ?? x ?? '')) : []);
+  const targets = Array.isArray(batch.translations) ? batch.translations : (Array.isArray(batch.items) ? batch.items.map(x => String(x?.zh ?? x?.translation ?? x ?? '')) : []);
+  if (sources.length && targets.length !== sources.length) {
+    issues.push({
+      severity: 'error',
+      code: 'LINE_COUNT_MISMATCH',
+      expected: sources.length,
+      actual: targets.length,
+      message: `译文行数 (${targets.length}) 与原文行数 (${sources.length}) 不一致`,
+    });
+  }
+  const n = targets.length;
+  for (let i = 0; i < n; i++) {
+    const t = String(targets[i] == null ? '' : targets[i]).trim();
+    if (!t) {
+      issues.push({ severity: 'error', code: 'EMPTY_LINE', line: i + 1, message: `第 ${i + 1} 行译文为空` });
+      continue;
+    }
+    if (llmText.unwrapJsonArrayString(t) !== t) {
+      issues.push({ severity: 'error', code: 'JSON_ARRAY_SHELL', line: i + 1, message: `第 ${i + 1} 行疑似误存 JSON 数组外壳` });
+    }
+    if (/ZZ\d+ZZ/.test(t)) {
+      issues.push({ severity: 'error', code: 'UNRESTORED_TOKEN', line: i + 1, message: `第 ${i + 1} 行仍残留未还原占位符 ZZ<idx>ZZ` });
+    }
+    if (t.length > 160) {
+      issues.push({ severity: 'warn', code: 'TOO_LONG', line: i + 1, length: t.length, message: `第 ${i + 1} 行译文较长（${t.length} 字）` });
+    }
+    const src = String(sources[i] || '');
+    if (src && RISK_WORD_RE.test(src)) {
+      issues.push({ severity: 'warn', code: 'MODERATION_RISK', line: i + 1, message: `第 ${i + 1} 行原文含可能触发内容审核的词` });
+    }
+  }
+  return {
+    ok: !issues.some(x => x.severity === 'error'),
+    batchKey: batch.batchKey || null,
+    expectedLines: sources.length,
+    actualLines: targets.length,
+    issues,
+  };
+}
+
+function analyzeTerms(text, format, opts = {}) {
+  const model = loadDocument(text, format);
+  const glossary = Array.isArray(opts.glossary) ? opts.glossary : parseGlossaryText(opts.glossaryText || '');
+  const glossaryMap = new Map(glossary.map(g => [String(g.src).toLowerCase(), g.dst]));
+  const minCount = Math.max(1, Math.floor(Number(opts.minCount) || 2));
+  const limit = Math.max(1, Math.min(200, Math.floor(Number(opts.limit) || 60)));
+  const stopWords = new Set(['The', 'And', 'But', 'For', 'Not', 'You', 'All', 'Can', 'Her', 'Was', 'One', 'Our', 'Out', 'Day', 'Get', 'Has', 'Him', 'His', 'How', 'Now', 'Old', 'See', 'Two', 'Who', 'Did', 'Yes', 'She', 'Too', 'Use', 'Way', 'Let', 'Hey', 'Okay', 'Yeah', 'Well', 'Oh', 'Uh', 'Um', 'Wait', 'Just', 'What', 'When', 'Where', 'Why', 'This', 'That', 'There', 'Here', 'They', 'Them', 'Then', 'With', 'From', 'Have', 'Will', 'Your', 'Good', 'Very', 'Back', 'Like', 'Know', 'Look', 'Come', 'Make', 'Time', 'Take', 'Want', 'Need', 'Also', 'Only', 'Right', 'Gonna', 'Gotta', 'Dont', 'Cant', 'Wont', 'Because', 'Actually', 'Maybe', 'Really', 'Sorry', 'Thanks', 'Please', 'Hello', 'Welcome', 'Today']);
+  const counts = new Map();
+  const samples = new Map();
+  const rows = model.format === 'ass' ? model.rows : model.cues;
+  for (let i = 0; i < rows.length; i++) {
+    const en = model.format === 'ass'
+      ? stripLeadingRole(assPlainText(rows[i].en?.text || '', true)).trim()
+      : srtMod.srtPlainText(rows[i].lines || []).trim();
+    const zh = model.format === 'ass'
+      ? stripLeadingRole(assPlainText(rows[i].zh?.text || '', true)).trim()
+      : '';
+    if (!en) continue;
+    const matches = en.match(/\b(?:[A-Z][a-zA-Z0-9_]{2,}|[A-Z]{2,}[0-9]*)\b/g) || [];
+    const seenRow = new Set();
+    for (const m of matches) {
+      if (stopWords.has(m)) continue;
+      const key = m.toLowerCase();
+      if (seenRow.has(key)) continue;
+      seenRow.add(key);
+      const entry = counts.get(key) || { term: m, count: 0, ids: [], zhSamples: new Set() };
+      entry.count++;
+      if (entry.ids.length < 8) entry.ids.push(i + 1);
+      if (zh && entry.zhSamples.size < 4) entry.zhSamples.add(zh.slice(0, 60));
+      counts.set(key, entry);
+      if (!samples.has(key)) samples.set(key, m);
+    }
+  }
+  const terms = [...counts.entries()]
+    .filter(([, v]) => v.count >= minCount)
+    .map(([key, v]) => {
+      const glossaryDst = glossaryMap.get(key) || null;
+      return {
+        term: v.term,
+        count: v.count,
+        inGlossary: !!glossaryDst,
+        glossaryTarget: glossaryDst,
+        rowIds: v.ids,
+        zhSamples: [...v.zhSamples],
+      };
+    })
+    .sort((a, b) => b.count - a.count || a.term.localeCompare(b.term))
+    .slice(0, limit);
+  return {
+    ok: true,
+    format: model.format,
+    totalCandidates: counts.size,
+    reported: terms.length,
+    uncoveredCount: terms.filter(t => !t.inGlossary).length,
+    terms,
+  };
+}
+
+function diffDocuments(textA, textB, format, opts = {}) {
+  const a = loadDocument(textA, format);
+  const b = loadDocument(textB, format);
+  const limit = Math.max(1, Math.min(200, Math.floor(Number(opts.limit) || 40)));
+  const viewOf = (model) => (model.format === 'ass'
+    ? model.rows.map(r => ({
+        start: round3(r.start),
+        end: round3(r.end),
+        zh: stripLeadingRole(assPlainText(r.zh?.text || '', true)).trim(),
+        en: stripLeadingRole(assPlainText(r.en?.text || '', true)).trim(),
+      }))
+    : model.cues.map(c => ({
+        start: round3(c.start),
+        end: round3(c.end),
+        text: srtMod.srtPlainText(c.lines || []).trim(),
+      })));
+  const listA = viewOf(a);
+  const listB = viewOf(b);
+  const maxLen = Math.max(listA.length, listB.length);
+  let changed = 0, added = 0, removed = 0;
+  const diffs = [];
+  for (let i = 0; i < maxLen; i++) {
+    const ra = listA[i];
+    const rb = listB[i];
+    if (!ra && rb) {
+      added++;
+      if (diffs.length < limit) diffs.push({ id: i + 1, kind: 'added', after: rb });
+    } else if (ra && !rb) {
+      removed++;
+      if (diffs.length < limit) diffs.push({ id: i + 1, kind: 'removed', before: ra });
+    } else if (JSON.stringify(ra) !== JSON.stringify(rb)) {
+      changed++;
+      if (diffs.length < limit) diffs.push({ id: i + 1, kind: 'changed', before: ra, after: rb });
+    }
+  }
+  return {
+    ok: true,
+    format: b.format,
+    beforeRows: listA.length,
+    afterRows: listB.length,
+    added,
+    removed,
+    changed,
+    truncated: (added + removed + changed) > diffs.length,
+    diffs,
+  };
+}
+
+function readOpLogFile(projDir, opts = {}) {
+  const p = path.join(projDir, 'oplog.json');
+  if (!fs.existsSync(p)) return { ok: true, total: 0, filtered: 0, entries: [] };
+  let list = [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+    if (Array.isArray(raw)) list = raw;
+  } catch {
+    return { ok: true, total: 0, filtered: 0, entries: [], warning: 'oplog.json 解析失败' };
+  }
+  const source = String(opts.source || 'all').toLowerCase();
+  const filtered = list.filter((e) => {
+    if (!e || typeof e !== 'object') return false;
+    if (source === 'agent') return e.source === 'agent';
+    if (source === 'user') return e.source !== 'agent';
+    return true;
+  });
+  const limit = Math.max(1, Math.min(500, Math.floor(Number(opts.limit) || 50)));
+  return {
+    ok: true,
+    total: list.length,
+    filtered: filtered.length,
+    entries: filtered.slice(-limit).reverse(),
+  };
+}
+
+function exportFinalSummary(subPath, text, format) {
+  const model = loadDocument(text, format);
+  const buf = Buffer.from(String(text || ''), 'utf8');
+  const rows = model.format === 'ass' ? model.rows : model.cues;
+  let translatedRows = 0;
+  let missingZhRows = 0;
+  if (model.format === 'ass') {
+    for (const r of rows) {
+      const zh = stripLeadingRole(assPlainText(r.zh?.text || '', true)).trim();
+      const en = stripLeadingRole(assPlainText(r.en?.text || '', true)).trim();
+      if (zh) translatedRows++;
+      else if (en) missingZhRows++;
+    }
+  }
+  return {
+    ok: true,
+    path: subPath,
+    format: model.format,
+    encoding: 'UTF-8',
+    bytes: buf.length,
+    sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+    totalRows: rows.length,
+    translatedRows,
+    missingZhRows,
+    duration: rowDurationOf(model),
+  };
+}
+
 module.exports = {
   revisionOf,
   detectFormat,
@@ -1207,5 +1539,15 @@ module.exports = {
   restoreBackup,
   buildAgentOpLogEntry,
   appendOpLogFile,
+  readOpLogFile,
+  batchKeyForReseg,
+  batchKeyForTranslate,
+  redactWords,
+  unredactText,
+  preflightResegBatch,
+  preflightTranslateBatch,
+  analyzeTerms,
+  diffDocuments,
+  exportFinalSummary,
   TOOL_SCHEMA,
 };
