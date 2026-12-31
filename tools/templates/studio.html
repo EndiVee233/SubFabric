@@ -222,6 +222,8 @@
           </div>
         </div>
       </div>
+      <!-- 画面嵌字交互框选层（告示牌 / 书与笔 / 聊天框位置与四角拖拽） -->
+      <div id="sf-ov-stage" hidden></div>
     </div>
   </main>
 
@@ -652,6 +654,19 @@
             <input type="file" id="sf-preset-file" accept=".json,application/json" hidden>
           </div>
           <p id="sf-preset-hint" class="set-group-note">应用预设会写进当前稿件（自动保存）；特效与字号缩放立即作用到视频预览与导出。</p>
+        </div>
+
+        <div class="set-group" id="sf-screen-overlay-group">
+          <div class="set-group-head"><i class="set-dot" style="background:#f59e0b"></i><span class="set-group-title">画面嵌字与场景翻译</span><span class="set-group-note">透视跟踪 · 聊天框 · 书与笔</span></div>
+          <button type="button" class="btn btn-mini btn-accent sf-scene-open-btn" id="sf-scene-open-btn">场景翻译（四角透视 / 光流跟踪）</button>
+          <div class="sf-ov-add-bar">
+            <button type="button" class="btn btn-mini" id="sf-ov-add-chat">+ 聊天框</button>
+            <button type="button" class="btn btn-mini" id="sf-ov-add-book">+ 书与笔</button>
+            <button type="button" class="btn btn-mini" id="sf-ov-add-sign">+ 静态告示牌</button>
+          </div>
+          <p class="set-group-note" id="sf-ov-note" hidden>画面嵌字仅支持 ASS 稿件</p>
+          <div class="sf-ov-list" id="sf-ov-list"></div>
+          <div class="sf-ov-editor" id="sf-ov-editor" hidden></div>
         </div>
 
         <div class="set-group" id="sf-editor-display">

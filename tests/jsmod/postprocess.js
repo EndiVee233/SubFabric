@@ -1,4 +1,5 @@
 import { orderOverlappingBilingualCues } from './karaoke.js';
+import { injectOverlaysIntoAss, stripOverlayEvents } from './screen-overlay.js';
 
 /**
  * ASS 字幕后处理特效管线（纯文本变换，零侵入编辑层）
@@ -1052,7 +1053,7 @@ export function prepareAssPresentation(text, config, styleTargets, order) {
   const overlapWords = new Map();
   const ordered = orderOverlappingBilingualCues(text,
     (doc, group, positions, compact, zhBelow) => placeOverlap(overlapWords, doc, group, positions, compact && compactEnabled, active, wordFollowRole, !!zhBelow), order);
-  return applyPostProcess(ordered, config, styleTargets, overlapWords);
+  return injectOverlaysIntoAss(applyPostProcess(ordered, config, styleTargets, overlapWords));
 }
 
 /**
@@ -1073,6 +1074,7 @@ export function prepareAssPresentation(text, config, styleTargets, order) {
  */
 export function stripEffectTags(assText) {
   if (typeof assText !== 'string' || !assText) return assText;
+  assText = stripOverlayEvents(assText);
   const restored = restoreKGroups(assText);
   if (restored == null) return assText;
   assText = restored.replace(/\{sfPos1\}\{\\pos\(\d+(?:\.\d+)?,-?\d+(?:\.\d+)?\)\\q2(?:\\fscx\d+)?\}/g, '')
@@ -1105,14 +1107,14 @@ export function stripEffectTags(assText) {
 export function stripEffectTagsSafe(assText) {
   const src = typeof assText === 'string' ? assText : '';
   try {
-    const restored = restoreKGroups(src);
+    const restored = restoreKGroups(stripOverlayEvents(src));
     if (restored == null) return { text: src, cleaned: false };
     const out = stripEffectTags(restored);
     if (!out || !out.trim()) return { text: src, cleaned: false };
     const n0 = (restored.match(/^\s*Dialogue\s*:/gmi) || []).length;
     const n1 = (out.match(/^\s*Dialogue\s*:/gmi) || []).length;
     if (n0 !== n1) return { text: src, cleaned: false };   // 清理只动 {...} 块, 行数理应不变
-    return { text: out, cleaned: out !== src };
+    return { text: out, cleaned: out !== stripOverlayEvents(src) || src !== stripOverlayEvents(src) };
   } catch {
     return { text: src, cleaned: false };
   }

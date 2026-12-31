@@ -30,6 +30,8 @@ import { initDisplayLayout, timelineLimit } from './display-layout.js';
 import { AssPlayer } from './assplayer.js';
 import { loadPostProcessConfig, savePostProcessConfig, prepareAssPresentation, stripEffectTagsSafe, cloneConfig } from './postprocess.js';
 import { initEffectSchemes } from './effect-schemes.js';
+import { initScreenOverlayUI } from './screen-overlay-ui.js';
+import { OVERLAY_META_KEY, serializeOverlaysMeta } from './screen-overlay.js';
 // 字幕样式预设库：命名保存 / 导入 / 导出（样式 + 后处理特效，纯逻辑见 tests/style-preset-test.mjs）
 import {
   schemeKBase, makeStylePreset, presetSummary, parsePresetFile, serializePresetFile, loadPresetLibrary, savePresetLibrary,
@@ -2167,6 +2169,7 @@ function setSrt(text, name) {
   state.zhEnOrder = null;
   state.assDoc = null;
   effectSchemes?.loadSelection();
+  screenOverlayUI?.syncProject();
   state.kar = null;
   updateWordConvertStyles();
   state.assStyleTargets = null;
@@ -2269,6 +2272,7 @@ function setAss(text, name, options = {}) {
   const prepared = options.prepared;
   state.assDoc = prepared?.doc ?? new AssDoc(text);
   effectSchemes?.loadSelection(state.assDoc);
+  screenOverlayUI?.syncProject();
   /* ★ 载入即自愈：先修"逐词行被清空/文本错位"再往下分析。
    *   必须在下面 normalizeAssColorTags / analyzeKaraoke **之前** ——
    *   修好之后再分析，配对看到的才是干净数据；
@@ -7419,7 +7423,7 @@ function initDesktopActions() {
   // 复用日志页签同款 .log-subtabs 分段条，将编辑器「设置」分为均衡的三段：
   // 外观与特效 / 校对与处理 / 工作区与媒体（既不堆在一页里，也不拆成空荡荡的独立顶栏 Tab）
   const SET_PANES = [
-    ['look', '外观与特效', [picker, kStyleBtn, style, byId('sf-preset-group')]],
+    ['look', '外观与特效', [picker, kStyleBtn, byId('sf-screen-overlay-group'), style, byId('sf-preset-group')]],
     ['proc', '校对与处理', [advanced, byId('word-convert-group'), roleGroup]],
     ['ws', '工作区与媒体', [timelineGroup, mediaGroup]],
   ];
@@ -7479,6 +7483,7 @@ function initDesktopActions() {
   clear.closest('.setting-row').hidden = true;
   window.addEventListener('hashchange', () => {
     closeOpMenu();
+    screenOverlayUI?.closeStage();
     closeOverlayDialog(byId('sf-shortcuts-dialog'));
     closeOverlayDialog(byId('sf-export-dialog'));
     closeOverlayDialog(byId('sf-realign-dialog'));
@@ -9146,6 +9151,7 @@ const OP_ACTION_LABEL = {
   adjust: '调整时间轴', glossary: '术语表应用',
   realign: '重排逐词', retranslate: '重新翻译', rerecog: '重新识别',
   reflect: '反思纠错', confidence: '置信度', role: '角色', style: '样式',
+  'agent-edit': 'Agent 修改', 'agent-restore': 'Agent 恢复',
   export: '导出', import: '导入', other: '其它',
 };
 
@@ -9182,10 +9188,12 @@ function renderOpLog(entries, stats = { total: 0, byAction: {} }, append = false
       : `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`
         + ` ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
     const act = opActionLabel(e.action);
-    return `<div class="oplog-row">`
+    const isAgent = e.source === 'agent' || e.action === 'agent-edit' || e.action === 'agent-restore';
+    return `<div class="oplog-row${isAgent ? ' oplog-row-agent' : ''}">`
       + `<span class="oplog-t">${escapeHtml(hh)}</span>`
       + `<span class="oplog-act" title="${escapeHtml(e.action || '')}">${escapeHtml(act)}</span>`
       + `<span class="oplog-body">`
+      + (isAgent ? `<span class="oplog-agent-badge" title="此更改由 Agent 自动完成">Agent</span>` : '')
       + (e.target ? `<span class="oplog-target">${escapeHtml(e.target)}</span>` : '')
       + (e.detail ? (e.target ? ' · ' : '') + `<span class="oplog-detail">${escapeHtml(e.detail)}</span>` : '')
       + (e.text ? `<br><span class="oplog-text">${escapeHtml(e.text)}</span>` : '')
@@ -9246,8 +9254,8 @@ function opLogExportText(entries, stats, format, project) {
   };
   const rows = [['稿件', project.name || project.id], ['总操作次数', stats.total], [],
     ['操作类型', '操作代码', '操作次数'], ...actions.map(a => [a.label, a.action, a.count]), [],
-    ['时间', '操作类型', '操作代码', '目标', '操作详情', '字幕正文', '原因'],
-    ...entries.map(e => [e?.t, opActionLabel(e?.action), e?.action || 'other', e?.target, e?.detail, e?.text, e?.why])];
+    ['时间', '来源', '操作类型', '操作代码', '目标', '操作详情', '字幕正文', '原因'],
+    ...entries.map(e => [e?.t, (e?.source === 'agent' || e?.action === 'agent-edit' || e?.action === 'agent-restore') ? 'Agent' : '手动', opActionLabel(e?.action), e?.action || 'other', e?.target, e?.detail, e?.text, e?.why])];
   return '\uFEFF' + rows.map(row => row.map(cell).join(',')).join('\r\n');
 }
 
@@ -9896,6 +9904,29 @@ const effectSchemes = initEffectSchemes({
   toast,
 });
 
+const screenOverlayUI = initScreenOverlayUI({
+  getAssDoc: () => state.assDoc,
+  getFormat: () => state.format,
+  video,
+  stage: document.getElementById('video-stage'),
+  seekTo: (sec) => { video.currentTime = sec; assPlayer.seek(sec); },
+  commitOverlays(items, reloadFonts) {
+    if (!state.assDoc || state.format !== 'ass') return;
+    const meta = serializeOverlaysMeta(items);
+    state.assDoc.setScriptInfoComment(OVERLAY_META_KEY, meta);
+    const text = state.assDoc.serialize();
+    if (reloadFonts) {
+      const extraFonts = items.map(i => i.font).filter(Boolean);
+      assPlayer.load(text, extraFonts);
+    } else {
+      assPlayer.updateNow(text);
+    }
+    if (state.project) Projects.scheduleSave();
+  },
+  toast,
+  tr: t,
+});
+
 /* 调试钩子(测试用) */
 initBadCatFilter();
 
@@ -9919,7 +9950,7 @@ const Projects = initProjects({
   state, video, timeline, panel, toast, routeSub, loadVideoUrl, setPlaybackAudioMode, resumeRerecog,
   jobCardShow, jobCardDone,
   readWorkloadItems,
-  onProjectChanged: effectSchemes?.loadSelection,
+  onProjectChanged: (doc) => { effectSchemes?.loadSelection(doc); screenOverlayUI?.syncProject(); },
   waitForEffectSave: effectSchemes?.waitForSave,
   onEditorLeave: rimClose,
   // 打开项目的进度卡（右下角 #job-card）：读 3~4MB 字幕 + 同步解析的这段时间里

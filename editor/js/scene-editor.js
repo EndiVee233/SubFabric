@@ -10,10 +10,11 @@ export function initScenes() {
     parent.append(el);
     return el;
   };
-  const button=make('button',by('note-bar'),'btn btn-mini');
-  button.textContent='场景翻译';
-  const open=button.cloneNode(true);
-  by('btn-export-video').before(open);
+  let button=by('sf-scene-open-btn');
+  if(!button){
+    button=make('button',by('sf-screen-overlay-group') || by('note-bar'),'btn btn-mini btn-accent sf-scene-open-btn');
+    button.textContent='场景翻译（四角透视 / 光流跟踪）';
+  }
   const layer=make('div',by('video-stage'),'scene-layer');
   video.after(layer);
   const handles=make('div',by('video-stage'),'scene-handles');
@@ -335,7 +336,7 @@ export function initScenes() {
     if(name) action(name).catch(e=>status(e.name==='AbortError'?'已取消跟踪':e.message));
   };
   box.onkeydown=e=>e.stopPropagation();
-  button.onclick=open.onclick=async ()=>{
+  if(button) button.onclick=async ()=>{
     await load();
     if(!session?.id||!video.videoWidth||!Number.isFinite(video.duration)) return alert('请先打开已关联视频的项目');
     if(session.error) return alert(session.error);

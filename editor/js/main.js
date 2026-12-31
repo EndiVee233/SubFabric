@@ -30,6 +30,8 @@ import { initDisplayLayout, timelineLimit } from './display-layout.js';
 import { AssPlayer } from './assplayer.js';
 import { loadPostProcessConfig, savePostProcessConfig, prepareAssPresentation, stripEffectTagsSafe, cloneConfig } from './postprocess.js';
 import { initEffectSchemes } from './effect-schemes.js';
+import { initScreenOverlayUI } from './screen-overlay-ui.js';
+import { OVERLAY_META_KEY, serializeOverlaysMeta } from './screen-overlay.js';
 // 字幕样式预设库：命名保存 / 导入 / 导出（样式 + 后处理特效，纯逻辑见 tests/style-preset-test.mjs）
 import {
   schemeKBase, makeStylePreset, presetSummary, parsePresetFile, serializePresetFile, loadPresetLibrary, savePresetLibrary,
@@ -2167,6 +2169,7 @@ function setSrt(text, name) {
   state.zhEnOrder = null;
   state.assDoc = null;
   effectSchemes?.loadSelection();
+  screenOverlayUI?.syncProject();
   state.kar = null;
   updateWordConvertStyles();
   state.assStyleTargets = null;
@@ -2269,6 +2272,7 @@ function setAss(text, name, options = {}) {
   const prepared = options.prepared;
   state.assDoc = prepared?.doc ?? new AssDoc(text);
   effectSchemes?.loadSelection(state.assDoc);
+  screenOverlayUI?.syncProject();
   /* ★ 载入即自愈：先修"逐词行被清空/文本错位"再往下分析。
    *   必须在下面 normalizeAssColorTags / analyzeKaraoke **之前** ——
    *   修好之后再分析，配对看到的才是干净数据；
@@ -7419,7 +7423,7 @@ function initDesktopActions() {
   // 复用日志页签同款 .log-subtabs 分段条，将编辑器「设置」分为均衡的三段：
   // 外观与特效 / 校对与处理 / 工作区与媒体（既不堆在一页里，也不拆成空荡荡的独立顶栏 Tab）
   const SET_PANES = [
-    ['look', '外观与特效', [picker, kStyleBtn, style, byId('sf-preset-group')]],
+    ['look', '外观与特效', [picker, kStyleBtn, byId('sf-screen-overlay-group'), style, byId('sf-preset-group')]],
     ['proc', '校对与处理', [advanced, byId('word-convert-group'), roleGroup]],
     ['ws', '工作区与媒体', [timelineGroup, mediaGroup]],
   ];
@@ -7479,6 +7483,7 @@ function initDesktopActions() {
   clear.closest('.setting-row').hidden = true;
   window.addEventListener('hashchange', () => {
     closeOpMenu();
+    screenOverlayUI?.closeStage();
     closeOverlayDialog(byId('sf-shortcuts-dialog'));
     closeOverlayDialog(byId('sf-export-dialog'));
     closeOverlayDialog(byId('sf-realign-dialog'));
@@ -9899,6 +9904,29 @@ const effectSchemes = initEffectSchemes({
   toast,
 });
 
+const screenOverlayUI = initScreenOverlayUI({
+  getAssDoc: () => state.assDoc,
+  getFormat: () => state.format,
+  video,
+  stage: document.getElementById('video-stage'),
+  seekTo: (sec) => { video.currentTime = sec; assPlayer.seek(sec); },
+  commitOverlays(items, reloadFonts) {
+    if (!state.assDoc || state.format !== 'ass') return;
+    const meta = serializeOverlaysMeta(items);
+    state.assDoc.setScriptInfoComment(OVERLAY_META_KEY, meta);
+    const text = state.assDoc.serialize();
+    if (reloadFonts) {
+      const extraFonts = items.map(i => i.font).filter(Boolean);
+      assPlayer.load(text, extraFonts);
+    } else {
+      assPlayer.updateNow(text);
+    }
+    if (state.project) Projects.scheduleSave();
+  },
+  toast,
+  tr: t,
+});
+
 /* 调试钩子(测试用) */
 initBadCatFilter();
 
@@ -9922,7 +9950,7 @@ const Projects = initProjects({
   state, video, timeline, panel, toast, routeSub, loadVideoUrl, setPlaybackAudioMode, resumeRerecog,
   jobCardShow, jobCardDone,
   readWorkloadItems,
-  onProjectChanged: effectSchemes?.loadSelection,
+  onProjectChanged: (doc) => { effectSchemes?.loadSelection(doc); screenOverlayUI?.syncProject(); },
   waitForEffectSave: effectSchemes?.waitForSave,
   onEditorLeave: rimClose,
   // 打开项目的进度卡（右下角 #job-card）：读 3~4MB 字幕 + 同步解析的这段时间里
