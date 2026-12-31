@@ -11,8 +11,8 @@
 
 ## 1. 快速开始
 
-- **当前源码**为 `beta 1.6.0.8`，Windows 文件版本为 `1.6.0.8`，npm 版本为 `1.6.0-beta.8`。
-  Windows x64 使用 Electron + NSIS，安装包名为 `SubFabric-1.6.0.8-setup.exe`。打包方法见 §6。
+- **当前源码**为 `beta 1.6.0.9`，Windows 文件版本为 `1.6.0.9`，npm 版本为 `1.6.0-beta.9`。
+  Windows x64 使用 Electron + NSIS，安装包名为 `SubFabric-1.6.0.9-setup.exe`。打包方法见 §6。
   旧 SEA/Inno 链路（`build_exe.py` / `build/installer/SubFabric.iss`）、`main.py` 与 `启动SubFabric(无窗口).vbs` 已于仓库大扫除中移除；历史 `PROJECT_MAP.md` 归档于 `docs/archive/PROJECT_MAP.md`。
 - **数据位置**在程序目录。覆盖安装前保留 `asr/`、`projects/`、`videos/` 和 `.profile/`。
   静默卸载默认保留数据，交互式卸载可分别选择模型与运行时、项目与视频、配置。

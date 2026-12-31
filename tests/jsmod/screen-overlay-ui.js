@@ -141,6 +141,8 @@ export function initScreenOverlayUI({ getAssDoc, getFormat, video, stage, seekTo
   let stageActive = false;
   let quadMode = false;
   let dragState = null;
+  let stageEls = null;
+  let dragRaf = 0;
 
   const isAss = () => getFormat() === 'ass' && !!getAssDoc();
   const getSelected = () => items.find(i => i.id === selectedId) || null;
@@ -159,12 +161,14 @@ export function initScreenOverlayUI({ getAssDoc, getFormat, video, stage, seekTo
     if (!isAss()) return;
     commitOverlays(items, reloadFonts);
     renderList();
-    if (stageActive) renderStageBox();
+    if (stageActive) updateStageGeometry();
   }
 
   function closeStage() {
+    if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; }
     stageActive = false;
     dragState = null;
+    stageEls = null;
     stageOverlay.hidden = true;
     stageOverlay.replaceChildren();
     document.removeEventListener('keydown', onStageKey, true);
@@ -186,57 +190,91 @@ export function initScreenOverlayUI({ getAssDoc, getFormat, video, stage, seekTo
     quadMode = item.kind === 'sign' && Array.isArray(item.quad);
     stageOverlay.hidden = false;
     document.addEventListener('keydown', onStageKey, true);
-    renderStageBox();
+    mountStageBox();
     const btn = editorEl.querySelector('.sf-ov-stage-btn');
     if (btn) btn.textContent = t('完成调整');
   }
 
-  function renderStageBox() {
+  /** 原地更新框选框位置与角点，绝不 replaceChildren() 销毁 pointer capture 节点！ */
+  function updateStageGeometry() {
     const item = getSelected();
-    if (!stageActive || !item || !video || !stage) return;
+    if (!stageActive || !stageEls || !item || !video || !stage) return;
     const rect = getVideoContentRect(video, stage);
-    stageOverlay.replaceChildren();
-
-    const frame = document.createElement('div');
-    frame.className = 'sf-ov-frame';
+    const { frame, svg, poly, hit, handles } = stageEls;
     frame.style.left = rect.left + 'px';
     frame.style.top = rect.top + 'px';
     frame.style.width = rect.width + 'px';
     frame.style.height = rect.height + 'px';
+    svg.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
 
     const pts = (item.kind === 'sign' && item.quad) ? item.quad : rectToQuad(item.x, item.y, item.w, item.h);
-    const svgNS = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(svgNS, 'svg');
-    svg.setAttribute('class', 'sf-ov-svg');
-    svg.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
-    const poly = document.createElementNS(svgNS, 'polygon');
     poly.setAttribute('points', pts.map(p => `${p[0] * rect.width},${p[1] * rect.height}`).join(' '));
-    poly.setAttribute('class', 'sf-ov-poly');
-    svg.append(poly);
-    frame.append(svg);
-
     const b = quadBounds(pts);
-    const hit = document.createElement('div');
-    hit.className = 'sf-ov-hit';
     hit.style.left = (b.x * rect.width) + 'px';
     hit.style.top = (b.y * rect.height) + 'px';
     hit.style.width = (b.w * rect.width) + 'px';
     hit.style.height = (b.h * rect.height) + 'px';
+
+    pts.forEach((p, idx) => {
+      const h = handles[idx];
+      h.style.left = (p[0] * rect.width) + 'px';
+      h.style.top = (p[1] * rect.height) + 'px';
+      h.title = quadMode ? t('拖动角点调整透视') : t('拖动角点调整大小');
+    });
+  }
+
+  function scheduleGeometryUpdate() {
+    if (dragRaf) return;
+    dragRaf = requestAnimationFrame(() => {
+      dragRaf = 0;
+      updateStageGeometry();
+    });
+  }
+
+  function mountStageBox() {
+    const item = getSelected();
+    if (!stageActive || !item || !video || !stage) return;
+    stageOverlay.replaceChildren();
+
+    const frame = document.createElement('div');
+    frame.className = 'sf-ov-frame';
+
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'sf-ov-svg');
+    const poly = document.createElementNS(svgNS, 'polygon');
+    poly.setAttribute('class', 'sf-ov-poly');
+    svg.append(poly);
+    frame.append(svg);
+
+    const endDrag = () => {
+      if (!dragState) return;
+      dragState = null;
+      if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; }
+      updateStageGeometry();
+      persist(false);
+    };
+
+    const hit = document.createElement('div');
+    hit.className = 'sf-ov-hit';
     hit.addEventListener('pointerdown', (e) => {
-      if (e.target.classList.contains('sf-ov-handle')) return;
+      const cur = getSelected();
+      if (!cur || e.target.classList.contains('sf-ov-handle')) return;
       e.preventDefault();
       e.stopPropagation();
+      const rect = getVideoContentRect(video, stage);
       dragState = {
         mode: 'move',
         startX: e.clientX,
         startY: e.clientY,
-        orig: { x: item.x, y: item.y, w: item.w, h: item.h, quad: item.quad ? item.quad.map(p => [...p]) : null },
+        orig: { x: cur.x, y: cur.y, w: cur.w, h: cur.h, quad: cur.quad ? cur.quad.map(p => [...p]) : null },
         rect,
       };
       hit.setPointerCapture(e.pointerId);
     });
     hit.addEventListener('pointermove', (e) => {
-      if (!dragState || dragState.mode !== 'move') return;
+      const cur = getSelected();
+      if (!cur || !dragState || dragState.mode !== 'move') return;
       const dx = (e.clientX - dragState.startX) / dragState.rect.width;
       const dy = (e.clientY - dragState.startY) / dragState.rect.height;
       if (dragState.orig.quad) {
@@ -244,70 +282,67 @@ export function initScreenOverlayUI({ getAssDoc, getFormat, video, stage, seekTo
         const ys = dragState.orig.quad.map(p => p[1]);
         const cdx = clamp(dx, -Math.min(...xs), 1 - Math.max(...xs));
         const cdy = clamp(dy, -Math.min(...ys), 1 - Math.max(...ys));
-        item.quad = dragState.orig.quad.map(p => [round(p[0] + cdx, 4), round(p[1] + cdy, 4)]);
-        const nb = quadBounds(item.quad);
-        item.x = nb.x; item.y = nb.y; item.w = nb.w; item.h = nb.h;
+        cur.quad = dragState.orig.quad.map(p => [round(p[0] + cdx, 4), round(p[1] + cdy, 4)]);
+        const nb = quadBounds(cur.quad);
+        cur.x = nb.x; cur.y = nb.y; cur.w = nb.w; cur.h = nb.h;
       } else {
-        item.x = round(clamp(dragState.orig.x + dx, 0, 1 - dragState.orig.w), 4);
-        item.y = round(clamp(dragState.orig.y + dy, 0, 1 - dragState.orig.h), 4);
+        cur.x = round(clamp(dragState.orig.x + dx, 0, 1 - dragState.orig.w), 4);
+        cur.y = round(clamp(dragState.orig.y + dy, 0, 1 - dragState.orig.h), 4);
       }
-      renderStageBox();
+      scheduleGeometryUpdate();
     });
-    const endDrag = () => {
-      if (!dragState) return;
-      dragState = null;
-      persist(false);
-    };
     hit.addEventListener('pointerup', endDrag);
     hit.addEventListener('pointercancel', endDrag);
     frame.append(hit);
 
     const names = ['nw', 'ne', 'se', 'sw'];
-    pts.forEach((p, idx) => {
+    const handles = names.map((name, idx) => {
       const h = document.createElement('div');
-      h.className = 'sf-ov-handle sf-ov-h-' + names[idx];
-      h.style.left = (p[0] * rect.width) + 'px';
-      h.style.top = (p[1] * rect.height) + 'px';
-      h.title = quadMode ? t('拖动角点调整透视') : t('拖动角点调整大小');
+      h.className = 'sf-ov-handle sf-ov-h-' + name;
       h.addEventListener('pointerdown', (e) => {
+        const cur = getSelected();
+        if (!cur) return;
         e.preventDefault();
         e.stopPropagation();
+        const rect = getVideoContentRect(video, stage);
         dragState = {
           mode: 'corner',
           idx,
           startX: e.clientX,
           startY: e.clientY,
-          orig: { x: item.x, y: item.y, w: item.w, h: item.h, quad: (item.quad || rectToQuad(item.x, item.y, item.w, item.h)).map(q => [...q]) },
+          orig: { x: cur.x, y: cur.y, w: cur.w, h: cur.h, quad: (cur.quad || rectToQuad(cur.x, cur.y, cur.w, cur.h)).map(q => [...q]) },
           rect,
         };
         h.setPointerCapture(e.pointerId);
       });
       h.addEventListener('pointermove', (e) => {
-        if (!dragState || dragState.mode !== 'corner') return;
+        const cur = getSelected();
+        if (!cur || !dragState || dragState.mode !== 'corner') return;
         const nx = clamp((e.clientX - dragState.rect.left) / dragState.rect.width, 0, 1);
         const ny = clamp((e.clientY - dragState.rect.top) / dragState.rect.height, 0, 1);
-        if (item.kind === 'sign' && quadMode) {
+        if (cur.kind === 'sign' && quadMode) {
           const q = dragState.orig.quad.map(v => [...v]);
           q[idx] = [round(nx, 4), round(ny, 4)];
-          item.quad = q;
+          cur.quad = q;
           const nb = quadBounds(q);
-          item.x = round(nb.x, 4); item.y = round(nb.y, 4); item.w = round(nb.w, 4); item.h = round(nb.h, 4);
+          cur.x = round(nb.x, 4); cur.y = round(nb.y, 4); cur.w = round(nb.w, 4); cur.h = round(nb.h, 4);
         } else {
-          delete item.quad;
+          delete cur.quad;
           const o = dragState.orig;
           let x1 = o.x, y1 = o.y, x2 = o.x + o.w, y2 = o.y + o.h;
           if (idx === 0) { x1 = Math.min(nx, x2 - 0.03); y1 = Math.min(ny, y2 - 0.03); }
           if (idx === 1) { x2 = Math.max(nx, x1 + 0.03); y1 = Math.min(ny, y2 - 0.03); }
           if (idx === 2) { x2 = Math.max(nx, x1 + 0.03); y2 = Math.max(ny, y1 + 0.03); }
           if (idx === 3) { x1 = Math.min(nx, x2 - 0.03); y2 = Math.max(ny, y1 + 0.03); }
-          item.x = round(x1, 4); item.y = round(y1, 4);
-          item.w = round(x2 - x1, 4); item.h = round(y2 - y1, 4);
+          cur.x = round(x1, 4); cur.y = round(y1, 4);
+          cur.w = round(x2 - x1, 4); cur.h = round(y2 - y1, 4);
         }
-        renderStageBox();
+        scheduleGeometryUpdate();
       });
       h.addEventListener('pointerup', endDrag);
       h.addEventListener('pointercancel', endDrag);
       frame.append(h);
+      return h;
     });
 
     const bar = document.createElement('div');
@@ -319,17 +354,22 @@ export function initScreenOverlayUI({ getAssDoc, getFormat, video, stage, seekTo
       qChk.type = 'checkbox';
       qChk.checked = quadMode;
       qChk.addEventListener('change', () => {
+        const cur = getSelected();
+        if (!cur) return;
         quadMode = qChk.checked;
-        if (quadMode && !item.quad) item.quad = rectToQuad(item.x, item.y, item.w, item.h);
-        if (!quadMode) delete item.quad;
+        if (quadMode && !cur.quad) cur.quad = rectToQuad(cur.x, cur.y, cur.w, cur.h);
+        if (!quadMode) delete cur.quad;
         persist(false);
       });
       qLabel.append(qChk, document.createTextNode(t('自由四角')));
       bar.append(qLabel);
     }
-    bar.append(makeBtn('吸取底色', 'btn btn-mini', () => pickBgColor(item)));
+    bar.append(makeBtn('吸取底色', 'btn btn-mini', () => { const cur = getSelected(); if (cur) pickBgColor(cur); }));
     bar.append(makeBtn('完成调整', 'btn btn-mini btn-accent', () => closeStage()));
     stageOverlay.append(frame, bar);
+
+    stageEls = { frame, svg, poly, hit, handles };
+    updateStageGeometry();
   }
 
   function pickBgColor(item) {
@@ -434,7 +474,10 @@ export function initScreenOverlayUI({ getAssDoc, getFormat, video, stage, seekTo
         if (seekTo) seekTo(item.start);
         renderList();
         renderEditor();
-        if (stageActive) renderStageBox();
+        if (stageActive) {
+          quadMode = item.kind === 'sign' && Array.isArray(item.quad);
+          mountStageBox();
+        }
       });
       listEl.append(row);
     }
@@ -511,21 +554,22 @@ export function initScreenOverlayUI({ getAssDoc, getFormat, video, stage, seekTo
       for (const p of SIGN_PRESETS) {
         const sw = document.createElement('button');
         sw.type = 'button';
-        sw.className = 'sf-ov-swatch';
+        sw.className = 'sf-ov-swatch' + (item.bgColor?.toLowerCase() === p.bgColor ? ' active' : '');
         sw.style.background = p.bgColor;
-        sw.style.color = p.textColor;
         sw.title = t(p.label);
-        sw.textContent = '木';
+        sw.setAttribute('aria-label', t(p.label));
         sw.addEventListener('click', () => {
           item.bgColor = p.bgColor;
           item.textColor = p.textColor;
           bgIn.value = p.bgColor;
           txIn.value = p.textColor;
+          swatches.querySelectorAll('.sf-ov-swatch').forEach(el => el.classList.remove('active'));
+          sw.classList.add('active');
           persist(false);
         });
         swatches.append(sw);
       }
-      editorEl.append(swatches);
+      editorEl.append(makeFieldRow('木牌配色', swatches));
     }
 
     const bgIn = document.createElement('input');
@@ -715,9 +759,9 @@ export function initScreenOverlayUI({ getAssDoc, getFormat, video, stage, seekTo
   btnAddBook?.addEventListener('click', () => addItem('book'));
   btnAddChat?.addEventListener('click', () => addItem('chat'));
 
-  window.addEventListener('resize', () => { if (stageActive) renderStageBox(); });
+  window.addEventListener('resize', () => { if (stageActive) updateStageGeometry(); });
   if (typeof ResizeObserver === 'function' && stage) {
-    new ResizeObserver(() => { if (stageActive) renderStageBox(); }).observe(stage);
+    new ResizeObserver(() => { if (stageActive) updateStageGeometry(); }).observe(stage);
   }
 
   syncProject();

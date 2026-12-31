@@ -1,20 +1,53 @@
 .scene-layer,.scene-handles {position:absolute;pointer-events:none;overflow:hidden}
 .scene-layer .scene-image {position:absolute;inset:0;width:100%;height:100%;transform-origin:0 0;image-rendering:pixelated}
 .scene-handles {pointer-events:auto;touch-action:none;z-index:12;cursor:crosshair}
-.scene-handles b {position:absolute;width:14px;height:14px;transform:translate(-50%,-50%);border:2px solid var(--on-accent);background:var(--accent);box-shadow:0 0 4px var(--text);border-radius:50%;cursor:move}
-.scene-handles span {position:absolute;inset:0;background:color-mix(in srgb,var(--accent) 12%,transparent);pointer-events:none}
-.scene-rail {position:relative;flex:0 0 22px;background:var(--surface);overflow:hidden}
-.scene-rail button {position:absolute;min-width:5px;height:21px;overflow:hidden;white-space:nowrap;background:var(--accent);color:var(--on-accent);border:1px solid var(--outline);border-radius:4px;font-size:11px;cursor:pointer}
+.scene-handles b {position:absolute;width:14px;height:14px;transform:translate(-50%,-50%);border:2px solid var(--on-accent);background:var(--accent);box-shadow:0 1px 4px rgba(0,0,0,.55);border-radius:50%;cursor:move}
+.scene-handles span {position:absolute;inset:0;background:color-mix(in srgb,var(--accent) 14%,transparent);pointer-events:none}
+.scene-rail {position:relative;flex:0 0 22px;background:var(--surface);border-top:1px solid var(--line);overflow:hidden}
+.scene-rail button {position:absolute;min-width:5px;height:20px;top:1px;overflow:hidden;white-space:nowrap;background:var(--accent);color:var(--on-accent);border:1px solid var(--outline,var(--accent));border-radius:3px;font-size:11px;cursor:pointer}
 .scene-rail i {position:absolute;height:100%;border-left:2px solid var(--accent);pointer-events:none}
-.scene-box {position:fixed;right:14px;top:12vh;z-index:1500;width:min(328px,90vw);padding:14px;max-height:80vh;overflow:auto;font-size:13px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:14px;box-shadow:0 8px 36px color-mix(in srgb,var(--text) 20%,transparent)}
-.scene-box :is(header,footer,div) {display:flex;align-items:center;justify-content:space-between;gap:6px;margin:7px 0}
-.scene-box fieldset {border:0;padding:0;min-width:0;margin:0}
-.scene-box :is(button,select,input,textarea) {font:inherit;border-radius:6px;border:1px solid var(--line);background:var(--surface);color:inherit;padding:5px;min-width:0}
-.scene-box button {cursor:pointer;white-space:nowrap}
-.scene-box button:hover,.scene-box [data-do=track] {background:var(--accent);color:var(--on-accent)}
-.scene-box :is(select,input:not([type=color])) {flex:1;width:0}
-.scene-box [name=size],.scene-box [name=spacing] {max-width:60px}
-.scene-box textarea {resize:vertical;width:100%;box-sizing:border-box}
-.scene-box small {display:block;line-height:1.6;opacity:.86}
-.scene-box footer {font-size:12px;overflow-wrap:anywhere}
+
+/* 内嵌在「设置 → 外观与特效 → 画面嵌字与场景翻译」中的主题化卡片，不再悬浮遮挡后面的设置。 */
+.sf-scene-mount {margin:2px 0 10px}
+.sf-scene-mount[hidden] {display:none!important}
+.scene-box {
+  position:relative;width:100%;box-sizing:border-box;
+  padding:10px 10px 8px;
+  font-size:12px;color:var(--text-0,var(--text));
+  background:var(--surface-2,var(--surface));
+  border:1px solid var(--line);
+  border-radius:6px;
+}
 .scene-box[hidden],.scene-handles[hidden],.scene-rail[hidden],.scene-layer img[hidden] {display:none!important}
+.scene-box-head {display:flex;align-items:center;justify-content:space-between;gap:6px;padding-bottom:6px;margin-bottom:6px;border-bottom:1px solid var(--line)}
+.scene-box-head strong {font-size:12px;font-weight:600;color:var(--text-0,var(--text))}
+.scene-box fieldset {border:0;padding:0;min-width:0;margin:0;display:flex;flex-direction:column;gap:6px}
+.scene-row {display:flex;align-items:center;gap:6px;min-height:28px;min-width:0}
+.scene-row .setting-name {flex:none;width:62px;font-size:12px;color:var(--text-1,var(--muted))}
+.scene-row > :is(select,input:not([type=color])) {flex:1 1 0;min-width:0}
+.scene-box :is(select,input:not([type=color]),textarea) {
+  padding:4px 7px;font-size:12px;min-width:0;
+  border:1px solid var(--line);border-radius:4px;
+  background:var(--surface);color:var(--text-0,var(--text));
+  box-sizing:border-box;
+}
+.scene-box input[type=color] {
+  width:28px;height:24px;flex:none;padding:0;
+  border:1px solid var(--line);border-radius:4px;background:none;cursor:pointer;
+}
+.scene-box [name=size],.scene-box [name=spacing] {flex:0 0 60px;max-width:60px}
+.scene-box textarea {resize:vertical;width:100%;min-height:60px;line-height:1.45;font-family:inherit}
+.scene-btn-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+.scene-btn-grid-4 {grid-template-columns:repeat(4,minmax(0,1fr))}
+.scene-btn-grid .btn {width:100%;justify-content:center;padding:4px 4px;font-size:11px;min-width:0}
+.scene-box .scene-info,.scene-box .scene-tip {display:block;font-size:11px;line-height:1.45;color:var(--muted)}
+.scene-box-foot {display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:6px;margin-top:6px;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}
+.scene-box-foot span[role=status] {flex:1 1 auto;min-width:0;text-align:right;overflow-wrap:anywhere}
+
+/* UWP / Windows 直角主题与 Material You 圆角主题统一 */
+.sf-studio[data-design=uwp] :is(.scene-box,.scene-box select,.scene-box input,.scene-box textarea,.scene-rail button) {
+  border-radius:2px;
+}
+.sf-studio[data-design=uwp] .scene-box {background:var(--surface)}
+.sf-studio[data-design=material] .scene-box {border-radius:14px}
+.sf-studio[data-design=material] :is(.scene-box select,.scene-box input,.scene-box textarea) {border-radius:8px}

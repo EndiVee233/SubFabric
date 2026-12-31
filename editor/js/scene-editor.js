@@ -11,6 +11,7 @@ export function initScenes() {
     return el;
   };
   let button=by('sf-scene-open-btn');
+  const mount=by('sf-scene-mount');
   if(!button){
     button=make('button',by('sf-screen-overlay-group') || by('note-bar'),'btn btn-mini btn-accent sf-scene-open-btn');
     button.textContent='场景翻译（四角透视 / 光流跟踪）';
@@ -20,27 +21,31 @@ export function initScenes() {
   const handles=make('div',by('video-stage'),'scene-handles');
   const rail=make('div',by('timeline-panel'),'scene-rail');
   by('note-bar').after(rail);
-  const box=make('aside',document.body,'scene-box');
+  const box=make('div',mount || document.body,'scene-box');
   box.hidden=rail.hidden=handles.hidden=true;
+  if(mount) mount.hidden=true;
+  const syncOpenBtn=()=>{
+    if(!button) return;
+    button.textContent=box.hidden?'场景翻译（四角透视 / 光流跟踪）':'收起场景翻译';
+    button.setAttribute('aria-expanded',String(!box.hidden));
+  };
   box.innerHTML=`
-    <header><strong>场景翻译</strong><button data-do="close">收起</button></header>
-    <div><select name="list" aria-label="场景列表"></select><button data-do="add">新增</button><button data-do="remove">删除</button></div>
+    <div class="scene-box-head"><strong>场景翻译</strong><button type="button" class="btn btn-mini" data-do="close">收起</button></div>
+    <div class="scene-row"><select name="list" aria-label="场景列表"></select><button type="button" class="btn btn-mini" data-do="add">新增</button><button type="button" class="btn btn-mini" data-do="remove">删除</button></div>
     <fieldset>
-      <div><input name="start" type="number" min="0" step=".01"><button data-do="in">设起点</button>
-      <input name="end" type="number" min="0" step=".01"><button data-do="out">设终点</button></div>
+      <div class="scene-row"><span class="setting-name">起点(秒)</span><input name="start" type="number" min="0" step=".01"><button type="button" class="btn btn-mini" data-do="in">当前帧</button></div>
+      <div class="scene-row"><span class="setting-name">终点(秒)</span><input name="end" type="number" min="0" step=".01"><button type="button" class="btn btn-mini" data-do="out">当前帧</button></div>
       <textarea name="text" rows="3" maxlength="4000" placeholder="输入中文，回车换行"></textarea>
-      <div><input name="font" aria-label="字体" placeholder="本机字体名称"><input name="size" aria-label="字号" type="number" min="4" max="512">
-      <input type="color" name="ink" title="文字颜色"></div>
-      <div><select name="align"><option value="left">书页左对齐</option><option value="center">木牌居中</option></select>
-      行距<input name="spacing" type="number" min=".8" max="3" step=".1"></div>
-      <div>底色<input type="color" name="paper"><button data-do="sample">采样纹理</button><button data-do="image">导入底图</button></div>
+      <div class="scene-row"><span class="setting-name">字体/字号</span><input name="font" list="ass-font-list" aria-label="字体" placeholder="本机字体名称"><input name="size" aria-label="字号" type="number" min="4" max="512"><input type="color" name="ink" title="文字颜色"></div>
+      <div class="scene-row"><span class="setting-name">排版</span><select name="align"><option value="left">书页左对齐</option><option value="center">木牌居中</option></select><span class="setting-val">行距</span><input name="spacing" type="number" min=".8" max="3" step=".1"></div>
+      <div class="scene-row"><span class="setting-name">底色</span><input type="color" name="paper" title="底色"><button type="button" class="btn btn-mini" data-do="sample">采样纹理</button><button type="button" class="btn btn-mini" data-do="image">导入底图</button></div>
       <input type="file" name="file" accept="image/png,image/jpeg,image/webp" hidden>
-      <small>拖动四角或中心可自动添加关键帧。拖动空白处重新框选。</small>
-      <div><button data-do="prev">上一关键帧</button><button data-do="key">加关键帧</button><button data-do="next">下一关键帧</button><button data-do="drop">删点</button></div>
-      <div><button data-do="track">双向跟踪</button><button data-do="lost">定位丢失</button><button data-do="reset">清除跟踪</button></div>
+      <small class="scene-tip">拖动四角或中心可自动添加关键帧，拖动空白处重新框选。</small>
+      <div class="scene-btn-grid scene-btn-grid-4"><button type="button" class="btn btn-mini" data-do="prev">上一点</button><button type="button" class="btn btn-mini" data-do="key">加关键帧</button><button type="button" class="btn btn-mini" data-do="next">下一点</button><button type="button" class="btn btn-mini" data-do="drop">删点</button></div>
+      <div class="scene-btn-grid"><button type="button" class="btn btn-mini btn-accent" data-do="track">双向跟踪</button><button type="button" class="btn btn-mini" data-do="lost">定位丢失</button><button type="button" class="btn btn-mini" data-do="reset">清除跟踪</button></div>
       <small class="scene-info"></small>
     </fieldset>
-    <footer><button data-do="save">保存</button><span role="status"></span></footer>`;
+    <div class="scene-box-foot"><button type="button" class="btn btn-mini" data-do="save">保存</button><span role="status"></span></div>`;
   const field=name=>box.querySelector('[name="'+name+'"]');
   const status=msg=>box.querySelector('[role=status]').textContent=msg;
   const fields=['start','end','text','font','size','ink','align','spacing','paper'];
@@ -84,6 +89,8 @@ export function initScenes() {
     if(session?.id===id && !session.error) return session.ready;
     controller?.abort();
     box.hidden=handles.hidden=rail.hidden=true;
+    if(mount) mount.hidden=true;
+    syncOpenBtn();
     current=drag=null;
     sampling=false;
     textures.clear();
@@ -123,6 +130,8 @@ export function initScenes() {
     current=s;
     sampling=false;
     box.hidden=false;
+    if(mount) mount.hidden=false;
+    syncOpenBtn();
     field('list').replaceChildren(...session.scenes.map((v,i)=>new window.Option((i+1)+' · '+v.text.slice(0,14),i)));
     field('list').selectedIndex=session.scenes.indexOf(s);
     box.querySelector('fieldset').disabled=!s;
@@ -260,7 +269,7 @@ export function initScenes() {
   };
   async function action(name) {
     const s=current, t=time(), doc=session;
-    if(name==='close'){ box.hidden=true; sampling=false; draw(); return save(doc); }
+    if(name==='close'){ box.hidden=true; if(mount) mount.hidden=true; syncOpenBtn(); sampling=false; draw(); return save(doc); }
     if(name==='save') { await save(doc); status('已保存'); return; }
     if(name==='add'){
       video.pause();
@@ -337,10 +346,17 @@ export function initScenes() {
   };
   box.onkeydown=e=>e.stopPropagation();
   if(button) button.onclick=async ()=>{
+    if(!box.hidden){
+      box.hidden=true;
+      if(mount) mount.hidden=true;
+      syncOpenBtn();
+      sampling=false; draw();
+      if(session?.dirty) void save(session).catch(()=>{});
+      return;
+    }
     await load();
     if(!session?.id||!video.videoWidth||!Number.isFinite(video.duration)) return alert('请先打开已关联视频的项目');
     if(session.error) return alert(session.error);
-    if(!box.hidden) return;
     video.pause();
     select(current);
     if(!current) status('点击新增后框选文字');
@@ -358,6 +374,8 @@ export function initScenes() {
   video.requestVideoFrameCallback?.(tick);
   window.addEventListener('hashchange',()=>{
     box.hidden=handles.hidden=true;
+    if(mount) mount.hidden=true;
+    syncOpenBtn();
     sampling=false; drag=null;
     if(session?.dirty) void save(session).catch(()=>{});
     check();

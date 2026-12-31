@@ -9402,10 +9402,10 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
 .sf-ov-editor[hidden] { display:none; }
 .sf-ov-tools { display:flex; flex-wrap:wrap; gap:6px; }
 .sf-ov-tools .btn { flex:1 1 auto; justify-content:center; min-width:0; }
-.sf-ov-row { gap:6px; min-height:28px; }
-.sf-ov-row .setting-name { width:72px; font-size:12px; }
+.sf-ov-row { gap:8px; min-height:30px; }
+.sf-ov-row .setting-name { flex:none; width:72px; font-size:12px; color:var(--text-1,var(--muted)); }
 .sf-ov-num {
-  width:68px; flex:none; padding:3px 6px; font-size:12px;
+  flex:1 1 68px; min-width:58px; max-width:110px; padding:4px 7px; font-size:12px;
   border:1px solid var(--line); border-radius:4px;
   background:var(--surface-2,var(--surface)); color:var(--text-0);
   font-family:var(--mono,Consolas,monospace);
@@ -9419,15 +9419,16 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
   width:100%; box-sizing:border-box; padding:6px 8px; resize:vertical;
   min-height:66px; line-height:1.45; font-family:inherit;
 }
-.sf-ov-swatches { display:flex; flex-wrap:wrap; gap:5px; }
+.sf-ov-swatches { display:flex; flex-wrap:wrap; gap:5px; flex:1 1 auto; }
 .sf-ov-swatch {
-  width:26px; height:22px; padding:0; border-radius:4px;
-  border:1px solid rgba(255,255,255,.28); font-size:11px; font-weight:700; cursor:pointer;
+  width:22px; height:22px; padding:0; border-radius:4px;
+  border:1px solid rgba(255,255,255,.22); cursor:pointer;
 }
 .sf-ov-swatch:hover { transform:translateY(-1px); border-color:var(--accent); }
-.sf-ov-colors { display:flex; align-items:center; gap:10px; flex:1 1 auto; }
-.sf-ov-colors label { display:flex; align-items:center; gap:4px; font-size:12px; color:var(--muted); }
-.sf-ov-colors input[type=color] { width:28px; height:22px; padding:0; border:1px solid var(--line); background:none; cursor:pointer; }
+.sf-ov-swatch.active { outline:2px solid var(--accent); outline-offset:1px; }
+.sf-ov-colors { display:flex; align-items:center; gap:12px; flex:1 1 auto; }
+.sf-ov-colors label { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-1,var(--muted)); }
+.sf-ov-colors input[type=color] { width:34px; height:24px; padding:0; border:1px solid var(--line); border-radius:4px; background:none; cursor:pointer; }
 .sf-ov-chk { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-0); cursor:pointer; }
 .sf-ov-msgs { display:flex; flex-direction:column; gap:5px; max-height:220px; overflow-y:auto; }
 .sf-ov-msg-row { display:flex; align-items:center; gap:4px; min-width:0; }
