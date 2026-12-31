@@ -142,8 +142,8 @@ const PORT = (() => {
   return process.env.PORT ? Number(process.env.PORT) : 8321;
 })();
 const HOST = '127.0.0.1';
-const APP_VERSION = 'beta 1.6.0.2'; // 产品显示版本
-const APP_FILE_VERSION = '1.6.0.2'; // Windows PE 文件版本，仅允许四段数字
+const APP_VERSION = 'beta 1.6.0.8'; // 产品显示版本
+const APP_FILE_VERSION = '1.6.0.8'; // Windows PE 文件版本，仅允许四段数字
 
 /* ── 子进程登记表 ──────────────────────────────────────────────
  * ffmpeg(抽音频/波形)、Python 识别(可能占着几 GB 显存)、PowerShell 选择文件对话框,
@@ -378,7 +378,7 @@ const STATIC_RESOURCES = new Set([
   '/editor/studio.html', '/editor/preview.html', '/editor/css/studio.css', '/editor/css/scene.css', '/editor/css/classic.css', '/editor/lang/zh-CN.json', '/editor/assets/app-logo.png',
   '/editor/assets/subtitle-preview.webm',
   ...['accent', 'ass', 'ass-work', 'assplayer', 'color-picker', 'editor', 'font-picker', 'i18n', 'icons',
-    'karaoke', 'main', 'display-layout', 'subtitle-position', 'scene-editor', 'scene-plane', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'project-open', 'segment', 'shortcuts',
+    'karaoke', 'main', 'display-layout', 'subtitle-position', 'scene-editor', 'scene-plane', 'screen-overlay', 'screen-overlay-ui', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'project-open', 'segment', 'shortcuts',
     'srt', 'timeline', 'util', 'video-hover-tip', 'videoedit', 'studio', 'studio-state',
     'studio-themes', 'studio-progress', 'rim-curve', 'export-video', 'hdr-curve', 'hdr-studio', 'hdr-monitor', 'welcome-model', 'welcome-boot', 'glass-contrast',
     'monet', 'zip', 'glossary-review', 'storage', 'style-preset', 'effect-schemes', 'subtitle-scheme-preview',
@@ -2075,6 +2075,7 @@ function translateCfg() {
     temperature: llmText.clampTemperature(t.temperature),
     contextRows: llmText.clampContextRows(t.contextRows),
     resegPrompt: t.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT,
+    censorProfanity: !!t.censorProfanity,
     translateEffort: clampEffort(t.translateEffort), resegEffort: clampEffort(t.resegEffort),
     hasKey: !!apiKey,
   };
@@ -2611,6 +2612,7 @@ function systemPromptWithGlossary(cfg, strict, bindSources = false) {
       + '每个 id 恰好出现一次，非空原文的 translation 必须非空，不要解释或 Markdown 围栏。'
     : '【输出格式】每行输出「序号. 译文」，序号与输入行号一致且连续；不要 JSON、不要 markdown 代码块、不要解释。';
   const sys = (cfg.prompt || DEFAULT_TRANSLATE_PROMPT) + '\n\n'
+    + (cfg.censorProfanity ? llmText.STAR_MASK_TRANSLATE_NOTE + '\n\n' : '')
     + (strict ? '【重试】上一回复未通过逐行校验，请严格检查每条原文与译文的对应关系。\n' : '') + format;
   const g = parseGlossary(cfg.glossary, cfg.glossaryLang);
   if (!g.length) return sys;
@@ -2663,7 +2665,7 @@ async function saveTranslateCfg(patch) {
 }
 // 命名翻译方案只在服务端保存；凭证不回传、不写入浏览器存储。
 const TRANSLATE_FIELDS = ['provider', 'baseUrl', 'model', 'autoTranslate', 'prompt', 'glossary', 'glossaryLang', 'batchSize', 'temperature', 'contextRows',
-  'resegPrompt', 'translateEffort', 'resegEffort'];
+  'resegPrompt', 'censorProfanity', 'translateEffort', 'resegEffort'];
 const LLM_EFFORTS = ['', 'low', 'high', 'max'];
 const clampEffort = v => LLM_EFFORTS.includes(String(v || '')) ? String(v || '') : '';
 function schemeConfig(raw = {}) {
@@ -2675,6 +2677,7 @@ function schemeConfig(raw = {}) {
     glossaryLang: raw.glossaryLang || '简体', batchSize: desktopBatchSize(raw.batchSize),
     temperature: llmText.clampTemperature(raw.temperature), contextRows: llmText.clampContextRows(raw.contextRows),
     resegPrompt: raw.resegPrompt || resegMod.DEFAULT_RESEG_PROMPT,
+    censorProfanity: !!raw.censorProfanity,
     translateEffort: clampEffort(raw.translateEffort), resegEffort: clampEffort(raw.resegEffort),
   };
 }
@@ -9035,7 +9038,7 @@ function buildDraftSubtitle(id, wordLevel, opts = {}) {
       const source = subtitleSource(id);
       if (source.segs.length === segs.length) saveTranslations(id, translateCfgFor(id).model, segs.map(s => s.zh), source.sourceKey);
     } catch (error) { return finishDraft(id, error); }
-    return finishDraft(id, null, { translated: true, needTranslate: false, pendingTranslate: 0,
+    return finishDraft(id, null, { translated: true, needTranslate: false, skippedTranslate: false, pendingTranslate: 0,
       lines: segs.length, words: info.totalWords,
       message: `初稿已生成：${segs.length} 行（含中文译文）` });
   }
@@ -9219,12 +9222,15 @@ async function translateOnce(cfg, texts, strict, opts) {
     }
     return arr;
   }
-  const sys = systemPromptWithGlossary(cfg, strict, texts.length > 1);
+  const maskedTexts = cfg && cfg.censorProfanity
+    ? texts.map(t => llmText.maskProfanityText(t).text)
+    : texts;
+  const sys = systemPromptWithGlossary(cfg, strict, maskedTexts.length > 1);
   const r = await llmChat(cfg, [
     { role: 'system', content: sys },
-    { role: 'user', content: llmText.buildTranslateUserMessage(texts, o.refs, texts.length > 1) },
+    { role: 'user', content: llmText.buildTranslateUserMessage(maskedTexts, o.refs, maskedTexts.length > 1) },
   ], { maxTokens: o.maxTokens, debugFile: o.debugFile, kind: 'translate', signal: o.signal });
-  const arr = parseTranslationReply(r.content, texts);
+  const arr = parseTranslationReply(r.content, maskedTexts);
   if (!arr) {
     const head = String(r.content).slice(0, 300);
     noteLlmRejected('translate', r.usage);
@@ -9324,7 +9330,7 @@ function finishTranslate(id, segs, lines, source) {
   const pendingN = lines.length - doneN;
   if (pendingN === 0) {
     return finishDraft(id, null, {
-      translated: true, needTranslate: false, pendingTranslate: 0,
+      translated: true, needTranslate: false, skippedTranslate: false, pendingTranslate: 0,
       lines: segs.length, words: info.totalWords,
       message: `初稿已生成：${segs.length} 行（含中文译文）`,
     });
@@ -9752,6 +9758,7 @@ function agentStopProject(id) {
         progress: 86, error: null,
         translated: pendingTranslate === 0 && totalLines > 0,
         needTranslate: pendingTranslate > 0,
+        ...(pendingTranslate === 0 && totalLines > 0 ? { skippedTranslate: false } : {}),
         pendingTranslate, retryable: pendingTranslate > 0, lines: totalLines,
         message: pendingTranslate > 0 ? '已由 Agent 模式暂停，等待翻译回填' : '初稿已完成',
         finishedAt: now,
@@ -9800,7 +9807,9 @@ function agentExport(id, opts = {}) {
             .map(w => String((w && w.word) || '') + ((w && w.asrPunct) || '')).join(' ').trim()
         : '';
       batches.push({
-        batchIndex: b, lo, hi, count: hi - lo,
+        batchIndex: b,
+        batchKey: agentEdit.batchKeyForReseg(st.words.slice(lo, hi), lo, hi),
+        lo, hi, count: hi - lo,
         text: st.words.slice(lo, hi).map(w => w.word).join(' '),
         ...(includeWords ? { words: st.words.slice(lo, hi).map((w, k) => ({ idx: lo + k, word: w.word })) } : {}),
         context: ctx, user,
@@ -9831,7 +9840,9 @@ function agentExport(id, opts = {}) {
     const refs = llmText.translationRefs(st.segs, idxs[0], st.cfg.contextRows, st.lines);
     const multi = texts.length > 1;
     batches.push({
-      batchIndex: bi, idxs, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1, count: texts.length,
+      batchIndex: bi,
+      batchKey: agentEdit.batchKeyForTranslate(st.source.sourceKey, idxs),
+      idxs, fromLine: idxs[0] + 1, toLine: idxs.at(-1) + 1, count: texts.length,
       lines: idxs.map(i => ({ id: i + 1, index: i, text: st.segs[i].text })),
       refs: refs || [],
       user: llmText.buildTranslateUserMessage(texts, refs, multi),
@@ -9863,9 +9874,26 @@ function agentFinalizeReseg(id, opts = {}) {
     st.usable.forEach((u, i) => { if (!u) todoIndices.push(i); });
     throw Object.assign(new Error(`语义分句尚未全部完成，还剩 ${remainingBatches} 批`), { statusCode: 400, remainingBatches, todoIndices });
   }
-  agentStoppedIds.delete(id);
   const data = JSON.parse(fs.readFileSync(p, 'utf8'));
   const before = (data.segments || []).length;
+  // 安全护栏：统计现有字幕已翻译行数，支持 dryRun 与 guard: 'refuseIfTranslated'
+  let existingTranslatedRows = 0;
+  let existingSubFile = '';
+  try {
+    const subFile = meta.subtitle && meta.subtitle.file;
+    const subPath = subFile ? safeProjectFile(id, subFile) : null;
+    if (subPath && fs.existsSync(subPath)) {
+      existingSubFile = subFile;
+      const summary = agentEdit.exportFinalSummary(subPath, fs.readFileSync(subPath, 'utf8'), agentEdit.detectFormat('', subFile));
+      existingTranslatedRows = summary.translatedRows || 0;
+    }
+  } catch {}
+  if (opts.guard === 'refuseIfTranslated' && existingTranslatedRows > 0) {
+    throw Object.assign(
+      new Error(`检测到已有 ${existingTranslatedRows} 行中文译文，guard="refuseIfTranslated" 已拒绝覆盖`),
+      { statusCode: 409, translatedCount: existingTranslatedRows },
+    );
+  }
   let segs2;
   if (st.words.length < 8) {
     segs2 = st.extreme && st.words.length
@@ -9878,6 +9906,18 @@ function agentFinalizeReseg(id, opts = {}) {
     const groups = resegMod.groupResegWords(st.words, { extreme: st.extreme, splitOnComma: resegSplitOnComma() });
     segs2 = resegMod.groupsToSegments(st.extreme ? groups : resegMod.mergeTinyFrags(groups));
   }
+  if (opts.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      beforeLines: before,
+      afterLines: segs2.length,
+      existingSubtitle: existingSubFile || null,
+      translatedCount: existingTranslatedRows,
+      willOverwriteTranslated: existingTranslatedRows > 0,
+    };
+  }
+  agentStoppedIds.delete(id);
   const carried = carryConfidence(data.segments, segs2);
   data.segments = segs2;
   fs.writeFileSync(p + '.tmp', JSON.stringify(data));
@@ -10934,6 +10974,17 @@ async function startTranslate(id, opts = {}) {
         return finishDraft(id, new Error('翻译冲突：稿件在翻译期间已编辑，请重新翻译'));
       }
       const t0 = Date.now();
+      if (cfg.censorProfanity && cfg.provider !== 'nllb-local') {
+        const maskedWords = [];
+        let batchMasked = 0;
+        for (const gi of idxs) {
+          const res = llmText.maskProfanityText(segs[gi].text);
+          if (res.count) { batchMasked += res.count; maskedWords.push(...res.maskedWords); }
+        }
+        if (batchMasked > 0) {
+          pushDraftLog(id, `[屏蔽] 第 ${bi + 1}/${jobs.length} 批翻译已将 ${batchMasked} 处词语替换为星号（${llmText.formatMaskedSummary(maskedWords)}）`);
+        }
+      }
       const r = await translateBatch(cfg, segs, idxs, 0, path.join(projDir(id), 'llm-debug.jsonl'), null, lines, ctl.signal);
       if (ctl.signal.aborted || agentStoppedIds.has(id)) return;
       if (source.file && subtitleRevision(fs.readFileSync(source.file)) !== source.revision) {
@@ -11182,6 +11233,7 @@ async function runDraftReseg(id) {
       {
         extreme, splitOnComma: resegSplitOnComma(),
         prompt: cfg.resegPrompt,
+        censorProfanity: !!cfg.censorProfanity,
         model: cfg.model,
         signal: ctl.signal,
         stats, loadCheckpoint, saveCheckpoint,
@@ -11204,6 +11256,10 @@ async function runDraftReseg(id) {
   // 成功的分句批次才会写回识别结果。
   const stamp1 = '[' + logTime() + '] ';
   if (stats.salvaged && stats.salvaged.length) pushDraftLog(id, stamp1 + `[分句] ${stats.salvaged.length} 批标点密度异常，已只保留句末标点`);
+  if (stats.contentFiltered && stats.contentFiltered.length) {
+    const labels = stats.contentFiltered.map(x => x.label).join('、');
+    pushDraftLog(id, stamp1 + `[分句] ${stats.contentFiltered.length} 批因服务商内容审核跳过，已保留原始停顿/标点（批次：${labels}）`);
+  }
   const meta = readMeta(id);
   if (meta && meta.draft) { meta.draft.resegDone = true; writeMeta(meta); }
   pushDraftLog(id, stamp1 + `语义分句完成：${before} 行 → ${segs2.length} 行`);
@@ -15042,7 +15098,7 @@ function handleProjectsRoutes(req, res, u) {
         const hasVideo = !!(meta.video && meta.video.path);
         const subFile = meta.subtitle && meta.subtitle.file;
         return sendJson(res, 200, {
-          hdr: { groups: hdrExport.groups, presets: hdrExport.presets, missing: p.missingHdr },
+          hdr: { aiAccelerated: hdrExport.ai.accelerated(path.join(ASR_DIR, 'hdrtvnet_cuda.py')), aiAvailable: hdrExport.ai.available(path.join(ASR_DIR, 'hdrtvnet.py')), groups: hdrExport.groups, presets: hdrExport.presets, missing: p.missingHdr },
           ffmpeg: p.version,
           // 工具是否真的能跑：前端据此整块禁用导出，并给出"去装 ffmpeg"的指引，
           // 而不是显示"未检测到硬件编码，将用 CPU"（那会让人以为只是慢，其实必然失败）
@@ -16189,7 +16245,13 @@ function handleProjectsRoutes(req, res, u) {
         if (err) return sendJson(res, 400, { error: String(err.message) });
         let data; try { data = JSON.parse(body.toString('utf8') || '{}'); } catch { return sendJson(res, 400, { error: 'JSON 解析失败' }); }
         try { return sendJson(res, 200, agentFinalizeReseg(id, data)); }
-        catch (e) { return sendJson(res, e.statusCode || 400, { error: String((e && e.message) || e) }); }
+        catch (e) {
+          const out = { error: String((e && e.message) || e) };
+          if (e.translatedCount != null) out.translatedCount = e.translatedCount;
+          if (e.remainingBatches != null) out.remainingBatches = e.remainingBatches;
+          if (e.todoIndices != null) out.todoIndices = e.todoIndices;
+          return sendJson(res, e.statusCode || 400, out);
+        }
       });
     }
     if (action === 'agent-continue' && req.method === 'POST') {

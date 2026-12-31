@@ -1,6 +1,8 @@
 /* Verify screen-overlay pure logic, postprocess baking, and safe re-import stripping.
  * Run: node tests/screen-overlay-test.mjs */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   OVERLAY_META_KEY,
   OVERLAY_EVENT_PREFIX,
@@ -103,5 +105,34 @@ assert.deepEqual(translateMcChatLine('shatator_820 was slain by lunesyx_73'), { 
 assert.deepEqual(translateMcChatLine('GlitchNasenyx tried to swim in lava to escape kerarus_'), { text: 'GlitchNasenyx 在逃离 kerarus_ 时试图在熔岩里游泳', color: '#ffffff', matched: true });
 assert.deepEqual(translateMcChatLine('silidon tried to swim in lava'), { text: 'silidon 试图在熔岩里游泳', color: '#ffffff', matched: true });
 assert.equal(translateMcChatLine('hello world').matched, false);
+
+// 8. Guard: every module imported by main.js / studio.js must be whitelisted in server.js STATIC_RESOURCES
+const root = path.resolve(import.meta.dirname, '..');
+const srvText = fs.readFileSync(path.join(root, 'editor/server.js'), 'utf8');
+const staticMatch = srvText.match(/const STATIC_RESOURCES = new Set\(\[([\s\S]*?)\]\);/);
+assert.ok(staticMatch, 'STATIC_RESOURCES set must exist in editor/server.js');
+const staticBlock = staticMatch[1];
+const seenMods = new Set();
+function checkStaticDeps(file) {
+  if (seenMods.has(file)) return;
+  seenMods.add(file);
+  assert.ok(fs.existsSync(file), `missing imported module: ${file}`);
+  const rel = '/' + path.relative(root, file).replace(/\\/g, '/');
+  const stem = path.basename(file, '.js');
+  if (rel.startsWith('/editor/')) {
+    assert.ok(
+      staticBlock.includes(`'${stem}'`) || staticBlock.includes(`'${rel}'`),
+      `${rel} must be whitelisted in server.js STATIC_RESOURCES`,
+    );
+  }
+  const src = fs.readFileSync(file, 'utf8');
+  for (const m of src.matchAll(/(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g)) {
+    checkStaticDeps(path.resolve(path.dirname(file), m[1]));
+  }
+}
+checkStaticDeps(path.join(root, 'editor/js/main.js'));
+checkStaticDeps(path.join(root, 'editor/js/studio.js'));
+assert.ok(staticBlock.includes("'screen-overlay'"));
+assert.ok(staticBlock.includes("'screen-overlay-ui'"));
 
 console.log('screen-overlay-test: ok');
