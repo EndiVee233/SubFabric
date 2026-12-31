@@ -6471,6 +6471,7 @@ document.addEventListener('pointerdown', (e) => {
    * 这个点击落在弹窗里，同样不是"点别处" —— 旧实现会先把选区清掉，于是「用选区」读不到
    * 区间、时间轴上的高亮也跟着消失（用户实测反馈）。弹窗内的一切点击都保留选区。 */
   if (e.target && e.target.closest && e.target.closest('#op-range-overlay')) return;
+  if (e.target.closest?.('.scene-box,.sf-scene-open-btn,.scene-ai-open') || (e.target.closest?.('.sf-choice-menu') && document.querySelector('.scene-box:not([hidden]) .scene-ai[open]'))) return;
   timeline.clearRangeSel();
 }, true);
 
@@ -8973,7 +8974,7 @@ window.__sfExportContext = {
   applyPostProcess: (text, config, targets) => prepareAssPresentation(text, config, targets, state.zhEnOrder),
 };
 initExportVideoButton();
-initScenes();
+initScenes(timelineRegion);
 
 /* ═══════════ 工具栏 / 文件 / 拖放 ═══════════ */
 document.getElementById('btn-open-video').addEventListener('click', () => document.getElementById('file-video').click());

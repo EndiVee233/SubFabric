@@ -51,6 +51,8 @@
 
 ## 2. 目录地图
 
+- 桌面画面识字由 scene-ai.js 与 asr/scene_ai.py 实现。独立环境用 uv venv cache/scene-ai --python 3.12 创建，uv pip install --python cache/scene-ai/Scripts/python.exe rapidocr-onnxruntime==1.4.4 onnxruntime==1.32.0 numpy==2.2.6 opencv-python==4.12.0.88 安装。可改用 SUBFABRIC_SCENE_AI_PYTHON。将 [LaMa FP32](https://huggingface.co/Carve/LaMa-ONNX/blob/main/lama_fp32.onnx) 保存为该环境根目录的 lama.onnx，SHA-256 为 1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6。模型与环境不随源码分发。
+
 - 场景翻译由 editor/js/scene-editor.js、scene-plane.js、editor/css/scene.css 和 asr/scene_plane.py 实现。独立 Python 环境可用「uv venv cache/scene-python --python 3.12」和「uv pip install --python cache/scene-python/Scripts/python.exe opencv-python-headless」配置，或指定 SUBFABRIC_SCENE_PYTHON。未配置时尝试 ASR 解释器。
 
 - `editor/hdr-ai.js` 管理 HDRTVNet++ 模型、查找表与子进程，`asr/hdrtvnet.py` 通过 OpenVINO 或 ONNX Runtime CUDA 推理。可选模块 `asr/hdrtvnet_cuda.py` 复用校验后的动态模型，通过 PyTorch CUDA 分块或逐帧构建 LUT。
@@ -116,6 +118,8 @@
 | `eslint.config.js` | ESLint 9 flat config，仅开发/CI 期使用，不是运行时依赖 |
 
 ## 3. 后端与数据流
+
+- POST /api/projects/:id/scenes/scan 按 start、end、step 秒和归一化 region 扫描项目视频，按相邻样本的文字及位置关联，返回候选和四角。POST .../scenes/erase 接收最多 100 个 at、q 参考框，本机 LaMa 生成无字 PNG。两者逐行返回进度和结果，断连取消，五分钟无输出超时。
 
 - GET/POST /api/projects/:id/scenes 在项目目录保存带 revision 的 scenes.json（归一化四角、时间、样式、PNG 底图与合成纹理），上限 24 MiB。POST .../scenes/track 从登记视频按参考帧双向光流跟踪，最多 120 秒，断连取消。SDR 双语压制 burnScenes 在字幕前合成按源平均帧率采样的透明图层，软件解码并沿用所选编码器。中间 PNG 限 18000 帧、2 GiB，任务结束随临时目录清理。生肉、HDR 和独立字幕不含场景。
 
@@ -907,6 +911,8 @@
   选区重识别使用同一规则，让字幕渲染器在这些空格处断行。网址、域名和带点的英文缩写保留原文。
 
 ## 4. 前端与主题
+
+- 场景翻译内可按全片或时间轴选区识别，画面可限定为当前框在播放头处的外接矩形。扫描结果临时保留，可筛选、定位、导出文本。勾选擦除后新增空译文场景，保留原文和运动关键帧。单框擦除保留已输入译文。参考帧底图随四角移动，非逐帧视频修复，快速运动、遮挡或背景切换需要手工校正。
 
 - 桌面编辑器「设置 → 外观与特效 → 画面嵌字与场景翻译」提供「场景翻译（四角透视 / 光流跟踪）」入口。拖选矩形、拖四角或中心设关键帧，帧间线性插值，CSS 透视映射与 Canvas 纹理排版。按整片时间显示可跳转轨道，自动保存独立于字幕撤销。跟踪只重算相邻手动帧之间的自动点，失败处需手动复核。
 

@@ -1,7 +1,9 @@
 import {projection, atTime, insertKey, convex, layout, KEY_TOLERANCE} from './scene-plane.js';
 import {SIGN_PRESETS} from './screen-overlay.js';
 
-export function initScenes() {
+import {mountSceneAI} from './scene-ai.js';
+
+export function initScenes(region=()=>null) {
   if(window.androidRpc) return;
   const by=id=>document.getElementById(id), video=by('video');
   const project=()=>window.__sfCurrentProjectId?.() || null;
@@ -144,10 +146,49 @@ export function initScenes() {
   window.sfSaveScenes=async id=>{
     if(session && session.id===id) await save(session);
   };
+  const ai=mountSceneAI({box,layer,video,region,url,draw,session:()=>session,current:()=>current,busy:()=>!!controller,
+    async apply(doc,items,images,single){
+      if(session!==doc||project()!==doc.id||items.length!==images.length) throw Error('项目已切换，请重新识别');
+      await save(doc);
+      const created=items.map((row,i)=>{
+        const base=images[i];
+        if(single) return {...row,base};
+        const s={start:row.start,end:row.end,sourceText:row.sourceText,text:'',base,texture:base,
+          font:'Microsoft YaHei',ink:'#18120a',paper:'#fff5dc',spacing:1.1,align:'center',
+          keys:row.keys.map(k=>({...k,auto:k.t!==row.at}))};
+        resize(s,atTime(s.keys,row.at));
+        s.size=Math.max(4,Math.min(512,Math.floor(s.h*.72)));
+        return s;
+      });
+      if(session!==doc||project()!==doc.id) throw Error('项目已切换，请重新识别');
+      const list=single?doc.scenes.map(s=>s===items[0]?created[0]:s):doc.scenes.concat(created);
+      if(new Blob([JSON.stringify(list)]).size>23*1024*1024) throw Error('场景数据过大，请减少勾选数量');
+      pushHistory();
+      if(single){
+        if(items[0].text==='场景翻译') items[0].text=field('text').value='';
+        items[0].base=images[0];
+        paint(items[0]);
+      }else{
+        for(const s of created){
+          const img=make('img',layer,'scene-image');
+          img.src=s.texture;
+          textures.set(s,img);
+          doc.scenes.push(s);
+        }
+        video.currentTime=items[0].at;
+        select(created[0]);
+        changed();
+      }
+      await save(doc);
+    }
+  });
+
+
   async function load() {
     const id=project();
     if(session?.id===id && !session.error) return session.ready;
     controller?.abort();
+    ai.reset();
     box.hidden=handles.hidden=rail.hidden=true;
     if(mount) mount.hidden=true;
     syncOpenBtn();
@@ -179,20 +220,21 @@ export function initScenes() {
       const b=make('button',rail,'');
       b.style.left=100*s.start/video.duration+'%';
       b.style.width=100*(s.end-s.start)/video.duration+'%';
-      b.title=b.textContent=s.text || '场景翻译';
+      b.title=b.textContent=s.text || s.sourceText || '场景翻译';
       if(s===current && field('list').selectedOptions[0])
-        field('list').selectedOptions[0].text=(session.scenes.indexOf(s)+1)+' · '+s.text.slice(0,14);
+        field('list').selectedOptions[0].text=(session.scenes.indexOf(s)+1)+' · '+(s.text||s.sourceText||"").slice(0,14);
       b.onclick=()=>{video.pause(); video.currentTime=s.start; select(s);};
     }
     make('i',rail,'');
   }
   function select(s){
+    ai.select(s);
     current=s;
     sampling=false;
     box.hidden=false;
     if(mount) mount.hidden=false;
     syncOpenBtn();
-    field('list').replaceChildren(...session.scenes.map((v,i)=>new window.Option((i+1)+' · '+v.text.slice(0,14),i)));
+    field('list').replaceChildren(...session.scenes.map((v,i)=>new window.Option((i+1)+' · '+(v.text||v.sourceText||"").slice(0,14),i)));
     field('list').selectedIndex=session.scenes.indexOf(s);
     box.querySelector('fieldset').disabled=!s;
     if(s) for(const k of fields) field(k).value=s[k];
@@ -205,13 +247,14 @@ export function initScenes() {
     if(!w||!h) return;
     for(const el of [layer,handles]) Object.assign(el.style,{width:w+'px',height:h+'px',
       left:video.offsetLeft+(video.clientWidth-w)/2+'px',top:video.offsetTop+(video.clientHeight-h)/2+'px'});
+    ai.mark();
     for(const [s,img] of textures){
       img.hidden=t<s.start || t>=s.end || (sampling && current===s);
       if(!img.hidden) img.style.transform=projection(atTime(s.keys,t),w,h);
     }
     const playhead=rail.querySelector('i');
     if(playhead) playhead.style.left=100*t/video.duration+'%';
-    handles.hidden=box.hidden || !current || !!controller || t<current.start || t>=current.end;
+    handles.hidden=box.hidden || !current || !!controller || ai.busy() || t<current.start || t>=current.end;
     if(!box.hidden&&current) box.querySelector('.scene-info').textContent=
       current.keys.length+' 个帧点 · '+(current.lost?.length?'跟踪丢失 '+current.lost.map(x=>x.toFixed(2)).join(' / ')+' s':'')+
       (current.overflow?' 文字超出边界':'')+(handles.hidden?' 区间外或跟踪中':'');
@@ -351,6 +394,7 @@ export function initScenes() {
     else paint(current);
   };
   async function action(name) {
+    if(ai.busy()) return;
     const s=current, t=time(), doc=session;
     if(name==='close'){ box.hidden=true; if(mount) mount.hidden=true; syncOpenBtn(); sampling=false; draw(); return save(doc); }
     if(name==='save') { await save(doc); status('已保存'); return; }

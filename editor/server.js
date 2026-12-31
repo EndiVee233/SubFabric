@@ -378,7 +378,7 @@ const STATIC_RESOURCES = new Set([
   '/editor/studio.html', '/editor/preview.html', '/editor/css/studio.css', '/editor/css/scene.css', '/editor/css/classic.css', '/editor/lang/zh-CN.json', '/editor/assets/app-logo.png',
   '/editor/assets/subtitle-preview.webm',
   ...['accent', 'ass', 'ass-work', 'assplayer', 'color-picker', 'editor', 'font-picker', 'i18n', 'icons',
-    'karaoke', 'main', 'display-layout', 'subtitle-position', 'scene-editor', 'scene-plane', 'screen-overlay', 'screen-overlay-ui', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'project-open', 'segment', 'shortcuts',
+    'karaoke', 'main', 'display-layout', 'subtitle-position', 'scene-editor', 'scene-plane', 'scene-ai', 'screen-overlay', 'screen-overlay-ui', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'project-open', 'segment', 'shortcuts',
     'srt', 'timeline', 'util', 'video-hover-tip', 'videoedit', 'studio', 'studio-state',
     'studio-themes', 'studio-progress', 'rim-curve', 'export-video', 'hdr-curve', 'hdr-studio', 'hdr-monitor', 'welcome-model', 'welcome-boot', 'glass-contrast',
     'monet', 'zip', 'glossary-review', 'storage', 'style-preset', 'effect-schemes', 'subtitle-scheme-preview',
@@ -5625,17 +5625,33 @@ function sceneData(id, meta) {
   if (data.source && data.source !== meta.video?.path) throw Error('视频已更换，原场景翻译已保留，请先核对素材');
   return {revision:data.revision, scenes:data.scenes};
 }
-function sceneWorker(data, signal) {
+function sceneWorker(data, signal, onProgress) {
+  const ai = data.mode==='scan'||data.mode==='erase';
+  const aiPython = process.env.SUBFABRIC_SCENE_AI_PYTHON ||
+    path.join(ROOT,'cache','scene-ai',process.platform==='win32'?'Scripts/python.exe':'bin/python');
   const local = path.join(ROOT,'cache','scene-python',process.platform==='win32'?'Scripts/python.exe':'bin/python');
   const python = process.env.SUBFABRIC_SCENE_PYTHON || (fs.existsSync(local) ? local : ASR_PY);
   return new Promise((resolve,reject) => {
     signal.throwIfAborted();
-    const p = spawn(python, [path.join(ASR_DIR, 'scene_plane.py')], {windowsHide:true});
+    const script = ai ? path.join(ASR_DIR, 'scene_ai.py') : path.join(ASR_DIR, 'scene_plane.py');
+    const p = spawn(ai ? aiPython : python, [script], {windowsHide:true});
     let out = '', err = '', timeout = false;
     const kill = () => p.kill();
     signal.addEventListener('abort',kill,{once:true});
-    const timer = setTimeout(() => { timeout=true; kill(); }, data.mode==='track'?180000:900000);
-    p.stdout.on('data',b => { out += b; if (out.length > 8*1024*1024) kill(); });
+    const timer = setTimeout(() => { timeout=true; kill(); }, ai?300000:data.mode==='track'?180000:900000);
+    let oversized=false;
+    p.stdout.setEncoding('utf8');
+    p.stdout.on('data',b => {
+      out += b;
+      if(out.length > (ai?32:8)*1024*1024){ oversized=true;kill();return; }
+      if(!ai) return;
+      timer.refresh();
+      while(out.startsWith('{"progress":')&&out.includes('\n')){
+        const i=out.indexOf('\n');
+        try { onProgress(JSON.parse(out.slice(0,i)).progress); } catch { kill(); }
+        out=out.slice(i+1);
+      }
+    });
     p.stderr.on('data',b => { err=(err+b).slice(-2048); });
     p.stdin.on('error',()=>{});
     p.on('error',()=>{ err='ModuleNotFoundError'; });
@@ -5643,7 +5659,15 @@ function sceneWorker(data, signal) {
       clearTimeout(timer);
       signal.removeEventListener('abort',kill);
       if (signal.aborted) return reject(signal.reason);
-      if (!code) { try { return resolve(JSON.parse(out)); } catch {} }
+      if (code===0) {
+        try { const result=JSON.parse(out); return resolve(ai?result.result:result); } catch { /* bad output */ }
+      }
+      if(oversized||err.includes('result limit')) return reject(Error('识别或底图数据过大，请缩短区间或减少勾选数量'));
+      if(ai&&!timeout){
+        if(/ModuleNotFoundError|ImportError/.test(err)) return reject(Error('未找到场景识字环境，请配置 RapidOCR 和 ONNX Runtime'));
+        if(err.includes('missing lama')) return reject(Error('未找到 LaMa 模型，请检查场景识字环境'));
+        return reject(Error(data.mode==='scan'?'识别失败，请检查视频与画面范围':'AI 擦除失败，请检查视频和模型'));
+      }
       reject(Error(timeout ? '场景处理超时，请缩短区间' :
         /ModuleNotFoundError|No module named|ImportError/.test(err) ? '缺少 OpenCV，请为 SUBFABRIC_SCENE_PYTHON 安装 opencv-python-headless' :
         /too many frames|overlay size/.test(err) ? '场景翻译超过 18000 帧或 2 GiB，请缩短区间' :
@@ -5652,6 +5676,51 @@ function sceneWorker(data, signal) {
     p.stdin.end(JSON.stringify(data));
   });
 }
+function sceneAIRequest(req,res,id,mode) {
+  if(req.method!=='POST') return sendJson(res,405,{});
+  return readBody(req,res,128*1024,async (err,body)=>{
+    try {
+      if(err) throw err;
+      const d=JSON.parse(body.toString('utf8')), meta=readMeta(id);
+      const video=meta?.video?.path;
+      if(!video||!path.isAbsolute(video)||!fs.statSync(video,{throwIfNoEntry:false})?.isFile())
+        throw Error('请先关联本地视频');
+      const input={mode,video};
+      if(mode==='scan'){
+        const {start,end,step,region}=d;
+        if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||end>86400||
+          ![.25,.5,1,2].includes(step)||!Array.isArray(region)||region.length!==4||
+          region.some(x=>!Number.isFinite(x)||x<0||x>1)||region[0]>=region[2]||region[1]>=region[3])
+          throw Error('请检查识别区间与画面范围');
+        Object.assign(input,{start,end,step,region});
+      }else{
+        if(!Array.isArray(d.targets)||!d.targets.length||d.targets.length>100||
+          d.targets.some(s=>!Number.isFinite(s?.at)||s.at<0||s.at>=86400||!sceneQuad(s.q)))
+          throw Error('请选取有效的文字区域');
+        input.targets=d.targets.map(({at,q})=>({at,q}));
+      }
+      if(sceneJobs.has(id)||sceneJobs.size>=2) throw Error('场景任务进行中，请稍后再试');
+      const ctl=new AbortController();
+      res.once('close',()=>ctl.abort());
+      sceneJobs.add(id);
+      try {
+        res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store'});
+        const write=obj=>{ if(!res.destroyed)res.write(JSON.stringify(obj)+'\n'); };
+        write({progress:0});
+        const result=await sceneWorker(input,ctl.signal,progress=>write({progress}));
+        if(ctl.signal.aborted) return;
+        if(readMeta(id)?.video?.path!==video) throw Error('视频已切换，请重新识别');
+        write({result});
+        res.end();
+      } finally { sceneJobs.delete(id); }
+    } catch(e) {
+      if(res.destroyed) return;
+      if(!res.headersSent) return sendJson(res,400,{error:e.message});
+      res.end(JSON.stringify({error:e.message})+'\n');
+    }
+  });
+}
+
 function sceneRequest(req,res,id,tracking) {
   const fail = e => sendJson(res,400,{error:e.message});
   if (!tracking && req.method==='GET') {
@@ -15080,6 +15149,8 @@ function handleProjectsRoutes(req, res, u) {
       });
     }
 
+    const sceneAI = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})\/scenes\/(scan|erase)$/.exec(pathname);
+    if (sceneAI) return sceneAIRequest(req,res,sceneAI[1],sceneAI[2]);
     const sceneRoute = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})\/scenes(\/track)?$/.exec(pathname);
     if (sceneRoute) return sceneRequest(req,res,sceneRoute[1],!!sceneRoute[2]);
 

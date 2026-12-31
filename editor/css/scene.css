@@ -51,3 +51,17 @@
 .sf-studio[data-design=uwp] .scene-box {background:var(--surface)}
 .sf-studio[data-design=material] .scene-box {border-radius:14px}
 .sf-studio[data-design=material] :is(.scene-box select,.scene-box input,.scene-box textarea) {border-radius:8px}
+
+.scene-ai {padding:9px 0;border-block:1px solid var(--line);margin:8px 0}
+.scene-ai summary {font-weight:600;cursor:pointer;color:var(--accent)}
+.scene-ai section,.scene-ai li {display:flex;align-items:center;gap:6px;margin:6px 0}
+.scene-ai section select,.scene-ai section input {min-width:0;flex:1;width:0}
+.scene-ai ol {list-style:none;padding:0;margin:0;max-height:160px;overflow:auto}
+.scene-ai li button {overflow:hidden;text-overflow:ellipsis;text-align:left;white-space:nowrap;flex:1}
+.scene-box .scene-ai input[type=checkbox] {width:15px;height:15px;flex:none;accent-color:var(--accent);appearance:auto}
+.scene-ai progress {width:100%;accent-color:var(--accent)}
+.scene-ai small {display:block;overflow-wrap:anywhere;line-height:1.5}
+.scene-ai button {cursor:pointer;font:inherit;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);padding:5px}
+.scene-ai button:hover,.scene-ai button[data-ai=scan] {background:var(--accent);color:var(--on-accent)}
+.scene-ai-marker {position:absolute;pointer-events:none;z-index:11;background:color-mix(in srgb,var(--accent) 38%,transparent)}
+.scene-ai [hidden],.scene-ai-marker[hidden]{display:none!important}
