@@ -14,6 +14,7 @@ import {
   injectOverlaysIntoAss,
   stripOverlayEvents,
   translateMcChatLine,
+  wrapTextByUnits,
   hexToAssColor,
   opacityToAssAlpha,
   fmtAssTime,
@@ -99,12 +100,28 @@ assert.ok(reimported.text.includes(OVERLAY_META_KEY));
 assert.equal((reimported.text.match(/^Dialogue:/gm) || []).length, 1);
 assert.equal(stripOverlayEvents(BASE_ASS), BASE_ASS);
 
-// 7. Minecraft chat/death templates
+// 7. Minecraft chat/death templates (expanded)
 assert.deepEqual(translateMcChatLine('Venrus left the game'), { text: 'Venrus 退出了游戏', color: '#ffff55', matched: true });
 assert.deepEqual(translateMcChatLine('shatator_820 was slain by lunesyx_73'), { text: 'shatator_820 被 lunesyx_73 杀死了', color: '#ffffff', matched: true });
 assert.deepEqual(translateMcChatLine('GlitchNasenyx tried to swim in lava to escape kerarus_'), { text: 'GlitchNasenyx 在逃离 kerarus_ 时试图在熔岩里游泳', color: '#ffffff', matched: true });
 assert.deepEqual(translateMcChatLine('silidon tried to swim in lava'), { text: 'silidon 试图在熔岩里游泳', color: '#ffffff', matched: true });
+assert.equal(translateMcChatLine('Alex has made the advancement [Stone Age]').matched, true);
+assert.equal(translateMcChatLine('Steve was smashed by Parrot with [Mace]').matched, true);
 assert.equal(translateMcChatLine('hello world').matched, false);
+
+// 7b. No 300-message cap + rawEn preservation + word-aware auto wrap
+const bigChat = createOverlayItem('chat', 0);
+bigChat.end = 1000;
+bigChat.messages = Array.from({ length: 350 }, (_, i) => ({
+  id: 'm' + i, time: i * 2, duration: 10, text: `玩家${i} 被对手用长武器击杀`, rawEn: `P${i} was slain`, color: '#ffffff',
+}));
+const normBig = normalizeOverlayItem(bigChat);
+assert.equal(normBig.messages.length, 350, 'should not truncate chat messages at 300');
+assert.equal(normBig.messages[0].rawEn, 'P0 was slain');
+assert.equal(normBig.coverFullBox, false, 'default tight cover avoids big empty dark box');
+assert.equal(normBig.bgOpacity, 1, 'default opaque cover avoids ghosting');
+const wrapped = wrapTextByUnits('Parrot captured in Nether dimension', 12);
+assert.ok(wrapped.length >= 2 && wrapped.every(r => !r.startsWith('rrot')), 'should not chop English words mid-word');
 
 // 8. Guard: every module imported by main.js / studio.js must be whitelisted in server.js STATIC_RESOURCES
 const root = path.resolve(import.meta.dirname, '..');

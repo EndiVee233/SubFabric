@@ -17,8 +17,9 @@ export function atTime(keys, t) {
   const a=keys[lo-1], b=keys[lo], r=(t-a.t)/(b.t-a.t);
   return a.q.map((p,i)=>p.map((x,j)=>x+(b.q[i][j]-x)*r));
 }
+export const KEY_TOLERANCE = 0.04;
 export function insertKey(s,t,q) {
-  s.keys=s.keys.filter(k=>Math.abs(k.t-t)>.0005);
+  s.keys=s.keys.filter(k=>Math.abs(k.t-t)>KEY_TOLERANCE);
   s.keys.push({t,q});
   s.keys.sort((a,b)=>a.t-b.t);
 }
@@ -28,26 +29,57 @@ export function convex(q) {
     return (u-x)*(b-y)-(v-y)*(a-x)>1e-6;
   });
 }
+function wrapCanvasParagraph(ctx, paragraph, maxW) {
+  if (!paragraph) return [''];
+  const tokens = paragraph.match(/[A-Za-z0-9_'\[\]-]+|\s+|./g) || [];
+  const rows = [];
+  let row = '';
+  for (const tok of tokens) {
+    if (row && ctx.measureText(row + tok).width > maxW) {
+      if (/^\s+$/.test(tok)) { rows.push(row.trimEnd()); row = ''; continue; }
+      rows.push(row.trimEnd()); row = '';
+    }
+    if (!row && ctx.measureText(tok).width > maxW && !/^\s+$/.test(tok)) {
+      let part = '';
+      for (const ch of tok) {
+        if (part && ctx.measureText(part + ch).width > maxW) { rows.push(part); part = ''; }
+        part += ch;
+      }
+      row = part;
+    } else {
+      row += tok;
+    }
+  }
+  if (row) rows.push(row.trimEnd());
+  return rows.length ? rows : [''];
+}
+
 export function layout(ctx,s) {
-  ctx.font=s.size+'px "'+s.font.replace(/["\\]/g,'')+'", sans-serif';
+  const {width:w,height:h}=ctx.canvas;
+  const fontName = s.font.replace(/["\\]/g,'');
   ctx.fillStyle=s.ink;
   ctx.textBaseline='top';
   ctx.textAlign=s.align;
-  const {width:w,height:h}=ctx.canvas, pad=Math.round(s.size*.25);
-  const lines=[];
-  for(const paragraph of s.text.split('\n')){
-    let row='';
-    for(const ch of paragraph){
-      if(row && ctx.measureText(row+ch).width>w-pad*2) { lines.push(row); row=''; }
-      row+=ch;
+  let size = Math.max(8, Number(s.size) || 24);
+  let lines = [], pad = 0, gap = 0;
+  // 若溢出则自动缩字号，避免英文被劈断或中文出界
+  while (size >= 8) {
+    ctx.font = size + 'px "' + fontName + '", sans-serif';
+    pad = Math.round(size * 0.25);
+    gap = Math.round(size * s.spacing);
+    lines = [];
+    for (const paragraph of String(s.text || '').split('\n')) {
+      lines.push(...wrapCanvasParagraph(ctx, paragraph, Math.max(8, w - pad * 2)));
     }
-    lines.push(row);
+    const fitsH = (lines.length - 1) * gap + size + pad <= h;
+    const fitsW = lines.every(l => ctx.measureText(l).width <= Math.max(8, w - pad * 2));
+    if (fitsH && fitsW) break;
+    size -= Math.max(1, Math.round(size * 0.08));
   }
-  const gap=Math.round(s.size*s.spacing);
-  let y=s.align==='center'?Math.max(0,(h-lines.length*gap)/2):pad;
+  let y=s.align==='center'?Math.max(0,(h-((lines.length-1)*gap+size))/2):pad;
   for(const line of lines){
     ctx.fillText(line,s.align==='center'?w/2:pad,y);
     y+=gap;
   }
-  return y-gap+s.size>h || lines.some(l=>ctx.measureText(l).width>w-pad*2);
+  return (lines.length-1)*gap+size>h || lines.some(l=>ctx.measureText(l).width>w-pad*2);
 }

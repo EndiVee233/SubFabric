@@ -420,6 +420,8 @@ export class Timeline {
     this.peaks = null;        // 峰值包络 {data: Uint8Array, rate, ch} —— 优先用它绘制(任意缩放都锐利)
     this._waveCache = null;   // 逐列 min/max 包络缓存(按 viewStart/pxPerSec/W 失效)
     this.showFilm = false;    // 胶片预览图(视频缩略图条): 设置里可开关, 默认关
+    this.mode = 'subtitle';   // 'subtitle' | 'overlay'（剪映式嵌字块轨道，无视频条/波形）
+    this._snapLineT = null;   // 磁吸参考线时间（拖拽时绘制）
     this.onWordRetime = null; // 拖动英文逐词开始标记 → (ref, idx, time, done)
     this.onWordContinuity = null; // 当前字幕块逐词连续性转换 → (row)
     this.onBeforeWordDrag = null; // 命中拖柄后、建立拖动状态前同步提交文本草稿
@@ -861,8 +863,39 @@ export class Timeline {
   /** 胶片条高度: 空间不足时**自动收起**(省 46px 给波形带/字幕轨)—— 浅窗口/矮时间轴也不会挤爆。
    *  收起只是"这一帧不画", 设置里的开关不动, 空间够了自动回来。
    *  判据里用 WAVE_FILL 而非实际波形高: 保守一点, 宁可早收胶片也别让内容挤到面板外。 */
+  setMode(mode) {
+    const next = mode === 'overlay' ? 'overlay' : 'subtitle';
+    if (this.mode === next) return;
+    this.mode = next;
+    this._drag = null;
+    this._snapLineT = null;
+    this._blockEnterArmed = false;
+    this._dirty = true;
+  }
+
+  _snapTime(val, ignoreCue, altKey) {
+    if (altKey || !this.pxPerSec) return val;
+    const tolSec = 6 / this.pxPerSec;
+    let best = val, bestDist = tolSec;
+    const trySnap = (target) => {
+      if (!Number.isFinite(target)) return;
+      const d = Math.abs(target - val);
+      if (d < bestDist) { bestDist = d; best = target; }
+    };
+    if (this.video && Number.isFinite(this.video.currentTime)) trySnap(this.video.currentTime);
+    for (const lane of this.lanes) {
+      for (const c of lane.cues || []) {
+        if (c === ignoreCue) continue;
+        trySnap(c.start);
+        trySnap(c.end);
+      }
+    }
+    if (best !== val) { this._snapLineT = best; return best; }
+    return val;
+  }
+
   _filmH() {
-    if (!this.showFilm) return 0;
+    if (!this.showFilm || this.mode === 'overlay') return 0;
     const need = FILM_H + RULER_H + 6 + WAVE_FILL + LANE_H * 2;
     return this._cssH() >= need ? FILM_H : 0;
   }
@@ -1289,21 +1322,31 @@ export class Timeline {
         d.shift = e.shiftKey;
         const c = d.cue;
         const hi = this._tMax();
+        const freeOverlap = d.shift || this.mode === 'overlay';
+        this._snapLineT = null;
         if (d.part === 'body') {
           const len = d.len0;
           let ns = this.x2t(x) + d.offStart;
+          const snappedStart = this._snapTime(ns, c, e.altKey);
+          if (snappedStart !== ns) ns = snappedStart;
+          else {
+            const snappedEnd = this._snapTime(ns + len, c, e.altKey);
+            if (snappedEnd !== ns + len) ns = snappedEnd - len;
+          }
           ns = Math.min(ns, hi - len);
-          if (!d.shift) ns = Math.min(ns, d.nextStart - len);   // 不越过后一个块
-          if (!d.shift) ns = Math.max(ns, d.prevEnd);           // 不越过前一个块
+          if (!freeOverlap) ns = Math.min(ns, d.nextStart - len);   // 不越过后一个块
+          if (!freeOverlap) ns = Math.max(ns, d.prevEnd);           // 不越过前一个块
           ns = Math.max(0, ns);
           c.start = ns; c.end = ns + len;
         } else if (d.part === 'left') {
-          let ns = Math.min(this.x2t(x), c.end - 0.05);
-          if (!d.shift) ns = Math.max(ns, d.prevEnd);
+          let ns = this._snapTime(this.x2t(x), c, e.altKey);
+          ns = Math.min(ns, c.end - 0.05);
+          if (!freeOverlap) ns = Math.max(ns, d.prevEnd);
           c.start = Math.max(0, ns);
         } else {
-          let ne = Math.max(this.x2t(x), c.start + 0.05);
-          if (!d.shift) ne = Math.min(ne, d.nextStart);
+          let ne = this._snapTime(this.x2t(x), c, e.altKey);
+          ne = Math.max(ne, c.start + 0.05);
+          if (!freeOverlap) ne = Math.min(ne, d.nextStart);
           c.end = Math.min(hi, ne);
         }
         if (this.onRetime) this.onRetime(c.ref, c.start, c.end, false, d.shift);
@@ -1317,6 +1360,7 @@ export class Timeline {
       const d = this._drag;
       const touch = this._pointerType === 'touch';
       this._drag = null;
+      this._snapLineT = null;
       this._pointerId = null;
       this._pointerType = null;
       this._dirty = true;                       // 松手后重建前先重绘一帧(拖到一半的状态立即收尾)
@@ -1375,6 +1419,7 @@ export class Timeline {
       const d = this._drag;
       const touch = this._pointerType === 'touch';
       this._drag = null;
+      this._snapLineT = null;
       this._pointerId = null;
       this._pointerType = null;
       this._touchEditRef = null;
@@ -1599,7 +1644,7 @@ export class Timeline {
     /* 入场期间把底/标尺/波形/轨道底缓存成一张底图、把所有可见块预渲染成一张块层：
      * 每帧只 drawImage 底图 + 按块裁剪块层 + 播放头，不再重扫波形/重排版文字。 */
     let base = null, sprites = false;
-    if (this._blockEnterArmed && !this._blockEnterWaveWait && !this.showFilm) {
+    if (this._blockEnterArmed && !this._blockEnterWaveWait && !this.showFilm && this.mode !== 'overlay') {
       base = this._ensureEnterBase(W, H);
       if (base) {
         // 切屏时轨道底图和字幕块必须使用同一帧的尺寸，命中缓存时只校验键。
@@ -1615,10 +1660,10 @@ export class Timeline {
       ctx.fillRect(0, 0, W, H);
       if (this._filmH() > 0) this._drawFilmstrip(ctx, W);   // 空间不够时 _filmH()=0, 这一帧不画
       this._drawRuler(ctx, W);
-      this._drawWaveBand(ctx, W);
+      if (this.mode !== 'overlay') this._drawWaveBand(ctx, W);
     }
     // 块内背景模糊 + 压暗：必须在波形之后、块之前 —— 它处理的就是"块底下那块波形"
-    this._drawBlockBackdrop(ctx, W);
+    if (this.mode !== 'overlay') this._drawBlockBackdrop(ctx, W);
     if (base && sprites) this._drawEnterSprites(ctx);
     else this._drawLanes(ctx, W, t);
     if (this._drag && this._drag.type === 'create' && this._drag.moved) this._drawCreatePreview(ctx);
@@ -2667,9 +2712,9 @@ export class Timeline {
         /* 背景用降饱和的混灰角色色；边框/文字仍保留原角色色。
          * 用户反馈原 12% 角色色底色太艳，时间轴上整排色块抢字幕内容；
          * 混灰后提高一点透明度，保证在深色波形上仍看得出块的范围。 */
-        const alpha = 0.24;
-        const bgBase = mutedHex(base, 0.62);
-        const blockRadius = this.uwp ? 2 : 3;
+        const alpha = this.mode === 'overlay' ? 0.86 : 0.24;
+        const bgBase = this.mode === 'overlay' ? base : mutedHex(base, 0.62);
+        const blockRadius = this.uwp ? 2 : (this.mode === 'overlay' ? 4 : 3);
         ctx.fillStyle = withAlpha(bgBase, alpha, withAlpha(base, 0.12, base));
         this._roundRect(ctx, x1 + 0.5, band.y, Math.max(1.5, wpx - 1), band.h, blockRadius);
         ctx.fill();
@@ -2705,7 +2750,28 @@ export class Timeline {
           this._drawBlockHandles(ctx, x1, x2, band, wpx);
         }
         // 块内: 中文行(角色色/加粗/100% 不透明) + 分隔线 + 英文逐词轴(可拖动标记)
-        if (wpx > 46 && (c.text || c.text2)) this._drawBlockText(ctx, c, band, x1, x2, wpx, base);
+        if (this.mode === 'overlay') {
+          if (wpx > 26 && (c.text || c.text2)) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(x1 + 6, band.y, Math.max(1, wpx - 12), band.h);
+            ctx.clip();
+            ctx.font = '12px "Microsoft YaHei", sans-serif';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = readableTextOn(base);
+            ctx.fillText(String(c.text || c.text2).replace(/\s+/g, ' ').slice(0, 80), x1 + 8, band.y + band.h / 2);
+            ctx.restore();
+          }
+          if (this._snapLineT != null) {
+            const sx = Math.round(this.t2x(this._snapLineT)) + 0.5;
+            ctx.save();
+            ctx.strokeStyle = this.accent || C.accent;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, this._cssH()); ctx.stroke();
+            ctx.restore();
+          }
+        } else if (wpx > 46 && (c.text || c.text2)) this._drawBlockText(ctx, c, band, x1, x2, wpx, base);
         // 坏行(重叠/缺词/方括号…)警告: 红色虚线描边 + 右上角 ⚠ —— 英文行(下半区)重叠也能看到。
         // 单语行的"坏"已经画在**缺的那半**上了, 这里不再把红虚线糊到实心块上(否则看不出块是实心的)。
         if (c.bad && !lacks) this._drawBadMark(ctx, x1, band, wpx);

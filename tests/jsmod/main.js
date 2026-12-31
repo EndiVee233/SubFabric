@@ -2982,6 +2982,7 @@ function rebuildItemsAndLanes(rebuildItems, keepView = false) {
   } else {
     timeline.setLanes([]);
   }
+  if (state.editorMode === 'overlay') rebuildOverlayLanes();
 
   syncRealignFailureMarks();
   // 恢复选中(重建后行序号可能变化); 'keep' = 仅在完全不可见时才滚, 保持阅读位置稳定
@@ -3924,6 +3925,18 @@ panel.onSeek = (item) => {
   if (item) requestSeek(item.start + 0.001);
 };
 timeline.onSelect = (ref, opts) => {
+  if (state.editorMode === 'overlay') {
+    if (ref?.ovKind === 'scene') {
+      window.__sfScenes?.selectByIndex(ref.index, opts?.seek !== false);
+      timeline.selected = ref;
+      timeline.touch();
+    } else if (ref?.ovKind === 'overlay') {
+      screenOverlayUI?.selectById(ref.id, opts?.seek !== false);
+      timeline.selected = ref;
+      timeline.touch();
+    }
+    return;
+  }
   if (ref?.en && realignFailureKeys.delete(realignTargetKey(ref.en))) syncRealignFailureMarks();
   const item = state.itemByRef.get(ref);
   if (item) selectItem(item, opts && opts.seek);
@@ -4363,6 +4376,11 @@ timeline.onWordRetime = (row, idx, t, done, edge, hiLimit, loLimit) => {
 
 const opRetimeOrigins = new WeakMap();
 timeline.onRetime = (row, s, e, done) => {
+  if (state.editorMode === 'overlay') {
+    if (row?.ovKind === 'scene') window.__sfScenes?.retimeByIndex(row.index, s, e, done);
+    else if (row?.ovKind === 'overlay') screenOverlayUI?.retimeById(row.id, s, e, done);
+    return;
+  }
   const item = state.itemByRef.get(row);
   if (!item) return;
   if (!opRetimeOrigins.has(row)) opRetimeOrigins.set(row, { start: item.start, end: item.end });
@@ -5358,6 +5376,11 @@ function deleteItem(item, silent) {
 panel.onEmptyNew = (item) => deleteItem(item, true);
 
 timeline.onDelete = (ref) => {
+  if (state.editorMode === 'overlay') {
+    if (ref?.ovKind === 'scene') window.__sfScenes?.deleteByIndex(ref.index);
+    else if (ref?.ovKind === 'overlay') screenOverlayUI?.deleteById(ref.id);
+    return;
+  }
   const it = state.itemByRef.get(ref);
   deleteItem(it);
 };
@@ -6676,7 +6699,10 @@ function createRowAt(start, end) {
   if (ni) { selectItem(ni, false); panel.startEdit(ni, 2); }   // 直接进编辑并落到**英文区**(2=英文行); 按 Tab 回中文区
   toast(`已新建字幕 ${fmtTime(start)} → ${fmtTime(end)}，在列表里输入内容`);
 }
-timeline.onCreate = (s, e) => createRowAt(s, e);
+timeline.onCreate = (s, e) => {
+  if (state.editorMode === 'overlay') return;
+  createRowAt(s, e);
+};
 
 /* ─────────── 英文行专属: Ctrl+回车 分句 / Ctrl+退格 与上一条合并 ───────────
  * 只从行内编辑器(editor.js)触发, 且只在**英文行**。两个动作都先 commitEdit():
@@ -9925,7 +9951,77 @@ const screenOverlayUI = initScreenOverlayUI({
   },
   toast,
   tr: t,
+  onChange: () => { if (state.editorMode === 'overlay') rebuildOverlayLanes(); },
+  onConfirm: (title, msg, onYes) => panel.showConfirm(title, msg, '删除', '取消', onYes),
 });
+
+/* ── 普通字幕 / ASS 嵌字 双模式时间轴（剪映风橙/金/蓝块，无视频缩略图与波形） ── */
+const EDITOR_MODE_KEY = 'sf-editor-mode';
+state.editorMode = 'subtitle';
+function rebuildOverlayLanes() {
+  if (state.editorMode !== 'overlay') return;
+  const scenes = (window.__sfScenes?.list?.() || []).map((s, idx) => ({
+    start: Number(s.start) || 0,
+    end: Math.max((Number(s.start) || 0) + 0.1, Number(s.end) || 0),
+    text: s.text || '场景翻译',
+    color: '#d98a4a',
+    ref: { ovKind: 'scene', index: idx },
+    row: { ovKind: 'scene', index: idx },
+  })).sort((a, b) => a.start - b.start);
+  const ovItems = screenOverlayUI?.getItems?.() || [];
+  const books = ovItems.filter(i => i.kind === 'book').map(i => ({
+    start: i.start,
+    end: i.end,
+    text: i.pageHeader || i.text || '书与笔',
+    color: '#c4a86e',
+    ref: { ovKind: 'overlay', id: i.id },
+    row: { ovKind: 'overlay', id: i.id },
+  })).sort((a, b) => a.start - b.start);
+  const chats = ovItems.filter(i => i.kind === 'chat' || i.kind === 'sign').map(i => ({
+    start: i.start,
+    end: i.end,
+    text: i.kind === 'chat' ? `聊天框 (${(i.messages || []).length} 条)` : (i.text || '静态告示牌'),
+    color: i.kind === 'chat' ? '#5d87b8' : '#b8945f',
+    ref: { ovKind: 'overlay', id: i.id },
+    row: { ovKind: 'overlay', id: i.id },
+  })).sort((a, b) => a.start - b.start);
+  timeline.setLanes([
+    { label: '场景翻译', color: '#d98a4a', cues: scenes },
+    { label: '书与笔', color: '#c4a86e', cues: books },
+    { label: '聊天框 / 其它', color: '#5d87b8', cues: chats },
+  ]);
+  timeline.touch();
+}
+function setEditorMode(mode, persist = true) {
+  const next = mode === 'overlay' ? 'overlay' : 'subtitle';
+  state.editorMode = next;
+  if (persist) { try { localStorage.setItem(EDITOR_MODE_KEY, next); } catch {} }
+  const bSub = document.getElementById('btn-mode-subtitle');
+  const bOv = document.getElementById('btn-mode-overlay');
+  const sel = document.getElementById('set-editor-mode');
+  if (bSub) { bSub.classList.toggle('active', next === 'subtitle'); bSub.setAttribute('aria-selected', String(next === 'subtitle')); }
+  if (bOv) { bOv.classList.toggle('active', next === 'overlay'); bOv.setAttribute('aria-selected', String(next === 'overlay')); }
+  if (sel) sel.value = next;
+  timeline.setMode(next);
+  window.__sfScenes?.setTimelineMode?.(next === 'overlay');
+  screenOverlayUI?.setOverlayMode?.(next === 'overlay');
+  if (next === 'overlay') {
+    panel.showTab('settings');
+    document.querySelector('.sf-settings-subtabs [data-set-pane-btn="look"]')?.click();
+    rebuildOverlayLanes();
+    document.getElementById('sf-screen-overlay-group')?.scrollIntoView({ block: 'nearest' });
+  } else {
+    rebuildItemsAndLanes(true);
+  }
+}
+if (window.__sfScenes) window.__sfScenes.onChange = () => { if (state.editorMode === 'overlay') rebuildOverlayLanes(); };
+document.getElementById('btn-mode-subtitle')?.addEventListener('click', () => setEditorMode('subtitle'));
+document.getElementById('btn-mode-overlay')?.addEventListener('click', () => setEditorMode('overlay'));
+document.getElementById('set-editor-mode')?.addEventListener('change', (e) => setEditorMode(e.target.value));
+try {
+  const savedMode = localStorage.getItem(EDITOR_MODE_KEY);
+  if (savedMode === 'overlay') setEditorMode('overlay', false);
+} catch {}
 
 /* 调试钩子(测试用) */
 initBadCatFilter();

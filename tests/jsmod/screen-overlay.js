@@ -1,18 +1,11 @@
 /**
  * 画面嵌字（Screen Overlays）纯逻辑模块（无 DOM 依赖，可独立单测 & 在 Worker 中运行）
  *
- * 支持三类 Minecraft SMP 常见画面文字替换：
- *   - sign（告示牌）：对准木牌时切换中文，视线移开立刻恢复原画面；支持矩形与自由四角（应对轻微斜视角）
- *   - book（书与笔）：羊皮纸矩形遮罩 + 可选右对齐页码 + 左对齐正文
- *   - chat（聊天框 / 死亡信息）：固定左下角原位深灰半透明遮罩（避免遮挡画面上方/中间的玩家昵称），
- *     多条消息按时间切片自下而上滚动叠加、超时自动消失
- *
- * 存储与隔离原则：
- *   - 结构化配置写在 [Script Info] 私有注释 `; SubFabricOverlays: <JSON>`，其它 ASS 播放器自动忽略。
- *   - 预览 / 导出时由 postprocess.js 的 prepareAssPresentation() 统一注入 Layer 2（遮罩）与 Layer 3（文字），
- *     所有生成事件的 Name 栏均以 `sf-overlay:` 开头，不进入普通对白列表。
- *   - 再导入带特效 ASS 时，stripEffectTags() 调用 stripOverlayEvents() 剥离生成的 Dialogue 行，
- *     同时完整保留 `; SubFabricOverlays:` 注释，避免重复叠加或丢失源数据。
+ * 支持：
+ *   - chat（聊天框 / 死亡信息）：固定左下角原位遮罩，无 300 条上限，支持自动折行堆叠、保留 rawEn 原文对照、
+ *     扩充 Minecraft 常见死讯/进出/进度/聊天模板，以及默认紧贴实际行数 100% 不透明底色避免鬼影
+ *   - book（书与笔）：羊皮纸矩形遮罩 + 右对齐页眉 + 自动折行/自动缩字号正文
+ *   - sign（静态告示牌）：保留加载与编译兼容（新建入口已隐藏，告示牌优先使用场景翻译）
  */
 
 export const OVERLAY_META_KEY = 'SubFabricOverlays';
@@ -36,14 +29,14 @@ export const BOOK_PRESET = {
 };
 
 export const CHAT_PRESET = {
-  bgColor: '#121212',
-  bgOpacity: 0.92,
+  bgColor: '#111111',
+  bgOpacity: 1.0,
   textColor: '#ffffff',
   x: 0.004,
-  y: 0.635,
-  w: 0.305,
-  h: 0.255,
-  coverFullBox: true,
+  y: 0.625,
+  w: 0.32,
+  h: 0.265,
+  coverFullBox: false,
 };
 
 export const CHAT_COLORS = [
@@ -57,6 +50,7 @@ export const CHAT_COLORS = [
 
 const DEFAULT_PLAY_RES_X = 1920;
 const DEFAULT_PLAY_RES_Y = 1080;
+const MAX_CHAT_MESSAGES = 5000;
 
 function clamp(n, lo, hi, fallback = lo) {
   const v = Number(n);
@@ -105,11 +99,10 @@ export function fmtAssTime(sec) {
   return `${h}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
 }
 
-/** 清理用户输入的 ASS 控制字符，避免破坏 Dialogue 行结构或意外触发覆盖标签。 */
+/** 清理用户输入的 ASS 控制字符，避免破坏 Dialogue 行结构或意外注入覆盖标签。 */
 function escapeAssText(text) {
   return String(text == null ? '' : text)
     .replace(/\r\n?/g, '\n')
-    .replace(/,/g, ',')
     .replace(/\{/g, '｛')
     .replace(/\}/g, '｝')
     .replace(/\\/g, '＼')
@@ -118,6 +111,65 @@ function escapeAssText(text) {
 
 function sanitizeFontName(font) {
   return String(font || '').replace(/[\r\n,{}()\\]/g, '').trim().slice(0, 80);
+}
+
+/** 估算单个字符相对字号的显示宽度单位（CJK≈1.0, ASCII≈0.56）。 */
+function charWidthUnit(ch) {
+  const code = ch.charCodeAt(0);
+  if (code > 127) return 1.0;
+  if (ch === ' ') return 0.32;
+  if ('ijlI1.,:;\'!|'.includes(ch)) return 0.34;
+  if ('mwMW@%#'.includes(ch)) return 0.82;
+  return 0.56;
+}
+
+function textWidthUnits(str) {
+  let sum = 0;
+  for (const ch of String(str || '')) sum += charWidthUnit(ch);
+  return sum;
+}
+
+/**
+ * 词感知自动折行：英文尽量不劈断单词，CJK 按字符折行。
+ * @returns {string[]}
+ */
+export function wrapTextByUnits(text, maxUnits) {
+  const limit = Math.max(2, Number(maxUnits) || 12);
+  const out = [];
+  for (const para of String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n')) {
+    if (!para) { out.push(''); continue; }
+    // 将连续 ASCII 词/数字保留为 token，CJK 按单字切
+    const tokens = para.match(/[A-Za-z0-9_'\[\]-]+|\s+|./g) || [];
+    let row = '';
+    let rowU = 0;
+    for (const tok of tokens) {
+      const tu = textWidthUnits(tok);
+      if (row && rowU + tu > limit) {
+        if (/^\s+$/.test(tok)) {
+          out.push(row.trimEnd());
+          row = ''; rowU = 0;
+          continue;
+        }
+        out.push(row.trimEnd());
+        row = ''; rowU = 0;
+      }
+      if (!row && tu > limit && !/^\s+$/.test(tok)) {
+        // 单个超长词必须强制按字切
+        let part = '';
+        let partU = 0;
+        for (const ch of tok) {
+          const cu = charWidthUnit(ch);
+          if (part && partU + cu > limit) { out.push(part); part = ''; partU = 0; }
+          part += ch; partU += cu;
+        }
+        row = part; rowU = partU;
+      } else {
+        row += tok; rowU += tu;
+      }
+    }
+    if (row || !para) out.push(row.trimEnd());
+  }
+  return out.length ? out : [''];
 }
 
 /** 矩形转为顺时针四角坐标 [nw, ne, se, sw] */
@@ -141,29 +193,76 @@ export function quadBounds(quad) {
   return { x: minX, y: minY, w: Math.max(0.01, maxX - minX), h: Math.max(0.01, maxY - minY) };
 }
 
-/** 常见 Minecraft 死亡 / 进出游戏消息模板翻译 */
+/** 常见 Minecraft SMP 聊天 / 死亡 / 进出 / 进度消息模板翻译 */
 export function translateMcChatLine(raw) {
   const s = String(raw || '').trim();
   if (!s) return { text: '', color: '#ffffff', matched: false };
 
   const patterns = [
+    // 进出游戏
     [/^(.+?)\s+left the game$/i, m => ({ text: `${m[1]} 退出了游戏`, color: '#ffff55' })],
     [/^(.+?)\s+joined the game$/i, m => ({ text: `${m[1]} 加入了游戏`, color: '#ffff55' })],
+    // 进度 / 成就
+    [/^(.+?)\s+has made the advancement\s+\[(.+)\]$/i, m => ({ text: `${m[1]} 达成了进度 [${m[2]}]`, color: '#55ff55' })],
+    [/^(.+?)\s+has completed the challenge\s+\[(.+)\]$/i, m => ({ text: `${m[1]} 完成了挑战 [${m[2]}]`, color: '#55ffff' })],
+    [/^(.+?)\s+has reached the goal\s+\[(.+)\]$/i, m => ({ text: `${m[1]} 达成了目标 [${m[2]}]`, color: '#55ff55' })],
+    // 玩家击杀 & 武器
     [/^(.+?)\s+was slain by\s+(.+?)\s+using\s+\[(.+)\]$/i, m => ({ text: `${m[1]} 被 ${m[2]} 用 [${m[3]}] 杀死了`, color: '#ffffff' })],
     [/^(.+?)\s+was slain by\s+(.+)$/i, m => ({ text: `${m[1]} 被 ${m[2]} 杀死了`, color: '#ffffff' })],
-    [/^(.+?)\s+tried to swim in lava to escape\s+(.+)$/i, m => ({ text: `${m[1]} 在逃离 ${m[2]} 时试图在熔岩里游泳`, color: '#ffffff' })],
-    [/^(.+?)\s+tried to swim in lava$/i, m => ({ text: `${m[1]} 试图在熔岩里游泳`, color: '#ffffff' })],
+    [/^(.+?)\s+was smashed by\s+(.+?)\s+with\s+\[(.+)\]$/i, m => ({ text: `${m[1]} 被 ${m[2]} 用 [${m[3]}] 砸死了`, color: '#ffffff' })],
+    [/^(.+?)\s+was smashed by\s+(.+)$/i, m => ({ text: `${m[1]} 被 ${m[2]} 砸死了`, color: '#ffffff' })],
     [/^(.+?)\s+was shot by\s+(.+?)\s+using\s+\[(.+)\]$/i, m => ({ text: `${m[1]} 被 ${m[2]} 用 [${m[3]}] 射杀`, color: '#ffffff' })],
     [/^(.+?)\s+was shot by\s+(.+)$/i, m => ({ text: `${m[1]} 被 ${m[2]} 射杀`, color: '#ffffff' })],
+    [/^(.+?)\s+was impaled by\s+(.+?)\s+with\s+\[(.+)\]$/i, m => ({ text: `${m[1]} 被 ${m[2]} 用 [${m[3]}] 刺穿了`, color: '#ffffff' })],
+    [/^(.+?)\s+was impaled by\s+(.+)$/i, m => ({ text: `${m[1]} 被 ${m[2]} 刺穿了`, color: '#ffffff' })],
+    [/^(.+?)\s+was blown up by\s+(.+?)\s+using\s+\[(.+)\]$/i, m => ({ text: `${m[1]} 被 ${m[2]} 用 [${m[3]}] 炸飞了`, color: '#ffffff' })],
     [/^(.+?)\s+was blown up by\s+(.+)$/i, m => ({ text: `${m[1]} 被 ${m[2]} 炸飞了`, color: '#ffffff' })],
-    [/^(.+?)\s+blew up$/i, m => ({ text: `${m[1]} 爆炸了`, color: '#ffffff' })],
-    [/^(.+?)\s+fell from a high place$/i, m => ({ text: `${m[1]} 从高处摔了下来`, color: '#ffffff' })],
-    [/^(.+?)\s+hit the ground too hard$/i, m => ({ text: `${m[1]} 落地过猛`, color: '#ffffff' })],
-    [/^(.+?)\s+fell out of the world$/i, m => ({ text: `${m[1]} 掉出了这个世界`, color: '#ffffff' })],
-    [/^(.+?)\s+drowned$/i, m => ({ text: `${m[1]} 淹死了`, color: '#ffffff' })],
-    [/^(.+?)\s+burned to death$/i, m => ({ text: `${m[1]} 烧死了`, color: '#ffffff' })],
-    [/^(.+?)\s+withered away$/i, m => ({ text: `${m[1]} 凋零了`, color: '#ffffff' })],
+    [/^(.+?)\s+was killed by\s+(.+?)\s+using\s+magic$/i, m => ({ text: `${m[1]} 在与 ${m[2]} 战斗时被魔法杀死了`, color: '#ffffff' })],
+    [/^(.+?)\s+was killed by magic whilst trying to escape\s+(.+)$/i, m => ({ text: `${m[1]} 在逃离 ${m[2]} 时被魔法杀死了`, color: '#ffffff' })],
+    [/^(.+?)\s+was killed by magic$/i, m => ({ text: `${m[1]} 被魔法杀死了`, color: '#ffffff' })],
+    [/^(.+?)\s+was killed trying to hurt\s+(.+)$/i, m => ({ text: `${m[1]} 在试图伤害 ${m[2]} 时被反杀`, color: '#ffffff' })],
     [/^(.+?)\s+was killed by\s+(.+)$/i, m => ({ text: `${m[1]} 被 ${m[2]} 杀死了`, color: '#ffffff' })],
+    [/^(.+?)\s+was doomed to fall by\s+(.+?)\s+using\s+\[(.+)\]$/i, m => ({ text: `${m[1]} 被 ${m[2]} 用 [${m[3]}] 打落坠亡`, color: '#ffffff' })],
+    [/^(.+?)\s+was doomed to fall by\s+(.+)$/i, m => ({ text: `${m[1]} 被 ${m[2]} 打落坠亡`, color: '#ffffff' })],
+    [/^(.+?)\s+was doomed to fall$/i, m => ({ text: `${m[1]} 注定要摔死`, color: '#ffffff' })],
+    [/^(.+?)\s+fell off a ladder$/i, m => ({ text: `${m[1]} 从梯子上摔了下来`, color: '#ffffff' })],
+    [/^(.+?)\s+fell off some vines$/i, m => ({ text: `${m[1]} 从藤蔓上摔了下来`, color: '#ffffff' })],
+    [/^(.+?)\s+fell from a high place$/i, m => ({ text: `${m[1]} 从高处摔了下来`, color: '#ffffff' })],
+    [/^(.+?)\s+hit the ground too hard whilst trying to escape\s+(.+)$/i, m => ({ text: `${m[1]} 在逃离 ${m[2]} 时落地过猛`, color: '#ffffff' })],
+    [/^(.+?)\s+hit the ground too hard$/i, m => ({ text: `${m[1]} 落地过猛`, color: '#ffffff' })],
+    [/^(.+?)\s+experienced kinetic energy whilst trying to escape\s+(.+)$/i, m => ({ text: `${m[1]} 在逃离 ${m[2]} 时感受到了动能`, color: '#ffffff' })],
+    [/^(.+?)\s+experienced kinetic energy$/i, m => ({ text: `${m[1]} 感受到了动能`, color: '#ffffff' })],
+    // 火焰 / 熔岩 / 爆炸 / 环境
+    [/^(.+?)\s+tried to swim in lava to escape\s+(.+)$/i, m => ({ text: `${m[1]} 在逃离 ${m[2]} 时试图在熔岩里游泳`, color: '#ffffff' })],
+    [/^(.+?)\s+tried to swim in lava$/i, m => ({ text: `${m[1]} 试图在熔岩里游泳`, color: '#ffffff' })],
+    [/^(.+?)\s+went up in flames$/i, m => ({ text: `${m[1]} 浴火焚身`, color: '#ffffff' })],
+    [/^(.+?)\s+burned to death$/i, m => ({ text: `${m[1]} 烧死了`, color: '#ffffff' })],
+    [/^(.+?)\s+was burnt to a crisp whilst fighting\s+(.+)$/i, m => ({ text: `${m[1]} 在与 ${m[2]} 战斗时被烤成了酥脆`, color: '#ffffff' })],
+    [/^(.+?)\s+discovered the floor was lava$/i, m => ({ text: `${m[1]} 发现地板是熔岩`, color: '#ffffff' })],
+    [/^(.+?)\s+walked into danger zone due to\s+(.+)$/i, m => ({ text: `${m[1]} 因 ${m[2]} 走进了危险区域`, color: '#ffffff' })],
+    [/^(.+?)\s+blew up$/i, m => ({ text: `${m[1]} 爆炸了`, color: '#ffffff' })],
+    [/^(.+?)\s+was squashed by a falling anvil$/i, m => ({ text: `${m[1]} 被落下的铁砧压扁了`, color: '#ffffff' })],
+    [/^(.+?)\s+suffocated in a wall$/i, m => ({ text: `${m[1]} 在墙里窒息了`, color: '#ffffff' })],
+    [/^(.+?)\s+drowned whilst trying to escape\s+(.+)$/i, m => ({ text: `${m[1]} 在逃离 ${m[2]} 时淹死了`, color: '#ffffff' })],
+    [/^(.+?)\s+drowned$/i, m => ({ text: `${m[1]} 淹死了`, color: '#ffffff' })],
+    [/^(.+?)\s+starved to death$/i, m => ({ text: `${m[1]} 饿死了`, color: '#ffffff' })],
+    [/^(.+?)\s+froze to death$/i, m => ({ text: `${m[1]} 冻死了`, color: '#ffffff' })],
+    [/^(.+?)\s+withered away whilst fighting\s+(.+)$/i, m => ({ text: `${m[1]} 在与 ${m[2]} 战斗时凋零了`, color: '#ffffff' })],
+    [/^(.+?)\s+withered away$/i, m => ({ text: `${m[1]} 凋零了`, color: '#ffffff' })],
+    [/^(.+?)\s+was pricked to death$/i, m => ({ text: `${m[1]} 被刺死了`, color: '#ffffff' })],
+    [/^(.+?)\s+fell out of the world$/i, m => ({ text: `${m[1]} 掉出了这个世界`, color: '#ffffff' })],
+    [/^(.+?)\s+didn't want to live in the same world as\s+(.+)$/i, m => ({ text: `${m[1]} 不想和 ${m[2]} 住在同一个世界`, color: '#ffffff' })],
+    [/^(.+?)\s+was obliterated by a sonically-charged shriek$/i, m => ({ text: `${m[1]} 被音波尖啸抹杀了`, color: '#ffffff' })],
+    [/^(.+?)\s+was poked to death by a sweet berry bush$/i, m => ({ text: `${m[1]} 被甜浆果丛刺死了`, color: '#ffffff' })],
+    [/^(.+?)\s+was stung to death$/i, m => ({ text: `${m[1]} 被蛰死了`, color: '#ffffff' })],
+    [/^(.+?)\s+was struck by lightning$/i, m => ({ text: `${m[1]} 被闪电击中了`, color: '#ffffff' })],
+    [/^(.+?)\s+was fireballed by\s+(.+)$/i, m => ({ text: `${m[1]} 被 ${m[2]} 的火球炸死了`, color: '#ffffff' })],
+    [/^(.+?)\s+went off with a bang$/i, m => ({ text: `${m[1]} 在轰鸣中炸飞了`, color: '#ffffff' })],
+    [/^(.+?)\s+died$/i, m => ({ text: `${m[1]} 死了`, color: '#ffffff' })],
+    // 系统 / 睡眠
+    [/^Sleeping through this night$/i, () => ({ text: '睡过这一晚', color: '#ffff55' })],
+    [/^Set the time to\s+(.+)$/i, m => ({ text: `已将时间设为 ${m[1]}`, color: '#aaaaaa' })],
+    [/^Respawn point set$/i, () => ({ text: '已设置重生点', color: '#ffffff' })],
   ];
 
   for (const [re, fmt] of patterns) {
@@ -218,7 +317,7 @@ export function createOverlayItem(kind, currentSec = 0) {
       fadeMs: 0,
       coverFullBox: CHAT_PRESET.coverFullBox,
       messages: [
-        { id: makeId('msg'), time: t, duration: 10, text: 'Steve 加入了游戏', color: '#ffff55' },
+        { id: makeId('msg'), time: t, duration: 10, text: 'Steve 加入了游戏', rawEn: 'Steve joined the game', color: '#ffff55' },
       ],
     });
   }
@@ -245,16 +344,19 @@ export function createOverlayItem(kind, currentSec = 0) {
 
 function normalizeMessage(raw, fallbackTime = 0) {
   if (!raw || typeof raw !== 'object') return null;
-  const text = String(raw.text == null ? '' : raw.text).replace(/[\r\n]+/g, ' ').slice(0, 200);
+  const text = String(raw.text == null ? '' : raw.text).replace(/[\r\n]+/g, ' ').slice(0, 300);
+  const rawEn = String(raw.rawEn == null ? '' : raw.rawEn).replace(/[\r\n]+/g, ' ').slice(0, 300);
   const time = round(clamp(raw.time, 0, 86400 * 10, fallbackTime), 2);
   const duration = round(clamp(raw.duration, 0.5, 600, 10), 2);
-  return {
+  const msg = {
     id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 32) : makeId('msg'),
     time,
     duration,
     text,
     color: normHex(raw.color, '#ffffff'),
   };
+  if (rawEn) msg.rawEn = rawEn;
+  return msg;
 }
 
 export function normalizeOverlayItem(raw) {
@@ -265,17 +367,18 @@ export function normalizeOverlayItem(raw) {
 
   let x = clamp(raw.x, 0, 0.98, kind === 'chat' ? CHAT_PRESET.x : 0.3);
   let y = clamp(raw.y, 0, 0.98, kind === 'chat' ? CHAT_PRESET.y : 0.3);
-  let w = clamp(raw.w, 0.02, 1, kind === 'chat' ? CHAT_PRESET.w : 0.36);
-  let h = clamp(raw.h, 0.02, 1, kind === 'chat' ? CHAT_PRESET.h : 0.24);
+  let w = clamp(raw.w, 0.02, 1, kind === 'chat' ? CHAT_PRESET.w : 0.22);
+  let h = clamp(raw.h, 0.02, 1, kind === 'chat' ? CHAT_PRESET.h : 0.12);
   if (x + w > 1) w = Math.max(0.02, 1 - x);
   if (y + h > 1) h = Math.max(0.02, 1 - y);
 
   let quad = null;
   if (kind === 'sign' && Array.isArray(raw.quad) && raw.quad.length === 4
       && raw.quad.every(p => Array.isArray(p) && p.length === 2 && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))) {
-    quad = raw.quad.map(p => [round(clamp(p[0], 0, 1, 0), 4), round(clamp(p[1], 0, 1, 0), 4)]);
+    quad = raw.quad.map(p => [round(clamp(p[0], -0.5, 1.5, 0), 4), round(clamp(p[1], -0.5, 1.5, 0), 4)]);
     const b = quadBounds(quad);
-    x = b.x; y = b.y; w = b.w; h = b.h;
+    x = clamp(b.x, 0, 0.98, 0); y = clamp(b.y, 0, 0.98, 0);
+    w = clamp(b.w, 0.02, 1, 0.22); h = clamp(b.h, 0.02, 1, 0.12);
   }
 
   const base = {
@@ -303,9 +406,9 @@ export function normalizeOverlayItem(raw) {
     base.pageHeader = String(raw.pageHeader == null ? '' : raw.pageHeader).replace(/[\r\n]+/g, ' ').slice(0, 80);
     base.text = String(raw.text == null ? '' : raw.text).replace(/\r\n?/g, '\n').slice(0, 2000);
   } else {
-    base.coverFullBox = raw.coverFullBox !== false;
+    base.coverFullBox = raw.coverFullBox === true;
     base.messages = Array.isArray(raw.messages)
-      ? raw.messages.map(m => normalizeMessage(m, start)).filter(Boolean).slice(0, 300)
+      ? raw.messages.map(m => normalizeMessage(m, start)).filter(Boolean).slice(0, MAX_CHAT_MESSAGES)
       : [];
   }
   return base;
@@ -401,22 +504,26 @@ function fontTag(font, fallbackFont) {
 function estimateSignFontSize(text, boxW, boxH) {
   const lines = String(text || '').split(/\r?\n/);
   const rowCount = Math.max(1, lines.length);
-  const maxUnits = Math.max(1, ...lines.map(l => {
-    let units = 0;
-    for (const ch of l) units += ch.charCodeAt(0) > 127 ? 1 : 0.56;
-    return units;
-  }));
+  const maxUnits = Math.max(1, ...lines.map(l => textWidthUnits(l)));
   const byH = (boxH * 0.82) / (rowCount * 1.25);
   const byW = (boxW * 0.88) / maxUnits;
   return Math.max(12, Math.min(200, Math.floor(Math.min(byH, byW))));
 }
 
-function estimateBookFontSize(text, boxW, boxH, hasHeader) {
-  const lines = String(text || '').split(/\r?\n/);
-  const availH = boxH * (hasHeader ? 0.78 : 0.88);
-  const byH = availH / (Math.max(5, lines.length) * 1.38);
-  const byW = (boxW * 0.86) / 11;
-  return Math.max(12, Math.min(120, Math.floor(Math.min(byH, byW))));
+/** 书与笔自动折行 + 自动缩字号，确保长文不撞 \clip 被裁切。 */
+function fitBookText(text, innerW, availH, fixedSize = 0) {
+  if (fixedSize > 0) {
+    const wrapped = wrapTextByUnits(text, innerW / fixedSize);
+    return { fs: fixedSize, lines: wrapped };
+  }
+  const hi = Math.max(14, Math.min(96, Math.floor(availH / 6)));
+  for (let fs = hi; fs >= 12; fs -= 2) {
+    const wrapped = wrapTextByUnits(text, innerW / fs);
+    if (wrapped.length * fs * 1.38 <= availH) {
+      return { fs, lines: wrapped };
+    }
+  }
+  return { fs: 12, lines: wrapTextByUnits(text, innerW / 12) };
 }
 
 function computeTopEdgeAngleDeg(quadPx) {
@@ -424,7 +531,6 @@ function computeTopEdgeAngleDeg(quadPx) {
   const dx = ne[0] - nw[0];
   const dy = ne[1] - nw[1];
   if (Math.hypot(dx, dy) < 2) return 0;
-  // ASS \frz 为逆时针正角；屏幕 Y 轴向下，所以取反
   const deg = -(Math.atan2(dy, dx) * 180) / Math.PI;
   return Math.abs(deg) < 0.4 ? 0 : round(deg, 2);
 }
@@ -480,8 +586,12 @@ export function compileOverlaysToAssLines(items, playResX = DEFAULT_PLAY_RES_X, 
       const padX = Math.max(6, Math.round(bw * 0.05));
       const padY = Math.max(6, Math.round(bh * 0.04));
       const hasHeader = !!item.pageHeader.trim();
-      const fs = item.fontSize > 0 ? item.fontSize : estimateBookFontSize(item.text, bw, bh, hasHeader);
-      const headerFs = Math.max(12, Math.round(fs * 0.85));
+      const innerW = Math.max(20, bw - padX * 2);
+      const baseHeaderFs = item.fontSize > 0 ? Math.max(12, Math.round(item.fontSize * 0.85)) : Math.max(12, Math.min(48, Math.round(bh * 0.055)));
+      const headerSpace = hasHeader ? Math.round(baseHeaderFs * 1.45) : 0;
+      const availH = Math.max(20, bh - padY * 2 - headerSpace);
+      const fitted = fitBookText(item.text, innerW, availH, item.fontSize);
+      const headerFs = item.fontSize > 0 ? baseHeaderFs : Math.max(12, Math.round(fitted.fs * 0.88));
       const clip = `\\clip(${x1},${y1},${x2},${y2})`;
 
       out.push(makeDialogueLine(
@@ -498,7 +608,7 @@ export function compileOverlaysToAssLines(items, playResX = DEFAULT_PLAY_RES_X, 
         const bodyY = y1 + padY + (hasHeader ? Math.round(headerFs * 1.45) : 0);
         out.push(makeDialogueLine(
           3, item.start, item.end, style, name,
-          `{\\an7\\pos(${x1 + padX},${bodyY})${clip}\\bord0\\shad0${fn}\\fs${fs}\\fsp0\\1c${txC}\\1a&H00&${fad}}${escapeAssText(item.text)}`
+          `{\\an7\\pos(${x1 + padX},${bodyY})${clip}\\bord0\\shad0${fn}\\fs${fitted.fs}\\fsp0\\1c${txC}\\1a&H00&${fad}}${escapeAssText(fitted.lines.join('\n'))}`
         ));
       }
     } else if (item.kind === 'chat') {
@@ -508,11 +618,12 @@ export function compileOverlaysToAssLines(items, playResX = DEFAULT_PLAY_RES_X, 
       const y2 = Math.round((item.y + item.h) * H);
       const bw = Math.max(20, x2 - x1);
       const bh = Math.max(20, y2 - y1);
-      const padX = Math.max(4, Math.round(bw * 0.025));
-      const padY = Math.max(3, Math.round(bh * 0.025));
+      const padX = Math.max(6, Math.round(bw * 0.025));
+      const padY = Math.max(4, Math.round(bh * 0.025));
       const fs = item.fontSize > 0 ? item.fontSize : Math.max(12, Math.round(bh / 11.5));
-      const lineH = Math.max(14, Math.round(fs * 1.24));
+      const lineH = Math.max(14, Math.round(fs * 1.26));
       const maxRows = Math.max(1, Math.floor((bh - padY * 2) / lineH));
+      const innerUnits = Math.max(4, (bw - padX * 2) / fs);
       const clip = `\\clip(${x1},${y1},${x2},${y2})`;
 
       const msgs = (item.messages || [])
@@ -542,25 +653,36 @@ export function compileOverlaysToAssLines(items, playResX = DEFAULT_PLAY_RES_X, 
         if (s1 - s0 < 0.01) continue;
         const mid = (s0 + s1) / 2;
         const active = msgs.filter(m => m.time <= mid && mid < m.time + m.duration);
-        const visible = active.slice(-maxRows);
 
-        if (item.coverFullBox || visible.length) {
+        // 从最新消息往回折行堆叠，确保长死亡消息完整显示且按实际行高顶开历史消息
+        const rows = [];
+        for (let mi = active.length - 1; mi >= 0; mi--) {
+          const msg = active[mi];
+          const wrapped = wrapTextByUnits(msg.text, innerUnits);
+          for (let wi = wrapped.length - 1; wi >= 0; wi--) {
+            if (rows.length >= maxRows) break;
+            rows.push({ text: wrapped[wi], color: msg.color || item.textColor });
+          }
+          if (rows.length >= maxRows) break;
+        }
+
+        if (item.coverFullBox || rows.length) {
+          const bleed = 2;
           const coverTop = item.coverFullBox
             ? y1
-            : Math.max(y1, y2 - padY * 2 - visible.length * lineH);
+            : Math.max(y1, y2 - padY * 2 - rows.length * lineH - bleed);
           out.push(makeDialogueLine(
             2, s0, s1, style, name,
             `{\\an7\\pos(0,0)\\bord0\\shad0\\1c${bgC}\\1a${bgA}\\p1}${rectDraw(x1, coverTop, x2, y2)}{\\p0}`
           ));
         }
 
-        for (let r = 0; r < visible.length; r++) {
-          const msg = visible[visible.length - 1 - r]; // 最新消息在最底部
+        for (let r = 0; r < rows.length; r++) {
           const rowY = y2 - padY - r * lineH;
-          const color = hexToAssColor(msg.color || item.textColor);
+          const color = hexToAssColor(rows[r].color);
           out.push(makeDialogueLine(
             3, s0, s1, style, name,
-            `{\\an1\\pos(${x1 + padX},${rowY})${clip}\\bord0\\shad1\\4c&H000000&\\4a&H40&${fn}\\fs${fs}\\q2\\1c${color}\\1a&H00&}${escapeAssText(msg.text)}`
+            `{\\an1\\pos(${x1 + padX},${rowY})${clip}\\bord0\\shad1\\4c&H000000&\\4a&H40&${fn}\\fs${fs}\\q2\\1c${color}\\1a&H00&}${escapeAssText(rows[r].text)}`
           ));
         }
       }
