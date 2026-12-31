@@ -51,6 +51,8 @@
 
 ## 2. 目录地图
 
+- 场景翻译由 editor/js/scene-editor.js、scene-plane.js、editor/css/scene.css 和 asr/scene_plane.py 实现。独立 Python 环境可用「uv venv cache/scene-python --python 3.12」和「uv pip install --python cache/scene-python/Scripts/python.exe opencv-python-headless」配置，或指定 SUBFABRIC_SCENE_PYTHON。未配置时尝试 ASR 解释器。
+
 - `editor/hdr-ai.js` 管理 HDRTVNet++ 模型、查找表与子进程，`asr/hdrtvnet.py` 通过 OpenVINO 或 ONNX Runtime CUDA 推理。可选模块 `asr/hdrtvnet_cuda.py` 复用校验后的动态模型，通过 PyTorch CUDA 分块或逐帧构建 LUT。
 - `editor/js/hdr-studio.js` 为 HDR 全窗口工作区，`hdr-monitor.js` 解码监看采样，`hdr-curve.js` 供桌面 Node 和渲染器共用亮度曲线。
 - `editor/hdr-export.js` 负责桌面 HDR 参数、场景分析、PQ 查找表、临时 ASS 颜色和成片色彩校验。
@@ -114,6 +116,8 @@
 | `eslint.config.js` | ESLint 9 flat config，仅开发/CI 期使用，不是运行时依赖 |
 
 ## 3. 后端与数据流
+
+- GET/POST /api/projects/:id/scenes 在项目目录保存带 revision 的 scenes.json（归一化四角、时间、样式、PNG 底图与合成纹理），上限 24 MiB。POST .../scenes/track 从登记视频按参考帧双向光流跟踪，最多 120 秒，断连取消。SDR 双语压制 burnScenes 在字幕前合成按源平均帧率采样的透明图层，软件解码并沿用所选编码器。中间 PNG 限 18000 帧、2 GiB，任务结束随临时目录清理。生肉、HDR 和独立字幕不含场景。
 
 - HDR 能力返回 `aiAvailable` 文件检测结果。动态模型自动选择时优先尝试 CUDA，初始化失败时改用 OpenVINO。显式选择 CUDA 时检查实际执行提供程序，失败即报错。动态模式由 FFmpeg 解码为 GBR 16 位平面，经 Python 逐帧推理，再交给 FFmpeg 限峰、烧字幕并复用原音轨。取消或编码器退出时结束上游进程。`aiAccelerated` 是可选 CUDA 策略的文件检测结果，自定义解释器由运行时确认依赖。解码和推理均成功后才向编码器发送 EOF。工作进程复用 GBR16 帧缓冲，标准推理额外复用 RGB 输入及单平面量化缓冲。
 - **CrispASR（Parakeet）词粘连修复（2026-12-27，已完成且已验证：单测 + 真实 Parakeet Vulkan 音频）**：Parakeet TDT 0.6B v2 的 1024-token SentencePiece 词表对数字（0–9）与部分词头（`es` / `vers` / `Z` 等）无带前导空格版本，识别时会吐出独立纯空格 token `" "` 再接后续子词；CrispASR 0.8.42 在构造 `-ojf` 的 `seg.words[]` 时忽略该独立空格 token，导致前后词粘连（如 `toescape`、`inescaping`、`A1v1`、`bro?100%`、`by800%.`、`switchingversions`、`Mapek,Zam,`），长音频流式模式下 `seg.text` 也由 `seg.words[]` 拼出且 `seg.tokens[]` 在分块交界含重复与溢出残片。新增零依赖 CJS 模块 `editor/crispasr.js` 接入 `runCrispAsr`：以已完成流式去重的 `seg.words[]` 为词序基线，在各词时间窗内匹配去重后的 `seg.tokens[]` 连续子序列，仅当拼接文本与词面逐字全等且内部含空白边界时，按原生 token 毫秒时间戳拆回多词；缺 `seg.tokens[]` 时用 `seg.text` 对齐兜底，缺 `seg.words[]` 时退回纯 token 聚词，并防护控制 token、残缺 UTF-8 与无空格 CJK。验证：`tests/crispasr-words-test.mjs` 9/9 及 6 组定向 JS 回归、ESLint（0 error）通过；真实 Parakeet Vulkan 两条完整音频（约 23 分钟）实测全部粘连拆清、总字符 100% 守恒且零重复/零残片，Whisper CrispASR 实测词序逐词一致；未运行全量回归、Python 测试或安装包构建。
@@ -903,6 +907,8 @@
   选区重识别使用同一规则，让字幕渲染器在这些空格处断行。网址、域名和带点的英文缩写保留原文。
 
 ## 4. 前端与主题
+
+- 桌面编辑器备注栏与导出按钮旁进入场景翻译。拖选矩形、拖四角或中心设关键帧，帧间线性插值，CSS 透视映射与 Canvas 纹理排版。按整片时间显示可跳转轨道，自动保存独立于字幕撤销。跟踪只重算相邻手动帧之间的自动点，失败处需手动复核。
 
 - 视频导出与全屏 HDR 工作区共用上变换引擎选项。AI 模式保留目标峰值、曝光、字幕和 B 站补偿。设备选择仅用于逐帧推理，NVIDIA CUDA 推理与 NVENC 编码可分别选择。动态引擎显式选择 NVIDIA CUDA 后显示 `aiStrategy`，预览和导出共用。旧预设缺少此字段时补 0。只切换参数页签不触发预览。
 - 「导出视频 → HDR 全窗口调色与双屏预览」在当前编辑器上打开独立模态工作区，调参后重新生成当前位置的静音短片。上方片段条定位帧，下方项目滑杆切换片段。内屏可查看原片、分屏、SDR 映射、亮度伪色及波形。CC 仅控制预览，正式烧录由 HDR 熟肉勾选决定。

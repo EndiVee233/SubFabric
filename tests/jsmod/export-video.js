@@ -136,6 +136,7 @@ function ensureDialog() {
               <input type="number" id="sf-ev-threads" min="0" max="64" step="1" value="0">
             </label>
           </div>
+          <label class="sf-ev-check"><input type="checkbox" id="sf-ev-scenes" checked> 场景翻译（仅 SDR 双语硬字幕）</label>
           <label class="sf-ev-check"><input type="checkbox" id="sf-ev-overwrite"> 覆盖同名文件</label>
           <p class="sf-ev-hint" id="sf-ev-cap"></p>
         </details>
@@ -634,6 +635,7 @@ async function startExport() {
     accel: $('sf-ev-accel').value,
     quality: Number($('sf-ev-quality').value),
     threads: Number($('sf-ev-threads').value) || 0,
+    burnScenes: kinds.includes('bilingual') && $('sf-ev-scenes').checked,
     overwrite: $('sf-ev-overwrite').checked,
   };
   // 只在真的要压/要导字幕时带上正文（几 MB 的字幕没必要为"只导生肉"传一遍）
@@ -652,6 +654,7 @@ async function startExport() {
   $('sf-ev-status').textContent = '启动中…';
   const seq = dialogSeq;
   try {
+    if (body.burnScenes) await window.sfSaveScenes?.(pid);
     const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/export-video`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

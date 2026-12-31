@@ -46,6 +46,7 @@ import { bindModalDrags } from './modal.js';
 import { enhanceFontInput, loadFontNames } from './font-picker.js';
 import { VideoCueEditor, CueTextDialog } from './videoedit.js';
 import { splitSegments, replaceSegmentInRaw, escapeAssUser, leadPrefixLen, htmlPlainAndMap } from './segment.js';
+import { initScenes } from './scene-editor.js';
 import { initExportVideoButton } from './export-video.js';
 import { initGlossaryReview } from './glossary-review.js';
 
@@ -8941,6 +8942,7 @@ window.__sfExportContext = {
   applyPostProcess: (text, config, targets) => prepareAssPresentation(text, config, targets, state.zhEnOrder),
 };
 initExportVideoButton();
+initScenes();
 
 /* ═══════════ 工具栏 / 文件 / 拖放 ═══════════ */
 document.getElementById('btn-open-video').addEventListener('click', () => document.getElementById('file-video').click());
@@ -9933,7 +9935,7 @@ const Projects = initProjects({
 // Narrow, renderer-only close/hide hooks: no Node or privileged IPC is exposed to the page.
 window.__subfabricFlushSave = () => {
   if (panel && panel.editItem && typeof panel.commitEdit === 'function') panel.commitEdit({ switching: true });
-  return Promise.all([Projects.flushSave(), Projects.flushHotwordSettings()]);
+  return Promise.all([Projects.flushSave(), Projects.flushHotwordSettings(), window.sfSaveScenes?.(window.__sfCurrentProjectId?.())]);
 };
 window.__subfabricPausePlayback = pausePlayback;
 

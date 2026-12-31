@@ -375,10 +375,10 @@ function safeJoin(root, urlPath) {
 // 2026-11-02：Claude / SubFabric Classic 已从主题选择器下线，对应的主题包也不再生效
 // 提供访问（文件仍留在仓库里可随时恢复，只是没有 HTTP 入口）。
 const STATIC_RESOURCES = new Set([
-  '/editor/studio.html', '/editor/preview.html', '/editor/css/studio.css', '/editor/css/classic.css', '/editor/lang/zh-CN.json', '/editor/assets/app-logo.png',
+  '/editor/studio.html', '/editor/preview.html', '/editor/css/studio.css', '/editor/css/scene.css', '/editor/css/classic.css', '/editor/lang/zh-CN.json', '/editor/assets/app-logo.png',
   '/editor/assets/subtitle-preview.webm',
   ...['accent', 'ass', 'ass-work', 'assplayer', 'color-picker', 'editor', 'font-picker', 'i18n', 'icons',
-    'karaoke', 'main', 'display-layout', 'subtitle-position', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'project-open', 'segment', 'shortcuts',
+    'karaoke', 'main', 'display-layout', 'subtitle-position', 'scene-editor', 'scene-plane', 'collab-portal', 'modal', 'overlay', 'postprocess', 'project', 'project-open', 'segment', 'shortcuts',
     'srt', 'timeline', 'util', 'video-hover-tip', 'videoedit', 'studio', 'studio-state',
     'studio-themes', 'studio-progress', 'rim-curve', 'export-video', 'hdr-curve', 'hdr-studio', 'hdr-monitor', 'welcome-model', 'welcome-boot', 'glass-contrast',
     'monet', 'zip', 'glossary-review', 'storage', 'style-preset', 'effect-schemes', 'subtitle-scheme-preview',
@@ -5607,6 +5607,93 @@ const UNSAFE_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
 /* ═══════════ 项目系统 ═══════════
  * 每个项目一个目录: projects/<id>/project.json + subtitle.{ass,srt} + audio.wav(16k单声道, 给后续 ASR) + peaks.bin(波形包络缓存)
  * 视频不复制: 元数据里记用户选择的本地路径, 播放走 /api/media 按路径 Range 流式; 文件消失 → 客户端要求重选 */
+const sceneJobs = new Set();
+function sceneQuad(q) {
+  if (!Array.isArray(q) || q.length !== 4 || q.some(p => !Array.isArray(p) ||
+      p.length !== 2 || p.some(x => !Number.isFinite(x) || x < 0 || x > 1))) return false;
+  return q.every(([x,y], i) => {
+    const [u,v] = q[(i+1)%4], [a,b] = q[(i+2)%4];
+    return (u-x)*(b-y)-(v-y)*(a-x) > 1e-6;
+  });
+}
+function sceneData(id, meta) {
+  const file = path.join(projDir(id), 'scenes.json');
+  const data = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {revision:0, scenes:[]};
+  if (data.source && data.source !== meta.video?.path) throw Error('视频已更换，原场景翻译已保留，请先核对素材');
+  return {revision:data.revision, scenes:data.scenes};
+}
+function sceneWorker(data, signal) {
+  const local = path.join(ROOT,'cache','scene-python',process.platform==='win32'?'Scripts/python.exe':'bin/python');
+  const python = process.env.SUBFABRIC_SCENE_PYTHON || (fs.existsSync(local) ? local : ASR_PY);
+  return new Promise((resolve,reject) => {
+    signal.throwIfAborted();
+    const p = spawn(python, [path.join(ASR_DIR, 'scene_plane.py')], {windowsHide:true});
+    let out = '', err = '', timeout = false;
+    const kill = () => p.kill();
+    signal.addEventListener('abort',kill,{once:true});
+    const timer = setTimeout(() => { timeout=true; kill(); }, data.mode==='track'?180000:900000);
+    p.stdout.on('data',b => { out += b; if (out.length > 8*1024*1024) kill(); });
+    p.stderr.on('data',b => { err=(err+b).slice(-2048); });
+    p.stdin.on('error',()=>{});
+    p.on('error',()=>{ err='ModuleNotFoundError'; });
+    p.on('close',code => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort',kill);
+      if (signal.aborted) return reject(signal.reason);
+      if (!code) { try { return resolve(JSON.parse(out)); } catch {} }
+      reject(Error(timeout ? '场景处理超时，请缩短区间' :
+        /ModuleNotFoundError|No module named|ImportError/.test(err) ? '缺少 OpenCV，请为 SUBFABRIC_SCENE_PYTHON 安装 opencv-python-headless' :
+        /too many frames|overlay size/.test(err) ? '场景翻译超过 18000 帧或 2 GiB，请缩短区间' :
+        '场景处理失败，请检查视频、四角及磁盘空间'));
+    });
+    p.stdin.end(JSON.stringify(data));
+  });
+}
+function sceneRequest(req,res,id,tracking) {
+  const fail = e => sendJson(res,400,{error:e.message});
+  if (!tracking && req.method==='GET') {
+    try {
+      const meta=readMeta(id);
+      if (!meta) return sendJson(res,404,{error:'项目不存在'});
+      return sendJson(res,200,sceneData(id,meta));
+    } catch(e) { return fail(e); }
+  }
+  if (req.method!=='POST') return sendJson(res,405,{});
+  return readBody(req,res,tracking?8192:24*1024*1024,async (err,body)=>{
+    try {
+      if (err) throw err;
+      const d=JSON.parse(body.toString('utf8')), meta=readMeta(id);
+      const video=meta?.video?.path;
+      if (!video || !fs.statSync(video,{throwIfNoEntry:false})?.isFile()) throw Error('请先关联本地视频');
+      const interval=s=>Number.isFinite(s.start)&&Number.isFinite(s.end)&&s.start>=0&&s.end>s.start&&s.end<=86400;
+      if (tracking) {
+        if (!interval(d)||d.end-d.start>120||!Number.isFinite(d.at)||d.at<d.start||d.at>=d.end||!sceneQuad(d.q))
+          throw Error('请选择有效四角，单次跟踪最多 120 秒');
+        if (sceneJobs.has(id)||sceneJobs.size>=2) throw Error('已有跟踪任务，请稍后再试');
+        const ctl=new AbortController();
+        res.once('close',()=>ctl.abort());
+        sceneJobs.add(id);
+        try {
+          const result=await sceneWorker({mode:'track',video,start:d.start,end:d.end,at:d.at,q:d.q},ctl.signal);
+          return sendJson(res,200,result);
+        } finally { sceneJobs.delete(id); }
+      }
+      const old=sceneData(id,meta);
+      if (old.revision!==d.revision) throw Error('场景已在其他窗口更新，请重新打开项目');
+      if (!Array.isArray(d.scenes)||d.scenes.length>100||d.scenes.some(s=>!interval(s)||
+        typeof s.text!=='string'||s.text.length>4000||!Array.isArray(s.keys)||!s.keys.length||s.keys.length>30000||
+        s.keys.some((k,i)=>!Number.isFinite(k.t)||k.t<0||(i&&k.t<=s.keys[i-1].t)||!sceneQuad(k.q))||
+        typeof s.texture!=='string'||!s.texture.startsWith('data:image/png;base64,')||
+        (s.base && !/^data:image\/png;base64,/.test(s.base)))) throw Error('场景区间、关键帧或底图无效');
+      const file=path.join(projDir(id),'scenes.json'), temp=file+'.'+process.pid+'.tmp';
+      const revision=old.revision+1;
+      fs.writeFileSync(temp,JSON.stringify({revision,source:d.scenes.length?video:null,scenes:d.scenes}));
+      fs.renameSync(temp,file);
+      return sendJson(res,200,{revision});
+    } catch(e) { if (!res.destroyed) fail(e); }
+  });
+}
+
 const PROJECTS_DIR = path.join(ROOT, 'projects');
 const AUDIO_SR = 16000;      // ASR 友好: 16kHz 单声道 s16
 // prepareJobs 定义在模块作用域(跨请求共享), 见 server 创建之前的说明
@@ -14937,6 +15024,9 @@ function handleProjectsRoutes(req, res, u) {
       });
     }
 
+    const sceneRoute = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})\/scenes(\/track)?$/.exec(pathname);
+    if (sceneRoute) return sceneRequest(req,res,sceneRoute[1],!!sceneRoute[2]);
+
     const mCap = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})\/export-video\/capabilities$/.exec(pathname);
     const mStatus = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})\/export-video\/status$/.exec(pathname);
     const mCancel = /^\/api\/projects\/([A-Za-z0-9_-]{1,64})\/export-video\/cancel$/.exec(pathname);
@@ -15093,6 +15183,7 @@ function handleProjectsRoutes(req, res, u) {
 
         (async () => {
           const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-export-'));
+          let planeDir;
 
           /* 字幕来源的优先级：
            *   ① 前端传来的字幕正文（已把微光/淡入等后处理特效烘进去 —— 那份配置存在浏览器
@@ -15204,6 +15295,19 @@ function handleProjectsRoutes(req, res, u) {
               note('读取视频信息…');
 
               const media = hardsub.probeMedia(FFPROBE, videoPath);
+              let sceneFile;
+              if (!isHdr && d.burnScenes === true) {
+                const {scenes} = sceneData(id,meta);
+                if (scenes.length) {
+                  note('生成场景翻译图层…');
+                  const cache = path.join(ROOT,'cache');
+                  fs.mkdirSync(cache,{recursive:true});
+                  planeDir = fs.mkdtempSync(path.join(cache,'scene-'));
+                  await sceneWorker({mode:'render',scenes,folder:planeDir,width:media.width,
+                    height:media.height,fps:media.fps},abort.signal);
+                  sceneFile = path.join(planeDir,'plane.ffconcat');
+                }
+              }
               if (isHdr && !preparedHdr) {
                 note('分析 HDR 场景…');
                 preparedHdr = await hdrExport.prepare(FFMPEG, media, hdrOptions, workDir, abort.signal, note);
@@ -15232,6 +15336,7 @@ function handleProjectsRoutes(req, res, u) {
 
               const makePlan = (a) => {
                 const p = hardsub.buildPlan(FFMPEG, a, encodeCodec, quality);
+                if (sceneFile) { p.sceneFile = sceneFile; p.inputOpts = []; }
                 if (isHdr) {
                   p.hdr = preparedHdr;
                   p.inputOpts = [];
@@ -15330,6 +15435,7 @@ function handleProjectsRoutes(req, res, u) {
             });
             if (!cancelled) console.warn('[export-video] ' + id + ' 失败：' + msg);
           } finally {
+            if (planeDir) fs.rm(planeDir,{recursive:true,force:true,maxRetries:3},()=>{});
             try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* ignore */ }
             const j2 = hardsub.jobState(id);
             if (j2) { delete j2.abort; }

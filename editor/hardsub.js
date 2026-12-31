@@ -499,6 +499,12 @@ function pickOutputExt(videoPath) {
 
 function videoArgs(plan, media, subTmp, fontsDir) {
   const sub = subTmp ? subFilterOpts(subTmp, fontsDir) : '';
+  if (plan.sceneFile && !plan.hdr) {
+    // Software decode for alpha compositing, preserve the selected encoder.
+    const graph = '[0:'+media.vIndex+'][1:v]overlay=eof_action=pass:repeatlast=0,' +
+      buildFilters(sub, 'cpu') + '[sceneout]';
+    return ['-f','concat','-safe','0','-i',plan.sceneFile,'-filter_complex',graph,'-map','[sceneout]'];
+  }
   if (!plan.hdr) return ['-map', '0:'+media.vIndex, '-vf', buildFilters(sub, plan.accel)];
   const h = plan.hdr;
   const extra = h.stream ? h.stream.format : h.mask ? ['-f','rawvideo','-pixel_format','gray','-video_size','64x36','-framerate','6','-i',h.mask] : [];

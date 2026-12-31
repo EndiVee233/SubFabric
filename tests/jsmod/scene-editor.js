@@ -1,0 +1,366 @@
+import {projection, atTime, insertKey, convex, layout} from './scene-plane.js';
+
+export function initScenes() {
+  if(window.androidRpc) return;
+  const by=id=>document.getElementById(id), video=by('video');
+  const project=()=>window.__sfCurrentProjectId?.() || null;
+  const make=(tag,parent,cls)=>{
+    const el=document.createElement(tag);
+    el.className=cls;
+    parent.append(el);
+    return el;
+  };
+  const button=make('button',by('note-bar'),'btn btn-mini');
+  button.textContent='场景翻译';
+  const open=button.cloneNode(true);
+  by('btn-export-video').before(open);
+  const layer=make('div',by('video-stage'),'scene-layer');
+  video.after(layer);
+  const handles=make('div',by('video-stage'),'scene-handles');
+  const rail=make('div',by('timeline-panel'),'scene-rail');
+  by('note-bar').after(rail);
+  const box=make('aside',document.body,'scene-box');
+  box.hidden=rail.hidden=handles.hidden=true;
+  box.innerHTML=`
+    <header><strong>场景翻译</strong><button data-do="close">收起</button></header>
+    <div><select name="list" aria-label="场景列表"></select><button data-do="add">新增</button><button data-do="remove">删除</button></div>
+    <fieldset>
+      <div><input name="start" type="number" min="0" step=".01"><button data-do="in">设起点</button>
+      <input name="end" type="number" min="0" step=".01"><button data-do="out">设终点</button></div>
+      <textarea name="text" rows="3" maxlength="4000" placeholder="输入中文，回车换行"></textarea>
+      <div><input name="font" aria-label="字体" placeholder="本机字体名称"><input name="size" aria-label="字号" type="number" min="4" max="512">
+      <input type="color" name="ink" title="文字颜色"></div>
+      <div><select name="align"><option value="left">书页左对齐</option><option value="center">木牌居中</option></select>
+      行距<input name="spacing" type="number" min=".8" max="3" step=".1"></div>
+      <div>底色<input type="color" name="paper"><button data-do="sample">采样纹理</button><button data-do="image">导入底图</button></div>
+      <input type="file" name="file" accept="image/png,image/jpeg,image/webp" hidden>
+      <small>拖动四角或中心可自动添加关键帧。拖动空白处重新框选。</small>
+      <div><button data-do="prev">上一关键帧</button><button data-do="key">加关键帧</button><button data-do="next">下一关键帧</button><button data-do="drop">删点</button></div>
+      <div><button data-do="track">双向跟踪</button><button data-do="lost">定位丢失</button><button data-do="reset">清除跟踪</button></div>
+      <small class="scene-info"></small>
+    </fieldset>
+    <footer><button data-do="save">保存</button><span role="status"></span></footer>`;
+  const field=name=>box.querySelector('[name="'+name+'"]');
+  const status=msg=>box.querySelector('[role=status]').textContent=msg;
+  const fields=['start','end','text','font','size','ink','align','spacing','paper'];
+  const time=()=>video.currentTime;
+  let session, current, drag, sampling=false, controller, drawing=0;
+  const textures=new Map();
+  const url=id=>'/api/projects/'+encodeURIComponent(id)+'/scenes';
+  async function request(path,data,signal) {
+    const res=await fetch(path,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data),signal}:{cache:'no-store'});
+    const d=await res.json();
+    if(!res.ok) throw Error(d.error || '场景请求失败');
+    return d;
+  }
+  async function save(doc) {
+    clearTimeout(doc.timer);
+    if(doc.painting) await Promise.all([...doc.painting]);
+    while(doc.pending) await doc.pending;
+    if(!doc.dirty) return;
+    doc.dirty=false;
+    doc.pending=request(url(doc.id),{revision:doc.revision,scenes:doc.scenes})
+      .then(r=>{doc.revision=r.revision; if(session===doc) status(doc.dirty?'待保存':'已保存');})
+      .catch(e=>{doc.dirty=true; if(session===doc) status(e.message); throw e;})
+      .finally(()=>{doc.pending=null;});
+    await doc.pending;
+    if(doc.dirty) await save(doc);
+  }
+  function changed() {
+    const doc=session;
+    doc.dirty=true;
+    clearTimeout(doc.timer);
+    doc.timer=setTimeout(()=>save(doc).catch(()=>{}),500);
+    status('待保存');
+    timeline();
+    draw();
+  }
+  window.sfSaveScenes=async id=>{
+    if(session && session.id===id) await save(session);
+  };
+  async function load() {
+    const id=project();
+    if(session?.id===id && !session.error) return session.ready;
+    controller?.abort();
+    box.hidden=handles.hidden=rail.hidden=true;
+    current=drag=null;
+    sampling=false;
+    textures.clear();
+    layer.replaceChildren();
+    const doc=session={id,scenes:[],painting:new Set()};
+    if(!id) return;
+    doc.ready=request(url(id)).then(data=>{
+      if(session!==doc) return;
+      Object.assign(doc,data);
+      for(const s of doc.scenes) {
+        const img=make('img',layer,'scene-image');
+        img.src=s.texture;
+        textures.set(s,img);
+      }
+      current=doc.scenes[0];
+      timeline();
+      draw();
+    }).catch(e=>{ if(session===doc) {doc.error=e.message; status(e.message);} });
+    return doc.ready;
+  }
+  function timeline(){
+    rail.replaceChildren();
+    rail.hidden=!session.scenes.length || !Number.isFinite(video.duration);
+    if(rail.hidden) return;
+    for(const s of session.scenes){
+      const b=make('button',rail,'');
+      b.style.left=100*s.start/video.duration+'%';
+      b.style.width=100*(s.end-s.start)/video.duration+'%';
+      b.title=b.textContent=s.text || '场景翻译';
+      if(s===current && field('list').selectedOptions[0])
+        field('list').selectedOptions[0].text=(session.scenes.indexOf(s)+1)+' · '+s.text.slice(0,14);
+      b.onclick=()=>{video.pause(); video.currentTime=s.start; select(s);};
+    }
+    make('i',rail,'');
+  }
+  function select(s){
+    current=s;
+    sampling=false;
+    box.hidden=false;
+    field('list').replaceChildren(...session.scenes.map((v,i)=>new window.Option((i+1)+' · '+v.text.slice(0,14),i)));
+    field('list').selectedIndex=session.scenes.indexOf(s);
+    box.querySelector('fieldset').disabled=!s;
+    if(s) for(const k of fields) field(k).value=s[k];
+    draw();
+  }
+  function draw(t=time()){
+    if(!video.videoWidth || !session || project()!==session.id) return;
+    const scale=Math.min(video.clientWidth/video.videoWidth,video.clientHeight/video.videoHeight);
+    const w=video.videoWidth*scale,h=video.videoHeight*scale;
+    if(!w||!h) return;
+    for(const el of [layer,handles]) Object.assign(el.style,{width:w+'px',height:h+'px',
+      left:video.offsetLeft+(video.clientWidth-w)/2+'px',top:video.offsetTop+(video.clientHeight-h)/2+'px'});
+    for(const [s,img] of textures){
+      img.hidden=t<s.start || t>=s.end || (sampling && current===s);
+      if(!img.hidden) img.style.transform=projection(atTime(s.keys,t),w,h);
+    }
+    const playhead=rail.querySelector('i');
+    if(playhead) playhead.style.left=100*t/video.duration+'%';
+    handles.hidden=box.hidden || !current || !!controller || t<current.start || t>=current.end;
+    if(!box.hidden&&current) box.querySelector('.scene-info').textContent=
+      current.keys.length+' 个帧点 · '+(current.lost?.length?'跟踪丢失 '+current.lost.map(x=>x.toFixed(2)).join(' / ')+' s':'')+
+      (current.overflow?' 文字超出边界':'')+(handles.hidden?' 区间外或跟踪中':'');
+    if(handles.hidden) return;
+    const q=drag?.preview || atTime(current.keys,t);
+    if(drag?.preview && !sampling) textures.get(current).style.transform=projection(q,w,h);
+    const center=[0,1].map(j=>q.reduce((a,p)=>a+p[j],0)/4);
+    [...q,center].forEach(([x,y],i)=>{
+      const b=handles.children[i];
+      b.hidden=sampling&&!drag;
+      b.style.left=x*100+'%'; b.style.top=y*100+'%';
+    });
+    handles.lastChild.style.clipPath='polygon('+q.map(([x,y])=>x*100+'% '+y*100+'%').join(',')+')';
+    handles.lastChild.hidden=sampling&&!drag;
+  }
+  function paint(s) {
+    const canvas=document.createElement('canvas');
+    canvas.width=s.w; canvas.height=s.h;
+    const ctx=canvas.getContext('2d');
+    ctx.fillStyle=s.paper; ctx.fillRect(0,0,s.w,s.h);
+    const finish=()=>{
+      if(!textures.has(s)) return;
+      s.overflow=layout(ctx,s);
+      s.texture=canvas.toDataURL();
+      textures.get(s).src=s.texture;
+      changed();
+    };
+    if(s.base){
+      const im=new Image();
+      const token=++drawing;
+      const doc=session;
+      const ready=new Promise(resolve=>{
+        im.onload=()=>{
+          if(token===s.token) {
+            ctx.imageSmoothingEnabled=false;
+            ctx.drawImage(im,0,0,s.w,s.h);
+            finish();
+          }
+          resolve();
+        };
+        im.onerror=()=>{status('底图加载失败'); resolve();};
+      });
+      doc.painting.add(ready);
+      ready.finally(()=>doc.painting.delete(ready));
+      s.token=token;
+      im.src=s.base;
+    } else { s.token=++drawing; finish(); }
+  }
+  function resize(s,q){
+    const len=(a,b)=>Math.hypot((a[0]-b[0])*video.videoWidth,(a[1]-b[1])*video.videoHeight);
+    s.w=Math.max(16,Math.min(2048,Math.round(len(q[0],q[1]))));
+    s.h=Math.max(16,Math.min(2048,Math.round(len(q[0],q[3]))));
+  }
+  function baseFrom(im,x,y,w,h){
+    const c=document.createElement('canvas');
+    c.width=Math.min(1536,Math.max(1,w)); c.height=Math.min(1536,Math.max(1,h));
+    c.getContext('2d').drawImage(im,x,y,w,h,0,0,c.width,c.height);
+    current.base=c.toDataURL();
+    paint(current);
+  }
+  for(let i=0;i<5;i++) make('b',handles,'').dataset.index=i;
+  make('span',handles,'');
+  function point(e){
+    const r=handles.getBoundingClientRect();
+    return [(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height].map(n=>Math.min(1,Math.max(0,n)));
+  }
+  handles.onpointerdown=e=>{
+    if(e.button!==0) return;
+    video.pause(); e.stopPropagation(); e.preventDefault();
+    handles.setPointerCapture(e.pointerId);
+    drag={p:point(e),q:atTime(current.keys,time()),index:sampling?NaN:Number(e.target.dataset.index)};
+  };
+  handles.onpointermove=e=>{
+    if(!drag) return;
+    const [x,y]=point(e),{p:[a,b],q,index}=drag;
+    const l=Math.min(a,x),r=Math.max(a,x),u=Math.min(b,y),v=Math.max(b,y);
+    const next=Number.isNaN(index)?[[l,u],[r,u],[r,v],[l,v]]:
+      q.map(([i,j],n)=>index===4?[i+x-a,j+y-b]:index===n?[x,y]:[i,j]);
+    if(convex(next)&&next.flat().every(n=>n>=0&&n<=1)) drag.preview=next;
+    draw();
+  };
+  handles.onpointercancel=()=>{drag=null;draw();};
+  handles.onpointerup=()=>{
+    const q=drag?.preview, rect=Number.isNaN(drag?.index);
+    drag=null;
+    if(!q) return draw();
+    if(sampling){
+      sampling=false;
+      baseFrom(video,q[0][0]*video.videoWidth,q[0][1]*video.videoHeight,
+        (q[2][0]-q[0][0])*video.videoWidth,(q[2][1]-q[0][1])*video.videoHeight);
+    } else {
+      insertKey(current,time(),q);
+      if(rect && current.keys.length===1) {resize(current,q); paint(current);}
+      else changed();
+    }
+    draw();
+  };
+  field('list').onchange=()=>{const s=session.scenes[field('list').selectedIndex]; video.currentTime=s.start;select(s);};
+  field('file').onchange=async e=>{
+    const f=e.target.files[0], s=current;
+    if(!f) return;
+    const image=await createImageBitmap(f);
+    if(s===current) baseFrom(image,0,0,image.width,image.height);
+    image.close(); e.target.value='';
+  };
+  for(const k of fields) field(k).oninput=e=>{
+    const el=e.target;
+    if(!current || el.validity.badInput || el.validity.rangeUnderflow || el.validity.rangeOverflow || (el.type==='number'&&!el.value)) return;
+    const v=el.type==='number'?+el.value:el.value;
+    if((k==='start'&&v>=current.end)||(k==='end'&&(v<=current.start||v>video.duration+.001))) return status('请检查起止时间');
+    current[k]=v;
+    if(k==='paper') current.base='';
+    if(k==='start'||k==='end') changed();
+    else paint(current);
+  };
+  async function action(name) {
+    const s=current, t=time(), doc=session;
+    if(name==='close'){ box.hidden=true; sampling=false; draw(); return save(doc); }
+    if(name==='save') { await save(doc); status('已保存'); return; }
+    if(name==='add'){
+      video.pause();
+      const start=Math.min(t,Math.max(0,video.duration-.05));
+      const q=[[.25,.3],[.75,.3],[.75,.65],[.25,.65]];
+      const item={start,end:Math.min(video.duration,start+5),text:'场景翻译',font:'Microsoft YaHei',size:Math.max(12,Math.round(video.videoHeight/22)),
+        ink:'#211b14',paper:'#fff5dc',spacing:1.2,align:'left',keys:[{t:start,q}]};
+      resize(item,q);
+      textures.set(item,make('img',layer,'scene-image'));
+      doc.scenes.push(item);
+      select(item); paint(item);
+      return;
+    }
+    if(!s) return;
+    if(name==='remove'){
+      if(!confirm('删除当前场景翻译？')) return;
+      textures.get(s).remove(); textures.delete(s);
+      doc.scenes.splice(doc.scenes.indexOf(s),1);
+      select(doc.scenes[0]); changed(); return;
+    }
+    if(name==='in'&&t<s.end) s.start=t;
+    if(name==='out'&&t>s.start) s.end=t;
+    if(name==='in'||name==='out'){select(s);changed();return;}
+    if(name==='image') return field('file').click();
+    if(name==='prev'||name==='next'||name==='lost'){
+      const at=name==='lost'?s.lost?.find(x=>x>t+.001)??s.lost?.[0]:
+        name==='prev'?s.keys.findLast(k=>k.t<t-.0005)?.t:s.keys.find(k=>k.t>t+.0005)?.t;
+      if(at!=null){video.pause();video.currentTime=at;}
+      return;
+    }
+    if(t<s.start||t>=s.end) {video.currentTime=s.start; return status('已跳到场景起点，请重试');}
+    video.pause();
+    if(name==='sample'){sampling=!sampling; draw(); return status(sampling?'在画面拖选干净纹理':'已取消采样');}
+    const q=atTime(s.keys,t);
+    if(name==='key') insertKey(s,t,q);
+    if(name==='drop'&&s.keys.length>1){
+      const i=s.keys.findIndex(k=>Math.abs(k.t-t)<=.0005);
+      if(i>=0) s.keys.splice(i,1);
+    }
+    if(name==='reset'){
+      s.keys=s.keys.filter(k=>!k.auto);
+      if(!s.keys.length) insertKey(s,t,q);
+      s.lost=[];
+    }
+    if(name==='track'){
+      if(controller) return controller.abort();
+      sampling=false;
+      const ctl=controller=new AbortController();
+      const track=box.querySelector('[data-do=track]');
+      for(const el of box.querySelectorAll('input,select,textarea,button')) el.disabled=el!==track;
+      track.textContent='取消跟踪'; status('正在双向跟踪…'); draw();
+      try {
+        const manual=s.keys.filter(k=>!k.auto);
+        const start=Math.max(s.start,manual.findLast(k=>k.t<t-.001)?.t??s.start);
+        const end=Math.min(s.end,manual.find(k=>k.t>t+.001)?.t??s.end);
+        const r=await request(url(doc.id)+'/track',{start,end,at:t,q},ctl.signal);
+        if(doc!==session) return;
+        s.keys=s.keys.filter(k=>!k.auto||k.t<start||k.t>=end);
+        insertKey(s,t,q);
+        const auto=r.keys.filter(k=>!s.keys.some(m=>Math.abs(m.t-k.t)<.0005));
+        s.keys.push(...auto); s.keys.sort((a,b)=>a.t-b.t);
+        s.lost=[...(s.lost||[]).filter(v=>v<start||v>=end),...r.lost].sort((a,b)=>a-b);
+      } finally {
+        controller=null;
+        for(const el of box.querySelectorAll('input,select,textarea,button')) el.disabled=false;
+        track.textContent='双向跟踪'; draw();
+      }
+    }
+    changed();
+  }
+  box.onclick=e=>{
+    const name=e.target.dataset.do;
+    if(name) action(name).catch(e=>status(e.name==='AbortError'?'已取消跟踪':e.message));
+  };
+  box.onkeydown=e=>e.stopPropagation();
+  button.onclick=open.onclick=async ()=>{
+    await load();
+    if(!session?.id||!video.videoWidth||!Number.isFinite(video.duration)) return alert('请先打开已关联视频的项目');
+    if(session.error) return alert(session.error);
+    if(!box.hidden) return;
+    video.pause();
+    select(current);
+    if(!current) status('点击新增后框选文字');
+  };
+  const check=()=>{ if(session?.id!==project()) void load(); };
+  video.addEventListener('loadedmetadata',()=>{check();timelineIfReady();});
+  function timelineIfReady(){if(session){timeline();draw();}}
+  video.addEventListener('durationchange',timelineIfReady);
+  for(const ev of ['seeked','timeupdate','pause']) video.addEventListener(ev,()=>draw());
+  new ResizeObserver(()=>draw()).observe(video);
+  function tick(_,frame){
+    if(textures.size) draw(frame.mediaTime);
+    video.requestVideoFrameCallback(tick);
+  }
+  video.requestVideoFrameCallback?.(tick);
+  window.addEventListener('hashchange',()=>{
+    box.hidden=handles.hidden=true;
+    sampling=false; drag=null;
+    if(session?.dirty) void save(session).catch(()=>{});
+    check();
+  });
+  setInterval(check,600);
+  check();
+}

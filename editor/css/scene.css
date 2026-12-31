@@ -1,0 +1,20 @@
+.scene-layer,.scene-handles {position:absolute;pointer-events:none;overflow:hidden}
+.scene-layer .scene-image {position:absolute;inset:0;width:100%;height:100%;transform-origin:0 0;image-rendering:pixelated}
+.scene-handles {pointer-events:auto;touch-action:none;z-index:12;cursor:crosshair}
+.scene-handles b {position:absolute;width:14px;height:14px;transform:translate(-50%,-50%);border:2px solid white;background:#007579;box-shadow:0 0 4px #000;border-radius:50%;cursor:move}
+.scene-handles span {position:absolute;inset:0;background:#00e7da24;pointer-events:none}
+.scene-rail {position:relative;flex:0 0 22px;background:var(--surface);overflow:hidden}
+.scene-rail button {position:absolute;min-width:5px;height:21px;overflow:hidden;white-space:nowrap;background:#176b66;color:white;border:1px solid #75c9b7;border-radius:4px;font-size:11px;cursor:pointer}
+.scene-rail i {position:absolute;height:100%;border-left:2px solid var(--accent);pointer-events:none}
+.scene-box {position:fixed;right:14px;top:12vh;z-index:1500;width:min(328px,90vw);padding:14px;max-height:80vh;overflow:auto;font-size:13px;background:var(--surface,#20242c);color:var(--text);border:1px solid var(--border);border-radius:14px;box-shadow:0 8px 36px #0005}
+.scene-box :is(header,footer,div) {display:flex;align-items:center;justify-content:space-between;gap:6px;margin:7px 0}
+.scene-box fieldset {border:0;padding:0;min-width:0;margin:0}
+.scene-box :is(button,select,input,textarea) {font:inherit;border-radius:6px;border:1px solid var(--border,#777);background:var(--surface);color:inherit;padding:5px;min-width:0}
+.scene-box button {cursor:pointer;white-space:nowrap}
+.scene-box button:hover,.scene-box [data-do=track] {background:#176b66;color:white}
+.scene-box :is(select,input:not([type=color])) {flex:1;width:0}
+.scene-box [name=size],.scene-box [name=spacing] {max-width:60px}
+.scene-box textarea {resize:vertical;width:100%;box-sizing:border-box}
+.scene-box small {display:block;line-height:1.6;opacity:.86}
+.scene-box footer {font-size:12px;overflow-wrap:anywhere}
+.scene-box[hidden],.scene-handles[hidden],.scene-rail[hidden],.scene-layer img[hidden] {display:none!important}
