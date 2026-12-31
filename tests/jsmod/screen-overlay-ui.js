@@ -446,20 +446,47 @@ export function initScreenOverlayUI({ getAssDoc, getFormat, video, stage, seekTo
     }
   }
 
-  function addItem(kind) {
+  function addItem(kind, startOverride = null, endOverride = null) {
     if (!isAss()) {
       toast?.(t('画面嵌字仅支持 ASS 稿件'), 3000);
       return null;
     }
     pushHistory();
-    const cur = video ? video.currentTime || 0 : 0;
+    const cur = startOverride != null ? Number(startOverride) : (video ? video.currentTime || 0 : 0);
     const item = createOverlayItem(kind, cur);
+    if (endOverride != null && Number(endOverride) > item.start + 0.05) {
+      item.end = round(Number(endOverride), 2);
+      if (item.kind === 'chat' && item.messages?.[0]) {
+        item.messages[0].time = item.start;
+        item.messages[0].duration = round(Math.min(10, Math.max(0.5, item.end - item.start)), 2);
+      }
+    }
     items.push(item);
     selectedId = item.id;
     persist(false);
     renderEditor();
     if (overlayMode) openStage();
     return item;
+  }
+
+  function deleteMany(ids) {
+    const drop = new Set(Array.isArray(ids) ? ids : []);
+    if (!drop.size) return 0;
+    const before = items.length;
+    pushHistory();
+    items = items.filter(x => !drop.has(x.id));
+    if (drop.has(selectedId)) {
+      selectedId = items[0]?.id || '';
+      closeStage();
+    }
+    persist(false);
+    renderEditor();
+    return before - items.length;
+  }
+
+  function dockEditor(targetEl) {
+    if (targetEl) targetEl.append(editorEl);
+    else group.append(editorEl);
   }
 
   function duplicateItem(src, nextPage = false) {
@@ -958,9 +985,9 @@ export function initScreenOverlayUI({ getAssDoc, getFormat, video, stage, seekTo
 
   syncProject();
   return {
-    syncProject, closeStage, setOverlayMode,
+    syncProject, closeStage, setOverlayMode, dockEditor,
     getItems: () => items,
     getSelectedId: () => selectedId,
-    selectById, retimeById, deleteById, addItem, undo, redo,
+    selectById, retimeById, deleteById, deleteMany, addItem, undo, redo,
   };
 }

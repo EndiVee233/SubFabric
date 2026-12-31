@@ -1172,10 +1172,11 @@ export class Timeline {
       // Ctrl(或 Cmd)+左键在轨道上拖动 = **批量选区**(框出一段时间; 松手后出"批量删除"浮条)
       if ((e.ctrlKey || e.metaKey) && onLane) {
         const t = this._clampT(this.x2t(x));
-        this.rangeSel = { a: t, b: t };
+        const laneIdx = this.mode === 'overlay' ? this._laneIndexAtY(y) : -1;
+        this.rangeSel = { a: t, b: t, laneIdx };
         this._rangeDragging = true;
         this._notifyRange();
-        this._drag = { type: 'range', x0: x, y0: y, t0: t, moved: false };
+        this._drag = { type: 'range', x0: x, y0: y, t0: t, laneIdx, moved: false };
         return;
       }
       // 普通点击 = 取消已有选区(用户要求: 选完不操作、点别处就取消)
@@ -1315,7 +1316,7 @@ export class Timeline {
       }
       if (d.type === 'range') {
         const t = this._clampT(this.x2t(x));
-        this.rangeSel = { a: Math.min(d.t0, t), b: Math.max(d.t0, t) };
+        this.rangeSel = { a: Math.min(d.t0, t), b: Math.max(d.t0, t), laneIdx: d.laneIdx };
         return;
       }
       if (d.type === 'cue') {
@@ -1390,7 +1391,7 @@ export class Timeline {
         const a = Math.min(d.t0, t), b = Math.max(d.t0, t);
         this._rangeDragging = false;
         // 太窄(基本等于单击) → 不当选区, 也不弹浮条
-        this.rangeSel = (this.t2x(b) - this.t2x(a) < 8) ? null : { a, b };
+        this.rangeSel = (this.t2x(b) - this.t2x(a) < 8) ? null : { a, b, laneIdx: d.laneIdx };
         this._notifyRange();
         return;
       }
@@ -1405,7 +1406,7 @@ export class Timeline {
       }
       if (d.type === 'create' && d.moved) {
         const a = this._clampT(Math.min(d.t0, d.t1)), b = this._clampT(Math.max(d.t0, d.t1));
-        if (b - a >= 0.05 && this.onCreate) { this.onCreate(a, b); return; }
+        if (b - a >= 0.05 && this.onCreate) { this.onCreate(a, b, d.laneIdx); return; }
       }
       if (this.onSeek) this.onSeek(t);
     };
@@ -1690,8 +1691,12 @@ export class Timeline {
   _drawRangeSel(ctx) {
     const x1 = this.t2x(this.rangeSel.a), x2 = this.t2x(this.rangeSel.b);
     const W = this._cssW();
-    const top = this._laneTop(0) - 3;
-    const bottom = Math.min(this._cssH() - 1, this._lanesBottom() + 3);
+    const li = this.rangeSel.laneIdx;
+    const singleLane = this.mode === 'overlay' && li >= 0 && li < this.lanes.length;
+    const top = singleLane ? this._laneTop(li) + 1 : this._laneTop(0) - 3;
+    const bottom = singleLane
+      ? Math.min(this._cssH() - 1, this._laneTop(li) + this._laneH(li) - 1)
+      : Math.min(this._cssH() - 1, this._lanesBottom() + 3);
     const cx1 = Math.max(-1, x1), cx2 = Math.min(W + 1, x2);
     const w = Math.max(0.5, cx2 - cx1);
     ctx.save();
@@ -1769,8 +1774,12 @@ export class Timeline {
   }
 
   _drawReRecogQueued(ctx, W) {
-    const top = this._laneTop(0) - 3;
-    const bottom = Math.min(this._cssH() - 1, this._lanesBottom() + 3);
+    const li = this.rangeSel.laneIdx;
+    const singleLane = this.mode === 'overlay' && li >= 0 && li < this.lanes.length;
+    const top = singleLane ? this._laneTop(li) + 1 : this._laneTop(0) - 3;
+    const bottom = singleLane
+      ? Math.min(this._cssH() - 1, this._laneTop(li) + this._laneH(li) - 1)
+      : Math.min(this._cssH() - 1, this._lanesBottom() + 3);
     const badges = [];
     ctx.save();
     ctx.lineWidth = 1.5;
@@ -1818,8 +1827,12 @@ export class Timeline {
     if (!r || !(r.b > r.a)) return;
     const col = r.status === 'error' ? '#ff5f6b' : '#a78bfa';          // 紫: 与选区橙区分
     const fill = r.status === 'error' ? 'rgba(255,95,107,.13)' : 'rgba(139,92,246,.15)';
-    const top = this._laneTop(0) - 3;
-    const bottom = Math.min(this._cssH() - 1, this._lanesBottom() + 3);
+    const li = this.rangeSel.laneIdx;
+    const singleLane = this.mode === 'overlay' && li >= 0 && li < this.lanes.length;
+    const top = singleLane ? this._laneTop(li) + 1 : this._laneTop(0) - 3;
+    const bottom = singleLane
+      ? Math.min(this._cssH() - 1, this._laneTop(li) + this._laneH(li) - 1)
+      : Math.min(this._cssH() - 1, this._lanesBottom() + 3);
     // 要画的带：有 regions 就逐段，否则整块
     const bands = (Array.isArray(r.regions) && r.regions.length)
       ? r.regions.map(x => [x.start, x.end]).filter(x => x[1] > x[0])

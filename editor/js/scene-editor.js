@@ -518,9 +518,58 @@ export function initScenes(region=()=>null) {
       if(current===s){ field('start').value=s.start.toFixed(2); field('end').value=s.end.toFixed(2); }
       if(done) changed(); else draw();
     },
+    addAt:async (startSec, endSec)=>{
+      await load();
+      if(!session?.id || session.error || !video.videoWidth || !Number.isFinite(video.duration)) return -1;
+      video.pause();
+      pushHistory();
+      const s0=Math.max(0,Math.min(Number(startSec)||0,Math.max(0,video.duration-0.1)));
+      const s1=Math.max(s0+0.1,Math.min(Number(endSec)||(s0+3),video.duration));
+      const q=[[.32,.36],[.68,.36],[.68,.60],[.32,.60]];
+      const item={start:s0,end:s1,text:'场景翻译',font:'Microsoft YaHei',size:Math.max(18,Math.round(video.videoHeight/24)),
+        ink:'#18120a',paper:'#b8945f',spacing:1.2,align:'center',keys:[{t:s0,q}]};
+      resize(item,q);
+      textures.set(item,make('img',layer,'scene-image'));
+      session.scenes.push(item);
+      const idx=session.scenes.length-1;
+      video.currentTime=s0;
+      select(item); paint(item);
+      return idx;
+    },
     deleteByIndex:(idx)=>{
       const s=session?.scenes?.[idx]; if(!s) return;
       current=s; void action('remove');
+    },
+    deleteMany:(indices)=>{
+      if(!session || !Array.isArray(indices) || !indices.length) return 0;
+      const toDrop=new Set(indices.map(i=>session.scenes[i]).filter(Boolean));
+      if(!toDrop.size) return 0;
+      pushHistory();
+      for(const s of toDrop){
+        textures.get(s)?.remove();
+        textures.delete(s);
+      }
+      session.scenes=session.scenes.filter(s=>!toDrop.has(s));
+      if(toDrop.has(current)) select(session.scenes[0] || null);
+      changed();
+      return toDrop.size;
+    },
+    getBox:()=>box,
+    hideBox:()=>{
+      box.hidden=true;
+      if(mount) mount.hidden=true;
+      if(box.parentElement!==(mount||document.body)) (mount||document.body).append(box);
+      syncOpenBtn();
+      sampling=false;
+      draw();
+    },
+    dockTo:(targetEl)=>{
+      if(targetEl){
+        targetEl.append(box);
+        if(mount) mount.hidden=true;
+      } else {
+        (mount||document.body).append(box);
+      }
     },
     setTimelineMode:(isOverlay)=>{ overlayMode=!!isOverlay; if(session) timeline(); },
     undo, redo,

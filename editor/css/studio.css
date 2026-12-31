@@ -9471,3 +9471,38 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
   font-size:11px; color:var(--muted); line-height:1.35;
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
 }
+
+/* ── 字幕 Tab 内子标签（ASS | 嵌字）与折叠/展开式嵌字列表 ── */
+.sf-subs-subtabs { flex:none; margin:6px 10px 4px; }
+.sf-ov-sublist {
+  flex:1 1 auto; min-height:0; overflow-y:auto;
+  padding:6px 8px 14px; display:flex; flex-direction:column; gap:6px;
+}
+.sf-ov-sublist[hidden] { display:none!important; }
+.sf-ov-subbar {
+  display:flex; gap:6px; flex-wrap:wrap; padding-bottom:4px;
+}
+.sf-ov-subbar .btn { flex:1 1 0; min-width:68px; justify-content:center; }
+.sf-ov-card {
+  border:1px solid var(--line); border-radius:6px;
+  background:var(--surface-2,var(--surface)); overflow:hidden;
+}
+.sf-ov-card.active {
+  border-color:var(--accent);
+  background:color-mix(in srgb,var(--accent) 8%,var(--surface-2,var(--surface)));
+}
+.sf-ov-card-head {
+  display:flex; align-items:center; gap:8px; padding:8px 10px; cursor:pointer; min-width:0;
+}
+.sf-ov-card-head:hover { background:color-mix(in srgb,var(--accent) 6%,transparent); }
+.sf-ov-card-text {
+  flex:1 1 auto; min-width:0; font-size:13px; color:var(--text-0);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.sf-ov-card-body {
+  padding:8px 10px 10px; border-top:1px solid var(--line);
+}
+.sf-ov-card-body .scene-box { border:0; padding:0; background:transparent; }
+.sf-ov-card-body .sf-ov-editor { border-top:0; padding-top:0; }
+.sf-studio[data-design=uwp] .sf-ov-card { border-radius:2px; background:var(--surface); }
+.sf-studio[data-design=material] .sf-ov-card { border-radius:12px; }

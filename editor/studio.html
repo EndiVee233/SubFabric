@@ -240,6 +240,10 @@
 
     <!-- 字幕 Tab: 当前字幕列表 -->
     <div id="tab-subs" class="tab-body active">
+      <div class="log-subtabs sf-subs-subtabs" role="tablist" aria-label="字幕视图">
+        <button type="button" class="log-subtab active" id="subs-sub-ass" role="tab" aria-selected="true">ASS</button>
+        <button type="button" class="log-subtab" id="subs-sub-overlay" role="tab" aria-selected="false">嵌字</button>
+      </div>
       <div class="panel-head">
         <div class="ph-title">
           <span class="ph-name" id="ph-name" title="">字幕总览</span>
@@ -288,6 +292,7 @@
       <div id="cue-list">
         <div id="cue-spacer"></div>
       </div>
+      <div id="overlay-cue-list" class="sf-ov-sublist" hidden></div>
       <div id="list-actions">
         <span class="la-hint">点文字就能编辑 · 双击空行跳转 · 点其他位置自动保存</span>
       </div>

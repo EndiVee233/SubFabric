@@ -3010,6 +3010,7 @@ function rebuildItemsAndLanes(rebuildItems, keepView = false) {
     timeline.setLanes([]);
   }
   if (state.editorMode === 'overlay') rebuildOverlayLanes();
+  if (state.editorMode === 'overlay') rebuildOverlayLanes();
 
   syncRealignFailureMarks();
   // 恢复选中(重建后行序号可能变化); 'keep' = 仅在完全不可见时才滚, 保持阅读位置稳定
@@ -3954,11 +3955,11 @@ panel.onSeek = (item) => {
 timeline.onSelect = (ref, opts) => {
   if (state.editorMode === 'overlay') {
     if (ref?.ovKind === 'scene') {
-      window.__sfScenes?.selectByIndex(ref.index, opts?.seek !== false);
+      expandOverlayCard('scene', ref.index, opts?.seek !== false);
       timeline.selected = ref;
       timeline.touch();
     } else if (ref?.ovKind === 'overlay') {
-      screenOverlayUI?.selectById(ref.id, opts?.seek !== false);
+      expandOverlayCard('overlay', ref.id, opts?.seek !== false);
       timeline.selected = ref;
       timeline.touch();
     }
@@ -5424,23 +5425,49 @@ function itemsInRange(a, b) {
 
 /** 同步"批量选区"浮条: 贴着选区左上角, 显示会删掉几条; 拖动中 / 没有选区 → 收起。
  *  以后加「重新识别」按钮就放在这里(先按现有的 rangeSel 接口来实现即可)。 */
+function overlayTargetsInRange(sel) {
+  const a = sel.a, b = sel.b, li = sel.laneIdx;
+  if (li === 0) {
+    const scenes = window.__sfScenes?.list?.() || [];
+    return scenes.map((s, idx) => ({ kind: 'scene', idx, start: Number(s.start) || 0, end: Number(s.end) || 0 }))
+      .filter(s => s.end > a + 1e-3 && s.start < b - 1e-3);
+  }
+  if (li === 1) {
+    return (screenOverlayUI?.getItems?.() || []).filter(i => i.kind === 'book' && i.end > a + 1e-3 && i.start < b - 1e-3)
+      .map(i => ({ kind: 'overlay', id: i.id }));
+  }
+  if (li === 2) {
+    return (screenOverlayUI?.getItems?.() || []).filter(i => (i.kind === 'chat' || i.kind === 'sign') && i.end > a + 1e-3 && i.start < b - 1e-3)
+      .map(i => ({ kind: 'overlay', id: i.id }));
+  }
+  return [];
+}
 function refreshRangeBar() {
   if (!rangeBar) return;
   const sel = timeline.rangeSel;
   if (!sel || timeline._rangeDragging || sel.b <= sel.a) { rangeBar.hidden = true; return; }
-  const n = itemsInRange(sel.a, sel.b).length;
-  rbCount.textContent = n ? `已选 ${n} 条字幕` : '该区间没有字幕';
+  const isOv = state.editorMode === 'overlay';
+  const n = isOv ? overlayTargetsInRange(sel).length : itemsInRange(sel.a, sel.b).length;
+  rbCount.textContent = isOv
+    ? (n ? `已选 ${n} 条嵌字` : '该区间没有嵌字')
+    : (n ? `已选 ${n} 条字幕` : '该区间没有字幕');
   rangeBar.title = `选区 ${fmtTime(sel.a)} → ${fmtTime(sel.b)} · 点别处取消选区`;
   if (rbDelete) rbDelete.disabled = n === 0;
+  const rrBtn = document.getElementById('rb-rerecog');
+  if (rrBtn) { rrBtn.hidden = isOv; rrBtn.disabled = isOv || !n || !state.project; }
   for (const b of rangeBar.querySelectorAll('[data-range-action]')) {
-    b.disabled = !n || !state.project || document.getElementById(b.dataset.rangeAction).disabled;
+    b.hidden = isOv;
+    b.disabled = isOv || !n || !state.project || document.getElementById(b.dataset.rangeAction).disabled;
   }
   rangeBar.hidden = false;                     // 先显示再量尺寸(隐藏时 offsetWidth 为 0)
   const wrap = document.getElementById('tl-canvas-wrap');
   const r = wrap.getBoundingClientRect();
   const w = rangeBar.offsetWidth, h = rangeBar.offsetHeight;
+  const laneTop = (isOv && sel.laneIdx >= 0 && sel.laneIdx < timeline.lanes.length)
+    ? timeline._laneTop(sel.laneIdx)
+    : timeline._laneTop(0);
   const x = Math.min(Math.max(r.left + timeline.t2x(sel.a), r.left + 4), Math.max(r.left + 4, r.left + r.width - w - 4));
-  const y = Math.min(Math.max(r.top + timeline._laneTop(0) + 2, r.top + 2), Math.max(r.top + 2, r.top + r.height - h - 2));
+  const y = Math.min(Math.max(r.top + laneTop + 2, r.top + 2), Math.max(r.top + 2, r.top + r.height - h - 2));
   rangeBar.style.left = Math.round(x) + 'px';
   rangeBar.style.top = Math.round(y) + 'px';
 }
@@ -5547,6 +5574,19 @@ timeline.onLayout = () => { if (timeline.rangeSel) refreshRangeBar(); };
 if (rbDelete) rbDelete.addEventListener('click', () => {
   const sel = timeline.rangeSel;
   if (!sel) return;
+  if (state.editorMode === 'overlay') {
+    const ovTargets = overlayTargetsInRange(sel);
+    if (!ovTargets.length) { timeline.clearRangeSel(); return; }
+    let removed = 0;
+    if (sel.laneIdx === 0) removed = window.__sfScenes?.deleteMany?.(ovTargets.map(x => x.idx)) || 0;
+    else removed = screenOverlayUI?.deleteMany?.(ovTargets.map(x => x.id)) || 0;
+    timeline.clearRangeSel();
+    expandedOvKey = '';
+    rebuildOverlayLanes();
+    renderOverlaySubList();
+    toast(`已批量删除 ${removed} 条嵌字`);
+    return;
+  }
   const targets = itemsInRange(sel.a, sel.b);
   if (!targets.length) { timeline.clearRangeSel(); return; }
   for (const it of targets) removeItemData(it);   // 先全部摘掉, 最后只重建一次
@@ -6727,8 +6767,35 @@ function createRowAt(start, end) {
   if (ni) { selectItem(ni, false); panel.startEdit(ni, 2); }   // 直接进编辑并落到**英文区**(2=英文行); 按 Tab 回中文区
   toast(`已新建字幕 ${fmtTime(start)} → ${fmtTime(end)}，在列表里输入内容`);
 }
-timeline.onCreate = (s, e) => {
-  if (state.editorMode === 'overlay') return;
+timeline.onCreate = async (s, e, laneIdx) => {
+  if (state.editorMode === 'overlay') {
+    if (laneIdx === 0) {
+      const idx = await window.__sfScenes?.addAt?.(s, e);
+      if (idx >= 0) {
+        expandedOvKey = 'scene:' + idx;
+        rebuildOverlayLanes();
+        renderOverlaySubList();
+        toast(`已新建场景翻译 ${fmtTime(s)} → ${fmtTime(e)}`);
+      }
+    } else if (laneIdx === 1) {
+      const it = screenOverlayUI?.addItem?.('book', s, e);
+      if (it) {
+        expandedOvKey = 'overlay:' + it.id;
+        rebuildOverlayLanes();
+        renderOverlaySubList();
+        toast(`已新建书与笔 ${fmtTime(s)} → ${fmtTime(e)}`);
+      }
+    } else if (laneIdx === 2) {
+      const it = screenOverlayUI?.addItem?.('chat', s, e);
+      if (it) {
+        expandedOvKey = 'overlay:' + it.id;
+        rebuildOverlayLanes();
+        renderOverlaySubList();
+        toast(`已新建聊天框 ${fmtTime(s)} → ${fmtTime(e)}`);
+      }
+    }
+    return;
+  }
   createRowAt(s, e);
 };
 
@@ -9979,13 +10046,162 @@ const screenOverlayUI = initScreenOverlayUI({
   },
   toast,
   tr: t,
-  onChange: () => { if (state.editorMode === 'overlay') rebuildOverlayLanes(); },
+  onChange: () => {
+    if (state.editorMode === 'overlay') {
+      rebuildOverlayLanes();
+      renderOverlaySubList();
+    }
+  },
   onConfirm: (title, msg, onYes) => panel.showConfirm(title, msg, '删除', '取消', onYes),
 });
 
-/* ── 普通字幕 / ASS 嵌字 双模式时间轴（剪映风橙/金/蓝块，无视频缩略图与波形） ── */
+/* ── 普通字幕 / ASS 嵌字 双模式时间轴 + 「字幕」Tab 内 ASS | 嵌字 子标签 ── */
 const EDITOR_MODE_KEY = 'sf-editor-mode';
 state.editorMode = 'subtitle';
+let expandedOvKey = '';
+const ovListEl = document.getElementById('overlay-cue-list');
+const cueListEl = document.getElementById('cue-list');
+const subsPanelHead = document.querySelector('#tab-subs > .panel-head');
+const subsSubAss = document.getElementById('subs-sub-ass');
+const subsSubOverlay = document.getElementById('subs-sub-overlay');
+
+function fmtOvClock(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  return `${String(m).padStart(2, '0')}:${(s - m * 60).toFixed(1).padStart(4, '0')}`;
+}
+
+function undockOverlayEditors() {
+  window.__sfScenes?.dockTo?.(null);
+  screenOverlayUI?.dockEditor?.(null);
+}
+
+function expandOverlayCard(ovKind, idOrIdx, seek = true) {
+  expandedOvKey = ovKind === 'scene' ? `scene:${idOrIdx}` : `overlay:${idOrIdx}`;
+  if (ovKind === 'scene') {
+    screenOverlayUI?.closeStage?.();
+    window.__sfScenes?.selectByIndex?.(idOrIdx, seek);
+  } else {
+    window.__sfScenes?.hideBox?.();
+    screenOverlayUI?.selectById?.(idOrIdx, seek);
+  }
+  renderOverlaySubList();
+}
+
+function renderOverlaySubList() {
+  if (!ovListEl) return;
+  const activeEl = document.activeElement;
+  if (activeEl && ovListEl.contains(activeEl) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)) {
+    const headTxt = activeEl.closest('.sf-ov-card')?.querySelector('.sf-ov-card-text');
+    if (headTxt && (activeEl.name === 'text' || activeEl.classList.contains('sf-ov-textarea'))) {
+      headTxt.textContent = String(activeEl.value || '').split('\n')[0] || '（空）';
+    }
+    return;
+  }
+  undockOverlayEditors();
+  ovListEl.replaceChildren();
+
+  const bar = document.createElement('div');
+  bar.className = 'sf-ov-subbar';
+  const addScene = document.createElement('button');
+  addScene.type = 'button'; addScene.className = 'btn btn-mini btn-accent';
+  addScene.textContent = t('+ 场景翻译');
+  addScene.onclick = async () => {
+    const t0 = video.currentTime || 0;
+    const idx = await window.__sfScenes?.addAt?.(t0, Math.min(video.duration || t0 + 4, t0 + 4));
+    if (idx >= 0) { expandedOvKey = 'scene:' + idx; rebuildOverlayLanes(); renderOverlaySubList(); }
+  };
+  const addBook = document.createElement('button');
+  addBook.type = 'button'; addBook.className = 'btn btn-mini';
+  addBook.textContent = t('+ 书与笔');
+  addBook.onclick = () => {
+    const it = screenOverlayUI?.addItem?.('book');
+    if (it) { expandedOvKey = 'overlay:' + it.id; rebuildOverlayLanes(); renderOverlaySubList(); }
+  };
+  const addChat = document.createElement('button');
+  addChat.type = 'button'; addChat.className = 'btn btn-mini';
+  addChat.textContent = t('+ 聊天框');
+  addChat.onclick = () => {
+    const it = screenOverlayUI?.addItem?.('chat');
+    if (it) { expandedOvKey = 'overlay:' + it.id; rebuildOverlayLanes(); renderOverlaySubList(); }
+  };
+  bar.append(addScene, addBook, addChat);
+  ovListEl.append(bar);
+
+  const combined = [];
+  (window.__sfScenes?.list?.() || []).forEach((s, idx) => {
+    combined.push({
+      key: 'scene:' + idx, ovKind: 'scene', idx, kindLabel: '场景翻译', badgeCls: 'sf-ov-badge-sign',
+      start: Number(s.start) || 0, end: Math.max((Number(s.start) || 0) + 0.1, Number(s.end) || 0),
+      text: String(s.text || s.sourceText || '').split('\n')[0] || '空白场景翻译',
+    });
+  });
+  for (const i of screenOverlayUI?.getItems?.() || []) {
+    combined.push({
+      key: 'overlay:' + i.id, ovKind: 'overlay', id: i.id,
+      kindLabel: i.kind === 'book' ? '书与笔' : i.kind === 'chat' ? '聊天框' : '告示牌',
+      badgeCls: 'sf-ov-badge-' + i.kind,
+      start: i.start, end: i.end,
+      text: i.kind === 'chat'
+        ? (`${(i.messages || []).length} 条 · ${i.messages?.[0]?.text || '无消息'}`)
+        : (String(i.pageHeader || i.text || '').split('\n')[0] || '空白嵌字'),
+    });
+  }
+  combined.sort((a, b) => a.start - b.start);
+
+  if (!combined.length) {
+    const empty = document.createElement('p');
+    empty.className = 'sf-ov-empty';
+    empty.textContent = t('暂无嵌字。可在时间轴轨道上直接拖动空白处新建，或点击上方按钮添加。');
+    ovListEl.append(empty);
+    return;
+  }
+
+  for (const entry of combined) {
+    const isExp = entry.key === expandedOvKey;
+    const card = document.createElement('div');
+    card.className = 'sf-ov-card' + (isExp ? ' active' : '');
+    const head = document.createElement('div');
+    head.className = 'sf-ov-card-head';
+    const badge = document.createElement('span');
+    badge.className = 'sf-ov-badge ' + entry.badgeCls;
+    badge.textContent = t(entry.kindLabel);
+    const time = document.createElement('span');
+    time.className = 'sf-ov-time';
+    time.textContent = `${fmtOvClock(entry.start)}–${fmtOvClock(entry.end)}`;
+    const txt = document.createElement('span');
+    txt.className = 'sf-ov-card-text';
+    txt.textContent = entry.text;
+    head.append(badge, time, txt);
+    head.addEventListener('click', () => {
+      if (isExp) {
+        expandedOvKey = '';
+        undockOverlayEditors();
+        window.__sfScenes?.hideBox?.();
+        screenOverlayUI?.closeStage?.();
+        renderOverlaySubList();
+      } else {
+        expandOverlayCard(entry.ovKind, entry.ovKind === 'scene' ? entry.idx : entry.id, true);
+      }
+    });
+    card.append(head);
+
+    if (isExp) {
+      const body = document.createElement('div');
+      body.className = 'sf-ov-card-body';
+      if (entry.ovKind === 'scene') {
+        window.__sfScenes?.selectByIndex?.(entry.idx, false);
+        window.__sfScenes?.dockTo?.(body);
+      } else {
+        screenOverlayUI?.selectById?.(entry.id, false);
+        screenOverlayUI?.dockEditor?.(body);
+      }
+      card.append(body);
+    }
+    ovListEl.append(card);
+  }
+}
+
 function rebuildOverlayLanes() {
   if (state.editorMode !== 'overlay') return;
   const scenes = (window.__sfScenes?.list?.() || []).map((s, idx) => ({
@@ -10029,20 +10245,33 @@ function setEditorMode(mode, persist = true) {
   const sel = document.getElementById('set-editor-mode');
   if (bSub) { bSub.classList.toggle('active', next === 'subtitle'); bSub.setAttribute('aria-selected', String(next === 'subtitle')); }
   if (bOv) { bOv.classList.toggle('active', next === 'overlay'); bOv.setAttribute('aria-selected', String(next === 'overlay')); }
+  if (subsSubAss) { subsSubAss.classList.toggle('active', next === 'subtitle'); subsSubAss.setAttribute('aria-selected', String(next === 'subtitle')); }
+  if (subsSubOverlay) { subsSubOverlay.classList.toggle('active', next === 'overlay'); subsSubOverlay.setAttribute('aria-selected', String(next === 'overlay')); }
   if (sel) sel.value = next;
+  if (subsPanelHead) subsPanelHead.hidden = next === 'overlay';
+  if (cueListEl) cueListEl.hidden = next === 'overlay';
+  if (ovListEl) ovListEl.hidden = next !== 'overlay';
+  timeline.clearRangeSel();
   timeline.setMode(next);
   window.__sfScenes?.setTimelineMode?.(next === 'overlay');
   screenOverlayUI?.setOverlayMode?.(next === 'overlay');
   if (next === 'overlay') {
-    panel.showTab('settings');
-    document.querySelector('.sf-settings-subtabs [data-set-pane-btn="look"]')?.click();
+    panel.showTab('subs');
     rebuildOverlayLanes();
-    document.getElementById('sf-screen-overlay-group')?.scrollIntoView({ block: 'nearest' });
+    renderOverlaySubList();
   } else {
+    undockOverlayEditors();
     rebuildItemsAndLanes(true);
   }
 }
-if (window.__sfScenes) window.__sfScenes.onChange = () => { if (state.editorMode === 'overlay') rebuildOverlayLanes(); };
+if (window.__sfScenes) window.__sfScenes.onChange = () => {
+  if (state.editorMode === 'overlay') {
+    rebuildOverlayLanes();
+    renderOverlaySubList();
+  }
+};
+subsSubAss?.addEventListener('click', () => setEditorMode('subtitle'));
+subsSubOverlay?.addEventListener('click', () => setEditorMode('overlay'));
 document.getElementById('btn-mode-subtitle')?.addEventListener('click', () => setEditorMode('subtitle'));
 document.getElementById('btn-mode-overlay')?.addEventListener('click', () => setEditorMode('overlay'));
 document.getElementById('set-editor-mode')?.addEventListener('change', (e) => setEditorMode(e.target.value));
