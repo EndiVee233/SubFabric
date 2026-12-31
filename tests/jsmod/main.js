@@ -481,7 +481,19 @@ async function uploadWaveform(file) {
 }
 
 /* ═══════════ 视频加载 ═══════════ */
+function setTimelineDuration(seconds) {
+  const duration = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  timeline.setDuration(duration);
+  tlDuration.textContent = fmtTime(duration);
+}
+
+let mediaRetryTimer;
 function loadVideoUrl(url, name, streaming = false) {
+  clearTimeout(mediaRetryTimer);
+  const project = state.project;
+  const meta = project?.meta;
+  // 先用本稿已提取的音频时长画字幕和波形，换稿时不能沿用上一稿的时长。
+  setTimelineDuration(meta?.prepare?.duration || meta?.duration || 0);
   ++waveLoadGen;
   stopWaveToast();
   if (!streaming) setPlaybackAudioMode(null, false);
@@ -491,6 +503,15 @@ function loadVideoUrl(url, name, streaming = false) {
   video.preload = streaming ? 'metadata' : 'auto';
   video.src = url;
   state.videoUrl = url;
+  if (project && !streaming && url.startsWith('/api/media?')) {
+    // 本地媒体首个 Range 请求卡住时，仅对仍在打开的同一视频重试一次。
+    const src = video.src;
+    mediaRetryTimer = setTimeout(() => {
+      if (state.project !== project || video.src !== src || video.readyState > 0 || document.hidden) return;
+      state.videoUrl = url + '&retry=' + Date.now();
+      video.src = state.videoUrl;
+    }, 6000);
+  }
   state.videoName = name || '';
   state.videoLoaded = true;
   timeline.setVideo(video);
@@ -708,11 +729,17 @@ video.addEventListener('volumechange', () => {
   altAudio.muted = !muteVideoForAlt && video.muted;
 });
 
+function syncTimelineDuration() {
+  if (Number.isFinite(video.duration) && video.duration > 0 && video.duration !== timeline.duration) {
+    setTimelineDuration(video.duration);
+  }
+}
+video.addEventListener('durationchange', syncTimelineDuration);
 video.addEventListener('loadedmetadata', () => {
-  timeline.setDuration(video.duration);   // 内部会按"默认 30s 跨度"摆好视图
-  timeline.setVideo(video);               // 确保胶片缩略图取到新的 currentSrc
+  clearTimeout(mediaRetryTimer);
+  syncTimelineDuration();
+  timeline.setVideo(video);
   overlay.fitToVideo();
-  tlDuration.textContent = fmtTime(video.duration);
 });
 window.addEventListener('resize', () => overlay.fitToVideo());
 /* 上面这个 window resize 收不到"面板挤压"：拖分栏/收展侧栏只改 CSS grid 轨道，窗口本身没变。
