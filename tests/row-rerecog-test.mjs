@@ -107,5 +107,12 @@ ok(panel.itemAt(1) && panel.itemAt(1).l1 === 'B', 'itemAt(1) 取到第二条');
 ok(panel.itemAt(9) === null, '越界返回 null');
 ok(panel.itemAt(-1) === null, '负数返回 null');
 
+console.log('\n== 时间轴空白区间（n === 0）：普通字幕模式重新识别仍可用 ==');
+const mainSrc = fs.readFileSync(path.join(REPO, 'editor', 'js', 'main.js'), 'utf8');
+const rrBlock = /function refreshRangeBar\(\)[\s\S]*?const rrBtn[\s\S]*?;\s*\}/.exec(mainSrc)?.[0] || '';
+ok(!!rrBlock, '找到 refreshRangeBar 中的 rrBtn 判定');
+ok(!/rrBtn\.disabled\s*=\s*[^;]*!n\b/.test(rrBlock), 'rrBtn.disabled 不再依赖 !n（空白区间可重识别补漏词）');
+ok(rrBlock.includes("state.format !== 'ass' && state.format !== 'srt'"), 'rrBtn 校验 ass/srt 格式');
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

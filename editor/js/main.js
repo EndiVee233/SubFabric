@@ -5454,7 +5454,11 @@ function refreshRangeBar() {
   rangeBar.title = `选区 ${fmtTime(sel.a)} → ${fmtTime(sel.b)} · 点别处取消选区`;
   if (rbDelete) rbDelete.disabled = n === 0;
   const rrBtn = document.getElementById('rb-rerecog');
-  if (rrBtn) { rrBtn.hidden = isOv; rrBtn.disabled = isOv || !n || !state.project; }
+  if (rrBtn) {
+    rrBtn.hidden = isOv;
+    // 重新识别作用于音频区间本身，空白漏词区间（n === 0）也必须可用。
+    rrBtn.disabled = isOv || !state.project || (state.format !== 'ass' && state.format !== 'srt');
+  }
   for (const b of rangeBar.querySelectorAll('[data-range-action]')) {
     b.hidden = isOv;
     b.disabled = isOv || !n || !state.project || document.getElementById(b.dataset.rangeAction).disabled;
