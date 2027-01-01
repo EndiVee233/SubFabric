@@ -312,4 +312,47 @@ if (filters.status !== 0 || !/\bass\s+V->V/.test(filters.stdout)) {
     fs.rmSync(temp, { recursive: true, force: true });
   }
 }
+// Pure-Latin translation track lines without a [speaker] prefix (e.g. a player name)
+// must stay classified as 'zh' when zh/en live on distinct styles — otherwise a single
+// bilingual cue gets misread as an English-English overlap and collapsed into \k.
+{
+  const latinZhCue = makeAss([
+    event('01.00', '01.40', 'English', 'en1', '{\\c&H00FF00&}Train,{\\c} terrain, terrain.'),
+    event('01.40', '01.90', 'English', 'en1', 'Train, {\\c&H00FF00&}terrain,{\\c} terrain.'),
+    event('01.90', '02.35', 'English', 'en1', 'Train, terrain, {\\c&H00FF00&}terrain.{\\c}'),
+    event('01.00', '02.35', 'Chinese', 'zh1', 'Terrain Terrain Terrain'),
+  ]);
+  assert.equal(orderOverlappingBilingualCues(latinZhCue, null, 'zh-top'), latinZhCue,
+    'single bilingual cue with pure-Latin translation must not collapse into \\k');
+  assert.equal(orderOverlappingBilingualCues(latinZhCue, null, 'en-top'), latinZhCue,
+    'single bilingual cue with pure-Latin translation stays untouched under en-top');
+  const renderedLatinZh = prepareAssPresentation(latinZhCue, config, targets, 'en-top');
+  assert.doesNotMatch(renderedLatinZh, /\\k\d+|sfGlow1/,
+    'prepareAssPresentation must not treat pure-Latin translation as overlapping English');
+  assert.equal(new AssDoc(renderedLatinZh).events.filter(ev => ev.style === 'English').length, 3,
+    'color word slices remain intact');
+
+  // Genuine overlap containing a pure-Latin translation must still pair both cues cleanly.
+  const latinZhOverlap = makeAss([
+    event('01.00', '01.40', 'English', 'en1', '{\\c&H00FF00&}Train,{\\c} terrain.'),
+    event('01.40', '02.35', 'English', 'en1', 'Train, {\\c&H00FF00&}terrain.{\\c}'),
+    event('01.00', '02.35', 'Chinese', 'zh1', 'Terrain Terrain'),
+    event('01.20', '02.60', 'English', 'en2', '{\\k50}Hello {\\k90}world'),
+    event('01.20', '02.60', 'Chinese', 'zh2', '你好世界'),
+  ]);
+  assert.deepEqual(names(orderOverlappingBilingualCues(latinZhOverlap, null, 'zh-top')), ['en1', 'zh1', 'en2', 'zh2']);
+  assert.deepEqual(names(orderOverlappingBilingualCues(latinZhOverlap, null, 'en-top')), ['zh1', 'en1', 'zh2', 'en2']);
+  const placedLatinZh = new AssDoc(prepareAssPresentation(latinZhOverlap, config, targets, 'en-top')).events;
+  assert.equal(new Set(placedLatinZh.map(ev => ev.text.match(/\\pos\([^)]+\)/)?.[0]).filter(Boolean)).size, 4,
+    'genuine overlap with pure-Latin translation gets 4 distinct \\pos bands');
+
+  // Custom non-standard style names passed via styleTargets also prevent false overlap.
+  const customCue = latinZhCue.replaceAll('Chinese', 'MyTrans').replaceAll('English', 'MyOrig');
+  assert.equal(prepareAssPresentation(customCue, { enabled: false }, { zh: 'MyTrans', en: 'MyOrig' }, 'en-top'),
+    customCue, 'explicit styleTargets prevent pure-Latin false overlap on custom style names');
+  const customGlow = prepareAssPresentation(customCue, config, { zh: 'MyTrans', en: 'MyOrig' }, 'en-top');
+  assert.doesNotMatch(customGlow, /\\k\d+|sfGlow1/,
+    'explicit styleTargets keep normal active-word glow without \\k collapse');
+  assert.equal(new AssDoc(customGlow).events.filter(ev => ev.style === 'MyOrig').length, 3);
+}
 console.log('PASS: Automatic bilingual overlap order');

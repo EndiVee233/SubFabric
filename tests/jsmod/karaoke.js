@@ -1104,14 +1104,15 @@ function collapseOverlap(doc, events) {
  *  @param {string} text
  *  @param {Function|null} [onOverlap]
  *  @param {'zh-top'|'en-top'|null} [order] 当前方案：中文在上 / 英文在上。缺省时从稿件里
- *    已有的双语对反推，避免服务端导出和外部稿件套用同一个写死方向。 */
-export function orderOverlappingBilingualCues(text, onOverlap, order) {
+ *    已有的双语对反推，避免服务端导出和外部稿件套用同一个写死方向。
+ *  @param {{zh?:string,en?:string}|null} [styleTargets] 显式双语样式轨名，优先于按名字猜测。 */
+export function orderOverlappingBilingualCues(text, onOverlap, order, styleTargets = null) {
   if (typeof text !== 'string' || !text) return text;
   const doc = new AssDoc(text);
   if (doc.events.length < 2) return text;
 
-  const zhStyle = findStyleForLang(doc, 'zh');
-  const enStyle = findStyleForLang(doc, 'en');
+  const zhStyle = styleTargets?.zh || findStyleForLang(doc, 'zh');
+  const enStyle = styleTargets?.en || findStyleForLang(doc, 'en');
   const wordStyle = doc.getScriptInfoComment('SubFabricWordStyle');
   const draftColor = hasDraftColorSlices(doc);
   const legacy = doc.format.includes('marked');
@@ -1133,16 +1134,34 @@ export function orderOverlappingBilingualCues(text, onOverlap, order) {
   const context = { format: doc.format, getScriptInfoComment: () => wordStyle };
   const replacements = new Map();
   function arrange(block, fromTop) {
-    const { sentences } = analyzeKaraoke(context, block, draftColor);
+    const { sentences, wordStyle: blockWordStyle } = analyzeKaraoke(context, block, draftColor);
+    const zhKey = String(zhStyle || '').toLowerCase();
+    const enKey = String(enStyle || wordStyle || blockWordStyle || '').toLowerCase();
+    const wordKey = String(wordStyle || '').toLowerCase();
+    const blockStyles = new Set(block.map(ev => String(ev.style || '').toLowerCase()));
+    const distinctTracks = !!zhKey && !!enKey && zhKey !== enKey
+      && blockStyles.has(zhKey) && (blockStyles.has(enKey) || (!!wordKey && blockStyles.has(wordKey)));
     const classified = [];
     for (const sentence of sentences.flatMap(layoutSentences)) {
       const labeled = assPlainText(sentence.text);
       const plain = labeled.replace(/^\[[^\]]{1,64}\]\s*/, '');
       if (/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(plain)) continue;
-      // A labeled translation can consist entirely of a player's Latin name.
-      const zhLabel = labeled !== plain && sentence.style === zhStyle && zhStyle !== wordStyle;
-      const style = zhLabel || /\p{Script=Han}/u.test(plain) ? 'zh' : /\p{Script=Latin}/u.test(plain) ? 'en'
-        : sentence.style === zhStyle ? 'zh' : sentence.style === enStyle ? 'en' : '';
+      const sKey = String(sentence.style || '').toLowerCase();
+      // When the file separates translation and original into distinct styles, trust
+      // the track style before script detection — otherwise a pure-Latin translation
+      // (e.g. a player name like "Terrain Terrain Terrain" without a [speaker] tag)
+      // gets classified as 'en', triggering a false English overlap and \k collapse.
+      let style = '';
+      if (distinctTracks) {
+        if (sKey === zhKey) style = 'zh';
+        else if (sKey === enKey || (wordKey && sKey === wordKey)) style = 'en';
+      }
+      if (!style) {
+        // A labeled translation can consist entirely of a player's Latin name.
+        const zhLabel = labeled !== plain && sentence.style === zhStyle && zhStyle !== wordStyle;
+        style = zhLabel || /\p{Script=Han}/u.test(plain) ? 'zh' : /\p{Script=Latin}/u.test(plain) ? 'en'
+          : sentence.style === zhStyle ? 'zh' : sentence.style === enStyle ? 'en' : '';
+      }
       if (style) classified.push({ ...sentence, style });
     }
     classified.sort((a, b) => a.events[0].lineIdx - b.events[0].lineIdx);

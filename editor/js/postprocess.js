@@ -1052,7 +1052,7 @@ export function prepareAssPresentation(text, config, styleTargets, order) {
   const wordFollowRole = config?.wordColorFollowRole === true;
   const overlapWords = new Map();
   const ordered = orderOverlappingBilingualCues(text,
-    (doc, group, positions, compact, zhBelow) => placeOverlap(overlapWords, doc, group, positions, compact && compactEnabled, active, wordFollowRole, !!zhBelow), order);
+    (doc, group, positions, compact, zhBelow) => placeOverlap(overlapWords, doc, group, positions, compact && compactEnabled, active, wordFollowRole, !!zhBelow), order, styleTargets);
   return injectOverlaysIntoAss(applyPostProcess(ordered, config, styleTargets, overlapWords));
 }
 
