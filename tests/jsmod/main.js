@@ -10244,14 +10244,8 @@ function setEditorMode(mode, persist = true) {
   const next = mode === 'overlay' ? 'overlay' : 'subtitle';
   state.editorMode = next;
   if (persist) { try { localStorage.setItem(EDITOR_MODE_KEY, next); } catch {} }
-  const bSub = document.getElementById('btn-mode-subtitle');
-  const bOv = document.getElementById('btn-mode-overlay');
-  const sel = document.getElementById('set-editor-mode');
-  if (bSub) { bSub.classList.toggle('active', next === 'subtitle'); bSub.setAttribute('aria-selected', String(next === 'subtitle')); }
-  if (bOv) { bOv.classList.toggle('active', next === 'overlay'); bOv.setAttribute('aria-selected', String(next === 'overlay')); }
   if (subsSubAss) { subsSubAss.classList.toggle('active', next === 'subtitle'); subsSubAss.setAttribute('aria-selected', String(next === 'subtitle')); }
   if (subsSubOverlay) { subsSubOverlay.classList.toggle('active', next === 'overlay'); subsSubOverlay.setAttribute('aria-selected', String(next === 'overlay')); }
-  if (sel) sel.value = next;
   if (subsPanelHead) subsPanelHead.hidden = next === 'overlay';
   if (cueListEl) cueListEl.hidden = next === 'overlay';
   if (ovListEl) ovListEl.hidden = next !== 'overlay';
@@ -10276,9 +10270,6 @@ if (window.__sfScenes) window.__sfScenes.onChange = () => {
 };
 subsSubAss?.addEventListener('click', () => setEditorMode('subtitle'));
 subsSubOverlay?.addEventListener('click', () => setEditorMode('overlay'));
-document.getElementById('btn-mode-subtitle')?.addEventListener('click', () => setEditorMode('subtitle'));
-document.getElementById('btn-mode-overlay')?.addEventListener('click', () => setEditorMode('overlay'));
-document.getElementById('set-editor-mode')?.addEventListener('change', (e) => setEditorMode(e.target.value));
 try {
   const savedMode = localStorage.getItem(EDITOR_MODE_KEY);
   if (savedMode === 'overlay') setEditorMode('overlay', false);

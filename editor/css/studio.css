@@ -9435,25 +9435,12 @@ body[data-home-updates="off"] :is(#sf-mu-youtube,#sf-uwp-youtube) { display:none
 .sf-ov-msg-time { width:50px; flex:none; padding:3px 4px; font-family:var(--mono,Consolas,monospace); }
 .sf-ov-msg-text { flex:1 1 auto; min-width:0; padding:3px 6px; }
 .sf-ov-msg-color { width:54px; flex:none; padding:3px 2px; }
-.sf-studio[data-design=uwp] :is(.sf-ov-item,.sf-ov-badge,.sf-ov-num,.sf-ov-text-in,.sf-ov-textarea,.sf-ov-swatch,.sf-ov-msg-text,.sf-ov-msg-time,.sf-ov-msg-color,.sf-ov-msg-dur,.sf-ov-msg-card,.sf-mode-switch,.sf-mode-btn) {
+.sf-studio[data-design=uwp] :is(.sf-ov-item,.sf-ov-badge,.sf-ov-num,.sf-ov-text-in,.sf-ov-textarea,.sf-ov-swatch,.sf-ov-msg-text,.sf-ov-msg-time,.sf-ov-msg-color,.sf-ov-msg-dur,.sf-ov-msg-card) {
   border-radius:2px;
 }
 .sf-studio[data-design=material] :is(.sf-ov-item,.sf-ov-textarea,.sf-ov-msg-card) { border-radius:10px; }
 
-/* ── 普通字幕 / ASS 嵌字 模式切换与聊天框增强 ── */
-.sf-mode-switch {
-  display:inline-flex; gap:2px; padding:2px; margin-left:8px;
-  border:1px solid var(--line); border-radius:6px; background:var(--surface);
-}
-.sf-mode-btn {
-  padding:2px 9px; font-size:11px; line-height:1.4;
-  border:1px solid transparent; border-radius:4px;
-  background:transparent; color:var(--muted); cursor:pointer;
-}
-.sf-mode-btn:hover { color:var(--text-0); }
-.sf-mode-btn.active {
-  background:var(--accent); color:var(--on-accent,#fff); font-weight:600;
-}
+/* ── 聊天框增强 ── */
 .sf-ov-batch { display:flex; flex-direction:column; gap:5px; margin:2px 0; }
 .sf-ov-batch[hidden] { display:none; }
 .sf-ov-msg-card {

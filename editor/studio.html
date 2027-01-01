@@ -354,13 +354,6 @@
         <div class="set-group" id="sf-editor-timeline">
           <div class="set-group-head"><i class="set-dot" style="background:#ff7a45"></i><span class="set-group-title">时间轴</span></div>
           <div class="setting-row">
-            <span class="setting-name" title="在普通字幕时间轴与 ASS 嵌字块时间轴之间切换">时间轴模式</span>
-            <select id="set-editor-mode" class="select select-dark">
-              <option value="subtitle">普通字幕模式</option>
-              <option value="overlay">ASS 嵌字模式</option>
-            </select>
-          </div>
-          <div class="setting-row">
             <span class="setting-name" title="单行：所有字幕块都在一条轨上，时间重叠的块会互相压住。多行：重叠的块自动分到第二条轨，每个块都完整可见。刻度尺、播放头、胶片条两条轨共用（目前最多两条，够双语上下两行用；将来要多于两条时再放开）">多行字幕轨</span>
             <label class="switch">
               <input type="checkbox" id="set-tracks">
@@ -886,10 +879,6 @@
         <span id="tl-cursor-time">00:00:00.000</span>
         <span class="tl-sep">/</span>
         <span id="tl-duration">00:00:00.000</span>
-      </div>
-      <div class="tl-group sf-mode-switch" role="tablist" aria-label="时间轴模式">
-        <button type="button" class="sf-mode-btn active" id="btn-mode-subtitle" role="tab" aria-selected="true">字幕</button>
-        <button type="button" class="sf-mode-btn" id="btn-mode-overlay" role="tab" aria-selected="false">ASS 嵌字</button>
       </div>
       <div class="tl-group tl-hint">滚轮=平移 · Ctrl+滚轮=缩放 · 点一下=跳转 · Ctrl+拖动=框选 · 拖块=移动 · 拖边缘=改时长 · 空白拖动=新建 · 右键=修复/翻译/删除</div>
     </div>
